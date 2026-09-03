@@ -1,0 +1,2 @@
+# Append-only event log: keep both sides of a concurrent append.
+log.ndjson merge=union

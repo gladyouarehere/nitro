@@ -28,7 +28,7 @@ from 20 years ago — built bottom-up in Zig + SDL3 + raw Vulkan, with every lay
    neighbors slide; insertions expand from zero width. Full relayout only on commit.
 5. **Springs, not tweens** — critically damped springs drive every moving value (scroll, cursor, panels,
    glyph spans). No easing curves.
-6. Sprites of truth over vibes: any perf claim in `PROGRESS.md` needs a measured number.
+6. Numbers over vibes: any perf claim in `PROGRESS.md` needs a measured number.
 
 ## Core decisions (settled — do not relitigate; see AGENTS.md rule 1)
 
@@ -47,6 +47,10 @@ from 20 years ago — built bottom-up in Zig + SDL3 + raw Vulkan, with every lay
 | 11 | Diffing | patience diff (lines) + intraline Myers (chars), streaming re-diff of active tail only, stable anchoring so committed text never wiggles | Cursor-feel without DOM hacks |
 | 12 | Threading | main thread (frame build + submit), IO pool, shaping workers; SPSC ring handoff; no locks on frame path | latency discipline |
 | 13 | Memory | per-frame arena + persistent allocators; persistent-mapped GPU upload ring | zero-alloc frame path |
+| 14 | Core split | **headless core** (`libnitro`: buffer, commands, keymap, layout, staging, springs — zero SDL/Vulkan deps) + thin platform shell that drives it | deterministic input-replay tests, rope fuzzing, frame-budget CI gates without GPU; retrofit = rewrite, so day-1 |
+| 15 | Edit model | all buffer mutations flow through a **typed command/transaction layer** | undo, per-hunk AI staging, macros, and future collab all sit on transactions; direct-rope-call shortcuts are forbidden |
+| 16 | Layout model | layout operates on **shaped runs** (glyph cluster arrays) from day 1; v1 shaper is identity + kerning off | retrofitting HarfBuzz/bidi onto char==glyph layout is a rewrite, not a refactor |
+| 17 | Rope memory | refcounted tree nodes + snapshot retention policy (AI staged branches pinned explicitly); marks/anchors are part of the rope API from birth | persistent structures must reclaim dead versions; cursors/LSP ranges/staged regions must survive edits |
 
 ## Architecture
 
@@ -66,6 +70,44 @@ sidecar/        # AI daemon binary: HTTPS/SSE providers → JSON-lines over stdi
 Frame loop: `reset arena → input → mutate state → build quads (batch) → upload ring → submit → present`,
 with present-timing capture feeding the latency overlay.
 
+## Risk register — what bites later, and the standing mitigations
+
+Ranked by (probability × retrofit cost). Every item below has a mitigation that is already baked into a
+core decision or roadmap item; this section exists so no agent "optimizes away" a mitigation.
+
+1. **Layout retrofit trap** — a layout engine that assumes one char = one glyph cannot grow shaping,
+   ligatures, bidi, or CJK fallback without a rewrite. Mitigation: decision #16 (shaped runs day 1).
+2. **Rope memory bloat** — persistent trees accumulate dead versions; a leak here is invisible until a
+   4-hour session eats a gigabyte. Mitigation: decision #17 (refcounts + retention policy); debug build
+   reports live/dead node counts; a leak check runs in the replay tests.
+3. **Animation blur/shimmer** — glyph atlas sampled at fractional positions. Mitigation: glyph cache
+   keyed `(font, size, subpixel-bucket)` from day 1; motion masks blur; rest positions land crisp.
+4. **Latency-measurement honesty on Wayland** — `VK_GOOGLE_display_timing` is not reliably supported by
+   the Wayland WSI. Mitigation: overlay reports input→submit measured exactly + submit→photon estimated
+   from vblank math; never present an estimated number as if it were measured. On X11 sessions, use the
+   real extension when present.
+5. **Vulkan sharp edges** — device loss/driver resets must be handled by a clean recreate-everything
+   path from week 1; the sync model (2 frames in flight, per-frame fences, one upload ring) is documented
+   in `src/gpu/` and followed; minimum driver test matrix = RADV (AMD) + NVIDIA proprietary. Resize =
+   swapchain rebuild, allowed to stutter once.
+6. **Async staleness** — LSP/AI results arrive late, out of order, or never. Mitigation: generation
+   counters on buffer versions, requests, and streams; stale results are dropped by comparison, never
+   by assumption.
+7. **Editor-wide invariants erode without transactions** — undo, staging, macros all need command
+   semantics. Mitigation: decision #15; a buffer mutation outside the command layer is a review-blocking
+   bug.
+8. **Data loss from AI agent runs** — an agent editing files + a crash = lost user work. Mitigation:
+   crash-safe persistence (write-ahead from rope snapshots, debounced) is a Phase 4 *prerequisite*, gated
+   before the sidecar is allowed to commit anything.
+9. **IME rot** — dead keys, fcitx5/iBus composition, candidate-window positioning tested in Phase 1,
+   not deferred; this is where hand-rolled editors quietly rot for CJK users.
+10. **Toolchain churn** — Zig std surface kept minimal (containers, sort, atomics only; no std.http in
+    the editor), toolchain pinned in Phase 0, all C deps pinned by hash (SDL3, tree-sitter, stb).
+11. **Perf regression creep** — a synthetic scene (large buffer + overlay + AI stream animation) runs in
+    the test suite with a frame-time budget; a regression blocks the goal from being marked done.
+12. **Scope gravity** — the non-goals list is a design decision, not a TODO list; do not drift into a
+    widget framework, plugin marketplace, or port polish before v0.1's DoD is met.
+
 ## Roadmap
 
 Work top-down within phases; mark `[x]` + date when verified. DoD = definition of done.
@@ -76,15 +118,23 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - [ ] Dependency plan: SDL3 and Vulkan headers vendored/resolved, loader strategy documented
 
 ### Phase 1 — Skeleton editor (the fun baseline)
-- [ ] SDL3 window, input, text-events/IME hook
+- [ ] Headless core harness: input queue → editor core → display list, runnable without SDL/GPU;
+      deterministic replay + first rope fuzz test (oracle: naive gap buffer)
+- [ ] Command/transaction layer for edits (decision #15) + generation counters (risk #6)
+- [ ] SDL3 window, input, text-events/IME hook (fcitx5 composition verified — risk #9)
 - [ ] Vulkan 2D backend: instance/device/swapchain/queues, hand-rolled allocator, 2 pipelines
-      (textured quads, solid quads), mailbox/FIFO present, validation in debug, RenderDoc-friendly
-- [ ] Glyph atlas baker (stb_truetype), GPU texture upload
+      (textured quads, solid quads), mailbox/FIFO present, validation in debug, RenderDoc-friendly,
+      device-loss recreate path (risk #5), sync model documented in-tree
+- [ ] Glyph atlas baker (stb_truetype), GPU texture upload; glyph cache keyed (font, size,
+      subpixel-bucket) — decision #16 shaped-run layout wired into the batcher
 - [ ] Quad batcher: one arena-built vertex buffer per frame, scissor-per-pane
-- [ ] Persistent sum-tree rope with unit tests (insert/delete/snapshot O(1))
+- [ ] Persistent sum-tree rope with unit tests (insert/delete/snapshot O(1)) + marks/anchors API
+      (decision #17)
 - [ ] Editable view: typing, cursor, blink, scrolling (immediate, no springs yet)
-- [ ] Latency overlay + frame budget instrumentation (input-to-photon measured via present timing)
-- DoD: type into a buffer at 120Hz, overlay shows p99 < 5ms, zero hot-path allocations confirmed
+- [ ] Latency overlay + frame budget instrumentation (input→submit measured; submit→photon estimated on
+      Wayland, real timing on X11 — risk #4)
+- DoD: type into a buffer at 120Hz, overlay shows p99 < 5ms, zero hot-path allocations confirmed;
+      headless replay test runs green in CI
 
 ### Phase 2 — Fluidity
 - [ ] Spring engine; all scrolling/cursor/panel motion spring-driven
@@ -98,11 +148,17 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - DoD: editing a Zig/C file shows live highlights + diagnostics with no frame stalls
 
 ### Phase 4 — AI-native editing
-- [ ] Sidecar binary: provider streaming (SSE) → JSON-lines stdio protocol
+- [ ] Crash-safe persistence (write-ahead from rope snapshots, debounced) — **prerequisite gate**,
+      nothing is committed to disk by the sidecar before this lands (risk #8)
+- [ ] Sidecar binary: provider streaming (SSE) → JSON-lines stdio protocol; versioned schema shared
+      via comptime-imported module; cancellation semantics (editor cancel → sidecar aborts request);
+      API keys via env/config, never in repo
 - [ ] Ghost-text completions (multi-line, spring fade-in)
-- [ ] Streaming AI edits: token typewriter, deletion collapse, char-diff morph, stable anchoring
+- [ ] Streaming AI edits: token typewriter, deletion collapse, char-diff morph, stable anchoring;
+      adversarial-stream tests (model revising earlier text mid-stream → re-anchor tail only)
 - [ ] Per-hunk accept/reject UI drawn inline
-- DoD: an AI edit streams into a file with the animations this project exists for, at full frame rate
+- DoD: an AI edit streams into a file with the animations this project exists for, at full frame rate;
+      kill -9 on sidecar or editor mid-stream loses no user work
 
 ### Phase 5 — Frontier
 - [ ] MSDF atlas → Slug-style analytic glyph rendering (zoom-perfect text, compute queue overlap)
@@ -118,6 +174,9 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - Web/Electron anything
 - A general-purpose widget framework — we own exactly the widgets the editor needs
 - Plugin marketplace — extensibility comes after the core experience is unmatched
+- Huge-file (GB-scale) lazy loading — sum-tree handles it structurally; mmap/streamed loading is later
+- Accessibility (AT-SPI/screen readers) — tracked as future work, deliberately not silently ignored
+- Multi-window, remote/SSH editing — after v0.1
 
 ## Editor v0.1 — definition of done
 
