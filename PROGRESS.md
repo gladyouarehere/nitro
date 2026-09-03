@@ -1,4 +1,4 @@
-# PROGRESS — teditor work log
+# PROGRESS — nitro work log
 
 ## Current Status
 

@@ -1,4 +1,4 @@
-# teditor — GOAL
+# nitro — GOAL
 
 **One sentence:** a Linux-first, GPU-owned, AI-native code editor that makes Cursor look like software
 from 20 years ago — built bottom-up in Zig + SDL3 + raw Vulkan, with every layer owned by us.

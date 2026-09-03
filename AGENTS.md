@@ -1,6 +1,6 @@
-# teditor — Agent Handbook
+# nitro — Agent Handbook
 
-**teditor** is a Linux-first, GPU-owned, AI-native code editor: Zig + SDL3 (window/input/IME) + raw Vulkan (rendering).
+**nitro** is a Linux-first, GPU-owned, AI-native code editor: Zig + SDL3 (window/input/IME) + raw Vulkan (rendering).
 Mission: make Cursor look like software from 20 years ago. Fluid streaming AI edits, <5ms p99 input-to-photon,
 every layer owned by us. Full context: **GOAL.md** (what to build, why, decisions), **PROGRESS.md** (what exists).
 
@@ -57,7 +57,7 @@ zig build test       # unit tests
 > Planned tree — created during Phase 0; update as it materializes.
 
 ```
-teditor/
+nitro/
 ├── AGENTS.md          # this file
 ├── GOAL.md            # spec + roadmap
 ├── PROGRESS.md        # work log
