@@ -63,10 +63,11 @@ dependency. The system package is incidental and not consumed.
 
 ## stb_truetype
 
-Missing: no `/usr/include/stb*`, `pacman -Q stb` → package not found.
-Strategy: **vendored single-header pinned by SHA-256 in `vendor/`** (Phase 1
-need). Zero build complexity; add the header and one `translateC`/include
-step in build.zig.
+VENDORED (2026-09-04): `vendor/stb/stb_truetype.h`, fetched from nothings/stb
+master at the last commit touching the file; sha256 recorded in
+`vendor/VENDOR.md`. Consumed via `src/text/stb_impl.c`
+(`#define STB_TRUETYPE_IMPLEMENTATION` + cImport of declarations) with the
+`-Ivendor/stb` include path from build.zig. No rect-pack dependency.
 
 ## Pin policy
 
@@ -105,8 +106,11 @@ Native `linkLibC` fails on this host: Zig 0.16.0's self-hosted ELF linker dies o
 `crt1.o` `.sframe` section (`R_X86_64_PC64` unhandled); `-flld` segfaults (transcript below).
 VERIFIED workaround: cross-target `-target x86_64-linux-gnu.6.1` so Zig substitutes its own glibc
 stubs (the warning "providing instead 2.43.0" is expected) — a test binary linking real
-`libSDL3.so.0` + `libvulkan` built exit 0 and ran successfully (transcript). Phase 1 build.zig
-should adopt this target (or an improved linker story) when wiring SDL3/Vulkan.
+`libSDL3.so.0` + `libvulkan` built exit 0 and ran successfully (transcript).
+RESOLVED (2026-09-04): build.zig pins the default target to glibc 2.43
+(`std.Target.Query.glibc_version`) so Zig substitutes its bundled glibc for
+host crt files; `-Dtarget` override still wins. The editor links SDL3 +
+Vulkan + stb and runs (see PROGRESS.md 2026-09-04 platform entry).
 
 ## Verification transcript
 
