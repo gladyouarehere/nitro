@@ -9,11 +9,45 @@
   fence-safe persistent staging. Dynamic rendering is explicitly supported/enabled and pipelines are
   bound to the selected swapchain format. Scrolling and caret x/y remain allocation-free analytic
   springs while logical cursor/history/replay state stays immediate and deterministic.
-- **Blockers:** none. Two verifications remain deferred by host gaps (no IME daemon, no validation
-  layers); device-loss injection and X11 presentation timing remain listed in HANDOFF.md.
+- **Blockers:** none. Host provisioning is now scripted (`install_arch_packages.sh`) and
+  `vulkan-validation-layers` is installed, so only the live IME daemon, device-loss injection and
+  X11 presentation timing remain deferred (see HANDOFF.md).
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-04 — Arch provisioning script; dependency corrections
+- Phase: 2 — Goal: none (tooling/reproducibility; unblocks working on a second machine)
+- Did: added `install_arch_packages.sh`, the executable form of DEPENDENCIES.md. Installs the measured
+  package set, auto-detects the GPU's Vulkan ICD by reading display-class (`0x03`) PCI vendor IDs
+  straight from sysfs so detection needs nothing installed, then verifies every prerequisite and exits
+  non-zero if any is unsatisfied. Flags: `--check` (report only), `--with-zig`, `--with-ime`,
+  `--no-driver`, `--yes`. Zig is not an Arch package here, so `--with-zig` downloads the upstream
+  0.16.0 tarball and refuses to install on a SHA-256 mismatch. Idempotent (`pacman --needed`; skips an
+  already-extracted zig). Found and fixed two documentation defects while deriving the list:
+  (1) `ttf-dejavu` was an **undocumented hard runtime dependency** — `src/editor/run.zig:74` hard-codes
+  `/usr/share/fonts/TTF/DejaVuSans.ttf` as the default `font_path`, and the atlas/shape fixtures
+  `error.SkipZigTest` without it, so a font-less machine loses glyph test coverage silently instead of
+  failing; (2) DEPENDENCIES.md promised a SHA-256-pinned zig fallback but recorded no hash — now
+  measured and recorded. Also corrected the stale "validation layers absent" claim: they are installed.
+- Changed/deleted: created `install_arch_packages.sh` (executable); modified `AGENTS.md` (Commands +
+  Repo layout per rules 8/9), `DEPENDENCIES.md` (zig hash pin, new Fonts section, validation-layer
+  status, rewritten Resolution commands with a per-package rationale table), `PROGRESS.md`,
+  `HANDOFF.md`; no files deleted.
+- Verified: `bash -n` clean; `./install_arch_packages.sh --check` → all 8 packages present, GPU detected
+  as `nvidia-utils` from vendor `0x10de`, all 7 prerequisite probes ok, exit 0. Pinned-zig path
+  exercised end to end in a throwaway prefix with a stripped PATH: download → `sha256sum -c` → `OK`
+  → extract → `zig version` = `0.16.0`; re-run reused the extraction without re-downloading; the
+  off-PATH case reports `[PATH] zig 0.16.0 installed at … but not on PATH` and exits 1, distinct from
+  the not-installed case. `--help` renders, unknown flag exits 2. Repo unaffected: `zig build test
+  --summary all` → 98/98, `./zig-out/bin/nitro replay 42 1000` → content hash 3295499639128179655,
+  display hash 2353964954527251259, generation 664.
+- Notes/deviations: no C toolchain package is required — zig compiles `src/text/stb_impl.c` itself and
+  links its own bundled glibc (build.zig pins glibc 2.43), so `base-devel`/gcc are deliberately absent
+  from the list. `vulkan-headers`, stb and tree-sitter stay out by design (vendored/hash-pinned).
+  `fcitx5-im` is a pacman *group*, not a package, so the script lists its four member packages to keep
+  `pacman -Qq` presence checks working. `nvidia-utils` ships the ICD but not the kernel module; the
+  script warns when `/sys/module/nvidia` is absent.
 
 ## 2026-09-04 — Visible text rendering and dynamic atlas sync
 - Phase: 1 — Goal: Vulkan 2D backend and stb_truetype glyph atlas

@@ -27,12 +27,21 @@ deleted once superseded.
   .spv blobs; regen command in AGENTS.md).
 
 ## Residual verifications (host gaps — install, then rerun)
-1. `sudo pacman -S --needed fcitx5-im` → enable an IME in the session → type CJK into nitro → watch
-   SDL_EVENT_TEXT_EDITING composition + commit (risk #9). Plumbing is in; a live daemon is needed.
-2. `sudo pacman -S --needed vulkan-validation-layers` → rerun any `nitro run` smoke — the debug build
-   picks the layer up automatically and prints validation messages.
+1. `./install_arch_packages.sh --with-ime` → enable an IME in the session → type CJK into nitro →
+   watch SDL_EVENT_TEXT_EDITING composition + commit (risk #9). Plumbing is in; a live daemon is
+   needed. `fcitx5` 5.1.21 is installed but no daemon has been configured/run.
+2. ~~validation layers~~ **DONE (2026-09-04)**: `vulkan-validation-layers` 1.4.357.0-1.1 is installed;
+   the debug build enables the layer automatically. Not yet *acted on* — no smoke run has been audited
+   for validation output since the new atlas-upload/pipeline-replacement code landed. Do this first.
 3. Fault-inject device loss (RenderDoc / driver reset) to exercise the recreate path (risk #5).
 4. X11: real submit→photon via VK_GOOGLE_display_timing (currently estimate-labeled, risk #4).
+
+## New machine? Run this first
+`./install_arch_packages.sh --with-zig` provisions an Arch/CachyOS host: measured pacman set, GPU ICD
+auto-detected from sysfs PCI display-class vendor IDs, plus the SHA-256-pinned zig 0.16.0 tarball
+(zig is not an Arch package here). `--check` reports without installing. Per-package rationale lives
+in DEPENDENCIES.md → "Resolution commands". Note `ttf-dejavu` is a hard runtime dependency:
+`src/editor/run.zig:74` hard-codes `/usr/share/fonts/TTF/DejaVuSans.ttf`.
 
 ## Next up
 1. Phase 2 layout-stable animation: span shrink/expand with no reflow during motion.

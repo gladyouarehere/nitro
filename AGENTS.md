@@ -46,10 +46,19 @@ every layer owned by us. Full context: **GOAL.md** (what to build, why, decision
 
 > Agents: keep this section current. `zig build` is the source of truth once Phase 0 lands.
 
+Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without installing):
+
+```sh
+./install_arch_packages.sh              # core + dev packages, auto-detects the GPU's Vulkan ICD
+./install_arch_packages.sh --check      # report prerequisite state only
+./install_arch_packages.sh --with-zig   # also install pinned zig 0.16.0 (sha256-verified tarball)
+./install_arch_packages.sh --with-ime   # also install fcitx5, for IME/CJK verification (risk #9)
+```
+
 ```sh
 zig build                        # build editor + sidecar (debug)
 zig build -Doptimize=ReleaseFast # release
-zig build test                   # unit tests (81+; use --summary all — silent on success)
+zig build test                   # unit tests (98+; use --summary all — silent on success)
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
 ./zig-out/bin/nitro replay [seed] [events]       # headless deterministic replay
@@ -76,6 +85,7 @@ nitro/
 ├── PROGRESS.md        # work log
 ├── HANDOFF.md         # restart handoff note (deletable)
 ├── DEPENDENCIES.md    # measured host deps + linker recipe
+├── install_arch_packages.sh  # provision an Arch host (pacman deps + pinned zig)
 ├── build.zig          # build script (coreModule: libc + SDL3 + vulkan + stb)
 ├── vendor/            # hash-pinned: Vulkan-Headers, stb_truetype (see vendor/VENDOR.md)
 ├── src/
@@ -85,7 +95,7 @@ nitro/
 │   ├── gpu/           # raw Vulkan 1.3 renderer + shaders/ (GLSL sources + pinned .spv)
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
 │   ├── text/          # stb_truetype atlas, identity shaper, line layout
-│   ├── ui/            # quad batcher (frozen 20-byte Vertex, scissor ops)
+│   ├── ui/            # quad batcher (frozen 20-byte Vertex, scissor ops), spring.zig
 │   ├── editor/        # commands (transactions), state, run loop (editable view)
 │   ├── lsp/           # JSON-RPC client (Phase 3)
 │   └── ai/            # sidecar protocol (Phase 4)

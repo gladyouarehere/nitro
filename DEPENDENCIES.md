@@ -5,9 +5,13 @@
 Installed and on PATH: **zig 0.16.0** (`zig version`). Not from the Arch `zig`
 package (`pacman -Q zig` → not found), so it is either an upstream tarball or an
 AUR/toolchain-manager install. Pin strategy: record the exact version `0.16.0`
-in the GOAL.md Phase 0 checklist once verified; the portable fallback is a
-ziglang.org tarball pinned by SHA-256 so the toolchain is reproducible
-regardless of host package state.
+in the GOAL.md Phase 0 checklist once verified. Portable fallback, now pinned
+(risk #10): `https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz`,
+SHA-256 `70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00`
+(downloaded, hashed and extracted 2026-09-04; extracts to
+`zig-x86_64-linux-0.16.0/`, reports `0.16.0`). `install_arch_packages.sh
+--with-zig` installs exactly that tarball and refuses to proceed on a hash
+mismatch. Installed here at `~/langs/zig-x86_64-linux-0.16.0/zig`.
 
 **Measured linker caveat (zig 0.16.0 + GCC 16 host):** linking any C library
 (`-lc -lSDL3 -lvulkan`, even hello-world) fails: Zig's self-hosted ELF linker
@@ -50,6 +54,11 @@ intermediary layers required. Minimum driver matrix (GOAL.md risk #5):
 RADV (Mesa) and NVIDIA proprietary — both expose the loader through
 `vulkan-icd-loader`; verify at runtime with `vulkaninfo` when an ICD is
 exercised. The hand-rolled VMA-style allocator is OUR code, not a dependency.
+Validation layers: `vulkan-validation-layers` **1.4.357.0-1.1 is now installed**
+(2026-09-04, superseding the "absent" note in earlier entries) — the layer JSON
+is at `/usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json` and
+the debug renderer picks it up automatically. `vulkan-tools` 1.4.357.0-1.1
+provides `vulkaninfo`.
 
 ## tree-sitter
 
@@ -69,6 +78,17 @@ master at the last commit touching the file; sha256 recorded in
 (`#define STB_TRUETYPE_IMPLEMENTATION` + cImport of declarations) with the
 `-Ivendor/stb` include path from build.zig. No rect-pack dependency.
 
+## Fonts — required at runtime
+
+`src/editor/run.zig:74` hard-codes the default `font_path`
+`/usr/share/fonts/TTF/DejaVuSans.ttf`, and the `src/text/atlas.zig` +
+`src/text/shape.zig` fixtures read the same path (they `error.SkipZigTest`
+when it is missing, so a font-less machine silently loses glyph coverage from
+the suite instead of failing). On Arch that file belongs to **`ttf-dejavu`**
+(`pacman -Qoq` → `ttf-dejavu 2.37+18+g9b5d1b2f-8`). This is a hard dependency
+for the windowed editor: without it the font load fails at startup. It was
+missing from this document until 2026-09-04.
+
 ## Pin policy
 
 Everything is pinned by hash per GOAL.md risk #10. In Phase 0, system
@@ -83,22 +103,39 @@ package-manager coupling.
 
 ## Resolution commands
 
-Make this machine complete for Phase 1:
+`./install_arch_packages.sh` is the executable form of this document — it
+installs the measured package set, auto-detects the GPU's Vulkan ICD from
+display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
+`--check` reports without installing.
 
 ```sh
-# OPTIONAL/alternative: system Vulkan development headers. NOT required —
-# the vendored pinned tree (vendor/Vulkan-Headers/include/, see
-# vendor/VENDOR.md) already satisfies the header needs.
-sudo pacman -S --needed vulkan-headers
-
-# Optional: install Vulkan ICDs matching the GPU (only if not already present)
-sudo pacman -S --needed vulkan-radeon   # RADV, for AMD
-sudo pacman -S --needed nvidia-utils    # proprietary, for NVIDIA
-
-# Everything else is already satisfied: zig 0.16.0 (PATH), sdl3,
-# vulkan-icd-loader, tree-sitter, gcc/clang. vendor/ items (tree-sitter
-# source, stb_truetype.h) are fetched+hash-pinned during Phase 1, not installed.
+./install_arch_packages.sh              # core + dev packages + GPU ICD
+./install_arch_packages.sh --check      # report only
+./install_arch_packages.sh --with-zig   # + pinned, sha256-verified zig 0.16.0
+./install_arch_packages.sh --with-ime   # + fcitx5 (risk #9 IME verification)
 ```
+
+Package set and the reason each one is needed:
+
+| Package | Why |
+|---|---|
+| `sdl3` | `build.zig` `linkSystemLibrary("SDL3")`, headers `/usr/include/SDL3` |
+| `vulkan-icd-loader` | `linkSystemLibrary("vulkan")` → `libvulkan.so` |
+| `pkgconf` | zig's `linkSystemLibrary` resolves through pkg-config |
+| `ttf-dejavu` | default `font_path` (see Fonts section) |
+| `nvidia-utils` / `vulkan-radeon` / `vulkan-intel` | the Vulkan ICD; without one, no device is found. `vulkan-swrast` is the software fallback |
+| `glslang` | shader regen → pinned `.spv` blobs (AGENTS.md) |
+| `vulkan-validation-layers` | debug renderer enables the layer automatically |
+| `vulkan-tools` | `vulkaninfo`, driver-matrix checks (risk #5) |
+
+Deliberately NOT packages: `vulkan-headers` and stb_truetype are vendored and
+hash-pinned in `vendor/`; tree-sitter is consumed as vendored source in Phase 3;
+no C toolchain is required because zig compiles `src/text/stb_impl.c` itself and
+links against its own bundled glibc (see the linker note below).
+
+NVIDIA caveat: `nvidia-utils` ships the Vulkan ICD but **not** the kernel
+module; the matching module package (`nvidia-open-dkms`, `nvidia-dkms`, …) is
+kernel/distro dependent. The script warns when the module is not loaded.
 
 ## Known issue: C linking on this host (Phase 1 gate)
 
