@@ -6,15 +6,23 @@ linker recipe), vendor/VENDOR.md (pinned third-party code). This file is restart
 deleted once superseded.
 
 ## Where the project stands
-- Phase 1 — Skeleton editor: ALL 9 roadmap items implemented (`[x]` in GOAL.md). The DoD line is
-  open: measured input→submit p99 ≈ 7–9ms @60Hz vsync vs the 5ms contract — acquire-wait dominates;
-  pacing/latency tuning is the remaining Phase 1 work.
-- Verified (exact): `zig build test --summary all` → 81/81 tests; `zig build` and ReleaseFast exit 0;
-  `./zig-out/bin/nitro run --frames 600 --type "…"` → 600 frames rendered + presented on the RTX 5070
-  (driver 610.57.4), exit 0, zero leak reports; `./zig-out/bin/nitro replay 42 1000` deterministic.
+- Phase 2 — Fluidity: the spring-engine roadmap item is complete. A 16-byte analytic critically
+  damped scalar spring drives document scroll and caret x/y render coordinates; logical editor state
+  stays immediate. Animated text/caret/IME is clipped below the overlay, and SDL candidate placement
+  follows the rendered caret. No panel exists yet; future panel motion uses the same primitive.
+- Native text is visibly working: printable ASCII is prewarmed in all four subpixel buckets, lazy
+  Unicode bakes queue dirty R8 atlas subregions through frame-safe persistent staging, sampler UVs are
+  normalized, and y-down editor coordinates render upright at top-left. Vulkan 1.3 dynamic rendering
+  is queried/enabled, and both pipelines track swapchain format changes transactionally.
+- Phase 1 — Skeleton editor: all 9 roadmap items and the DoD remain complete.
+- Verified (exact): `zig build test --summary all` → 98/98 tests; `zig build` and ReleaseFast exit 0;
+  active-window pixel capture of `./zig-out/bin/nitro run --type "hello from nitro"` visibly confirmed
+  upright overlay and editor text; sustained ReleaseFast Unicode input over a full 120-sample window
+  produced frame p99 0.52ms and input-processing→submit p99 1.02ms at reported 60Hz;
+  `./zig-out/bin/nitro replay 42 1000` retained deterministic hashes and generation 664.
 - Full stack green: platform/sdl → core harness/state → buffer rope → editor commands → text
-  atlas/shape → ui batcher → gpu vulkan (2 pipelines, dynamic rendering, persistent-mapped rings,
-  swapchain-rebuild + device-loss recreate paths, in-tree sync model doc).
+  atlas/shape → UI analytic springs + fixed-stack scissored batcher → Vulkan. Per-frame animation is
+  allocation-free and survives resize/device-loss stalls with a bounded monotonic delta.
 - Toolchain: zig 0.16.0 (PATH, not an Arch package); glslangValidator 1.4.357 (shaders → committed
   .spv blobs; regen command in AGENTS.md).
 
@@ -23,15 +31,13 @@ deleted once superseded.
    SDL_EVENT_TEXT_EDITING composition + commit (risk #9). Plumbing is in; a live daemon is needed.
 2. `sudo pacman -S --needed vulkan-validation-layers` → rerun any `nitro run` smoke — the debug build
    picks the layer up automatically and prints validation messages.
-3. Eyeball run: `./zig-out/bin/nitro --type "hello from nitro"` — agent screenshot capture was
-   inconclusive (operator desktop in active use); a human should confirm glyph rendering.
-4. Fault-inject device loss (RenderDoc / driver reset) to exercise the recreate path (risk #5).
-5. X11: real submit→photon via VK_GOOGLE_display_timing (currently estimate-labeled, risk #4).
+3. Fault-inject device loss (RenderDoc / driver reset) to exercise the recreate path (risk #5).
+4. X11: real submit→photon via VK_GOOGLE_display_timing (currently estimate-labeled, risk #4).
 
 ## Next up
-1. Frame-pacing/latency tuning toward the 5ms contract (acquire-wait dominates; see PROGRESS).
-2. The residual verifications above (IME daemon, validation layers, device-loss injection, X11 timing).
-3. Then Phase 2 — Fluidity (springs, layout-stable animation, staged/shadow buffers) per GOAL.md.
+1. Phase 2 layout-stable animation: span shrink/expand with no reflow during motion.
+2. Then staged/shadow buffer mechanics and the scripted streaming-insert DoD demo.
+3. Residual platform verification: IME daemon, validation layers, device-loss injection, X11 timing.
 4. Phase 3 will need tree-sitter vendored by hash (DEPENDENCIES.md policy).
 
 ## Phase 1 gate — RESOLVED (2026-09-04)

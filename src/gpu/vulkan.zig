@@ -12,15 +12,16 @@
 //! - 2 frames in flight (`frames_in_flight`): the CPU may build frame N while
 //!   the GPU still renders frame N-1; never deeper.
 //! - Per-frame fence: each frame waits for ITS OWN previous fence before
-//!   reusing its command buffer and its persistent-mapped vertex/index
-//!   buffers. This is the only CPU block in the steady state; it is measured
-//!   as part of `acquire_wait_ns` (see FrameStats below).
-//! - Binary semaphores, one acquire/present pair per frame slot:
-//!   `vkAcquireNextImageKHR` signals `image_available`; the submit waits on
-//!   it at the COLOR_ATTACHMENT_OUTPUT stage (the earliest point the image is
-//!   touched) and signals `render_finished`; present waits on that. The
-//!   semaphores belong to the frame slot, not the swapchain image, so
-//!   swapchain rebuilds never invalidate them.
+//!   reusing its command buffer, persistent-mapped vertex/index buffers, and
+//!   each texture's staging buffer for that slot. This is the only CPU block
+//!   in the steady state; it is measured as part of `acquire_wait_ns` (see
+//!   FrameStats below).
+//! - Binary semaphores have ownership matching the operation that reuses them:
+//!   each frame slot owns an `image_available` semaphore, while each swapchain
+//!   image owns a present-ready semaphore. `vkAcquireNextImageKHR` signals the
+//!   frame-slot semaphore; submit waits on it at COLOR_ATTACHMENT_OUTPUT (the
+//!   earliest point the image is touched), signals the acquired image's
+//!   present-ready semaphore, and present waits on that same semaphore.
 //! - Image layout is handled BY HAND (dynamic rendering has no render-pass
 //!   implicit transitions): acquire (contents discarded) →
 //!   COLOR_ATTACHMENT_OPTIMAL → render (loadOp CLEAR, storeOp STORE) →
@@ -38,18 +39,20 @@
 //! FrameStats honesty (perf contract rule 6): `acquire_wait_ns` covers
 //! fence-wait + swapchain acquire — the true CPU throttle point.
 //! `submit_ns` covers command recording + vkQueueSubmit — the CPU-side cost
-//! of getting the frame on its way to the GPU. Nothing is estimated here;
-//! the input→photon estimation lives in the latency overlay.
+//! of getting the frame on its way to the GPU. `submit_end_ns` is sampled
+//! immediately after vkQueueSubmit succeeds, before present begins. Nothing
+//! is estimated here; input→photon estimation lives in the latency overlay.
 //!
 //! ---------------------------------------------------------------------------
 //! Memory model (decision #13 shape)
 //! ---------------------------------------------------------------------------
 //! Hand-rolled bump-pool allocator over vkAllocateMemory (see GpuAllocator):
 //! one device-memory allocation per memory-type pool, persistent mapping for
-//! host-visible pools. Per-frame vertex/index data lives in persistently
-//! mapped host-visible buffers — one pair per frame in flight, `@memcpy`-ed
-//! in per draw, zero per-frame allocation. The atlas uploads once through a
-//! staging buffer into a device-local image. v1 has no per-buffer free
+//! host-visible pools. Per-frame vertex/index data and per-texture upload
+//! staging live in persistently mapped host-visible buffers. Texture updates
+//! borrow the CPU atlas, copy only dirty rows after the selected frame-slot
+//! fence, and record their transfer on the graphics queue before sampling:
+//! zero steady-frame allocation and no extra wait. v1 has no per-buffer free
 //! (pools reclaim at deinit); the device-local ring for vertex data lands
 //! with the perf pass.
 //!
@@ -117,7 +120,7 @@ fn check(res: c.VkResult) !void {
 
 /// Monotonic nanoseconds via libc (CLOCK_MONOTONIC == 1 on the Linux/glibc
 /// ABI; the enum constant does not survive translate-c, the ABI value does).
-fn nowNs() u64 {
+pub fn monotonicNowNs() u64 {
     var ts: c.struct_timespec = undefined;
     _ = c.clock_gettime(1, &ts);
     return @as(u64, @intCast(ts.tv_sec)) * 1_000_000_000 + @as(u64, @intCast(ts.tv_nsec));
@@ -127,6 +130,25 @@ fn nowNs() u64 {
 // Pure helpers (no Vulkan state — unit-tested below and reusable by the
 // headless test suite).
 // ---------------------------------------------------------------------------
+fn supportsCoreDynamicRendering(api_version: u32, dynamic_rendering: c.VkBool32) bool {
+    const major = (api_version >> 22) & 0x7f;
+    const minor = (api_version >> 12) & 0x3ff;
+    return (major > 1 or (major == 1 and minor >= 3)) and
+        dynamic_rendering == c.VK_TRUE;
+}
+
+fn validatePipelineFormat(format: c.VkFormat) !void {
+    if (format == u(c.VK_FORMAT_UNDEFINED))
+        return error.PipelineFormatUndefined;
+}
+
+fn pipelineReplacementRequired(
+    has_pipelines: bool,
+    current_format: c.VkFormat,
+    selected_format: c.VkFormat,
+) bool {
+    return has_pipelines and current_format != selected_format;
+}
 
 /// Surface-format pick: prefer B8G8R8A8/R8G8B8A8 UNORM with the default
 /// (non-SRGB, see module docs) color space; any matching UNORM format next;
@@ -175,13 +197,14 @@ pub fn pickSwapExtent(
     };
 }
 
-/// Pixel→NDC push constant for quad.vert, including the y-down flip:
-/// u_screen = (2/w, -2/h, -1, 1) so gl_Position = pos * xy + zw maps
-/// (0,0) → (-1,+1) top-left and (w,h) → (+1,-1) bottom-right.
+/// Pixel→NDC push constant for quad.vert. With Vulkan's standard positive
+/// viewport height, NDC y=-1 is the framebuffer top and y=+1 is the bottom:
+/// u_screen = (2/w, 2/h, -1, -1) maps y-down pixel coordinates directly.
+/// Thus (0,0) → (-1,-1) top-left and (w,h) → (+1,+1) bottom-right.
 pub fn screenPushConstant(width: u32, height: u32) [4]f32 {
     const w: f32 = @floatFromInt(width);
     const h: f32 = @floatFromInt(height);
-    return .{ 2.0 / w, -2.0 / h, -1.0, 1.0 };
+    return .{ 2.0 / w, 2.0 / h, -1.0, -1.0 };
 }
 
 /// The exact vertex-shader transform, as a pure function (kept in lockstep
@@ -192,8 +215,7 @@ pub fn pixelToNdc(px: f32, py: f32, width: u32, height: u32) [2]f32 {
 }
 
 /// Batch scissor rect (pixel space, y-down) → VkRect2D, clamped to the
-/// swapchain extent (y-down pixel coords pass through unchanged — the y-flip
-/// happens in the vertex shader, so framebuffer and editor rows coincide).
+/// swapchain extent. Pixel and framebuffer y both increase downward.
 pub fn scissorRect(r: batcher.Rect, extent: c.VkExtent2D) c.VkRect2D {
     const max_x: f32 = @floatFromInt(extent.width);
     const max_y: f32 = @floatFromInt(extent.height);
@@ -372,12 +394,22 @@ const GpuAllocator = struct {
 /// Opaque handle to an uploaded R8 coverage texture.
 pub const Texture = struct { id: u32 };
 
+/// A texel-aligned update within an R8 texture.
+pub const TextureRegion = struct {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+};
+
 /// Latency-overlay feed — honest measurements for the current frame.
 pub const FrameStats = struct {
     /// Fence wait + swapchain acquire: the CPU throttle point.
     acquire_wait_ns: u64,
     /// Command recording + queue submit (CPU-side frame cost).
     submit_ns: u64,
+    /// CLOCK_MONOTONIC timestamp sampled immediately after submit succeeds.
+    submit_end_ns: u64,
 };
 
 const frames_in_flight = 2;
@@ -396,14 +428,60 @@ const TextureRes = struct {
     set: c.VkDescriptorSet,
     width: u32,
     height: u32,
+    /// One persistent transfer source per frame slot. A slot is written only
+    /// after that slot's fence signals, so the GPU can still consume the other.
+    staging: [frames_in_flight]GpuAllocator.BufferAlloc,
+    /// Borrowed full backing pixels and their accumulated dirty rectangle.
+    /// The pixels are consumed into staging before the next frame submission.
+    pending_pixels: ?[]const u8 = null,
+    pending_region: ?TextureRegion = null,
 };
+
+fn validateTextureRegion(texture_width: u32, texture_height: u32, region: TextureRegion) !void {
+    if (region.width == 0 or region.height == 0) return error.EmptyTextureRegion;
+    if (region.x >= texture_width or region.y >= texture_height) return error.TextureRegionOutOfBounds;
+    if (region.width > texture_width - region.x or region.height > texture_height - region.y)
+        return error.TextureRegionOutOfBounds;
+}
+
+fn unionTextureRegions(a: TextureRegion, b: TextureRegion) TextureRegion {
+    const x0 = @min(a.x, b.x);
+    const y0 = @min(a.y, b.y);
+    const x1 = @max(@as(u64, a.x) + a.width, @as(u64, b.x) + b.width);
+    const y1 = @max(@as(u64, a.y) + a.height, @as(u64, b.y) + b.height);
+    return .{
+        .x = x0,
+        .y = y0,
+        .width = @intCast(x1 - x0),
+        .height = @intCast(y1 - y0),
+    };
+}
+
+fn copyTextureRegionRows(
+    dst: []u8,
+    src: []const u8,
+    texture_width: u32,
+    texture_height: u32,
+    region: TextureRegion,
+) !void {
+    const texture_len = @as(usize, texture_width) * @as(usize, texture_height);
+    if (src.len != texture_len) return error.TextureSizeMismatch;
+    if (dst.len < texture_len) return error.TextureStagingSizeMismatch;
+    try validateTextureRegion(texture_width, texture_height, region);
+
+    const stride: usize = @intCast(texture_width);
+    const row_bytes: usize = @intCast(region.width);
+    var row: usize = 0;
+    while (row < @as(usize, region.height)) : (row += 1) {
+        const offset = (@as(usize, region.y) + row) * stride + @as(usize, region.x);
+        @memcpy(dst[offset..][0..row_bytes], src[offset..][0..row_bytes]);
+    }
+}
 
 const Frame = struct {
     command_buffer: c.VkCommandBuffer = null,
     /// Signals "swapchain image acquired" for this frame slot.
     image_available: c.VkSemaphore = null,
-    /// Signals "frame is rendered"; present waits on it.
-    render_finished: c.VkSemaphore = null,
     /// Per-frame fence: throttles CPU reuse of this slot (see sync model).
     fence: c.VkFence = null,
     /// Persistent-mapped host-visible batch buffers (this frame slot only).
@@ -433,6 +511,8 @@ const Dev = struct {
     extent: c.VkExtent2D = .{},
     images: []c.VkImage = &.{},
     views: []c.VkImageView = &.{},
+    /// Signals rendering completion, indexed by the acquired swapchain image.
+    present_ready: []c.VkSemaphore = &.{},
     frames: [frames_in_flight]Frame = .{ .{}, .{} },
 };
 
@@ -461,6 +541,7 @@ pub const Renderer = struct {
 
     last_acquire_wait_ns: u64 = 0,
     last_submit_ns: u64 = 0,
+    last_submit_end_ns: u64 = 0,
 
     /// Uploaded textures. NOTE: a device-loss recovery clears this list —
     /// Texture ids are only valid until then; re-upload after recovery.
@@ -580,6 +661,7 @@ pub const Renderer = struct {
         return .{
             .acquire_wait_ns = self.last_acquire_wait_ns,
             .submit_ns = self.last_submit_ns,
+            .submit_end_ns = self.last_submit_end_ns,
         };
     }
 
@@ -591,7 +673,9 @@ pub const Renderer = struct {
         try self.createSwapchain();
     }
 
-    /// Uploads an R8 coverage texture (device-local, one staging copy).
+    /// Uploads an R8 coverage texture into a device-local image. Each texture
+    /// retains one persistent transfer-source buffer per frame slot; slot 0
+    /// also performs this synchronous initial upload.
     /// `pixels` must be exactly width*height bytes (1 byte/texel).
     pub fn uploadTexture(
         self: *Renderer,
@@ -599,6 +683,7 @@ pub const Renderer = struct {
         width: u32,
         height: u32,
     ) !Texture {
+        if (width == 0 or height == 0) return error.TextureExtentInvalid;
         if (pixels.len != @as(usize, width) * @as(usize, height))
             return error.TextureSizeMismatch;
         if (self.textures.items.len >= max_textures)
@@ -622,23 +707,36 @@ pub const Renderer = struct {
         var image: c.VkImage = null;
         try check(c.vkCreateImage(dev.device, &image_ci, null, &image));
         errdefer c.vkDestroyImage(dev.device, image, null);
-        // Device-local (optimal tiling); staging copy fills it.
         try dev.allocator.allocImageMemory(image, @intCast(c.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
         setName(dev.device, c.VK_OBJECT_TYPE_IMAGE, image, "nitro atlas page", self.dbg_set_name);
 
-        const staging = try dev.allocator.allocBuffer(
-            pixels.len,
-            u(c.VK_BUFFER_USAGE_TRANSFER_SRC_BIT),
-            @intCast(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        var staging: [frames_in_flight]?GpuAllocator.BufferAlloc = .{ null, null };
+        errdefer for (staging) |slot| {
+            if (slot) |buffer| c.vkDestroyBuffer(dev.device, buffer.buffer, null);
+        };
+        for (&staging) |*slot| {
+            slot.* = try dev.allocator.allocBuffer(
+                pixels.len,
+                u(c.VK_BUFFER_USAGE_TRANSFER_SRC_BIT),
+                @intCast(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+            );
+            setName(dev.device, c.VK_OBJECT_TYPE_BUFFER, slot.*.?.buffer, "nitro texture staging", self.dbg_set_name);
+        }
+
+        const staging0 = staging[0].?;
+        const staging_base = staging0.mapped orelse return error.StagingNotMapped;
+        const staging_dst = staging_base + @as(usize, @intCast(staging0.offset));
+        try copyTextureRegionRows(
+            staging_dst[0..pixels.len],
+            pixels,
+            width,
+            height,
+            .{ .x = 0, .y = 0, .width = width, .height = height },
         );
-        defer c.vkDestroyBuffer(dev.device, staging.buffer, null);
-        const staging_base = staging.mapped orelse return error.StagingNotMapped;
-        const dst = staging_base + @as(usize, @intCast(staging.offset));
-        @memcpy(dst[0..pixels.len], pixels);
 
         // One-shot command buffer: UNDEFINED → TRANSFER_DST → copy →
-        // SHADER_READ_ONLY. Own fence; the graphics queue serializes it
-        // against frame submits.
+        // SHADER_READ_ONLY. The synchronous fence makes slot 0 reusable by
+        // its first frame, and the graphics queue serializes future updates.
         var cmd: c.VkCommandBuffer = null;
         try check(c.vkAllocateCommandBuffers(dev.device, &.{
             .sType = u(c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO),
@@ -662,10 +760,10 @@ pub const Renderer = struct {
             u(c.VK_PIPELINE_STAGE_TRANSFER_BIT),
             u(c.VK_ACCESS_TRANSFER_WRITE_BIT),
         );
-        c.vkCmdCopyBufferToImage(cmd, staging.buffer, image, u(c.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, one(c.VkBufferImageCopy, .{
+        c.vkCmdCopyBufferToImage(cmd, staging0.buffer, image, u(c.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, one(c.VkBufferImageCopy, .{
             .bufferOffset = 0,
-            .bufferRowLength = 0, // tightly packed
-            .bufferImageHeight = 0,
+            .bufferRowLength = width,
+            .bufferImageHeight = height,
             .imageSubresource = .{
                 .aspectMask = u(c.VK_IMAGE_ASPECT_COLOR_BIT),
                 .mipLevel = 0,
@@ -697,7 +795,6 @@ pub const Renderer = struct {
         }, upload_fence));
         try check(c.vkWaitForFences(dev.device, 1, &upload_fence, c.VK_TRUE, ~@as(u64, 0)));
 
-        // View + descriptor set for the text pipeline (binding 0).
         var view: c.VkImageView = null;
         try check(c.vkCreateImageView(dev.device, &.{
             .sType = u(c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO),
@@ -741,15 +838,43 @@ pub const Renderer = struct {
             .set = set,
             .width = width,
             .height = height,
+            .staging = .{ staging[0].?, staging[1].? },
         });
         return .{ .id = @intCast(self.textures.items.len - 1) };
     }
 
-    /// One full frame: acquire → write batch into this frame's mapped
-    /// buffers → record (clear + per-DrawOp pipeline/scissor/push-constant/
-    /// drawIndexed) → submit → present. OUT_OF_DATE/SUBOPTIMAL are handled
-    /// by internal swapchain rebuild; VK_ERROR_DEVICE_LOST triggers the full
-    /// recreate path and is returned as error.DeviceLost (frame dropped).
+    /// Queues a dirty R8 subregion for the next draw without allocating or
+    /// waiting. `pixels` is borrowed and must remain valid until that draw's
+    /// queue submission succeeds. Repeated calls union their dirty regions.
+    pub fn queueTextureUpdate(
+        self: *Renderer,
+        texture: Texture,
+        pixels: []const u8,
+        width: u32,
+        height: u32,
+        region: TextureRegion,
+    ) !void {
+        if (texture.id >= self.textures.items.len) return error.UnknownTexture;
+        const resource = &self.textures.items[texture.id];
+        if (width != resource.width or height != resource.height)
+            return error.TextureSizeMismatch;
+        if (pixels.len != @as(usize, width) * @as(usize, height))
+            return error.TextureSizeMismatch;
+        try validateTextureRegion(width, height, region);
+
+        resource.pending_pixels = pixels;
+        resource.pending_region = if (resource.pending_region) |pending|
+            unionTextureRegions(pending, region)
+        else
+            region;
+    }
+
+    /// One full frame: acquire → copy queued dirty texture rows and batch data
+    /// into this slot's mapped buffers → record (texture transfers, clear,
+    /// per-DrawOp pipeline/scissor/push-constant/drawIndexed) → submit →
+    /// present. OUT_OF_DATE/SUBOPTIMAL are handled by internal swapchain
+    /// rebuild; VK_ERROR_DEVICE_LOST triggers the full recreate path and is
+    /// returned as error.DeviceLost (frame dropped).
     pub fn draw(
         self: *Renderer,
         batch: batcher.Batch,
@@ -764,7 +889,7 @@ pub const Renderer = struct {
         const frame = &dev.frames[self.frame_index];
 
         // ---- acquire section: the honest CPU throttle point ------------
-        const acquire_start = nowNs();
+        const acquire_start = monotonicNowNs();
         self.waitFrame(frame) catch |e| return self.mapDeviceLost(e);
         var image_index: u32 = 0;
         var acq = c.vkAcquireNextImageKHR(
@@ -787,22 +912,24 @@ pub const Renderer = struct {
             );
         }
         if (acq < 0) return self.mapDeviceLost(mapResult(acq));
-        self.last_acquire_wait_ns = nowNs() - acquire_start;
+        self.last_acquire_wait_ns = monotonicNowNs() - acquire_start;
 
-        // ---- batch upload into this frame's persistent-mapped buffers ---
+        // The selected slot's fence has signaled, so its mapped batch and
+        // per-texture staging buffers are no longer in flight.
+        try self.copyTextureUpdates(@intCast(self.frame_index));
         try self.copyBatch(frame, batch);
-
         // ---- record + submit -------------------------------------------
-        const submit_start = nowNs();
+        self.last_submit_end_ns = 0;
+        const submit_start = monotonicNowNs();
         self.recordAndSubmit(frame, batch, atlas, clear, image_index) catch |e|
             return self.mapDeviceLost(e);
-        self.last_submit_ns = nowNs() - submit_start;
+        self.last_submit_ns = self.last_submit_end_ns - submit_start;
 
         // ---- present ----------------------------------------------------
         const pres = c.vkQueuePresentKHR(dev.present_queue, &.{
             .sType = u(c.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR),
             .waitSemaphoreCount = 1,
-            .pWaitSemaphores = one(c.VkSemaphore, frame.render_finished),
+            .pWaitSemaphores = one(c.VkSemaphore, dev.present_ready[image_index]),
             .swapchainCount = 1,
             .pSwapchains = one(c.VkSwapchainKHR, dev.swapchain),
             .pImageIndices = one(u32, image_index),
@@ -846,6 +973,84 @@ pub const Renderer = struct {
         @memcpy(idst[@intCast(ix.offset)..][0..ibytes.len], ibytes);
     }
 
+    fn copyTextureUpdates(self: *Renderer, slot_index: usize) !void {
+        for (self.textures.items) |*texture| {
+            const region = texture.pending_region orelse continue;
+            const pixels = texture.pending_pixels orelse return error.TexturePixelsMissing;
+            const staging = texture.staging[slot_index];
+            const mapped = staging.mapped orelse return error.StagingNotMapped;
+            const texture_len = @as(usize, texture.width) * @as(usize, texture.height);
+            const dst = mapped + @as(usize, @intCast(staging.offset));
+            try copyTextureRegionRows(
+                dst[0..texture_len],
+                pixels,
+                texture.width,
+                texture.height,
+                region,
+            );
+        }
+    }
+
+    fn recordTextureUpdates(self: *Renderer, cmd: c.VkCommandBuffer, slot_index: usize) void {
+        for (self.textures.items) |*texture| {
+            const region = texture.pending_region orelse continue;
+            const staging = texture.staging[slot_index];
+
+            // Same graphics queue as every sample: make all prior fragment
+            // reads complete before this transfer overwrites atlas texels.
+            imgBarrier(
+                cmd,
+                texture.image,
+                u(c.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                u(c.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                u(c.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
+                u(c.VK_ACCESS_SHADER_READ_BIT),
+                u(c.VK_PIPELINE_STAGE_TRANSFER_BIT),
+                u(c.VK_ACCESS_TRANSFER_WRITE_BIT),
+            );
+            c.vkCmdCopyBufferToImage(
+                cmd,
+                staging.buffer,
+                texture.image,
+                u(c.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                1,
+                one(c.VkBufferImageCopy, .{
+                    .bufferOffset = @as(c.VkDeviceSize, region.y) *
+                        @as(c.VkDeviceSize, texture.width) +
+                        @as(c.VkDeviceSize, region.x),
+                    .bufferRowLength = texture.width,
+                    .bufferImageHeight = texture.height,
+                    .imageSubresource = .{
+                        .aspectMask = u(c.VK_IMAGE_ASPECT_COLOR_BIT),
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                    .imageOffset = .{
+                        .x = @intCast(region.x),
+                        .y = @intCast(region.y),
+                        .z = 0,
+                    },
+                    .imageExtent = .{
+                        .width = region.width,
+                        .height = region.height,
+                        .depth = 1,
+                    },
+                }),
+            );
+            imgBarrier(
+                cmd,
+                texture.image,
+                u(c.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                u(c.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                u(c.VK_PIPELINE_STAGE_TRANSFER_BIT),
+                u(c.VK_ACCESS_TRANSFER_WRITE_BIT),
+                u(c.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
+                u(c.VK_ACCESS_SHADER_READ_BIT),
+            );
+        }
+    }
+
     fn recordAndSubmit(
         self: *Renderer,
         frame: *Frame,
@@ -862,6 +1067,10 @@ pub const Renderer = struct {
             .sType = u(c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO),
             .flags = u(c.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
         }));
+
+        // Texture transfers precede dynamic rendering and every fragment
+        // sample in this command buffer.
+        self.recordTextureUpdates(cmd, @intCast(self.frame_index));
 
         // Acquired image (contents discarded — we clear): UNDEFINED →
         // COLOR_ATTACHMENT_OPTIMAL. The acquire semaphore orders this
@@ -961,8 +1170,15 @@ pub const Renderer = struct {
             .commandBufferCount = 1,
             .pCommandBuffers = one(c.VkCommandBuffer, cmd),
             .signalSemaphoreCount = 1,
-            .pSignalSemaphores = one(c.VkSemaphore, frame.render_finished),
+            .pSignalSemaphores = one(c.VkSemaphore, dev.present_ready[image_index]),
         }, frame.fence));
+        // The borrowed CPU pixels have been copied to fence-protected staging,
+        // and a successful submit now owns every recorded dirty region.
+        for (self.textures.items) |*texture| {
+            texture.pending_pixels = null;
+            texture.pending_region = null;
+        }
+        self.last_submit_end_ns = monotonicNowNs();
     }
 
     /// Full device-loss recovery (risk #5): destroy everything device-scoped,
@@ -1040,6 +1256,30 @@ pub const Renderer = struct {
         var best: ?DeviceChoice = null;
         var best_score: i32 = -1;
         for (pds[0..count], 0..) |pd, i| {
+            var props: c.VkPhysicalDeviceProperties = undefined;
+            c.vkGetPhysicalDeviceProperties(pd, &props);
+
+            var vulkan13_features = std.mem.zeroes(c.VkPhysicalDeviceVulkan13Features);
+            vulkan13_features.sType = u(c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+            var features2 = std.mem.zeroes(c.VkPhysicalDeviceFeatures2);
+            features2.sType = u(c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+            features2.pNext = @ptrCast(&vulkan13_features);
+            c.vkGetPhysicalDeviceFeatures2(pd, &features2);
+
+            if (!supportsCoreDynamicRendering(props.apiVersion, c.VK_TRUE)) {
+                std.debug.print(
+                    "nitro/vulkan: device {} rejected: API version 0x{x} is below required Vulkan 1.3\n",
+                    .{ i, props.apiVersion },
+                );
+                continue;
+            }
+            if (!supportsCoreDynamicRendering(props.apiVersion, vulkan13_features.dynamicRendering)) {
+                std.debug.print(
+                    "nitro/vulkan: device {} rejected: Vulkan 1.3 dynamicRendering is unavailable\n",
+                    .{i},
+                );
+                continue;
+            }
             if (!deviceHasSwapchainExt(pd)) {
                 std.debug.print("nitro/vulkan: device {} rejected: no swapchain ext\n", .{i});
                 continue;
@@ -1049,8 +1289,6 @@ pub const Renderer = struct {
                 continue;
             };
             std.debug.print("nitro/vulkan: device {} accepted\n", .{i});
-            var props: c.VkPhysicalDeviceProperties = undefined;
-            c.vkGetPhysicalDeviceProperties(pd, &props);
             const discrete: c.VkPhysicalDeviceType = u(c.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
             const integrated: c.VkPhysicalDeviceType = u(c.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
             const score: i32 = switch (props.deviceType) {
@@ -1130,8 +1368,10 @@ pub const Renderer = struct {
     }
 
     fn initDevice(self: *Renderer) !void {
+        self.last_submit_end_ns = 0;
         // allocator field first: deinitDevice (error paths) touches it.
         self.dev = .{ .allocator = .{ .gpa = self.gpa } };
+        errdefer self.deinitDevice();
         const dev = &self.dev;
 
         const choice = try self.chooseDevice();
@@ -1160,13 +1400,17 @@ pub const Renderer = struct {
             queue_info_count = 2;
         }
         const device_exts = [_][*:0]const u8{swapchain_ext};
+        var vulkan13_features = std.mem.zeroes(c.VkPhysicalDeviceVulkan13Features);
+        vulkan13_features.sType = u(c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+        vulkan13_features.dynamicRendering = c.VK_TRUE;
         try check(c.vkCreateDevice(self.physical_device, &.{
             .sType = u(c.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO),
+            .pNext = @ptrCast(&vulkan13_features),
             .queueCreateInfoCount = queue_info_count,
             .pQueueCreateInfos = &queue_infos,
             .enabledExtensionCount = 1,
             .ppEnabledExtensionNames = @ptrCast(&device_exts),
-            .pEnabledFeatures = null, // core 1.3 dynamic rendering needs no feature bits
+            .pEnabledFeatures = null,
         }, null, &dev.device));
         c.vkGetDeviceQueue(dev.device, dev.graphics_family, 0, &dev.graphics_queue);
         c.vkGetDeviceQueue(dev.device, dev.present_family, 0, &dev.present_queue);
@@ -1247,15 +1491,10 @@ pub const Renderer = struct {
             },
         }, null, &dev.pipe_layout));
 
-        // -- pipelines (embedded SPIR-V; shared quad.vert) --------------
-        const vert_mod = try createShaderModule(dev.device, &quad_vert_spv);
-        defer c.vkDestroyShaderModule(dev.device, vert_mod, null);
-        const solid_mod = try createShaderModule(dev.device, &quad_solid_frag_spv);
-        defer c.vkDestroyShaderModule(dev.device, solid_mod, null);
-        const text_mod = try createShaderModule(dev.device, &quad_text_frag_spv);
-        defer c.vkDestroyShaderModule(dev.device, text_mod, null);
-        dev.pipe_solid = try self.createQuadPipeline(vert_mod, solid_mod);
-        dev.pipe_text = try self.createQuadPipeline(vert_mod, text_mod);
+        // The real swapchain format must be committed before either dynamic-
+        // rendering pipeline is created.
+        try self.createSwapchain();
+        try self.replacePipelines(dev.format);
 
         // -- per-frame-in-flight resources -------------------------------
         for (0..frames_in_flight) |i| {
@@ -1277,16 +1516,12 @@ pub const Renderer = struct {
                 .commandBufferCount = 1,
             }, &frame.command_buffer));
             try check(c.vkCreateSemaphore(dev.device, &.{ .sType = u(c.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO) }, null, &frame.image_available));
-            try check(c.vkCreateSemaphore(dev.device, &.{ .sType = u(c.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO) }, null, &frame.render_finished));
             try check(c.vkCreateFence(dev.device, &.{
                 .sType = u(c.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO),
                 .flags = u(c.VK_FENCE_CREATE_SIGNALED_BIT),
             }, null, &frame.fence));
             setName(dev.device, c.VK_OBJECT_TYPE_COMMAND_BUFFER, frame.command_buffer, "nitro frame cmd", self.dbg_set_name);
         }
-
-        // -- swapchain ----------------------------------------------------
-        try self.createSwapchain();
     }
 
     fn deinitDevice(self: *Renderer) void {
@@ -1296,8 +1531,10 @@ pub const Renderer = struct {
 
         self.destroySwapchainObjects();
 
-        // Textures die with the device (ids become invalid — see docs).
+        // Textures (including both staging-buffer handles) die with the device;
+        // allocator-owned memory is reclaimed afterward as a pool.
         for (self.textures.items) |t| {
+            for (t.staging) |staging| c.vkDestroyBuffer(dev.device, staging.buffer, null);
             c.vkDestroyImageView(dev.device, t.view, null);
             c.vkDestroyImage(dev.device, t.image, null);
         }
@@ -1315,7 +1552,6 @@ pub const Renderer = struct {
             if (frame.vertices) |v| c.vkDestroyBuffer(dev.device, v.buffer, null);
             if (frame.indices) |ix| c.vkDestroyBuffer(dev.device, ix.buffer, null);
             if (frame.image_available != null) c.vkDestroySemaphore(dev.device, frame.image_available, null);
-            if (frame.render_finished != null) c.vkDestroySemaphore(dev.device, frame.render_finished, null);
             if (frame.fence != null) c.vkDestroyFence(dev.device, frame.fence, null);
             frame.* = .{};
         }
@@ -1325,12 +1561,55 @@ pub const Renderer = struct {
         dev.* = .{ .allocator = .{ .gpa = self.gpa } };
         self.physical_device = null;
     }
+    const PipelineSet = struct {
+        solid: c.VkPipeline,
+        text: c.VkPipeline,
+    };
+
+    fn createPipelines(self: *Renderer, format: c.VkFormat) !PipelineSet {
+        try validatePipelineFormat(format);
+        const dev = &self.dev;
+        const vert_mod = try createShaderModule(dev.device, &quad_vert_spv);
+        defer c.vkDestroyShaderModule(dev.device, vert_mod, null);
+        const solid_mod = try createShaderModule(dev.device, &quad_solid_frag_spv);
+        defer c.vkDestroyShaderModule(dev.device, solid_mod, null);
+        const text_mod = try createShaderModule(dev.device, &quad_text_frag_spv);
+        defer c.vkDestroyShaderModule(dev.device, text_mod, null);
+
+        const solid = try self.createQuadPipeline(vert_mod, solid_mod, format);
+        errdefer c.vkDestroyPipeline(dev.device, solid, null);
+        const text = try self.createQuadPipeline(vert_mod, text_mod, format);
+        return .{ .solid = solid, .text = text };
+    }
+
+    fn destroyPipelines(self: *Renderer, pipelines: PipelineSet) void {
+        const dev = &self.dev;
+        c.vkDestroyPipeline(dev.device, pipelines.solid, null);
+        c.vkDestroyPipeline(dev.device, pipelines.text, null);
+    }
+
+    fn installPipelines(self: *Renderer, replacement: PipelineSet) void {
+        const dev = &self.dev;
+        const old_solid = dev.pipe_solid;
+        const old_text = dev.pipe_text;
+        dev.pipe_solid = replacement.solid;
+        dev.pipe_text = replacement.text;
+        if (old_solid != null) c.vkDestroyPipeline(dev.device, old_solid, null);
+        if (old_text != null) c.vkDestroyPipeline(dev.device, old_text, null);
+    }
+
+    fn replacePipelines(self: *Renderer, format: c.VkFormat) !void {
+        const replacement = try self.createPipelines(format);
+        self.installPipelines(replacement);
+    }
 
     fn createQuadPipeline(
         self: *Renderer,
         vert_module: c.VkShaderModule,
         frag_module: c.VkShaderModule,
+        format: c.VkFormat,
     ) !c.VkPipeline {
+        try validatePipelineFormat(format);
         const dev = &self.dev;
         const vertex_bindings = [_]c.VkVertexInputBindingDescription{.{
             .binding = 0,
@@ -1403,7 +1682,7 @@ pub const Renderer = struct {
         const rendering_info = c.VkPipelineRenderingCreateInfo{
             .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO),
             .colorAttachmentCount = 1,
-            .pColorAttachmentFormats = &dev.format,
+            .pColorAttachmentFormats = &format,
         };
         const shader_stages = [_]c.VkPipelineShaderStageCreateInfo{
             .{
@@ -1462,7 +1741,6 @@ pub const Renderer = struct {
 
     fn createSwapchain(self: *Renderer) !void {
         const dev = &self.dev;
-        self.destroySwapchainObjects();
 
         var caps: c.VkSurfaceCapabilitiesKHR = undefined;
         try check(c.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(self.physical_device, self.surface, &caps));
@@ -1476,18 +1754,18 @@ pub const Renderer = struct {
         var formats: [64]c.VkSurfaceFormatKHR = undefined;
         if (format_count > formats.len) format_count = formats.len;
         try check(c.vkGetPhysicalDeviceSurfaceFormatsKHR(self.physical_device, self.surface, &format_count, &formats));
-        dev.format = (pickSurfaceFormat(formats[0..format_count]) orelse
-            return error.SurfaceFormatUnsupported).format;
+        const surface_format = pickSurfaceFormat(formats[0..format_count]) orelse
+            return error.SurfaceFormatUnsupported;
+        try validatePipelineFormat(surface_format.format);
 
         var mode_count: u32 = 0;
         try check(c.vkGetPhysicalDeviceSurfacePresentModesKHR(self.physical_device, self.surface, &mode_count, null));
         var modes: [16]c.VkPresentModeKHR = undefined;
         if (mode_count > modes.len) mode_count = modes.len;
         try check(c.vkGetPhysicalDeviceSurfacePresentModesKHR(self.physical_device, self.surface, &mode_count, &modes));
-        dev.present_mode = pickPresentMode(modes[0..mode_count]) orelse
+        const present_mode = pickPresentMode(modes[0..mode_count]) orelse
             return error.SurfacePresentModeUnsupported;
-
-        dev.extent = pickSwapExtent(caps, self.windowPixelExtent());
+        const extent = pickSwapExtent(caps, self.windowPixelExtent());
 
         var image_count: u32 = @max(3, caps.minImageCount);
         if (caps.maxImageCount != 0 and image_count > caps.maxImageCount)
@@ -1498,13 +1776,27 @@ pub const Renderer = struct {
         const family_indices = [_]u32{ dev.graphics_family, dev.present_family };
         const concurrent = dev.graphics_family != dev.present_family;
 
+        // A changed format needs a complete candidate pair before the active
+        // pipelines are touched. If later swapchain creation fails, these
+        // candidates are destroyed while the old pipeline pair remains owned
+        // by the device for a subsequent retry.
+        const has_pipelines = dev.pipe_solid != null or dev.pipe_text != null;
+        var replacement: ?PipelineSet = null;
+        if (pipelineReplacementRequired(has_pipelines, dev.format, surface_format.format))
+            replacement = try self.createPipelines(surface_format.format);
+        errdefer if (replacement) |pipelines| self.destroyPipelines(pipelines);
+
+        // Keep the existing destroy-then-create policy: a surface cannot have
+        // two non-retired swapchains, and oldSwapchain remains null.
+        self.destroySwapchainObjects();
+        var new_swapchain: c.VkSwapchainKHR = null;
         try check(c.vkCreateSwapchainKHR(dev.device, &.{
             .sType = u(c.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR),
             .surface = self.surface,
             .minImageCount = image_count,
-            .imageFormat = dev.format,
-            .imageColorSpace = u(c.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
-            .imageExtent = dev.extent,
+            .imageFormat = surface_format.format,
+            .imageColorSpace = surface_format.colorSpace,
+            .imageExtent = extent,
             .imageArrayLayers = 1,
             .imageUsage = u(c.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
             .imageSharingMode = if (concurrent) u(c.VK_SHARING_MODE_CONCURRENT) else u(c.VK_SHARING_MODE_EXCLUSIVE),
@@ -1512,47 +1804,77 @@ pub const Renderer = struct {
             .pQueueFamilyIndices = if (concurrent) @as([*c]const u32, &family_indices) else null,
             .preTransform = caps.currentTransform,
             .compositeAlpha = u(c.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR),
-            .presentMode = dev.present_mode,
+            .presentMode = present_mode,
             .clipped = c.VK_TRUE,
-            .oldSwapchain = null, // destroy-and-recreate: one resize stutter, risk #5 budget
-        }, null, &dev.swapchain));
-        setName(dev.device, c.VK_OBJECT_TYPE_SWAPCHAIN_KHR, dev.swapchain, "nitro swapchain", self.dbg_set_name);
+            .oldSwapchain = null,
+        }, null, &new_swapchain));
+        errdefer c.vkDestroySwapchainKHR(dev.device, new_swapchain, null);
+        setName(dev.device, c.VK_OBJECT_TYPE_SWAPCHAIN_KHR, new_swapchain, "nitro swapchain", self.dbg_set_name);
 
         var got: u32 = 0;
-        try check(c.vkGetSwapchainImagesKHR(dev.device, dev.swapchain, &got, null));
+        try check(c.vkGetSwapchainImagesKHR(dev.device, new_swapchain, &got, null));
         const images = try self.gpa.alloc(c.VkImage, got);
         errdefer self.gpa.free(images);
         const views = try self.gpa.alloc(c.VkImageView, got);
         errdefer self.gpa.free(views);
-        try check(c.vkGetSwapchainImagesKHR(dev.device, dev.swapchain, &got, images.ptr));
+        const present_ready = try self.gpa.alloc(c.VkSemaphore, got);
+        errdefer self.gpa.free(present_ready);
+        try check(c.vkGetSwapchainImagesKHR(dev.device, new_swapchain, &got, images.ptr));
 
-        var created: usize = 0;
-        errdefer for (views[0..created]) |v| c.vkDestroyImageView(dev.device, v, null);
-        for (images[0..got], 0..) |img, i| {
+        var views_created: usize = 0;
+        errdefer for (views[0..views_created]) |view|
+            c.vkDestroyImageView(dev.device, view, null);
+        for (images[0..got], 0..) |image, i| {
             try check(c.vkCreateImageView(dev.device, &.{
                 .sType = u(c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO),
-                .image = img,
+                .image = image,
                 .viewType = u(c.VK_IMAGE_VIEW_TYPE_2D),
-                .format = dev.format,
+                .format = surface_format.format,
                 .subresourceRange = .{
                     .aspectMask = u(c.VK_IMAGE_ASPECT_COLOR_BIT),
                     .levelCount = 1,
                     .layerCount = 1,
                 },
             }, null, &views[i]));
-            created += 1;
+            views_created += 1;
         }
+
+        var semaphores_created: usize = 0;
+        errdefer for (present_ready[0..semaphores_created]) |semaphore|
+            c.vkDestroySemaphore(dev.device, semaphore, null);
+        for (present_ready[0..got]) |*semaphore| {
+            try check(c.vkCreateSemaphore(
+                dev.device,
+                &.{ .sType = u(c.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO) },
+                null,
+                semaphore,
+            ));
+            semaphores_created += 1;
+        }
+
+        // Commit is non-fallible: after this point the device owns every new
+        // handle and both pipelines, when replaced, target the new format.
+        dev.swapchain = new_swapchain;
+        dev.format = surface_format.format;
+        dev.present_mode = present_mode;
+        dev.extent = extent;
         dev.images = images;
         dev.views = views;
+        dev.present_ready = present_ready;
+        if (replacement) |pipelines| self.installPipelines(pipelines);
     }
 
     fn destroySwapchainObjects(self: *Renderer) void {
         const dev = &self.dev;
         if (dev.device == null) return;
+        for (dev.present_ready) |semaphore|
+            c.vkDestroySemaphore(dev.device, semaphore, null);
         for (dev.views) |v| c.vkDestroyImageView(dev.device, v, null);
         if (dev.swapchain != null) c.vkDestroySwapchainKHR(dev.device, dev.swapchain, null);
+        if (dev.present_ready.len > 0) self.gpa.free(dev.present_ready);
         if (dev.views.len > 0) self.gpa.free(dev.views);
         if (dev.images.len > 0) self.gpa.free(dev.images);
+        dev.present_ready = dev.present_ready[0..0];
         dev.views = dev.views[0..0];
         dev.images = dev.images[0..0];
         dev.swapchain = null;
@@ -1568,8 +1890,9 @@ pub const Renderer = struct {
 // Small free helpers used by Renderer internals
 // ---------------------------------------------------------------------------
 
-/// Records a full-image layout transition barrier (queue-family-ignored —
-/// graphics and present are the only consumers and both live on our queues).
+/// Records a full-image layout transition barrier. Queue-family ownership is
+/// ignored because sampled textures and their transfers stay on graphics, and
+/// swapchain images use their separately configured graphics/present sharing.
 fn imgBarrier(
     cmd: c.VkCommandBuffer,
     image: c.VkImage,
@@ -1635,6 +1958,27 @@ fn setName(
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+test "Vulkan 1.3 dynamic rendering eligibility requires both conditions" {
+    const api_1_2: u32 = (1 << 22) | (2 << 12);
+    const api_1_3: u32 = (1 << 22) | (3 << 12);
+    const api_2_0: u32 = 2 << 22;
+    try testing.expect(!supportsCoreDynamicRendering(api_1_2, c.VK_TRUE));
+    try testing.expect(!supportsCoreDynamicRendering(api_1_3, c.VK_FALSE));
+    try testing.expect(supportsCoreDynamicRendering(api_1_3, c.VK_TRUE));
+    try testing.expect(supportsCoreDynamicRendering(api_2_0, c.VK_TRUE));
+}
+
+test "pipeline format guard and replacement decision" {
+    const undefined_format: c.VkFormat = u(c.VK_FORMAT_UNDEFINED);
+    const bgra: c.VkFormat = u(c.VK_FORMAT_B8G8R8A8_UNORM);
+    const rgba: c.VkFormat = u(c.VK_FORMAT_R8G8B8A8_UNORM);
+
+    try testing.expectError(error.PipelineFormatUndefined, validatePipelineFormat(undefined_format));
+    try validatePipelineFormat(bgra);
+    try testing.expect(!pipelineReplacementRequired(false, undefined_format, bgra));
+    try testing.expect(!pipelineReplacementRequired(true, bgra, bgra));
+    try testing.expect(pipelineReplacementRequired(true, bgra, rgba));
+}
 
 test "frozen Vertex layout: 20 bytes, pos/uv/color at 0/8/16" {
     try testing.expectEqual(@as(usize, 20), @sizeOf(batcher.Vertex));
@@ -1720,22 +2064,22 @@ test "pickSwapExtent: concrete current extent wins, sentinel clamps fallback" {
     );
 }
 
-test "screenPushConstant and pixelToNdc agree, with the y-down flip" {
+test "screenPushConstant and pixelToNdc preserve Vulkan framebuffer y-down coordinates" {
     const w: u32 = 1280;
     const h: u32 = 800;
     const pc = screenPushConstant(w, h);
     try testing.expectApproxEqAbs(@as(f32, 2.0 / 1280.0), pc[0], 1e-7);
-    try testing.expectApproxEqAbs(@as(f32, -2.0 / 800.0), pc[1], 1e-7);
+    try testing.expectApproxEqAbs(@as(f32, 2.0 / 800.0), pc[1], 1e-7);
     try testing.expectEqual(@as(f32, -1.0), pc[2]);
-    try testing.expectEqual(@as(f32, 1.0), pc[3]);
+    try testing.expectEqual(@as(f32, -1.0), pc[3]);
 
-    // Top-left → NDC (-1, +1); bottom-right → (+1, -1); center → origin.
+    // Vulkan positive-height viewport: NDC -1 is top and +1 is bottom.
     const tl = pixelToNdc(0, 0, w, h);
     try testing.expectApproxEqAbs(@as(f32, -1.0), tl[0], 1e-7);
-    try testing.expectApproxEqAbs(@as(f32, 1.0), tl[1], 1e-7);
+    try testing.expectApproxEqAbs(@as(f32, -1.0), tl[1], 1e-7);
     const br = pixelToNdc(1280, 800, w, h);
     try testing.expectApproxEqAbs(@as(f32, 1.0), br[0], 1e-7);
-    try testing.expectApproxEqAbs(@as(f32, -1.0), br[1], 1e-7);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), br[1], 1e-7);
     const mid = pixelToNdc(640, 400, w, h);
     try testing.expectApproxEqAbs(@as(f32, 0.0), mid[0], 1e-7);
     try testing.expectApproxEqAbs(@as(f32, 0.0), mid[1], 1e-7);
@@ -1767,4 +2111,43 @@ test "scissorRect: passthrough inside bounds, clamped outside, y-down unaffected
     // Fully outside → empty scissor (valid; draws nothing).
     const empty = scissorRect(.{ .x = 2000, .y = 2000, .w = 10, .h = 10 }, extent);
     try testing.expectEqual(@as(u32, 0), empty.extent.width);
+}
+
+test "texture regions validate bounds and union without losing coverage" {
+    try validateTextureRegion(16, 8, .{ .x = 3, .y = 2, .width = 5, .height = 4 });
+    try testing.expectError(
+        error.EmptyTextureRegion,
+        validateTextureRegion(16, 8, .{ .x = 3, .y = 2, .width = 0, .height = 4 }),
+    );
+    try testing.expectError(
+        error.TextureRegionOutOfBounds,
+        validateTextureRegion(16, 8, .{ .x = 15, .y = 7, .width = 2, .height = 1 }),
+    );
+
+    const merged = unionTextureRegions(
+        .{ .x = 8, .y = 1, .width = 3, .height = 4 },
+        .{ .x = 2, .y = 3, .width = 8, .height = 3 },
+    );
+    try testing.expectEqual(TextureRegion{ .x = 2, .y = 1, .width = 9, .height = 5 }, merged);
+}
+
+test "texture row copy preserves texels outside the dirty region" {
+    const src = [_]u8{
+        0, 1, 2,  3,
+        4, 5, 6,  7,
+        8, 9, 10, 11,
+    };
+    var dst = [_]u8{0xaa} ** src.len;
+    try copyTextureRegionRows(
+        &dst,
+        &src,
+        4,
+        3,
+        .{ .x = 1, .y = 1, .width = 2, .height = 2 },
+    );
+    try testing.expectEqualSlices(u8, &.{
+        0xaa, 0xaa, 0xaa, 0xaa,
+        0xaa, 5,    6,    0xaa,
+        0xaa, 9,    10,   0xaa,
+    }, &dst);
 }

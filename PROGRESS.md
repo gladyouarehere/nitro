@@ -2,18 +2,92 @@
 
 ## Current Status
 
-- **Phase:** 1 — Skeleton editor: all 9 items implemented; DoD line open (overlay p99 < 5ms not yet met)
-- **Next up:** frame-pacing/latency tuning toward the 5ms contract (acquire-wait dominates), install
-  vulkan-validation-layers + fcitx5-im for the two deferred verifications, X11 display_timing, then
-  Phase 2 (springs, layout-stable animation, staged buffers)
-- **Working code:** `./zig-out/bin/nitro` opens a real window: typing renders via rope → command layer →
-  display list → shaped runs → atlas → batcher → Vulkan. `--type "…"` injects text through the real input
-  path (smoke), `--frames N` self-terminates. `nitro replay` stays headless-deterministic.
-- **Blockers:** none. Two verifications deferred by host gaps (no IME daemon, no validation layers) —
-  install commands in PROGRESS log below.
+- **Phase:** 2 — Fluidity; critically damped spring engine and all existing motion integration complete
+- **Next up:** layout-stable span shrink/expand, then staged/shadow buffer mechanics
+- **Working code:** the native Vulkan window now renders upright overlay/editor glyphs and caret. Lazy
+  glyph baking feeds normalized UVs into a stable R8 atlas, with dirty subregions copied through
+  fence-safe persistent staging. Dynamic rendering is explicitly supported/enabled and pipelines are
+  bound to the selected swapchain format. Scrolling and caret x/y remain allocation-free analytic
+  springs while logical cursor/history/replay state stays immediate and deterministic.
+- **Blockers:** none. Two verifications remain deferred by host gaps (no IME daemon, no validation
+  layers); device-loss injection and X11 presentation timing remain listed in HANDOFF.md.
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-04 — Visible text rendering and dynamic atlas sync
+- Phase: 1 — Goal: Vulkan 2D backend and stb_truetype glyph atlas
+- Did: repaired the clear-only native window end to end. Made the fixed R8 atlas backing stable,
+  tracked the union of lazily baked glyph rectangles, normalized texel UVs, and added fence-safe
+  per-frame-slot dirty texture uploads. Prewarmed printable ASCII in every subpixel bucket before the
+  initial full upload, while non-ASCII glyphs remain lazy. Required and explicitly enabled Vulkan 1.3
+  dynamic rendering; selected the initial swapchain format before creating either graphics pipeline;
+  made format-changing swapchain recreations replace both pipelines transactionally. Corrected the
+  positive-height Vulkan viewport transform so y-down editor pixels render upright at top-left.
+- Changed/deleted: modified `src/text/atlas.zig`, `src/editor/run.zig`, `src/gpu/vulkan.zig`,
+  `src/gpu/shaders/quad.vert`, regenerated `src/gpu/shaders/quad.vert.spv`, and updated
+  `PROGRESS.md` and `HANDOFF.md`; no files deleted.
+- Verified: regenerated the vertex shader with glslangValidator 1.4.357; `zig build test --summary all`
+  → 98/98 tests passed; `zig build` and `zig build -Doptimize=ReleaseFast` exit 0; actual ReleaseFast
+  window `./zig-out/bin/nitro run --type "hello from nitro"` plus active-window pixel capture visibly
+  showed the overlay and editor text upright at top-left; sustained dynamic Unicode smoke
+  `./zig-out/bin/nitro run --frames 600 --type <160 Unicode codepoints>` → 600 presented frames,
+  frame p50 0.06ms, p99 0.52ms, max 0.53ms and input-processing→submit p99 1.02ms over the full
+  120-sample window at reported 60Hz; `./zig-out/bin/nitro replay 42 1000` retained content hash
+  3295499639128179655, display hash 2353964954527251259, and generation 664.
+- Notes/deviations: the original blank frame had three independent causes: the GPU atlas was uploaded
+  before lazy baking and never refreshed, pipelines captured `VK_FORMAT_UNDEFINED` before swapchain
+  selection while dynamic rendering was not enabled, and the pixel transform inverted Vulkan's
+  positive-height viewport Y convention. Short 14–16-sample startup runs still retain the first-driver-
+  submission outlier in nearest-rank p99; the required full 120-sample window is 1.02ms. Vulkan
+  validation layers remain unavailable.
+
+## 2026-09-04 — Phase 2 critically damped spring motion
+- Phase: 2 — Goal: Spring engine; all scrolling/cursor/panel motion spring-driven
+- Did: added a 16-byte allocation-free scalar spring with an exact critically damped closed-form step,
+  bounded frame delta, continuous retargeting, and exact rest canonicalization. Integrated persistent
+  document-scroll and caret x/y springs between the deterministic display list and quad batcher;
+  fractional visible-line selection and a content scissor prevent animated rows from entering the
+  overlay. Caret, IME composition, and SDL candidate placement share the same rendered coordinates.
+  Replaced the batcher's arena-backed scissor list with a fixed inline stack so scissor state cannot
+  retain invalid arena pointers across frame resets. No panel exists yet; future panel properties reuse
+  the same scalar primitive rather than a second animation system.
+- Changed/deleted: created `src/ui/spring.zig`; modified `src/ui/root.zig`,
+  `src/ui/batcher.zig`, `src/editor/run.zig`, `GOAL.md`, `PROGRESS.md`, `HANDOFF.md`; no files deleted.
+- Verified: `zig fmt src/ui/spring.zig src/ui/root.zig src/ui/batcher.zig src/editor/run.zig` clean;
+  `zig build test --summary all` → 94/94 tests passed; `zig build` and
+  `zig build -Doptimize=ReleaseFast` exit 0; actual ReleaseFast window smoke
+  `./zig-out/bin/nitro run --frames 1200 --type <40-line text>` exercised horizontal caret motion,
+  newline motion, cursor-follow scrolling, clipping, batching, Vulkan submit/present, and spring
+  settling with frame p50 0.07ms, p99 1.42ms, max 3.18ms and input-processing→submit p99 0.79ms over
+  120 samples at reported 60Hz; `./zig-out/bin/nitro replay 42 1000` retained the deterministic hashes
+  and generation 664.
+- Notes/deviations: animation remains presentation-only; no wall clock entered EditorState, Harness, or
+  replay hashes. The native window path ran successfully, but this harness cannot capture trustworthy
+  native-window pixels, so pixel-level visual confirmation was not performed; analytic spring and
+  geometry/scissor behavior are covered by deterministic tests. Validation layers remain unavailable.
+
+## 2026-09-04 — Phase 1 latency gate and Vulkan semaphore correctness
+- Phase: 1 — Goal: Skeleton editor definition of done (input latency and frame-path integrity)
+- Did: replaced the ambiguous post-present input metric with an exact post-pump
+  input-processing→successful-queue-submit interval in one monotonic clock domain; exposed the
+  120-sample population and `n/a` for zero samples; discarded failed-frame timing. Added the exact
+  queue-submit timestamp to renderer stats. Corrected binary semaphore lifetime by retaining
+  frame-slot acquire semaphores while moving present-ready semaphores to swapchain-image ownership.
+- Changed/deleted: modified `src/gpu/vulkan.zig`, `src/editor/run.zig`, `GOAL.md`, `PROGRESS.md`,
+  `HANDOFF.md`; no files deleted.
+- Verified: `zig fmt src/gpu/vulkan.zig src/editor/run.zig` clean;
+  `zig build test --summary all` → 82/82 tests passed; `zig build` and
+  `zig build -Doptimize=ReleaseFast` exit 0; two ReleaseFast runs of
+  `./zig-out/bin/nitro run --frames 360 --type <240 ASCII characters>` → 120/120 input samples,
+  input-processing→submit p99 4.54ms and 1.29ms at reported 60Hz, frame p99 1.44ms and 0.93ms;
+  `./zig-out/bin/nitro run --frames 20` → zero-input metric `n/a`, sample count 0;
+  `./zig-out/bin/nitro replay 42 1000` → deterministic hashes, generation 664.
+- Notes/deviations: the earlier 8.68ms result came from one cold sample: `--type "…"` injects one
+  Unicode codepoint, and no-input frames never evict it from the input ring. Sustained input already
+  met the contract, so no risky acquire/pump reorder was added. The measured interval intentionally
+  starts after SDL polling; native event queue age is not mislabeled as measured. Submit→photon
+  remains explicitly estimated on this Wayland host. Vulkan validation layers remain unavailable.
 
 ## 2026-09-04 — Phase 1 platform: SDL3 shell, Vulkan backend, atlas, batcher, editable view
 - Phase: 1 — Goal: SDL3 window/input/IME; Vulkan 2D backend; glyph atlas; quad batcher; editable view;

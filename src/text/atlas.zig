@@ -20,17 +20,22 @@ pub const Glyph = struct {
     advance: f32, // horizontal advance in pixels
 };
 
-/// Atlas starts at this size and grows in height steps of `grow_step` up to
-/// `max_height` (error.OutOfSpace beyond).
-const initial_width: u32 = 1024;
-const initial_height: u32 = 256;
-const grow_step: u32 = 256;
-const max_height: u32 = 2048;
+/// Fixed backing extent. Keeping this stable makes `pixels()` safe to borrow
+/// for deferred GPU uploads for the lifetime of the atlas.
+const atlas_width: u32 = 1024;
+const atlas_height: u32 = 2048;
 /// 1px empty border around every sprite; keeps linear sampling from bleeding
 /// neighbours into glyph edges and the disjointness invariant trivially local.
 const pad: u32 = 1;
 
 const CacheKey = struct { codepoint: u21, bucket: u2 };
+/// Bounding rectangle of atlas pixels written since the last clear.
+pub const DirtyRect = struct {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+};
 
 pub const Atlas = struct {
     allocator: std.mem.Allocator,
@@ -39,12 +44,10 @@ pub const Atlas = struct {
     info: stb.stbtt_fontinfo,
     scale: f32,
 
-    /// One contiguous buffer, row-major R8, rows top-to-bottom,
-    /// row stride == width. Grown by realloc (contents preserved, new tail
-    /// zeroed).
+    /// One fixed-size contiguous buffer, row-major R8, rows top-to-bottom,
+    /// row stride == atlas_width.
     pix: []u8,
-    atlas_w: u32,
-    atlas_h: u32,
+    dirty: ?DirtyRect = null,
     shelf_x: u32 = 0,
     shelf_y: u32 = 0,
     shelf_h: u32 = 0,
@@ -57,7 +60,7 @@ pub const Atlas = struct {
         var info: stb.stbtt_fontinfo = undefined;
         if (stb.stbtt_InitFont(&info, font_bytes.ptr, 0) == 0) return error.InvalidFont;
 
-        const pix = try allocator.alloc(u8, initial_width * initial_height);
+        const pix = try allocator.alloc(u8, atlas_width * atlas_height);
         errdefer allocator.free(pix);
         @memset(pix, 0);
 
@@ -67,8 +70,7 @@ pub const Atlas = struct {
             .info = info,
             .scale = stb.stbtt_ScaleForPixelHeight(&info, @floatFromInt(pixel_height)),
             .pix = pix,
-            .atlas_w = initial_width,
-            .atlas_h = initial_height,
+            .dirty = null,
             .cache = std.AutoHashMap(CacheKey, Glyph).init(allocator),
         };
     }
@@ -89,18 +91,37 @@ pub const Atlas = struct {
         try self.cache.put(key, baked);
         return baked;
     }
+    /// Bake printable ASCII in every subpixel bucket before the initial
+    /// full-atlas upload.
+    pub fn warmPrintableAscii(self: *Atlas) !void {
+        const bucket_offsets = [_]f32{ 0.0, 0.25, 0.5, 0.75 };
+        for (0x20..0x7f) |codepoint| {
+            for (bucket_offsets) |offset| {
+                _ = try self.glyph(@intCast(codepoint), offset);
+            }
+        }
+    }
 
     /// Single-channel R8 coverage, row-major, rows top-to-bottom.
     pub fn pixels(self: *const Atlas) []const u8 {
         return self.pix;
     }
 
-    pub fn width(self: *const Atlas) u32 {
-        return self.atlas_w;
+    pub fn width(_: *const Atlas) u32 {
+        return atlas_width;
     }
 
-    pub fn height(self: *const Atlas) u32 {
-        return self.atlas_h;
+    pub fn height(_: *const Atlas) u32 {
+        return atlas_height;
+    }
+
+    /// Returns the union of nonblank sprites baked since `clearDirty`.
+    pub fn dirtyRect(self: *const Atlas) ?DirtyRect {
+        return self.dirty;
+    }
+
+    pub fn clearDirty(self: *Atlas) void {
+        self.dirty = null;
     }
 
     /// Quantize frac(subpixel_x) into the 4 buckets {0, .25, .5, .75}.
@@ -138,16 +159,17 @@ pub const Atlas = struct {
         if (w > 0 and h > 0) {
             stb.stbtt_MakeCodepointBitmapSubpixel(
                 &self.info,
-                self.pix[@as(usize, sprite.y) * self.atlas_w + sprite.x ..].ptr,
+                self.pix[@as(usize, sprite.y) * atlas_width + sprite.x ..].ptr,
                 @intCast(w),
                 @intCast(h),
-                @intCast(self.atlas_w),
+                @intCast(atlas_width),
                 self.scale,
                 self.scale,
                 shift_x,
                 0,
                 @intCast(codepoint),
             );
+            self.markDirty(sprite);
         }
         var advance: c_int = undefined;
         var lsb: c_int = undefined;
@@ -168,13 +190,15 @@ pub const Atlas = struct {
     /// rect occupies (w + pad, h + pad) so sprites never touch.
     fn allocate(self: *Atlas, w: u32, h: u32) !Sprite {
         if (w == 0 or h == 0) return .{ .x = 0, .y = 0, .w = 0, .h = 0 }; // blank glyph (e.g. space)
-        if (w + pad > self.atlas_w) return error.OutOfSpace; // wider than any shelf row
-        if (self.shelf_x + w + pad > self.atlas_w) {
+        if (w > atlas_width - pad) return error.OutOfSpace; // wider than any shelf row
+        if (self.shelf_x + w + pad > atlas_width) {
             self.shelf_x = 0;
             self.shelf_y += self.shelf_h; // next shelf starts below the finished one
             self.shelf_h = 0;
         }
-        if (self.shelf_y + h + pad > self.atlas_h) try self.grow(h);
+        if (h > atlas_height - pad or self.shelf_y > atlas_height - pad - h) {
+            return error.OutOfSpace;
+        }
         const sprite: Sprite = .{
             .x = @intCast(self.shelf_x),
             .y = @intCast(self.shelf_y),
@@ -186,16 +210,25 @@ pub const Atlas = struct {
         return sprite;
     }
 
-    fn grow(self: *Atlas, needed_h: u32) !void {
-        var new_h = self.atlas_h;
-        while (self.shelf_y + needed_h + pad > new_h) {
-            new_h += grow_step;
-            if (new_h > max_height) return error.OutOfSpace;
+    fn markDirty(self: *Atlas, sprite: Sprite) void {
+        const next: DirtyRect = .{
+            .x = sprite.x,
+            .y = sprite.y,
+            .width = sprite.w,
+            .height = sprite.h,
+        };
+        if (self.dirty) |current| {
+            const x = @min(current.x, next.x);
+            const y = @min(current.y, next.y);
+            self.dirty = .{
+                .x = x,
+                .y = y,
+                .width = @max(current.x + current.width, next.x + next.width) - x,
+                .height = @max(current.y + current.height, next.y + next.height) - y,
+            };
+        } else {
+            self.dirty = next;
         }
-        const old = self.pix;
-        self.pix = try self.allocator.realloc(old, self.atlas_w * new_h);
-        @memset(self.pix[old.len..], 0);
-        self.atlas_h = new_h;
     }
 };
 
@@ -236,6 +269,7 @@ test "glyph bakes with positive advance and real coverage" {
 
     var atlas = try Atlas.init(std.testing.allocator, font, 32);
     defer atlas.deinit();
+    try std.testing.expectEqual(@as(?DirtyRect, null), atlas.dirtyRect());
 
     const g = try atlas.glyph('A', 0.0);
     try std.testing.expect(g.advance > 0);
@@ -244,6 +278,12 @@ test "glyph bakes with positive advance and real coverage" {
     // sprite inside atlas bounds and not empty of coverage
     try std.testing.expect(@as(u32, g.sprite.x) + g.sprite.w <= atlas.width());
     try std.testing.expect(@as(u32, g.sprite.y) + g.sprite.h <= atlas.height());
+    try std.testing.expectEqual(DirtyRect{
+        .x = g.sprite.x,
+        .y = g.sprite.y,
+        .width = g.sprite.w,
+        .height = g.sprite.h,
+    }, atlas.dirtyRect().?);
     var any = false;
     var y: u32 = g.sprite.y;
     while (y < g.sprite.y + g.sprite.h) : (y += 1) {
@@ -257,16 +297,51 @@ test "glyph bakes with positive advance and real coverage" {
     try std.testing.expect(any);
 }
 
-test "cache hit returns identical glyph" {
+test "cache hits and blank glyphs leave a cleared atlas clean" {
     const font = try loadTestFont(std.testing.allocator);
     defer std.testing.allocator.free(font);
 
     var atlas = try Atlas.init(std.testing.allocator, font, 32);
     defer atlas.deinit();
 
-    const a = try atlas.glyph('B', 0.0);
-    const b = try atlas.glyph('B', 0.0);
-    try std.testing.expect(std.meta.eql(a, b));
+    const baked = try atlas.glyph('B', 0.0);
+    try std.testing.expect(atlas.dirtyRect() != null);
+    atlas.clearDirty();
+
+    const cached = try atlas.glyph('B', 0.0);
+    try std.testing.expect(std.meta.eql(baked, cached));
+    try std.testing.expectEqual(@as(?DirtyRect, null), atlas.dirtyRect());
+
+    const blank = try atlas.glyph(' ', 0.0);
+    try std.testing.expectEqual(@as(u16, 0), blank.sprite.w);
+    try std.testing.expectEqual(@as(u16, 0), blank.sprite.h);
+    try std.testing.expectEqual(@as(?DirtyRect, null), atlas.dirtyRect());
+}
+
+test "printable ASCII warmup caches every bucket and leaves Unicode lazy" {
+    const font = try loadTestFont(std.testing.allocator);
+    defer std.testing.allocator.free(font);
+
+    var atlas = try Atlas.init(std.testing.allocator, font, 32);
+    defer atlas.deinit();
+
+    try atlas.warmPrintableAscii();
+    try std.testing.expectEqual(@as(usize, 95 * 4), atlas.cache.count());
+    atlas.clearDirty();
+
+    const bucket_offsets = [_]f32{ 0.0, 0.25, 0.5, 0.75 };
+    for (0x20..0x7f) |codepoint| {
+        for (bucket_offsets) |offset| {
+            const cached = try atlas.glyph(@intCast(codepoint), offset);
+            try std.testing.expectEqual(@as(u21, @intCast(codepoint)), cached.codepoint);
+            try std.testing.expectEqual(@as(?DirtyRect, null), atlas.dirtyRect());
+        }
+    }
+
+    const unicode = try atlas.glyph(0x03a9, 0.0);
+    try std.testing.expect(unicode.sprite.w > 0);
+    try std.testing.expect(unicode.sprite.h > 0);
+    try std.testing.expect(atlas.dirtyRect() != null);
 }
 
 test "subpixel buckets produce distinct sprites for a curved glyph" {
@@ -277,16 +352,45 @@ test "subpixel buckets produce distinct sprites for a curved glyph" {
     defer atlas.deinit();
 
     const left = try atlas.glyph('O', 0.0);
+    const left_dirty = atlas.dirtyRect().?;
+    try std.testing.expectEqual(DirtyRect{
+        .x = left.sprite.x,
+        .y = left.sprite.y,
+        .width = left.sprite.w,
+        .height = left.sprite.h,
+    }, left_dirty);
     const mid = try atlas.glyph('O', 0.5);
     try std.testing.expect(!std.meta.eql(left.sprite, mid.sprite));
+    const x = @min(@as(u32, left.sprite.x), @as(u32, mid.sprite.x));
+    const y = @min(@as(u32, left.sprite.y), @as(u32, mid.sprite.y));
+    try std.testing.expectEqual(DirtyRect{
+        .x = x,
+        .y = y,
+        .width = @max(
+            @as(u32, left.sprite.x) + left.sprite.w,
+            @as(u32, mid.sprite.x) + mid.sprite.w,
+        ) - x,
+        .height = @max(
+            @as(u32, left.sprite.y) + left.sprite.h,
+            @as(u32, mid.sprite.y) + mid.sprite.h,
+        ) - y,
+    }, atlas.dirtyRect().?);
 }
 
-test "atlas grows and every baked sprite is disjoint" {
+test "fixed atlas packs beyond the former initial height without moving pixels" {
     const font = try loadTestFont(std.testing.allocator);
     defer std.testing.allocator.free(font);
 
     var atlas = try Atlas.init(std.testing.allocator, font, 64);
     defer atlas.deinit();
+
+    try std.testing.expectEqual(@as(u32, 1024), atlas.width());
+    try std.testing.expectEqual(@as(u32, 2048), atlas.height());
+    try std.testing.expectEqual(
+        @as(usize, atlas.width()) * @as(usize, atlas.height()),
+        atlas.pixels().len,
+    );
+    const pixels_ptr = atlas.pixels().ptr;
 
     var glyphs = std.ArrayList(Glyph).empty;
     defer glyphs.deinit(std.testing.allocator);
@@ -302,12 +406,46 @@ test "atlas grows and every baked sprite is disjoint" {
     try glyphs.append(std.testing.allocator, try atlas.glyph(0x4E00, 0.0));
     try glyphs.append(std.testing.allocator, try atlas.glyph(0x4E2D, 0.0));
 
-    try std.testing.expect(atlas.height() > initial_height);
+    try std.testing.expect(pixels_ptr == atlas.pixels().ptr);
+    try std.testing.expectEqual(
+        @as(usize, atlas.width()) * @as(usize, atlas.height()),
+        atlas.pixels().len,
+    );
 
-    // pairwise disjoint (all-or-nothing is cheap enough at this scale)
+    var beyond_former_height = false;
+    var expected_dirty: ?DirtyRect = null;
     for (glyphs.items, 0..) |a, i| {
+        if (a.sprite.w == 0 or a.sprite.h == 0) continue;
+        const sprite_rect: DirtyRect = .{
+            .x = a.sprite.x,
+            .y = a.sprite.y,
+            .width = a.sprite.w,
+            .height = a.sprite.h,
+        };
+        if (expected_dirty) |current| {
+            const x = @min(current.x, sprite_rect.x);
+            const y = @min(current.y, sprite_rect.y);
+            expected_dirty = .{
+                .x = x,
+                .y = y,
+                .width = @max(
+                    current.x + current.width,
+                    sprite_rect.x + sprite_rect.width,
+                ) - x,
+                .height = @max(
+                    current.y + current.height,
+                    sprite_rect.y + sprite_rect.height,
+                ) - y,
+            };
+        } else {
+            expected_dirty = sprite_rect;
+        }
+        beyond_former_height = beyond_former_height or
+            @as(u32, a.sprite.y) + a.sprite.h > 256;
+
+        // Pairwise disjoint (all-or-nothing is cheap enough at this scale).
         for (glyphs.items[i + 1 ..]) |b| {
-            if (a.sprite.w == 0 or b.sprite.w == 0) continue;
+            if (b.sprite.w == 0 or b.sprite.h == 0) continue;
             const x_overlap = @as(u32, a.sprite.x) < @as(u32, b.sprite.x) + b.sprite.w and
                 @as(u32, b.sprite.x) < @as(u32, a.sprite.x) + a.sprite.w;
             const y_overlap = @as(u32, a.sprite.y) < @as(u32, b.sprite.y) + b.sprite.h and
@@ -315,4 +453,23 @@ test "atlas grows and every baked sprite is disjoint" {
             try std.testing.expect(!(x_overlap and y_overlap));
         }
     }
+
+    try std.testing.expect(beyond_former_height);
+    try std.testing.expectEqual(expected_dirty.?, atlas.dirtyRect().?);
+    const dirty = atlas.dirtyRect().?;
+    try std.testing.expect(dirty.x + dirty.width <= atlas.width());
+    try std.testing.expect(dirty.y + dirty.height <= atlas.height());
+}
+
+test "fixed atlas reports OutOfSpace instead of growing" {
+    const font = try loadTestFont(std.testing.allocator);
+    defer std.testing.allocator.free(font);
+
+    var atlas = try Atlas.init(std.testing.allocator, font, 32);
+    defer atlas.deinit();
+
+    _ = try atlas.allocate(atlas_width - pad, atlas_height - pad);
+    try std.testing.expectError(error.OutOfSpace, atlas.allocate(1, 1));
+    try std.testing.expectEqual(@as(u32, 1024), atlas.width());
+    try std.testing.expectEqual(@as(u32, 2048), atlas.height());
 }

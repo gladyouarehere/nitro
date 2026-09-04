@@ -4,13 +4,15 @@
 //! harness. The integration layer calls `quad`/`glyph` with plain pixel-space
 //! values; `finish` freezes the frame into GPU-consumable slices.
 //!
-//! Frame-path contract (perf rule #2): all arrays come from the allocator
-//! handed to `init` — upstream that is a per-frame arena, so a frame is
-//! `reset arena → Batcher.init/reset → emit quads → finish → submit`. The
-//! only allocations inside emit are capacity growth (ensureUnusedCapacity);
-//! there is no O(n) rescanning per quad. Emitting functions cannot fail
-//! (their API is frozen as `void`): growth failure and the u16 index-limit
-//! overflow both `@panic` — on the frame path OOM is not recoverable anyway.
+//! Frame-path contract (perf rule #2): the dynamic output arrays use the
+//! allocator handed to `init` — upstream that is a per-frame arena, so a
+//! frame is `reset arena → Batcher.init/reset → emit quads → finish →
+//! submit`. The scissor stack is bounded inline storage and never allocates.
+//! The only allocations inside emit are output capacity growth
+//! (ensureUnusedCapacity); there is no O(n) rescanning per quad. Emitting
+//! functions cannot fail (their API is frozen as `void`): growth failure and
+//! the u16 index-limit overflow both `@panic` — on the frame path OOM is not
+//! recoverable anyway.
 //!
 //! Draw-op coalescing: consecutive quads with the SAME `(pipeline, scissor)`
 //! form one `DrawOp` (greedy run). A change of pipeline or of active scissor
@@ -68,13 +70,18 @@ pub const Batch = struct {
 /// Atlas-texel UV window for a glyph quad.
 pub const UvRect = struct { u0: f32, v0: f32, u1: f32, v1: f32 };
 
+/// Maximum number of simultaneously active scissors. Scissor nesting is
+/// caller-controlled and deliberately bounded so push/pop never allocate.
+pub const max_scissor_depth: usize = 16;
+
 pub const Batcher = struct {
     allocator: std.mem.Allocator,
 
     vertices: std.ArrayList(Vertex) = .empty,
     indices: std.ArrayList(u16) = .empty,
     ops: std.ArrayList(DrawOp) = .empty,
-    scissor_stack: std.ArrayList(Rect) = .empty,
+    scissor_stack: [max_scissor_depth]Rect = undefined,
+    scissor_len: usize = 0,
 
     /// The DrawOp being coalesced. `first_index` is an absolute index into
     /// the `indices` list as of `finish` time (index 0 = the batch start).
@@ -87,29 +94,28 @@ pub const Batcher = struct {
     /// Implicit scissor when the push/pop stack is empty.
     pub const base_scissor: Rect = .{ .x = 0, .y = 0, .w = std.math.inf(f32), .h = std.math.inf(f32) };
 
-    /// All arrays allocate from `allocator` — hand it the per-frame arena.
+    /// Dynamic output arrays allocate from `allocator`; scissors stay inline.
     pub fn init(allocator: std.mem.Allocator) Batcher {
         return .{ .allocator = allocator };
     }
 
-    /// Frees all internal arrays (call after the last finish; a drained
-    /// batcher only releases the scissor stack capacity).
+    /// Frees the dynamic output arrays. The inline scissor stack owns no
+    /// allocation.
     pub fn deinit(self: *Batcher) void {
         self.vertices.deinit(self.allocator);
         self.indices.deinit(self.allocator);
         self.ops.deinit(self.allocator);
-        self.scissor_stack.deinit(self.allocator);
     }
 
-    /// Starts a fresh frame WITHOUT freeing anything: all lists are cleared
-    /// with capacity retained (the upstream arena does its own resetting;
-    /// this only restarts the internal offsets/cursors). Also unwinds the
-    /// scissor stack and closes any coalesced op.
+    /// Starts a fresh frame WITHOUT freeing anything: dynamic lists are
+    /// cleared with capacity retained (the upstream arena does its own
+    /// resetting; this only restarts the internal offsets/cursors). Also
+    /// unwinds the inline scissor stack and closes any coalesced op.
     pub fn reset(self: *Batcher) void {
         self.vertices.clearRetainingCapacity();
         self.indices.clearRetainingCapacity();
         self.ops.clearRetainingCapacity();
-        self.scissor_stack.clearRetainingCapacity();
+        self.scissor_len = 0;
         self.op_open = false;
         self.op_pipeline = .solid;
         self.op_scissor = base_scissor;
@@ -130,16 +136,21 @@ pub const Batcher = struct {
 
     /// Scissor stack push. The active scissor applies verbatim to all quads
     /// emitted while it is on top (no intersection — see module docs).
+    /// Exceeding `max_scissor_depth` is a caller bug.
     pub fn pushScissor(self: *Batcher, r: Rect) void {
-        self.scissor_stack.append(self.allocator, r) catch @panic("batcher: OOM growing scissor stack");
+        if (self.scissor_len == max_scissor_depth) {
+            @panic("batcher: maximum scissor depth exceeded");
+        }
+        self.scissor_stack[self.scissor_len] = r;
+        self.scissor_len += 1;
     }
 
     /// Scissor stack pop. Popping the empty stack is a caller bug.
     pub fn popScissor(self: *Batcher) void {
-        if (std.debug.runtime_safety and self.scissor_stack.items.len == 0) {
+        if (std.debug.runtime_safety and self.scissor_len == 0) {
             @panic("batcher: popScissor without matching pushScissor");
         }
-        _ = self.scissor_stack.pop();
+        self.scissor_len -= 1;
     }
 
     /// Freezes the current frame into a `Batch`. The returned slices are
@@ -165,8 +176,8 @@ pub const Batcher = struct {
 
     /// The scissor quads emitted right now are clipped by.
     fn activeScissor(self: *const Batcher) Rect {
-        return if (self.scissor_stack.items.len > 0)
-            self.scissor_stack.items[self.scissor_stack.items.len - 1]
+        return if (self.scissor_len > 0)
+            self.scissor_stack[self.scissor_len - 1]
         else
             base_scissor;
     }
@@ -374,6 +385,29 @@ test "3-level scissor nesting applies the active scissor verbatim" {
     try testing.expectEqual(Batcher.base_scissor, batch.ops[3].scissor);
 }
 
+test "scissor push and pop use only bounded inline storage" {
+    var b = Batcher.init(testing.failing_allocator);
+    defer b.deinit();
+
+    var depth: usize = 0;
+    while (depth < max_scissor_depth) : (depth += 1) {
+        const coordinate: f32 = @floatFromInt(depth);
+        b.pushScissor(.{ .x = coordinate, .y = coordinate, .w = 10, .h = 10 });
+        try testing.expectEqual(depth + 1, b.scissor_len);
+    }
+
+    while (depth > 0) {
+        depth -= 1;
+        const coordinate: f32 = @floatFromInt(depth);
+        try testing.expectEqual(
+            Rect{ .x = coordinate, .y = coordinate, .w = 10, .h = 10 },
+            b.activeScissor(),
+        );
+        b.popScissor();
+    }
+    try testing.expectEqual(Batcher.base_scissor, b.activeScissor());
+}
+
 test "glyph uv corners land in the matching vertex corners" {
     var b = Batcher.init(testing.allocator);
     defer b.deinit();
@@ -439,14 +473,15 @@ test "finish twice: second finish yields empty slices until refill" {
     try testing.expectEqual(@as(u32, 6), third.ops[0].index_count);
 }
 
-test "reset mid-flow restarts counters with capacity retained" {
+test "reset mid-flow restarts counters and clears nested scissors" {
     var b = Batcher.init(testing.allocator);
     defer b.deinit();
     b.pushScissor(.{ .x = 0, .y = 0, .w = 10, .h = 10 });
     b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
-    b.popScissor();
+    b.pushScissor(.{ .x = 1, .y = 1, .w = 8, .h = 8 });
 
     b.reset();
+    try testing.expectEqual(@as(usize, 0), b.scissor_len);
 
     b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
     const batch = try b.finish();

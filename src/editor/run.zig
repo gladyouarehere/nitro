@@ -1,11 +1,10 @@
-//! editor/run — Phase 1 finale: the editable view (GOAL.md items
-//! "Editable view" + "Latency overlay").
+//! editor/run — the interactive editable view and latency overlay.
 //!
 //! Owns the real window loop: SDL platform -> headless harness -> per-frame
 //! arena layout -> quad batch -> Vulkan present, plus the honest latency
-//! overlay. All layout decisions here are v1 simplifications documented
-//! in-place (correct per-font line metrics, springs and virtual scrolling
-//! arrive in Phase 2).
+//! overlay. Motion is presentation-only: critically damped springs animate
+//! document scroll and caret geometry here without entering the deterministic
+//! editor core.
 //!
 //! ---------------------------------------------------------------------------
 //! Frame loop
@@ -14,35 +13,38 @@
 //!    into `text_buf`; insert events borrow slices of it until applied).
 //!    Every appended event is pushed to the harness and applied via
 //!    harness.run(). Any input event resets the caret blink timer.
-//! 2. Cursor-follow scroll (immediate, no springs): if the cursor line fell
-//!    outside the visible range, snap `scroll_top` so it sits `scroll_margin`
-//!    lines from the crossed edge, clamped to the document.
+//! 2. Cursor-follow scroll: update the discrete logical `scroll_top`, then
+//!    retarget the presentation scroll spring in document pixels. Cursor x/y
+//!    targets are likewise derived from the complete logical cursor line.
+//!    All three springs step exactly once from one capped monotonic delta.
 //! 3. Per-frame arena reset (`.retain_capacity`) -> build quads. THIS arena
 //!    is the allocator the zero-alloc frame-path contract (batcher docs,
 //!    perf rule #2) refers to: every per-frame allocation — UTF-8 decode,
 //!    line layout, batch buffers — comes from it, so steady-state frames are
 //!    heap-neutral (capacity is retained across frames; only glyph-cache and
 //!    GPU-side growth touch the long-lived allocator).
-//! 4. Text: for each visible line, shape.decode -> shape.layoutLine ->
-//!    batcher.glyph per placed glyph. Layout metrics are fixed simplifications
-//!    (see `lineHeight`/`baselineOffset`): line height = font_px * 1.4,
-//!    baseline offset = font_px * 1.1; proper font line metrics land later.
-//! 5. Cursor: pixel x = content x0 + sum of glyph advances over the
-//!    codepoints that START within the first `cursor_col` bytes (a column
-//!    landing mid-codepoint counts that codepoint's full advance; bucket-0
-//!    atlas lookups are fine because advances are subpixel-bucket
-//!    independent). Drawn as a 2px solid quad of line height, blink-gated.
-//! 6. IME: platform.composition.text drawn at the caret in a distinct color;
-//!    platform.setCaretArea anchors the candidate window every frame (window
-//!    coordinates — scaled from drawable pixels for HIGH_PIXEL_DENSITY).
-//! 7. Renderer.draw (resize → explicit recreate; device loss → the renderer
-//!    recovers internally, we drop the frame and re-upload the atlas).
-//! 8. Latency overlay (risk #4 honesty): rolling 120-frame ring of full
-//!    frame times (p50/p99/max) and an input->submit window recorded ONLY on
-//!    frames whose pump appended >= 1 event (timestamp at pump, delta after
-//!    renderer.draw returns). The photon number is pure vblank estimation —
-//!    1/vsync_hz minus the measured acquire wait, floored at 0 — and is
-//!    labeled "est" in the overlay.
+//! 4. Document text: intersect the animated fractional scroll with the content
+//!    viewport, then shape visible lines at document y minus animated scroll.
+//!    A content scissor keeps text, caret, and IME geometry below the overlay.
+//! 5. Cursor: pixel x target = sum of glyph advances over the codepoints that
+//!    START within the first `cursor_col` bytes (a column landing mid-codepoint
+//!    counts that codepoint's full advance; bucket-0 atlas lookups are fine
+//!    because advances are subpixel-bucket independent). The animated x is
+//!    offset by the content left inset only while rendering. The 2px solid
+//!    caret remains blink-gated.
+//! 6. IME: platform.composition.text is drawn from the same animated caret
+//!    point; platform.setCaretArea anchors the candidate window every frame
+//!    (window coordinates — scaled from drawable pixels for
+//!    HIGH_PIXEL_DENSITY), even when the content scissor clips the caret.
+//! 7. Latency overlay (risk #4 honesty): rolling 120-frame ring of full
+//!    frame times (p50/p99/max) and an input-process->submit window recorded
+//!    ONLY on frames whose pump appended >= 1 event. Its start is taken after
+//!    the SDL pump and its endpoint is the successful vkQueueSubmit return.
+//!    The photon number is pure vblank estimation — 1/vsync_hz minus the
+//!    measured acquire wait, floored at 0 — and is labeled "est".
+//! 8. Queue every lazy atlas write discovered while building the frame, then
+//!    Renderer.draw (resize -> explicit recreate; device loss -> the renderer
+//!    recovers internally, drops the frame, and uploads a full atlas snapshot).
 //!
 //! Exit: max_frames reached or window closed; RunStats printed to stderr.
 
@@ -50,6 +52,7 @@ const std = @import("std");
 const platform_mod = @import("../platform/sdl.zig");
 const renderer_mod = @import("../gpu/vulkan.zig");
 const batcher_mod = @import("../ui/batcher.zig");
+const spring_mod = @import("../ui/root.zig").spring;
 const atlas_mod = @import("../text/atlas.zig");
 const shape = @import("../text/shape.zig");
 const harness_mod = @import("../core/harness.zig");
@@ -66,7 +69,7 @@ pub const RunOptions = struct {
     /// Self-terminate after N presented frames (CI smoke).
     max_frames: ?u64 = null,
     /// Smoke/demo: inject these characters one per frame through the real
-    /// input -> state -> render path (exercises input->submit measurement).
+    /// input -> state -> render path (exercises input-process->submit).
     type_demo: ?[]const u8 = null,
     font_path: []const u8 = "/usr/share/fonts/TTF/DejaVuSans.ttf",
     font_px: u32 = 20,
@@ -77,14 +80,17 @@ pub const RunStats = struct {
     frame_p50_ns: u64,
     frame_p99_ns: u64,
     frame_max_ns: u64,
-    /// Measured over frames that processed >= 1 input event (0 if none).
-    input_to_submit_p99_ns: u64,
+    /// p99 from after the SDL pump on accepted-event frames through the
+    /// successful vkQueueSubmit return.
+    input_process_to_submit_p99_ns: u64,
+    /// Samples currently represented by `input_process_to_submit_p99_ns`.
+    input_sample_count: u64,
     /// Display refresh used for the photon estimate.
     vsync_hz: f32,
 };
 
 // ---------------------------------------------------------------------------
-// Layout constants (v1 simplifications, all documented above)
+// Layout constants
 // ---------------------------------------------------------------------------
 
 /// Line height = font_px * 1.4 (rounded); baseline sits font_px * 1.1 from
@@ -119,36 +125,96 @@ pub fn baselineOffset(font_px: u32) f32 {
     return @round(@as(f32, @floatFromInt(font_px)) * baseline_scale);
 }
 
+/// Convert a glyph sprite's atlas-texel bounds to normalized sampler
+/// coordinates using the atlas's stable, precomputed reciprocal extent.
+fn normalizedSpriteUv(
+    sprite: atlas_mod.Sprite,
+    u_scale: f32,
+    v_scale: f32,
+) batcher_mod.UvRect {
+    return .{
+        .u0 = @as(f32, @floatFromInt(sprite.x)) * u_scale,
+        .v0 = @as(f32, @floatFromInt(sprite.y)) * v_scale,
+        .u1 = @as(f32, @floatFromInt(@as(u32, sprite.x) + @as(u32, sprite.w))) * u_scale,
+        .v1 = @as(f32, @floatFromInt(@as(u32, sprite.y) + @as(u32, sprite.h))) * v_scale,
+    };
+}
+
 /// Content starts below the overlay strip (3 lines) plus one pad gap.
 pub fn contentTopPx(font_px: u32) f32 {
     return 2 * top_pad_px + @as(f32, @floatFromInt(overlay_row_count)) * lineHeight(font_px);
 }
 
-/// Screen rows fully visible in a drawable of `viewport_h` pixels.
+/// Drawable height available below the static overlay.
+pub fn contentHeightPx(viewport_h: u32, font_px: u32) f32 {
+    return @max(0.0, @as(f32, @floatFromInt(viewport_h)) - contentTopPx(font_px));
+}
+
+/// Whole logical rows that fit in the content viewport. The logical
+/// cursor-follow policy always retains capacity for at least one row.
 pub fn linesOnScreen(viewport_h: u32, font_px: u32) usize {
     const lh = lineHeight(font_px);
     if (lh <= 0) return 1;
-    const n: usize = @intFromFloat(@floor(@as(f32, @floatFromInt(viewport_h)) / lh));
+    const n: usize = @intFromFloat(@floor(contentHeightPx(viewport_h, font_px) / lh));
     return @max(1, n);
 }
 
 pub const LineRange = struct { first: usize, count: usize };
 
-/// Visible line slice for the current scroll, clamped to the document.
-pub fn visibleLineRange(scroll_top: usize, line_count: usize, lines_on_screen: usize) LineRange {
-    if (line_count == 0 or lines_on_screen == 0) return .{ .first = 0, .count = 0 };
-    const first = @min(scroll_top, line_count - 1);
-    return .{ .first = first, .count = @min(lines_on_screen, line_count - first) };
+/// Document lines whose half-open vertical extents intersect the content
+/// viewport at an animated, potentially fractional scroll position.
+pub fn visibleLineRange(
+    scroll_y_px: f32,
+    line_count: usize,
+    content_h_px: f32,
+    line_h_px: f32,
+) LineRange {
+    if (line_count == 0 or
+        !std.math.isFinite(scroll_y_px) or
+        !std.math.isFinite(content_h_px) or
+        !std.math.isFinite(line_h_px) or
+        content_h_px <= 0 or
+        line_h_px <= 0)
+    {
+        return .{ .first = 0, .count = 0 };
+    }
+
+    const visible_start = @max(0.0, scroll_y_px);
+    const visible_end = scroll_y_px + content_h_px;
+    const document_end = @as(f32, @floatFromInt(line_count)) * line_h_px;
+    if (visible_end <= 0) return .{ .first = 0, .count = 0 };
+    if (visible_start >= document_end) {
+        return .{ .first = line_count, .count = 0 };
+    }
+
+    const first: usize = @intFromFloat(@floor(visible_start / line_h_px));
+    const end: usize = @min(
+        line_count,
+        @as(usize, @intFromFloat(@ceil(@min(visible_end, document_end) / line_h_px))),
+    );
+    return .{ .first = first, .count = end - first };
 }
 
-/// Screen top y of document row `row` (relative to the first visible line).
-pub fn lineTopY(font_px: u32, row: usize) f32 {
-    return contentTopPx(font_px) + @as(f32, @floatFromInt(row)) * lineHeight(font_px);
+/// Screen top y of a document line under animated scroll.
+pub fn lineTopY(line_index: usize, scroll_y_px: f32, font_px: u32) f32 {
+    return contentTopPx(font_px) +
+        @as(f32, @floatFromInt(line_index)) * lineHeight(font_px) -
+        scroll_y_px;
 }
 
-/// Cursor-follow scroll: if `cursor_line` is outside
-/// [scroll_top, scroll_top + lines_on_screen), snap so it sits `margin`
-/// lines from the crossed edge; always clamped to
+/// Elapsed animation time from monotonic timestamps, saturated so stalls do
+/// not accumulate catch-up motion. Reversed or repeated timestamps do not
+/// advance presentation state.
+pub fn animationDeltaSeconds(previous_ns: u64, current_ns: u64) f32 {
+    if (current_ns <= previous_ns) return 0;
+    const elapsed: f32 = @as(f32, @floatFromInt(current_ns - previous_ns)) /
+        @as(f32, @floatFromInt(std.time.ns_per_s));
+    return @min(elapsed, spring_mod.Spring.max_dt_seconds);
+}
+
+/// Cursor-follow policy for the discrete target row: if `cursor_line` is
+/// outside [scroll_top, scroll_top + lines_on_screen), move the target so it
+/// sits `margin` lines from the crossed edge; always clamp it to
 /// [0, max(0, line_count - lines_on_screen)].
 pub fn clampScroll(
     scroll_top: usize,
@@ -190,6 +256,21 @@ pub fn cursorPixelX(segments: []const ByteAdvance, col_bytes: usize) f32 {
         consumed += seg.bytes;
     }
     return x;
+}
+
+pub const CaretPoint = struct { x: f32, y: f32 };
+
+/// Transform animated document-space cursor coordinates into screen space.
+pub fn renderedCaret(
+    cursor_x_px: f32,
+    cursor_y_px: f32,
+    scroll_y_px: f32,
+    font_px: u32,
+) CaretPoint {
+    return .{
+        .x = content_left_px + cursor_x_px,
+        .y = contentTopPx(font_px) + cursor_y_px - scroll_y_px,
+    };
 }
 
 /// Caret blink phase: visible for the first half of each 2*period cycle.
@@ -249,22 +330,27 @@ pub fn ringPercentiles(ring: *const LatencyRing, scratch: *[latency_window]u64) 
     };
 }
 
-/// input->submit windowing: a frame measures a window only when its pump
-/// appended >= 1 event. The start timestamp is taken at pump time; the
-/// delta is taken after renderer.draw returns (onSubmit).
-pub const InputSubmitMeter = struct {
+/// input-process->submit windowing: a frame measures one window when its SDL
+/// pump appended one or more accepted editor events. The start is taken after
+/// the pump and the endpoint is the successful vkQueueSubmit return.
+pub const InputProcessSubmitMeter = struct {
     pending_start_ns: ?u64 = null,
 
-    pub fn onInput(self: *InputSubmitMeter, events_appended: usize, now_ns: u64) void {
+    pub fn onInputProcessed(self: *InputProcessSubmitMeter, events_appended: usize, now_ns: u64) void {
         if (events_appended > 0) self.pending_start_ns = now_ns;
     }
 
-    /// Returns the window for this frame and arms for the next one, or null
-    /// when the frame consumed no input.
-    pub fn onSubmit(self: *InputSubmitMeter, draw_end_ns: u64) ?u64 {
+    /// Returns the window for this successful submit, or null when the frame
+    /// consumed no input.
+    pub fn onSubmit(self: *InputProcessSubmitMeter, submit_end_ns: u64) ?u64 {
         const start = self.pending_start_ns orelse return null;
         self.pending_start_ns = null;
-        return draw_end_ns -| start;
+        return submit_end_ns -| start;
+    }
+
+    /// A failed frame must not attach its input start to a later submit.
+    pub fn onDrop(self: *InputProcessSubmitMeter) void {
+        self.pending_start_ns = null;
     }
 };
 
@@ -286,10 +372,44 @@ pub fn formatFrameLine(buf: []u8, p50_ns: u64, p99_ns: u64, max_ns: u64) []const
     }) catch buf[0..0];
 }
 
-pub fn formatInputLine(buf: []u8, p99_ns: u64, photon_ms: f32, hz: f32) []const u8 {
-    return std.fmt.bufPrint(buf, "input->submit p99 {d:.2}ms (measured) | photon ~{d:.2}ms (est @ {d:.0}Hz)", .{
-        nsToMs(p99_ns), photon_ms, hz,
+pub fn formatInputLine(buf: []u8, p99_ns: u64, sample_count: u64, photon_ms: f32, hz: f32) []const u8 {
+    if (sample_count == 0) {
+        return std.fmt.bufPrint(buf, "input-process->submit p99 n/a (n=0) | photon ~{d:.2}ms (est @ {d:.0}Hz)", .{
+            photon_ms, hz,
+        }) catch buf[0..0];
+    }
+    return std.fmt.bufPrint(buf, "input-process->submit p99 {d:.2}ms (measured, n={d}) | photon ~{d:.2}ms (est @ {d:.0}Hz)", .{
+        nsToMs(p99_ns), sample_count, photon_ms, hz,
     }) catch buf[0..0];
+}
+
+pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
+    if (stats.input_sample_count == 0) {
+        return std.fmt.bufPrint(
+            buf,
+            "nitro: frames={d} frame p50={d:.2}ms p99={d:.2}ms max={d:.2}ms input-process->submit p99=n/a input_samples=0 vsync={d:.0}Hz",
+            .{
+                stats.frames,
+                nsToMs(stats.frame_p50_ns),
+                nsToMs(stats.frame_p99_ns),
+                nsToMs(stats.frame_max_ns),
+                stats.vsync_hz,
+            },
+        ) catch buf[0..0];
+    }
+    return std.fmt.bufPrint(
+        buf,
+        "nitro: frames={d} frame p50={d:.2}ms p99={d:.2}ms max={d:.2}ms input-process->submit p99={d:.2}ms input_samples={d} vsync={d:.0}Hz",
+        .{
+            stats.frames,
+            nsToMs(stats.frame_p50_ns),
+            nsToMs(stats.frame_p99_ns),
+            nsToMs(stats.frame_max_ns),
+            nsToMs(stats.input_process_to_submit_p99_ns),
+            stats.input_sample_count,
+            stats.vsync_hz,
+        },
+    ) catch buf[0..0];
 }
 
 /// Estimated input->photon latency (risk #4 honesty): pure vblank math —
@@ -337,8 +457,9 @@ fn windowScale(p: *const platform_mod.Platform) f32 {
     return @as(f32, @floatFromInt(@max(w, 0))) / @as(f32, @floatFromInt(px[0]));
 }
 
-/// After device loss the renderer rebuilt the device and its texture list is
-/// empty — re-upload the atlas and adopt the fresh texture id.
+/// After device loss the renderer rebuilt the device and discarded its
+/// texture list and queued updates. Upload the complete current CPU atlas and
+/// adopt the fresh texture id.
 fn recoverAtlas(
     renderer: *renderer_mod.Renderer,
     texture: *renderer_mod.Texture,
@@ -370,8 +491,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
 
     var font = try atlas_mod.Atlas.init(allocator, font_bytes, options.font_px);
     defer font.deinit();
+    try font.warmPrintableAscii();
+    const atlas_u_scale = 1.0 / @as(f32, @floatFromInt(font.width()));
+    const atlas_v_scale = 1.0 / @as(f32, @floatFromInt(font.height()));
 
     var atlas_texture = try renderer.uploadTexture(font.pixels(), font.width(), font.height());
+    font.clearDirty();
 
     var h = harness_mod.Harness.init(allocator);
     defer h.deinit();
@@ -393,12 +518,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     // -- per-session state -------------------------------------------------
     const vsync_hz = displayRefreshHz(&platform);
     var scroll_top: usize = 0;
+    var scroll_spring = spring_mod.Spring.init(0, .{});
+    var cursor_x_spring = spring_mod.Spring.init(0, .{});
+    var cursor_y_spring = spring_mod.Spring.init(0, .{});
     var demo_frames: usize = 0;
     var frames: u64 = 0;
     var blink_reset_ns: u64 = nowNs(io);
+    var previous_animation_ns = blink_reset_ns;
     var frame_ring: LatencyRing = .{};
     var input_ring: LatencyRing = .{};
-    var meter: InputSubmitMeter = .{};
+    var meter: InputProcessSubmitMeter = .{};
     var scratch: [latency_window]u64 = undefined;
 
     while (true) {
@@ -406,6 +535,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             if (frames >= cap) break;
         }
         const frame_start = nowNs(io);
+        const animation_dt = animationDeltaSeconds(previous_animation_ns, frame_start);
+        previous_animation_ns = frame_start;
 
         // -- 1. input ------------------------------------------------------
         const pre = events.items.len;
@@ -424,10 +555,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         if (pumped.quit) break;
         const appended = events.items.len - pre;
         if (appended > 0) {
+            // Start the latency window immediately after the completed SDL
+            // pump, before applying any accepted editor event.
+            const input_process_start_ns = renderer_mod.monotonicNowNs();
             // Any input resets the blink phase: the caret stays visible
             // for one full on-half after typing.
             blink_reset_ns = nowNs(io);
-            meter.onInput(appended, blink_reset_ns);
+            meter.onInputProcessed(appended, input_process_start_ns);
         }
         for (events.items[pre..]) |event| try h.push(event);
         _ = try h.run();
@@ -447,9 +581,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             };
         }
 
-        // -- 2. cursor-follow scroll ---------------------------------------
+        // -- 2. cursor-follow targets ---------------------------------------
         const display = h.display();
         const px_size = platform.pixelSize();
+        const content_h_px = contentHeightPx(px_size[1], options.font_px);
+        const line_h_px = lineHeight(options.font_px);
         const visible_rows = linesOnScreen(px_size[1], options.font_px);
         scroll_top = clampScroll(
             scroll_top,
@@ -464,9 +600,44 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         const arena = frame_arena.allocator();
         batcher.reset();
 
-        const visible = visibleLineRange(scroll_top, display.lines.len, visible_rows);
-        for (display.lines[visible.first..][0..visible.count], 0..) |line, row| {
-            const baseline = lineTopY(options.font_px, row) + baselineOffset(options.font_px);
+        // Cursor targets are computed from the complete logical cursor line
+        // before visible-line culling. X excludes the static content inset;
+        // y and scroll remain in document pixel coordinates.
+        const cursor_line_text = display.lines[display.cursor_line];
+        const prefix = cursor_line_text[0..@min(display.cursor_col, cursor_line_text.len)];
+        var cursor_x_target: f32 = 0;
+        const prefix_cps = try shape.decode(arena, prefix);
+        for (prefix_cps) |cp| cursor_x_target += (try font.glyph(cp, 0.0)).advance;
+        const cursor_y_target =
+            @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
+        const scroll_y_target = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
+
+        scroll_spring.retarget(scroll_y_target);
+        cursor_x_spring.retarget(cursor_x_target);
+        cursor_y_spring.retarget(cursor_y_target);
+        scroll_spring.step(animation_dt);
+        cursor_x_spring.step(animation_dt);
+        cursor_y_spring.step(animation_dt);
+
+        const visible = visibleLineRange(
+            scroll_spring.value,
+            display.lines.len,
+            content_h_px,
+            line_h_px,
+        );
+        batcher.pushScissor(.{
+            .x = 0,
+            .y = contentTopPx(options.font_px),
+            .w = @floatFromInt(px_size[0]),
+            .h = content_h_px,
+        });
+
+        for (display.lines[visible.first..][0..visible.count], visible.first..) |line, line_index| {
+            const baseline = lineTopY(
+                line_index,
+                scroll_spring.value,
+                options.font_px,
+            ) + baselineOffset(options.font_px);
             const cps = try shape.decode(arena, line);
             const placed = try shape.layoutLine(arena, &font, cps, content_left_px, baseline);
             for (placed) |p| {
@@ -478,76 +649,68 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                         .w = @floatFromInt(p.glyph.sprite.w),
                         .h = @floatFromInt(p.glyph.sprite.h),
                     },
-                    .{
-                        .u0 = @floatFromInt(p.glyph.sprite.x),
-                        .v0 = @floatFromInt(p.glyph.sprite.y),
-                        .u1 = @floatFromInt(p.glyph.sprite.x + p.glyph.sprite.w),
-                        .v1 = @floatFromInt(p.glyph.sprite.y + p.glyph.sprite.h),
-                    },
+                    normalizedSpriteUv(
+                        p.glyph.sprite,
+                        atlas_u_scale,
+                        atlas_v_scale,
+                    ),
                     text_color,
                 );
             }
         }
 
         // -- 4. caret --------------------------------------------------------
-        // cursor_col counts BYTES; the caret x is the sum of advances over
-        // the codepoints starting within those bytes (bucket-0 lookups are
-        // fine — advances are subpixel-bucket-independent).
-        const cursor_row = display.cursor_line - visible.first;
-        if (cursor_row < visible.count) {
-            const cursor_line_text = display.lines[display.cursor_line];
-            const prefix = cursor_line_text[0..@min(display.cursor_col, cursor_line_text.len)];
-            var caret_x = content_left_px;
-            const prefix_cps = try shape.decode(arena, prefix);
-            for (prefix_cps) |cp| caret_x += (try font.glyph(cp, 0.0)).advance;
-            const caret_top = lineTopY(options.font_px, cursor_row);
-
-            const elapsed_ms = (nowNs(io) -| blink_reset_ns) / std.time.ns_per_ms;
-            if (blinkVisible(elapsed_ms)) {
-                batcher.quad(
-                    .{ .x = caret_x, .y = caret_top, .w = cursor_width_px, .h = lineHeight(options.font_px) },
-                    cursor_color,
-                );
-            }
-
-            // -- 5. IME composition ----------------------------------------
-            if (platform.composition.text.len > 0) {
-                const comp_cps = try shape.decode(arena, platform.composition.text);
-                const comp_placed = try shape.layoutLine(
-                    arena,
-                    &font,
-                    comp_cps,
-                    caret_x,
-                    caret_top + baselineOffset(options.font_px),
-                );
-                for (comp_placed) |p| {
-                    if (p.glyph.sprite.w == 0 or p.glyph.sprite.h == 0) continue;
-                    batcher.glyph(
-                        .{
-                            .x = p.x,
-                            .y = p.y,
-                            .w = @floatFromInt(p.glyph.sprite.w),
-                            .h = @floatFromInt(p.glyph.sprite.h),
-                        },
-                        .{
-                            .u0 = @floatFromInt(p.glyph.sprite.x),
-                            .v0 = @floatFromInt(p.glyph.sprite.y),
-                            .u1 = @floatFromInt(p.glyph.sprite.x + p.glyph.sprite.w),
-                            .v1 = @floatFromInt(p.glyph.sprite.y + p.glyph.sprite.h),
-                        },
-                        ime_color,
-                    );
-                }
-            }
-            const scale = windowScale(&platform);
-            platform.setCaretArea(
-                @intFromFloat(caret_x * scale),
-                @intFromFloat(caret_top * scale),
-                @intFromFloat(lineHeight(options.font_px) * scale),
+        const caret = renderedCaret(
+            cursor_x_spring.value,
+            cursor_y_spring.value,
+            scroll_spring.value,
+            options.font_px,
+        );
+        const elapsed_ms = (nowNs(io) -| blink_reset_ns) / std.time.ns_per_ms;
+        if (blinkVisible(elapsed_ms)) {
+            batcher.quad(
+                .{ .x = caret.x, .y = caret.y, .w = cursor_width_px, .h = line_h_px },
+                cursor_color,
             );
         }
 
-        // -- 7. latency overlay ---------------------------------------------
+        // -- 5. IME composition --------------------------------------------
+        if (platform.composition.text.len > 0) {
+            const comp_cps = try shape.decode(arena, platform.composition.text);
+            const comp_placed = try shape.layoutLine(
+                arena,
+                &font,
+                comp_cps,
+                caret.x,
+                caret.y + baselineOffset(options.font_px),
+            );
+            for (comp_placed) |p| {
+                if (p.glyph.sprite.w == 0 or p.glyph.sprite.h == 0) continue;
+                batcher.glyph(
+                    .{
+                        .x = p.x,
+                        .y = p.y,
+                        .w = @floatFromInt(p.glyph.sprite.w),
+                        .h = @floatFromInt(p.glyph.sprite.h),
+                    },
+                    normalizedSpriteUv(
+                        p.glyph.sprite,
+                        atlas_u_scale,
+                        atlas_v_scale,
+                    ),
+                    ime_color,
+                );
+            }
+        }
+        const scale = windowScale(&platform);
+        platform.setCaretArea(
+            @intFromFloat(caret.x * scale),
+            @intFromFloat(caret.y * scale),
+            @intFromFloat(line_h_px * scale),
+        );
+        batcher.popScissor();
+
+        // -- 6. latency overlay ---------------------------------------------
         const last_stats = renderer.stats();
         const frame_p = ringPercentiles(&frame_ring, &scratch);
         const input_p = ringPercentiles(&input_ring, &scratch);
@@ -560,6 +723,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             try arena.dupe(u8, formatInputLine(
                 &input_buf,
                 input_p.p99_ns,
+                @intCast(input_ring.len),
                 photonEstimateMs(vsync_hz, last_stats.acquire_wait_ns),
                 vsync_hz,
             )),
@@ -583,35 +747,60 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                         .w = @floatFromInt(p.glyph.sprite.w),
                         .h = @floatFromInt(p.glyph.sprite.h),
                     },
-                    .{
-                        .u0 = @floatFromInt(p.glyph.sprite.x),
-                        .v0 = @floatFromInt(p.glyph.sprite.y),
-                        .u1 = @floatFromInt(p.glyph.sprite.x + p.glyph.sprite.w),
-                        .v1 = @floatFromInt(p.glyph.sprite.y + p.glyph.sprite.h),
-                    },
+                    normalizedSpriteUv(
+                        p.glyph.sprite,
+                        atlas_u_scale,
+                        atlas_v_scale,
+                    ),
                     text_color,
                 );
             }
         }
 
-        // -- 6. submit -------------------------------------------------------
+        // -- 7. atlas sync + submit -----------------------------------------
+
+        // Every lookup above has now contributed its lazy cache miss. Queue
+        // their union before this frame can sample the atlas; keep CPU dirty
+        // state intact if queueing fails.
+        if (font.dirtyRect()) |dirty| {
+            const region: renderer_mod.TextureRegion = .{
+                .x = dirty.x,
+                .y = dirty.y,
+                .width = dirty.width,
+                .height = dirty.height,
+            };
+            try renderer.queueTextureUpdate(
+                atlas_texture,
+                font.pixels(),
+                font.width(),
+                font.height(),
+                region,
+            );
+            font.clearDirty();
+        }
+
         const batch = try batcher.finish();
         const clear_color = [4]f32{ 0.07, 0.07, 0.09, 1.0 };
-        if (renderer.draw(batch, atlas_texture, clear_color)) |_| {} else |err| switch (err) {
-            // Device loss was recovered internally; texture ids died with the
-            // old device. Drop this frame, re-upload, continue.
-            error.DeviceLost => {
-                try recoverAtlas(&renderer, &atlas_texture, &font);
-                continue;
-            },
-            else => return err,
+        if (renderer.draw(batch, atlas_texture, clear_color)) |_| {} else |err| {
+            meter.onDrop();
+            switch (err) {
+                // Device loss was recovered internally; texture ids and
+                // queued updates died with the old device. Drop this frame and
+                // upload the complete current CPU atlas before continuing.
+                error.DeviceLost => {
+                    try recoverAtlas(&renderer, &atlas_texture, &font);
+                    continue;
+                },
+                else => return err,
+            }
         }
 
         // -- 8. measure ------------------------------------------------------
+        const submit_end_ns = renderer.stats().submit_end_ns;
         const frame_end = nowNs(io);
         frames += 1;
         frame_ring.record(frame_end - frame_start);
-        if (meter.onSubmit(frame_end)) |delta| input_ring.record(delta);
+        if (meter.onSubmit(submit_end_ns)) |delta| input_ring.record(delta);
     }
 
     const frame_p = ringPercentiles(&frame_ring, &scratch);
@@ -621,20 +810,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         .frame_p50_ns = frame_p.p50_ns,
         .frame_p99_ns = frame_p.p99_ns,
         .frame_max_ns = frame_p.max_ns,
-        .input_to_submit_p99_ns = input_p.p99_ns,
+        .input_process_to_submit_p99_ns = input_p.p99_ns,
+        .input_sample_count = @intCast(input_ring.len),
         .vsync_hz = vsync_hz,
     };
-    std.debug.print(
-        "nitro: frames={d} frame p50={d:.2}ms p99={d:.2}ms max={d:.2}ms input->submit p99={d:.2}ms vsync={d:.0}Hz\n",
-        .{
-            stats.frames,
-            nsToMs(stats.frame_p50_ns),
-            nsToMs(stats.frame_p99_ns),
-            nsToMs(stats.frame_max_ns),
-            nsToMs(stats.input_to_submit_p99_ns),
-            stats.vsync_hz,
-        },
-    );
+    var stats_buf: [256]u8 = undefined;
+    std.debug.print("{s}\n", .{formatRunStatsLine(&stats_buf, stats)});
     return stats;
 }
 
@@ -644,37 +825,111 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
 
 const testing = std.testing;
 
-test "lineHeight and baselineOffset follow the documented scales" {
-    try testing.expectEqual(@as(f32, 28.0), lineHeight(20));
-    try testing.expectEqual(@as(f32, 22.0), baselineOffset(20));
-    try testing.expectEqual(@as(f32, 2 * top_pad_px + 3 * 28.0), contentTopPx(20));
-    // Line index <-> y: row 0 sits at contentTop, rows advance by line height.
-    try testing.expectEqual(contentTopPx(20), lineTopY(20, 0));
-    try testing.expectEqual(contentTopPx(20) + 2 * 28.0, lineTopY(20, 2));
+test "sprite UVs are exact normalized atlas fractions, not raw texels" {
+    const sprite: atlas_mod.Sprite = .{ .x = 256, .y = 512, .w = 128, .h = 256 };
+    const uv = normalizedSpriteUv(sprite, 1.0 / 1024.0, 1.0 / 2048.0);
+
+    try testing.expectEqual(
+        batcher_mod.UvRect{ .u0 = 0.25, .v0 = 0.25, .u1 = 0.375, .v1 = 0.375 },
+        uv,
+    );
+    try testing.expect(uv.u0 != @as(f32, @floatFromInt(sprite.x)));
+    try testing.expect(uv.v0 != @as(f32, @floatFromInt(sprite.y)));
 }
 
-test "linesOnScreen floors visible rows and never yields zero" {
-    try testing.expectEqual(@as(usize, 28), linesOnScreen(800, 20));
-    try testing.expectEqual(@as(usize, 1), linesOnScreen(10, 20));
+test "sprite UVs stay within the normalized range at atlas edges" {
+    const uv = normalizedSpriteUv(
+        .{ .x = 1000, .y = 2000, .w = 24, .h = 48 },
+        1.0 / 1024.0,
+        1.0 / 2048.0,
+    );
+
+    try testing.expectEqual(@as(f32, 0.9765625), uv.u0);
+    try testing.expectEqual(@as(f32, 0.9765625), uv.v0);
+    try testing.expectEqual(@as(f32, 1.0), uv.u1);
+    try testing.expectEqual(@as(f32, 1.0), uv.v1);
+    inline for (.{ uv.u0, uv.v0, uv.u1, uv.v1 }) |coordinate| {
+        try testing.expect(coordinate >= 0.0);
+        try testing.expect(coordinate <= 1.0);
+    }
+}
+
+test "content geometry reserves the overlay and floors row capacity" {
+    try testing.expectEqual(@as(f32, 28.0), lineHeight(20));
+    try testing.expectEqual(@as(f32, 22.0), baselineOffset(20));
+    try testing.expectEqual(@as(f32, 100.0), contentTopPx(20));
+    try testing.expectEqual(@as(f32, 700.0), contentHeightPx(800, 20));
+    try testing.expectEqual(@as(f32, 0.0), contentHeightPx(99, 20));
+    try testing.expectEqual(@as(usize, 25), linesOnScreen(800, 20));
+    try testing.expectEqual(@as(usize, 1), linesOnScreen(127, 20));
     try testing.expectEqual(@as(usize, 1), linesOnScreen(0, 20));
 }
 
-test "visibleLineRange clamps to the document" {
-    // 100 lines, 28 rows on screen, scroll 10 -> rows 10..37.
-    try testing.expectEqual(LineRange{ .first = 10, .count = 28 }, visibleLineRange(10, 100, 28));
-    // Scroll past the end clamps the first visible line.
-    try testing.expectEqual(LineRange{ .first = 99, .count = 1 }, visibleLineRange(150, 100, 28));
-    // Short document.
-    try testing.expectEqual(LineRange{ .first = 0, .count = 3 }, visibleLineRange(0, 3, 28));
-    try testing.expectEqual(LineRange{ .first = 0, .count = 0 }, visibleLineRange(0, 0, 28));
+test "visibleLineRange intersects animated scroll with the content viewport" {
+    const lh: f32 = 28;
+    // Integral alignment includes exactly the two intersecting rows.
+    try testing.expectEqual(
+        LineRange{ .first = 10, .count = 2 },
+        visibleLineRange(280, 100, 56, lh),
+    );
+    // Fractional scroll exposes a partial row at both edges.
+    try testing.expectEqual(
+        LineRange{ .first = 10, .count = 3 },
+        visibleLineRange(280.5, 100, 56, lh),
+    );
+    // Negative spring positions are clipped against document y=0.
+    try testing.expectEqual(
+        LineRange{ .first = 0, .count = 2 },
+        visibleLineRange(-14, 100, 56, lh),
+    );
+    // A line beginning exactly at the viewport end does not intersect it.
+    try testing.expectEqual(
+        LineRange{ .first = 0, .count = 2 },
+        visibleLineRange(14, 100, 42, lh),
+    );
+    // At and beyond the document end, there is no visible document slice.
+    try testing.expectEqual(
+        LineRange{ .first = 100, .count = 0 },
+        visibleLineRange(2800, 100, 56, lh),
+    );
+    try testing.expectEqual(
+        LineRange{ .first = 100, .count = 0 },
+        visibleLineRange(3000, 100, 56, lh),
+    );
 }
 
-test "clampScroll snaps with margin when the cursor crosses an edge" {
+test "lineTopY transforms document lines through fractional scroll" {
+    try testing.expectEqual(@as(f32, 100), lineTopY(0, 0, 20));
+    try testing.expectEqual(@as(f32, 142), lineTopY(2, 14, 20));
+}
+
+test "animationDeltaSeconds rejects reversed time and caps stalls" {
+    try testing.expectEqual(@as(f32, 0), animationDeltaSeconds(200, 100));
+    try testing.expectEqual(@as(f32, 0), animationDeltaSeconds(200, 200));
+    try testing.expectApproxEqAbs(
+        @as(f32, 0.01),
+        animationDeltaSeconds(1_000_000_000, 1_010_000_000),
+        0.000001,
+    );
+    try testing.expectEqual(
+        spring_mod.Spring.max_dt_seconds,
+        animationDeltaSeconds(1_000_000_000, 10_000_000_000),
+    );
+}
+
+test "renderedCaret adds content origin and subtracts animated scroll" {
+    try testing.expectEqual(
+        CaretPoint{ .x = 20.5, .y = 169.5 },
+        renderedCaret(12.5, 84, 14.5, 20),
+    );
+}
+
+test "clampScroll chooses a bounded target row with margin" {
     const los: usize = 28;
-    // Cursor scrolled above the view: snap so it sits margin lines down.
+    // Cursor above the view: choose a target with the requested top margin.
     try testing.expectEqual(@as(usize, 0), clampScroll(10, 2, los, 100, scroll_margin_lines));
-    // Cursor below the view (line 40, view ends at 10+28-1=37): snap so the
-    // cursor sits margin lines above the bottom edge.
+    // Cursor below the view (line 40, view ends at 10+28-1=37): choose the
+    // target with the cursor margin lines above the bottom edge.
     try testing.expectEqual(@as(usize, 40 + 1 + scroll_margin_lines - los), clampScroll(10, 40, los, 100, scroll_margin_lines));
     // Cursor comfortably inside: scroll unchanged.
     try testing.expectEqual(@as(usize, 10), clampScroll(10, 20, los, 100, scroll_margin_lines));
@@ -682,8 +937,8 @@ test "clampScroll snaps with margin when the cursor crosses an edge" {
     try testing.expectEqual(@as(usize, 100 - los), clampScroll(10, 99, los, 100, scroll_margin_lines));
     // Degenerate viewport.
     try testing.expectEqual(@as(usize, 0), clampScroll(10, 40, 0, 100, scroll_margin_lines));
-    // One-line viewport: margin collapses to 1 row, so the cursor ends up
-    // at the first row of the snapped view.
+    // One-line viewport: margin collapses to 1 row, so the cursor ends up at
+    // the first row of the target view.
     try testing.expectEqual(@as(usize, 8), clampScroll(0, 7, 1, 100, scroll_margin_lines));
 }
 
@@ -752,18 +1007,24 @@ test "nearestRank is the ceil(p*n/100)-th smallest sample" {
     try testing.expectEqual(@as(u64, 0), nearestRank(&[_]u64{}, 50));
 }
 
-test "InputSubmitMeter windows only frames that consumed input" {
-    var meter: InputSubmitMeter = .{};
-    // Frame 1: no input -> no measurement, no state carry-over.
+test "InputProcessSubmitMeter records one sample per successful input frame and drops failures" {
+    var meter: InputProcessSubmitMeter = .{};
+    // No accepted input means no measurement.
     try testing.expectEqual(@as(?u64, null), meter.onSubmit(1_000));
-    // Frame 2: pump appended 2 events at t=500.
-    meter.onInput(2, 500);
+    // Multiple accepted events in one frame still produce one sample.
+    meter.onInputProcessed(2, 500);
     try testing.expectEqual(@as(?u64, 700), meter.onSubmit(1_200));
-    // Consumed: frame 3 (no input) measures nothing again.
     try testing.expectEqual(@as(?u64, null), meter.onSubmit(2_000));
-    // Zero appended events do not arm the meter.
-    meter.onInput(0, 3_000);
+    // A dropped frame cannot leak its start into a later successful submit.
+    meter.onInputProcessed(1, 3_000);
+    meter.onDrop();
     try testing.expectEqual(@as(?u64, null), meter.onSubmit(4_000));
+    // The meter remains usable after a drop.
+    meter.onInputProcessed(1, 4_500);
+    try testing.expectEqual(@as(?u64, 500), meter.onSubmit(5_000));
+    // Zero appended events do not arm the meter.
+    meter.onInputProcessed(0, 6_000);
+    try testing.expectEqual(@as(?u64, null), meter.onSubmit(7_000));
 }
 
 test "overlay lines render exact expected substrings" {
@@ -777,10 +1038,39 @@ test "overlay lines render exact expected substrings" {
     try testing.expectEqualStrings("frame p50 1.50ms p99 9.99ms max 20.00ms", frame_line);
 
     var input_buf: [128]u8 = undefined;
-    const input_line = formatInputLine(&input_buf, 1_000_000, photonEstimateMs(200.0, 0), 200.0);
+    const input_line = formatInputLine(&input_buf, 1_000_000, 7, photonEstimateMs(200.0, 0), 200.0);
     try testing.expectEqualStrings(
-        "input->submit p99 1.00ms (measured) | photon ~5.00ms (est @ 200Hz)",
+        "input-process->submit p99 1.00ms (measured, n=7) | photon ~5.00ms (est @ 200Hz)",
         input_line,
+    );
+    const empty_input_line = formatInputLine(&input_buf, 99_000_000, 0, photonEstimateMs(200.0, 0), 200.0);
+    try testing.expectEqualStrings(
+        "input-process->submit p99 n/a (n=0) | photon ~5.00ms (est @ 200Hz)",
+        empty_input_line,
+    );
+}
+
+test "stderr stats expose the input ring sample count and render empty as n/a" {
+    var stats: RunStats = .{
+        .frames = 360,
+        .frame_p50_ns = 500_000,
+        .frame_p99_ns = 1_190_000,
+        .frame_max_ns = 2_000_000,
+        .input_process_to_submit_p99_ns = 650_000,
+        .input_sample_count = 120,
+        .vsync_hz = 200,
+    };
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "nitro: frames=360 frame p50=0.50ms p99=1.19ms max=2.00ms input-process->submit p99=0.65ms input_samples=120 vsync=200Hz",
+        formatRunStatsLine(&buf, stats),
+    );
+
+    stats.input_process_to_submit_p99_ns = 99_000_000;
+    stats.input_sample_count = 0;
+    try testing.expectEqualStrings(
+        "nitro: frames=360 frame p50=0.50ms p99=1.19ms max=2.00ms input-process->submit p99=n/a input_samples=0 vsync=200Hz",
+        formatRunStatsLine(&buf, stats),
     );
 }
 

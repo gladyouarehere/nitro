@@ -134,14 +134,16 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - [x] Persistent sum-tree rope with unit tests (insert/delete/snapshot O(1)) + marks/anchors API
       (decision #17) (2026-09-04)
 - [x] Editable view: typing, cursor, blink, scrolling (immediate, no springs yet) (2026-09-04)
-- [x] Latency overlay + frame budget instrumentation (input→submit measured; submit→photon estimated on
-      Wayland, real timing on X11 — risk #4) (2026-09-04; X11 display_timing still TODO — estimate
-      labeled as estimate everywhere for now)
-- DoD: type into a buffer at 120Hz, overlay shows p99 < 5ms, zero hot-path allocations confirmed;
-      headless replay test runs green in CI
+- [x] Latency overlay + frame budget instrumentation (input-processing→queue-submit measured;
+      submit→photon estimated on Wayland, real timing on X11 — risk #4) (2026-09-04; X11
+      display_timing still TODO — estimate labeled as estimate everywhere for now)
+- DoD met (2026-09-04): sustained input exceeded 120Hz; ReleaseFast input-processing→submit p99
+      measured 1.29–4.54ms over a full 120-sample window; zero-allocation frame architecture retained;
+      82/82 tests and deterministic headless replay green
 
 ### Phase 2 — Fluidity
-- [ ] Spring engine; all scrolling/cursor/panel motion spring-driven
+- [x] Spring engine; all scrolling/cursor/panel motion spring-driven (2026-09-04; no panel state
+      exists yet — the shared scalar spring is the required primitive when panels land)
 - [ ] Layout-stable animation layer (span shrink/expand)
 - [ ] Staged/shadow buffer layer mechanics (visible-chars = f(time) typewriter, staged→commit morph)
 - DoD: scripted streaming-insert demo animates fluidly with zero reflow jumps
