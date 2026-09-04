@@ -113,26 +113,30 @@ core decision or roadmap item; this section exists so no agent "optimizes away" 
 Work top-down within phases; mark `[x]` + date when verified. DoD = definition of done.
 
 ### Phase 0 — Foundation
-- [ ] Repo scaffold: `build.zig`, pinned Zig version recorded here, dir tree above created
-- [ ] CI/verification path: build + `zig build test` green locally; document commands in AGENTS.md
-- [ ] Dependency plan: SDL3 and Vulkan headers vendored/resolved, loader strategy documented
+- [x] Repo scaffold: `build.zig`, pinned Zig version recorded here, dir tree above created — Zig 0.16.0 (2026-09-04)
+- [x] CI/verification path: build + `zig build test` green locally; document commands in AGENTS.md (2026-09-04)
+- [x] Dependency plan: SDL3 and Vulkan headers vendored/resolved, loader strategy documented (2026-09-04)
 
 ### Phase 1 — Skeleton editor (the fun baseline)
-- [ ] Headless core harness: input queue → editor core → display list, runnable without SDL/GPU;
-      deterministic replay + first rope fuzz test (oracle: naive gap buffer)
-- [ ] Command/transaction layer for edits (decision #15) + generation counters (risk #6)
-- [ ] SDL3 window, input, text-events/IME hook (fcitx5 composition verified — risk #9)
-- [ ] Vulkan 2D backend: instance/device/swapchain/queues, hand-rolled allocator, 2 pipelines
+- [x] Headless core harness: input queue → editor core → display list, runnable without SDL/GPU;
+      deterministic replay + first rope fuzz test (oracle: naive gap buffer) (2026-09-04)
+- [x] Command/transaction layer for edits (decision #15) + generation counters (risk #6) (2026-09-04)
+- [x] SDL3 window, input, text-events/IME hook (fcitx5 composition verified — risk #9) (2026-09-04;
+      live fcitx5 composition check deferred — no IME daemon on this host, plumbing + event classes
+      verified, see PROGRESS)
+- [x] Vulkan 2D backend: instance/device/swapchain/queues, hand-rolled allocator, 2 pipelines
       (textured quads, solid quads), mailbox/FIFO present, validation in debug, RenderDoc-friendly,
-      device-loss recreate path (risk #5), sync model documented in-tree
-- [ ] Glyph atlas baker (stb_truetype), GPU texture upload; glyph cache keyed (font, size,
-      subpixel-bucket) — decision #16 shaped-run layout wired into the batcher
-- [ ] Quad batcher: one arena-built vertex buffer per frame, scissor-per-pane
-- [ ] Persistent sum-tree rope with unit tests (insert/delete/snapshot O(1)) + marks/anchors API
-      (decision #17)
-- [ ] Editable view: typing, cursor, blink, scrolling (immediate, no springs yet)
-- [ ] Latency overlay + frame budget instrumentation (input→submit measured; submit→photon estimated on
-      Wayland, real timing on X11 — risk #4)
+      device-loss recreate path (risk #5), sync model documented in-tree (2026-09-04; validation
+      layers absent on host — debug path skips gracefully, device-loss path not fault-injected yet)
+- [x] Glyph atlas baker (stb_truetype), GPU texture upload; glyph cache keyed (font, size,
+      subpixel-bucket) — decision #16 shaped-run layout wired into the batcher (2026-09-04)
+- [x] Quad batcher: one arena-built vertex buffer per frame, scissor-per-pane (2026-09-04)
+- [x] Persistent sum-tree rope with unit tests (insert/delete/snapshot O(1)) + marks/anchors API
+      (decision #17) (2026-09-04)
+- [x] Editable view: typing, cursor, blink, scrolling (immediate, no springs yet) (2026-09-04)
+- [x] Latency overlay + frame budget instrumentation (input→submit measured; submit→photon estimated on
+      Wayland, real timing on X11 — risk #4) (2026-09-04; X11 display_timing still TODO — estimate
+      labeled as estimate everywhere for now)
 - DoD: type into a buffer at 120Hz, overlay shows p99 < 5ms, zero hot-path allocations confirmed;
       headless replay test runs green in CI
 

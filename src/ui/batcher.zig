@@ -1,0 +1,490 @@
+//! ui/batcher — arena quad batcher (Phase 1, GOAL "Quad batcher" item).
+//!
+//! Pure CPU module: zero imports beyond std, zero knowledge of SDL/Vulkan/
+//! harness. The integration layer calls `quad`/`glyph` with plain pixel-space
+//! values; `finish` freezes the frame into GPU-consumable slices.
+//!
+//! Frame-path contract (perf rule #2): all arrays come from the allocator
+//! handed to `init` — upstream that is a per-frame arena, so a frame is
+//! `reset arena → Batcher.init/reset → emit quads → finish → submit`. The
+//! only allocations inside emit are capacity growth (ensureUnusedCapacity);
+//! there is no O(n) rescanning per quad. Emitting functions cannot fail
+//! (their API is frozen as `void`): growth failure and the u16 index-limit
+//! overflow both `@panic` — on the frame path OOM is not recoverable anyway.
+//!
+//! Draw-op coalescing: consecutive quads with the SAME `(pipeline, scissor)`
+//! form one `DrawOp` (greedy run). A change of pipeline or of active scissor
+//! closes the current op and opens a new one; ops are emitted in draw order.
+//! The ACTIVE scissor is used verbatim — scissor intersection is the caller's
+//! responsibility in v1 (`pushScissor`/`popScissor` is a plain stack; nesting
+//! values do not compose). The implicit base scissor is the full framebuffer
+//! (`base_scissor` = {0, 0, inf, inf}).
+//!
+//! Index type: `u16` ⇒ at most 16384 quads per `finish()` batch (4 vertices
+//! each); emitting more panics. `finish` drains the batcher, so calling
+//! `finish` again after emitting starts fresh indices/ops — large frames can
+//! flush multiple batches if ever needed.
+//!
+//! Memory ownership: `finish` returns slices with toOwned semantics — the
+//! slices are owned by the allocator (with a per-frame arena: reclaimed at
+//! the arena reset; with a raw allocator: the caller frees them). After
+//! `finish` the batcher itself owns nothing and is empty until more quads
+//! are emitted or `reset` is called.
+
+const std = @import("std");
+
+/// One vertex of a quad. Frozen layout the Vulkan pipelines compile against:
+/// 20 bytes, pos @0, uv @8, color @16 (R8G8B8A8_UNORM attr).
+pub const Vertex = extern struct {
+    /// Screen pixels, y-down.
+    pos: [2]f32,
+    /// Atlas texels; the solid pipeline ignores uv.
+    uv: [2]f32,
+    /// RGBA.
+    color: [4]u8,
+};
+
+/// Pixel-space rectangle, y-down: `x`/`y` top-left, `w`/`h` extents.
+pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
+
+pub const Pipeline = enum { solid, text };
+
+/// One draw call: a coalesced run of quads sharing pipeline and scissor,
+/// drawn as `indices[first_index .. first_index + index_count]`.
+pub const DrawOp = struct {
+    pipeline: Pipeline,
+    scissor: Rect,
+    first_index: u32,
+    index_count: u32,
+};
+
+/// Frozen frame output of `finish`.
+pub const Batch = struct {
+    ops: []const DrawOp,
+    vertices: []const Vertex,
+    indices: []const u16,
+};
+
+/// Atlas-texel UV window for a glyph quad.
+pub const UvRect = struct { u0: f32, v0: f32, u1: f32, v1: f32 };
+
+pub const Batcher = struct {
+    allocator: std.mem.Allocator,
+
+    vertices: std.ArrayList(Vertex) = .empty,
+    indices: std.ArrayList(u16) = .empty,
+    ops: std.ArrayList(DrawOp) = .empty,
+    scissor_stack: std.ArrayList(Rect) = .empty,
+
+    /// The DrawOp being coalesced. `first_index` is an absolute index into
+    /// the `indices` list as of `finish` time (index 0 = the batch start).
+    op_open: bool = false,
+    op_pipeline: Pipeline = .solid,
+    op_scissor: Rect = base_scissor,
+    op_first: u32 = 0,
+    op_index_count: u32 = 0,
+
+    /// Implicit scissor when the push/pop stack is empty.
+    pub const base_scissor: Rect = .{ .x = 0, .y = 0, .w = std.math.inf(f32), .h = std.math.inf(f32) };
+
+    /// All arrays allocate from `allocator` — hand it the per-frame arena.
+    pub fn init(allocator: std.mem.Allocator) Batcher {
+        return .{ .allocator = allocator };
+    }
+
+    /// Frees all internal arrays (call after the last finish; a drained
+    /// batcher only releases the scissor stack capacity).
+    pub fn deinit(self: *Batcher) void {
+        self.vertices.deinit(self.allocator);
+        self.indices.deinit(self.allocator);
+        self.ops.deinit(self.allocator);
+        self.scissor_stack.deinit(self.allocator);
+    }
+
+    /// Starts a fresh frame WITHOUT freeing anything: all lists are cleared
+    /// with capacity retained (the upstream arena does its own resetting;
+    /// this only restarts the internal offsets/cursors). Also unwinds the
+    /// scissor stack and closes any coalesced op.
+    pub fn reset(self: *Batcher) void {
+        self.vertices.clearRetainingCapacity();
+        self.indices.clearRetainingCapacity();
+        self.ops.clearRetainingCapacity();
+        self.scissor_stack.clearRetainingCapacity();
+        self.op_open = false;
+        self.op_pipeline = .solid;
+        self.op_scissor = base_scissor;
+        self.op_first = 0;
+        self.op_index_count = 0;
+    }
+
+    /// Solid quad: uv = (0, 0) on every corner.
+    pub fn quad(self: *Batcher, r: Rect, color: [4]u8) void {
+        self.emit(.solid, r, .{ .u0 = 0, .v0 = 0, .u1 = 0, .v1 = 0 }, color);
+    }
+
+    /// Textured quad; `uv` is a window in atlas texels, mapped corner-wise:
+    /// top-left of `r` gets (u0, v0), bottom-right gets (u1, v1).
+    pub fn glyph(self: *Batcher, r: Rect, uv: UvRect, color: [4]u8) void {
+        self.emit(.text, r, uv, color);
+    }
+
+    /// Scissor stack push. The active scissor applies verbatim to all quads
+    /// emitted while it is on top (no intersection — see module docs).
+    pub fn pushScissor(self: *Batcher, r: Rect) void {
+        self.scissor_stack.append(self.allocator, r) catch @panic("batcher: OOM growing scissor stack");
+    }
+
+    /// Scissor stack pop. Popping the empty stack is a caller bug.
+    pub fn popScissor(self: *Batcher) void {
+        if (std.debug.runtime_safety and self.scissor_stack.items.len == 0) {
+            @panic("batcher: popScissor without matching pushScissor");
+        }
+        _ = self.scissor_stack.pop();
+    }
+
+    /// Freezes the current frame into a `Batch`. The returned slices are
+    /// allocator-owned (toOwned semantics — see module docs); with a
+    /// per-frame arena they need no freeing. The batcher is drained by this
+    /// call: calling `finish` again immediately yields empty slices until
+    /// more quads are emitted or `reset` is called. Emits in draw order.
+    pub fn finish(self: *Batcher) !Batch {
+        // Flush any coalesced op still open at end of frame.
+        self.closeOp();
+        const batch: Batch = .{
+            .ops = try self.ops.toOwnedSlice(self.allocator),
+            .vertices = try self.vertices.toOwnedSlice(self.allocator),
+            .indices = try self.indices.toOwnedSlice(self.allocator),
+        };
+        // Post-finish, emit starts a fresh batch: the drained lists are
+        // empty, so op state must not carry stale first_index values.
+        self.op_open = false;
+        self.op_first = 0;
+        self.op_index_count = 0;
+        return batch;
+    }
+
+    /// The scissor quads emitted right now are clipped by.
+    fn activeScissor(self: *const Batcher) Rect {
+        return if (self.scissor_stack.items.len > 0)
+            self.scissor_stack.items[self.scissor_stack.items.len - 1]
+        else
+            base_scissor;
+    }
+
+    /// Closes the pending coalesced op, if one is open.
+    fn closeOp(self: *Batcher) void {
+        if (!self.op_open) return;
+        self.ops.append(self.allocator, .{
+            .pipeline = self.op_pipeline,
+            .scissor = self.op_scissor,
+            .first_index = self.op_first,
+            .index_count = self.op_index_count,
+        }) catch @panic("batcher: OOM growing op list");
+        self.op_open = false;
+    }
+
+    /// Core emit for both pipelines. Geometry (frozen): 4 vertices
+    /// v0..v3 = (x0,y0),(x1,y0),(x1,y1),(x0,y1) and 6 indices
+    /// 0,1,2,0,2,3 — CW winding in y-down pixel space.
+    fn emit(self: *Batcher, pipeline: Pipeline, r: Rect, uv: UvRect, color: [4]u8) void {
+        const scissor = self.activeScissor();
+        if (self.op_open and (pipeline != self.op_pipeline or !std.meta.eql(scissor, self.op_scissor))) {
+            self.closeOp();
+        }
+        if (!self.op_open) {
+            self.op_open = true;
+            self.op_pipeline = pipeline;
+            self.op_scissor = scissor;
+            self.op_first = @intCast(self.indices.items.len);
+            self.op_index_count = 0;
+        }
+
+        // u16 index budget: 4 vertices per quad, 16384 quads per finish.
+        const base_len = self.vertices.items.len;
+        if (base_len + 4 > std.math.maxInt(u16) + 1) {
+            @panic("batcher: u16 index overflow — more than 16384 quads in one finish; finish/flush earlier");
+        }
+        const base: u16 = @intCast(base_len);
+
+        const x0 = r.x;
+        const y0 = r.y;
+        const x1 = r.x + r.w;
+        const y1 = r.y + r.h;
+        self.vertices.ensureUnusedCapacity(self.allocator, 4) catch @panic("batcher: OOM growing vertex buffer");
+        self.vertices.appendSliceAssumeCapacity(&.{
+            .{ .pos = .{ x0, y0 }, .uv = .{ uv.u0, uv.v0 }, .color = color },
+            .{ .pos = .{ x1, y0 }, .uv = .{ uv.u1, uv.v0 }, .color = color },
+            .{ .pos = .{ x1, y1 }, .uv = .{ uv.u1, uv.v1 }, .color = color },
+            .{ .pos = .{ x0, y1 }, .uv = .{ uv.u0, uv.v1 }, .color = color },
+        });
+        self.indices.ensureUnusedCapacity(self.allocator, 6) catch @panic("batcher: OOM growing index buffer");
+        self.indices.appendSliceAssumeCapacity(&.{
+            base, base + 1, base + 2,
+            base, base + 2, base + 3,
+        });
+        self.op_index_count += 6;
+    }
+};
+
+const testing = std.testing;
+
+test "Vertex frozen layout: 20 bytes, pos/uv/color at 0/8/16" {
+    try testing.expectEqual(@as(usize, 20), @sizeOf(Vertex));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(Vertex, "pos"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(Vertex, "uv"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(Vertex, "color"));
+}
+
+test "quad emits exact vertices and indices under the base scissor" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    b.quad(.{ .x = 10, .y = 20, .w = 30, .h = 40 }, .{ 1, 2, 3, 4 });
+
+    const batch = try b.finish();
+    defer {
+        testing.allocator.free(batch.ops);
+        testing.allocator.free(batch.vertices);
+        testing.allocator.free(batch.indices);
+    }
+
+    try testing.expectEqual(@as(usize, 1), batch.ops.len);
+    try testing.expectEqual(Pipeline.solid, batch.ops[0].pipeline);
+    try testing.expectEqual(Batcher.base_scissor, batch.ops[0].scissor);
+    try testing.expectEqual(@as(u32, 0), batch.ops[0].first_index);
+    try testing.expectEqual(@as(u32, 6), batch.ops[0].index_count);
+
+    const color: [4]u8 = .{ 1, 2, 3, 4 };
+    const expected = [_]Vertex{
+        .{ .pos = .{ 10, 20 }, .uv = .{ 0, 0 }, .color = color },
+        .{ .pos = .{ 40, 20 }, .uv = .{ 0, 0 }, .color = color },
+        .{ .pos = .{ 40, 60 }, .uv = .{ 0, 0 }, .color = color },
+        .{ .pos = .{ 10, 60 }, .uv = .{ 0, 0 }, .color = color },
+    };
+    try testing.expectEqualSlices(Vertex, &expected, batch.vertices);
+
+    const expected_idx = [_]u16{ 0, 1, 2, 0, 2, 3 };
+    try testing.expectEqualSlices(u16, &expected_idx, batch.indices);
+}
+
+test "two quads with the same scissor coalesce into one op spanning 12 indices" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 255, 0, 0, 255 });
+    b.quad(.{ .x = 7, .y = 0, .w = 5, .h = 5 }, .{ 0, 255, 0, 255 });
+
+    const batch = try b.finish();
+    defer {
+        testing.allocator.free(batch.ops);
+        testing.allocator.free(batch.vertices);
+        testing.allocator.free(batch.indices);
+    }
+
+    try testing.expectEqual(@as(usize, 1), batch.ops.len);
+    try testing.expectEqual(@as(u32, 0), batch.ops[0].first_index);
+    try testing.expectEqual(@as(u32, 12), batch.ops[0].index_count);
+    try testing.expectEqual(@as(usize, 8), batch.vertices.len);
+    try testing.expectEqual(@as(usize, 12), batch.indices.len);
+}
+
+test "pipeline change splits ops: quad then glyph" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
+    b.glyph(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ .u0 = 0, .v0 = 0, .u1 = 10, .v1 = 20 }, .{ 2, 2, 2, 255 });
+
+    const batch = try b.finish();
+    defer {
+        testing.allocator.free(batch.ops);
+        testing.allocator.free(batch.vertices);
+        testing.allocator.free(batch.indices);
+    }
+
+    try testing.expectEqual(@as(usize, 2), batch.ops.len);
+    try testing.expectEqual(Pipeline.solid, batch.ops[0].pipeline);
+    try testing.expectEqual(@as(u32, 0), batch.ops[0].first_index);
+    try testing.expectEqual(@as(u32, 6), batch.ops[0].index_count);
+    try testing.expectEqual(Pipeline.text, batch.ops[1].pipeline);
+    try testing.expectEqual(@as(u32, 6), batch.ops[1].first_index);
+    try testing.expectEqual(@as(u32, 6), batch.ops[1].index_count);
+}
+
+test "scissor change splits ops with correct index ranges" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    const s1: Rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 };
+    const s2: Rect = .{ .x = 100, .y = 0, .w = 100, .h = 100 };
+    b.pushScissor(s1);
+    b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
+    b.pushScissor(s2);
+    b.quad(.{ .x = 100, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
+    b.popScissor();
+    b.quad(.{ .x = 0, .y = 5, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
+    b.popScissor();
+
+    const batch = try b.finish();
+    defer {
+        testing.allocator.free(batch.ops);
+        testing.allocator.free(batch.vertices);
+        testing.allocator.free(batch.indices);
+    }
+
+    // s1 run, s2 run, then back to s1 — never merged with the first run.
+    try testing.expectEqual(@as(usize, 3), batch.ops.len);
+    try testing.expectEqual(s1, batch.ops[0].scissor);
+    try testing.expectEqual(@as(u32, 0), batch.ops[0].first_index);
+    try testing.expectEqual(@as(u32, 6), batch.ops[0].index_count);
+    try testing.expectEqual(s2, batch.ops[1].scissor);
+    try testing.expectEqual(@as(u32, 6), batch.ops[1].first_index);
+    try testing.expectEqual(@as(u32, 6), batch.ops[1].index_count);
+    try testing.expectEqual(s1, batch.ops[2].scissor);
+    try testing.expectEqual(@as(u32, 12), batch.ops[2].first_index);
+    try testing.expectEqual(@as(u32, 6), batch.ops[2].index_count);
+    try testing.expectEqual(@as(usize, 18), batch.indices.len);
+}
+
+test "3-level scissor nesting applies the active scissor verbatim" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    const s1: Rect = .{ .x = 10, .y = 10, .w = 100, .h = 100 };
+    const s2: Rect = .{ .x = 20, .y = 20, .w = 50, .h = 50 };
+    const s3: Rect = .{ .x = 25, .y = 25, .w = 10, .h = 10 };
+
+    b.pushScissor(s1);
+    b.pushScissor(s2);
+    b.pushScissor(s3);
+    b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 }); // innermost wins
+    b.popScissor();
+    b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 }); // s2 now
+    b.popScissor();
+    b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 }); // s1 now
+    b.popScissor();
+    b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 }); // base now
+
+    const batch = try b.finish();
+    defer {
+        testing.allocator.free(batch.ops);
+        testing.allocator.free(batch.vertices);
+        testing.allocator.free(batch.indices);
+    }
+
+    try testing.expectEqual(@as(usize, 4), batch.ops.len);
+    try testing.expectEqual(s3, batch.ops[0].scissor);
+    try testing.expectEqual(s2, batch.ops[1].scissor);
+    try testing.expectEqual(s1, batch.ops[2].scissor);
+    try testing.expectEqual(Batcher.base_scissor, batch.ops[3].scissor);
+}
+
+test "glyph uv corners land in the matching vertex corners" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    b.glyph(
+        .{ .x = 100, .y = 200, .w = 8, .h = 16 },
+        .{ .u0 = 3, .v0 = 4, .u1 = 11, .v1 = 20 },
+        .{ 9, 8, 7, 6 },
+    );
+
+    const batch = try b.finish();
+    defer {
+        testing.allocator.free(batch.ops);
+        testing.allocator.free(batch.vertices);
+        testing.allocator.free(batch.indices);
+    }
+
+    const color: [4]u8 = .{ 9, 8, 7, 6 };
+    const expected = [_]Vertex{
+        .{ .pos = .{ 100, 200 }, .uv = .{ 3, 4 }, .color = color },
+        .{ .pos = .{ 108, 200 }, .uv = .{ 11, 4 }, .color = color },
+        .{ .pos = .{ 108, 216 }, .uv = .{ 11, 20 }, .color = color },
+        .{ .pos = .{ 100, 216 }, .uv = .{ 3, 20 }, .color = color },
+    };
+    try testing.expectEqualSlices(Vertex, &expected, batch.vertices);
+    try testing.expectEqual(@as(usize, 1), batch.ops.len);
+    try testing.expectEqual(Pipeline.text, batch.ops[0].pipeline);
+}
+
+test "finish twice: second finish yields empty slices until refill" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
+
+    const first = try b.finish();
+    defer {
+        testing.allocator.free(first.ops);
+        testing.allocator.free(first.vertices);
+        testing.allocator.free(first.indices);
+    }
+    try testing.expectEqual(@as(usize, 1), first.ops.len);
+
+    // Drained: an immediate second finish produces a valid empty batch.
+    const second = try b.finish();
+    defer {
+        testing.allocator.free(second.ops);
+        testing.allocator.free(second.vertices);
+        testing.allocator.free(second.indices);
+    }
+    try testing.expectEqual(@as(usize, 0), second.ops.len);
+    try testing.expectEqual(@as(usize, 0), second.vertices.len);
+    try testing.expectEqual(@as(usize, 0), second.indices.len);
+
+    // Refill without reset: fresh batch restarts indices/ops at 0.
+    b.quad(.{ .x = 1, .y = 1, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
+    const third = try b.finish();
+    defer {
+        testing.allocator.free(third.ops);
+        testing.allocator.free(third.vertices);
+        testing.allocator.free(third.indices);
+    }
+    try testing.expectEqual(@as(usize, 1), third.ops.len);
+    try testing.expectEqual(@as(u32, 0), third.ops[0].first_index);
+    try testing.expectEqual(@as(u32, 6), third.ops[0].index_count);
+}
+
+test "reset mid-flow restarts counters with capacity retained" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    b.pushScissor(.{ .x = 0, .y = 0, .w = 10, .h = 10 });
+    b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
+    b.popScissor();
+
+    b.reset();
+
+    b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
+    const batch = try b.finish();
+    defer {
+        testing.allocator.free(batch.ops);
+        testing.allocator.free(batch.vertices);
+        testing.allocator.free(batch.indices);
+    }
+
+    try testing.expectEqual(@as(usize, 1), batch.ops.len);
+    try testing.expectEqual(@as(u32, 0), batch.ops[0].first_index);
+    try testing.expectEqual(Batcher.base_scissor, batch.ops[0].scissor); // stack unwound by reset
+    try testing.expectEqualSlices(u16, &.{ 0, 1, 2, 0, 2, 3 }, batch.indices);
+}
+
+test "10k quads in one finish: sane counts, no index overflow" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    var i: usize = 0;
+    while (i < 10_000) : (i += 1) {
+        const x: f32 = @floatFromInt(i % 1000);
+        b.quad(.{ .x = x, .y = @floatFromInt(i / 1000), .w = 4, .h = 8 }, .{ @intCast(i % 256), 0, 0, 255 });
+    }
+
+    const batch = try b.finish();
+    defer {
+        testing.allocator.free(batch.ops);
+        testing.allocator.free(batch.vertices);
+        testing.allocator.free(batch.indices);
+    }
+
+    try testing.expectEqual(@as(usize, 1), batch.ops.len); // all coalesce under one scissor
+    try testing.expectEqual(@as(u32, 0), batch.ops[0].first_index);
+    try testing.expectEqual(@as(u32, 60_000), batch.ops[0].index_count);
+    try testing.expectEqual(@as(usize, 40_000), batch.vertices.len);
+    try testing.expectEqual(@as(usize, 60_000), batch.indices.len);
+    // First index of the batch is 0; the last quad (base 39996) ends with
+    // index 39999 — the largest value the u16 batch ever carries.
+    try testing.expectEqual(@as(u16, 0), batch.indices[0]);
+    try testing.expectEqual(@as(u16, 39_999), batch.indices[batch.indices.len - 1]);
+}

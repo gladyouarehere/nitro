@@ -1,0 +1,283 @@
+//! platform/sdl — thin SDL3 shell: window, input, text events and IME
+//! plumbing (decision #14 keeps the platform out of the core). SDL calls are
+//! one-line wrappers; every decision lives in the pure helpers below
+//! (`mapKey`, `insertTextEvent`, `updateComposition`) so the event
+//! translation matrix is unit-testable without SDL_Init or windows.
+
+const std = @import("std");
+const harness = @import("../core/harness.zig");
+
+pub const c = @cImport({
+    @cInclude("SDL3/SDL.h");
+});
+
+/// Live IME composition state: an owned copy of the last
+/// SDL_EVENT_TEXT_EDITING text. Empty `text` means no composition is active;
+/// while one is active the IME owns Return, so no `.newline` is emitted.
+/// `cursor` mirrors `event.edit.start` (the commit cursor).
+pub const Composition = struct {
+    text: []const u8 = "",
+    cursor: usize = 0,
+};
+
+/// Pure key mapping for SDL_EVENT_KEY_DOWN: keycode + modifiers + repeat
+/// state (plus the composition length, since an active IME consumes Return)
+/// -> the editor input event to queue, or null when the key is unmapped,
+/// repeats where repeats are ignored, or swallowed by the IME.
+pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_len: usize) ?harness.InputEvent {
+    const ctrl = (mod & c.SDL_KMOD_CTRL) != 0;
+    const shift = (mod & c.SDL_KMOD_SHIFT) != 0;
+    switch (key) {
+        // Typematic keys: repeats drive deletion and caret movement.
+        c.SDLK_BACKSPACE => return .backspace,
+        c.SDLK_DELETE => return .delete_forward,
+        c.SDLK_LEFT => return .cursor_left,
+        c.SDLK_RIGHT => return .cursor_right,
+        // Everything below ignores repeats.
+        c.SDLK_HOME => return if (!repeat) .cursor_home else null,
+        c.SDLK_END => return if (!repeat) .cursor_end else null,
+        c.SDLK_RETURN, c.SDLK_KP_ENTER => {
+            if (repeat) return null;
+            if (composition_len > 0) return null; // IME confirms the commit with Return
+            return .newline;
+        },
+        c.SDLK_Z => {
+            if (!ctrl or repeat) return null;
+            return if (shift) .redo else .undo;
+        },
+        c.SDLK_Y => {
+            if (!ctrl or repeat) return null;
+            return .redo;
+        },
+        else => return null,
+    }
+}
+
+/// Pure text-copy helper used by pump's SDL_EVENT_TEXT_INPUT path: appends
+/// the UTF-8 bytes of `text` to `text_buf` and returns an insert event
+/// borrowing those exact bytes (no allocation beyond the copy).
+pub fn insertTextEvent(gpa: std.mem.Allocator, text_buf: *std.ArrayList(u8), text: []const u8) !harness.InputEvent {
+    const offset = text_buf.items.len;
+    try text_buf.appendSlice(gpa, text);
+    return .{ .insert_text = text_buf.items[offset..] };
+}
+
+/// Pure composition update used by pump's SDL_EVENT_TEXT_EDITING path:
+/// replaces the owned composition text with a fresh dup and sets the commit
+/// cursor. An empty `text` clears the composition. Composition updates emit
+/// no input events — the commit itself arrives as SDL_EVENT_TEXT_INPUT.
+pub fn updateComposition(gpa: std.mem.Allocator, comp: *Composition, text: []const u8, cursor: usize) std.mem.Allocator.Error!void {
+    const dup = try gpa.dupe(u8, text);
+    if (comp.text.len > 0) gpa.free(comp.text);
+    comp.text = dup;
+    comp.cursor = cursor;
+}
+
+pub const Platform = struct {
+    allocator: std.mem.Allocator,
+    window_ptr: *c.SDL_Window,
+    composition: Composition = .{},
+
+    pub const PumpResult = struct { quit: bool, resized: bool };
+
+    /// SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS), a "nitro" 1280x800
+    /// RESIZABLE | HIGH_PIXEL_DENSITY | VULKAN window, and text input
+    /// started. The renderer attaches a Vulkan surface to `window()`.
+    pub fn init(allocator: std.mem.Allocator) !Platform {
+        if (!c.SDL_Init(c.SDL_INIT_VIDEO | c.SDL_INIT_EVENTS)) {
+            std.log.err("SDL_Init failed: {s}", .{std.mem.span(c.SDL_GetError())});
+            return error.SdlInit;
+        }
+        errdefer c.SDL_Quit();
+        const win = c.SDL_CreateWindow("nitro", 1280, 800, c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY | c.SDL_WINDOW_VULKAN) orelse {
+            std.log.err("SDL_CreateWindow failed: {s}", .{std.mem.span(c.SDL_GetError())});
+            return error.SdlWindow;
+        };
+        if (!c.SDL_StartTextInput(win)) {
+            std.log.err("SDL_StartTextInput failed: {s}", .{std.mem.span(c.SDL_GetError())});
+            c.SDL_DestroyWindow(win);
+            return error.SdlTextInput;
+        }
+        return .{ .allocator = allocator, .window_ptr = win };
+    }
+
+    pub fn deinit(self: *Platform) void {
+        c.SDL_DestroyWindow(self.window_ptr);
+        if (self.composition.text.len > 0) self.allocator.free(self.composition.text);
+        self.composition = .{};
+        c.SDL_Quit();
+    }
+
+    /// The SDL window, for SDL_Vulkan_CreateSurface in the renderer.
+    pub fn window(self: *const Platform) *anyopaque {
+        return @ptrCast(self.window_ptr);
+    }
+
+    /// Drawable size in pixels (may differ from the window size on
+    /// high-pixel-density displays).
+    pub fn pixelSize(self: *const Platform) [2]u32 {
+        var w: c_int = 0;
+        var h: c_int = 0;
+        _ = c.SDL_GetWindowSizeInPixels(self.window_ptr, &w, &h);
+        return .{ @intCast(@max(w, 0)), @intCast(@max(h, 0)) };
+    }
+
+    /// Drains the SDL event queue, appending translated editor events to
+    /// `events`. Text bytes are copied into `text_buf` and the insert events
+    /// borrow slices of it; the only allocation per event is that copy (plus
+    /// the owned composition dup).
+    pub fn pump(self: *Platform, events: *std.ArrayList(harness.InputEvent), text_buf: *std.ArrayList(u8)) PumpResult {
+        var result: PumpResult = .{ .quit = false, .resized = false };
+        var ev: c.SDL_Event = undefined;
+        while (c.SDL_PollEvent(&ev)) {
+            switch (ev.type) {
+                c.SDL_EVENT_QUIT, c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => result.quit = true,
+                c.SDL_EVENT_WINDOW_RESIZED, c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => result.resized = true,
+                c.SDL_EVENT_KEY_DOWN => {
+                    if (mapKey(ev.key.key, ev.key.mod, ev.key.repeat, self.composition.text.len)) |event| {
+                        events.append(self.allocator, event) catch |err| {
+                            std.log.err("dropping key event on allocation failure: {s}", .{@errorName(err)});
+                        };
+                    }
+                },
+                c.SDL_EVENT_TEXT_INPUT => {
+                    if (ev.text.text) |text| {
+                        const event = insertTextEvent(self.allocator, text_buf, std.mem.span(text)) catch |err| {
+                            std.log.err("dropping text input on allocation failure: {s}", .{@errorName(err)});
+                            continue;
+                        };
+                        events.append(self.allocator, event) catch |err| {
+                            std.log.err("dropping text input on allocation failure: {s}", .{@errorName(err)});
+                        };
+                    }
+                },
+                c.SDL_EVENT_TEXT_EDITING => {
+                    if (ev.edit.text) |text| {
+                        const start: usize = if (ev.edit.start < 0) 0 else @intCast(ev.edit.start);
+                        updateComposition(self.allocator, &self.composition, std.mem.span(text), start) catch |err| {
+                            std.log.err("dropping composition update on allocation failure: {s}", .{@errorName(err)});
+                        };
+                    }
+                },
+                else => {},
+            }
+        }
+        return result;
+    }
+
+    /// Keeps the IME candidate window anchored at the caret: the text input
+    /// area is a zero-width strip at (x, y) with height `h`, in window
+    /// coordinates, with the cursor at the strip origin.
+    pub fn setCaretArea(self: *Platform, x: i32, y: i32, h: i32) void {
+        const rect = c.SDL_Rect{ .x = x, .y = y, .w = 0, .h = h };
+        _ = c.SDL_SetTextInputArea(self.window_ptr, &rect, 0);
+    }
+};
+
+const testing = std.testing;
+
+/// Asserts mapKey(key, mod, repeat, composition_len) yields exactly the
+/// event with tag `expected` (null = no event).
+fn expectMap(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_len: usize, expected: ?std.meta.Tag(harness.InputEvent)) !void {
+    const got = mapKey(key, mod, repeat, composition_len);
+    if (expected) |tag| {
+        try testing.expect(got != null);
+        try testing.expectEqual(tag, std.meta.activeTag(got.?));
+    } else {
+        try testing.expect(got == null);
+    }
+}
+
+test "key mapping matrix" {
+    const none = c.SDL_KMOD_NONE;
+    const ctrl = c.SDL_KMOD_CTRL;
+    const shift = c.SDL_KMOD_SHIFT;
+    const alt = c.SDL_KMOD_ALT;
+
+    // Typematic keys: repeats honored.
+    try expectMap(c.SDLK_BACKSPACE, none, false, 0, .backspace);
+    try expectMap(c.SDLK_BACKSPACE, none, true, 0, .backspace);
+    try expectMap(c.SDLK_DELETE, none, false, 0, .delete_forward);
+    try expectMap(c.SDLK_DELETE, none, true, 0, .delete_forward);
+    try expectMap(c.SDLK_LEFT, none, false, 0, .cursor_left);
+    try expectMap(c.SDLK_LEFT, none, true, 0, .cursor_left);
+    try expectMap(c.SDLK_RIGHT, none, false, 0, .cursor_right);
+    try expectMap(c.SDLK_RIGHT, none, true, 0, .cursor_right);
+
+    // Home/End ignore repeats.
+    try expectMap(c.SDLK_HOME, none, false, 0, .cursor_home);
+    try expectMap(c.SDLK_HOME, none, true, 0, null);
+    try expectMap(c.SDLK_END, none, false, 0, .cursor_end);
+    try expectMap(c.SDLK_END, none, true, 0, null);
+
+    // Return / keypad Enter produce newline; suppressed by repeat or an
+    // active IME composition.
+    try expectMap(c.SDLK_RETURN, none, false, 0, .newline);
+    try expectMap(c.SDLK_KP_ENTER, none, false, 0, .newline);
+    try expectMap(c.SDLK_RETURN, none, true, 0, null);
+    try expectMap(c.SDLK_RETURN, none, false, 3, null);
+    try expectMap(c.SDLK_KP_ENTER, none, false, 1, null);
+
+    // Ctrl+Z undo, Ctrl+Shift+Z redo, Ctrl+Y redo; everything else ignored.
+    try expectMap(c.SDLK_Z, ctrl, false, 0, .undo);
+    try expectMap(c.SDLK_Z, ctrl | shift, false, 0, .redo);
+    try expectMap(c.SDLK_Z, shift, false, 0, null);
+    try expectMap(c.SDLK_Z, none, false, 0, null);
+    try expectMap(c.SDLK_Z, ctrl, true, 0, null);
+    try expectMap(c.SDLK_Z, ctrl | shift, true, 0, null);
+    try expectMap(c.SDLK_Y, ctrl, false, 0, .redo);
+    try expectMap(c.SDLK_Y, none, false, 0, null);
+    try expectMap(c.SDLK_Y, shift, false, 0, null);
+    try expectMap(c.SDLK_Y, ctrl, true, 0, null);
+    // Unrelated modifiers don't change the mapping.
+    try expectMap(c.SDLK_Y, ctrl | alt, false, 0, .redo);
+    try expectMap(c.SDLK_Z, ctrl | alt, false, 0, .undo);
+
+    // Unmapped keys produce nothing (letters arrive as TEXT_INPUT).
+    try expectMap(c.SDLK_A, none, false, 0, null);
+    try expectMap(c.SDLK_ESCAPE, none, false, 0, null);
+}
+
+test "updateComposition replaces and clears owned text" {
+    var comp: Composition = .{};
+    // The deferred free stays correct across every replace/clear below.
+    defer {
+        if (comp.text.len > 0) testing.allocator.free(comp.text);
+    }
+    try testing.expectEqual(@as(usize, 0), comp.text.len);
+
+    try updateComposition(testing.allocator, &comp, "にほん", 2);
+    try testing.expectEqualStrings("にほん", comp.text);
+    try testing.expectEqual(@as(usize, 2), comp.cursor);
+
+    // Replace: the previous buffer is freed, the new bytes are owned.
+    try updateComposition(testing.allocator, &comp, "abc", 0);
+    try testing.expectEqualStrings("abc", comp.text);
+    try testing.expectEqual(@as(usize, 0), comp.cursor);
+
+    // Empty text clears the composition (Return is no longer consumed).
+    try updateComposition(testing.allocator, &comp, "", 0);
+    try testing.expectEqual(@as(usize, 0), comp.text.len);
+    try testing.expectEqual(@as(usize, 0), comp.cursor);
+
+    // And an active composition can still be established afterwards.
+    try updateComposition(testing.allocator, &comp, "x", 1);
+    try testing.expectEqualStrings("x", comp.text);
+    try testing.expectEqual(@as(usize, 1), comp.cursor);
+}
+
+test "insertTextEvent copies text bytes exactly" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+
+    const e1 = try insertTextEvent(testing.allocator, &buf, "é");
+    try testing.expectEqualStrings("é", e1.insert_text);
+    const e2 = try insertTextEvent(testing.allocator, &buf, "🚀 nitro");
+    try testing.expectEqualStrings("🚀 nitro", e2.insert_text);
+
+    // Both events stay valid, disjoint, and byte-exact inside the shared
+    // buffer.
+    try testing.expectEqualStrings("é", buf.items[0..e1.insert_text.len]);
+    try testing.expectEqual(e1.insert_text.len + e2.insert_text.len, buf.items.len);
+    try testing.expect(e1.insert_text.ptr != e2.insert_text.ptr);
+}

@@ -47,21 +47,47 @@ every layer owned by us. Full context: **GOAL.md** (what to build, why, decision
 > Agents: keep this section current. `zig build` is the source of truth once Phase 0 lands.
 
 ```sh
-zig build            # build editor + sidecar (debug)
-zig build -Doptimize=ReleaseFast   # release
-zig build test       # unit tests
+zig build                        # build editor + sidecar (debug)
+zig build -Doptimize=ReleaseFast # release
+zig build test                   # unit tests (81+; use --summary all — silent on success)
+./zig-out/bin/nitro                              # launch the editor (window)
+./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
+./zig-out/bin/nitro replay [seed] [events]       # headless deterministic replay
+```
+
+Regenerate the committed SPIR-V blobs after editing `src/gpu/shaders/*.glsl`
+(glslang 1.4.357; blobs are pinned artifacts — commit what you generate):
+
+```sh
+cd src/gpu/shaders
+for s in quad.vert quad_text.frag quad_solid.frag; do
+  glslangValidator -V --target-env vulkan1.3 -o $s.spv $s
+done
 ```
 
 ## Repo layout
 
-> Planned tree — created during Phase 0; update as it materializes.
+> Materialized through Phase 1; update as it grows.
 
 ```
 nitro/
 ├── AGENTS.md          # this file
 ├── GOAL.md            # spec + roadmap
 ├── PROGRESS.md        # work log
-├── build.zig          # build script
-├── src/               # editor (see GOAL.md → Architecture)
+├── HANDOFF.md         # restart handoff note (deletable)
+├── DEPENDENCIES.md    # measured host deps + linker recipe
+├── build.zig          # build script (coreModule: libc + SDL3 + vulkan + stb)
+├── vendor/            # hash-pinned: Vulkan-Headers, stb_truetype (see vendor/VENDOR.md)
+├── src/
+│   ├── main.zig       # dispatch: default=editor, run, replay, version
+│   ├── core/          # headless harness: input queue → editor core → display list
+│   ├── platform/      # SDL3 shell: window, input, text-events/IME (src/platform/sdl.zig)
+│   ├── gpu/           # raw Vulkan 1.3 renderer + shaders/ (GLSL sources + pinned .spv)
+│   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
+│   ├── text/          # stb_truetype atlas, identity shaper, line layout
+│   ├── ui/            # quad batcher (frozen 20-byte Vertex, scissor ops)
+│   ├── editor/        # commands (transactions), state, run loop (editable view)
+│   ├── lsp/           # JSON-RPC client (Phase 3)
+│   └── ai/            # sidecar protocol (Phase 4)
 └── sidecar/           # AI sidecar binary (Phase 4)
 ```
