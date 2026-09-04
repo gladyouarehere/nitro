@@ -2,19 +2,70 @@
 
 ## Current Status
 
-- **Phase:** 2 — Fluidity; critically damped spring engine and all existing motion integration complete
-- **Next up:** layout-stable span shrink/expand, then staged/shadow buffer mechanics
-- **Working code:** the native Vulkan window now renders upright overlay/editor glyphs and caret. Lazy
-  glyph baking feeds normalized UVs into a stable R8 atlas, with dirty subregions copied through
-  fence-safe persistent staging. Dynamic rendering is explicitly supported/enabled and pipelines are
-  bound to the selected swapchain format. Scrolling and caret x/y remain allocation-free analytic
-  springs while logical cursor/history/replay state stays immediate and deterministic.
-- **Blockers:** none. Host provisioning is now scripted (`install_arch_packages.sh`) and
-  `vulkan-validation-layers` is installed, so only the live IME daemon, device-loss injection and
-  X11 presentation timing remain deferred (see HANDOFF.md).
+- **Phase:** 3 — Intelligence; next up tree-sitter incremental highlighting on the rope, then the
+  LSP client (stdio JSON-RPC)
+- **Working code:** Phase 2 complete — shaped-run span layout, fixed-storage spring animator
+  (insert expands 0→1, delete collapses 1→0, scale doubles as opacity), staged branch/preview with
+  generation staleness and codepoint-boundary enforcement (three behavior tests), one-transaction
+  staged commit with undo,
+  arena-owned per-frame preview, immediate Harness display refresh after commit.
+- **Blockers:** none on the roadmap. Residual live IME daemon, device-loss fault injection and X11
+  real presentation timing remain deferred; the validation-layer residual is closed
+  (see HANDOFF.md).
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-04 — Phase 2 layout-stable staging and stream animation
+- Phase: 2 — Goal: both remaining Phase 2 goals
+- Did: text/shape.zig Span/layoutRun/runWidth + PlacedGlyph scale_x/alpha (layout-stable: only
+  following glyphs move, y never scaled); src/ui/anim.zig fixed 128-span spring animator with
+  insert-preferential eviction; src/editor/staging.zig staged branch (O(1) snapshot + anchors),
+  typewriter revealedBytes, previewBytes(arena) frame preview, StaleEdit generation gates,
+  error.NotCodepointBoundary boundary enforcement at stage time (three behavior tests), commit as
+  ONE applyTransaction
+  undo step with seam + rebase, reserve() preallocation, pinned shadow/base released when the pool
+  empties; src/editor/state.zig pub Seam + applyTransaction; src/core/harness.zig public
+  refreshDisplay (rebuilds without folding the replay hash); src/editor/run.zig frame loop
+  pre-stages/reserves the stream, renders previewBytes while staged, refreshes display after
+  commit, RunStats stream_revealed_bytes/stream_committed; src/main.zig run
+  --stream/--cps/--chunk/--chunk-frames + stream subcommand printing both demo lines.
+  Review-driven fixes included: stale Harness display after out-of-band commit; per-reveal
+  long-lived rope snapshot replaced by arena preview (shadow() kept for branch mechanics/debug,
+  documented frame-unsafe when dirty); dead animator shift APIs and unobservable eviction snap
+  removed; reveal-rate arithmetic deduplicated onto staging.revealedBytes; CLI guards for --at
+  boundaries and --stream UTF-8.
+- Changed/deleted: created src/editor/staging.zig, src/editor/stream.zig, src/ui/anim.zig;
+  modified src/text/shape.zig, src/ui/root.zig, src/editor/{root,state,run}.zig,
+  src/core/harness.zig, src/main.zig, GOAL.md, PROGRESS.md, HANDOFF.md, AGENTS.md; no files
+  deleted.
+- Verified: `zig build test --summary all` → 156/156 pass, 0 fail, 0 skip (3/3 steps succeeded;
+  net +1 vs the pre-fix gate: +3 staging codepoint-boundary tests, −2 deleted mirror tests under
+  review dedup); `zig build` and
+  `zig build -Doptimize=ReleaseFast` exit 0; `zig fmt --check` clean across the changed union
+  (src/core/harness.zig src/editor/root.zig src/editor/run.zig src/editor/staging.zig
+  src/editor/stream.zig src/editor/state.zig src/main.zig src/text/shape.zig src/ui/anim.zig
+  src/ui/root.zig). `./zig-out/bin/nitro replay 42 1000` → content_hash 3295499639128179655,
+  display_hash 2353964954527251259, generation 664; `replay 7 500` → content_hash
+  14787283938390550478, display_hash 3303601275975989653, generation 355.
+  `./zig-out/bin/nitro stream`: `stream: frames=51 revealed=41B spans=41 peak_spans=6
+  committed=true pen_step_max=14.6627px prefix_step_max=0.0000px nonmonotonic=0 vshift=0
+  static_match=true arena_peak=52646B arena_growth=0` and `collapse: frames=12 collapsed=18cp
+  prefix_step_max=0.0000px follower_step_max=113.6633px slide=169.6392px range_advance=169.6393px
+  nonmonotonic=0 vshift=0 shortened_match=true committed=true`. ReleaseFast live GPU:
+  `run --frames 40000 --stream <154B multiline ASCII> --cps 45 --chunk 3 --chunk-frames 2` → exit 0,
+  frame p50=0.08ms p99=0.76ms max=0.78ms, stream_revealed=154B stream_committed=true, 120Hz.
+  Typing regression: `run --frames 600 --type <240 ASCII bytes>` → 120 samples,
+  input-process→submit p99 1.08ms, frame p50 0.11ms p99 1.36ms max 1.58ms (far under the 5ms
+  contract). CLI guards verified: `stream --at 999` prints usage and exits cleanly; `run --stream`
+  with invalid UTF-8 argv prints "--stream TEXT must be valid UTF-8" + usage and never initializes
+  Vulkan. Forced VK_LAYER_KHRONOS_validation on the live streaming path: 0 errors, 0 warnings.
+- Notes/deviations: 128-span pool evicts oldest insert first; delete choreography must never
+  exhaust the pool (absent span renders static scale 1; current collapse uses one span);
+  quad-origin x snaps ≤1 texel at subpixel-bucket crossings while pen = x − bearing_x·scale_x is
+  the continuous invariant; reveal must not outrun the chunk feed (a drained stream ends
+  .streaming→.staged); submit→photon remains estimated on Wayland; matchesStatic proves bytes+
+  at-rest while the measured no-op is the post-commit frame compare.
 
 ## 2026-09-04 — Arch provisioning script; dependency corrections
 - Phase: 2 — Goal: none (tooling/reproducibility; unblocks working on a second machine)

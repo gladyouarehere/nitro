@@ -144,9 +144,16 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 ### Phase 2 — Fluidity
 - [x] Spring engine; all scrolling/cursor/panel motion spring-driven (2026-09-04; no panel state
       exists yet — the shared scalar spring is the required primitive when panels land)
-- [ ] Layout-stable animation layer (span shrink/expand)
-- [ ] Staged/shadow buffer layer mechanics (visible-chars = f(time) typewriter, staged→commit morph)
-- DoD: scripted streaming-insert demo animates fluidly with zero reflow jumps
+- [x] Layout-stable animation layer (span shrink/expand) (2026-09-04; shaped-run advances/bearings
+      scale under a fixed 128-span critically damped spring animator)
+- [x] Staged/shadow buffer layer mechanics (visible-chars = f(time) typewriter, staged→commit morph)
+      (2026-09-04; O(1) branch/debug shadow plus arena-owned frame preview, generation-stale checks,
+      and one-transaction commit/undo)
+- DoD met (2026-09-04): deterministic headless insert proved frames=51, revealed=41B,
+      prefix_step_max=0.0000px, nonmonotonic=0, vshift=0, static_match=true, arena_growth=0; collapse
+      proved frames=12, collapsed=18cp, prefix_step_max=0.0000px, slide=169.6392px versus
+      range_advance=169.6393px, nonmonotonic=0, vshift=0, shortened_match=true. A live ReleaseFast
+      154-byte multiline stream committed over 40000 frames at frame p99 0.34ms.
 
 ### Phase 3 — Intelligence plumbing
 - [ ] tree-sitter incremental highlighting on rope

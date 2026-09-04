@@ -1,16 +1,16 @@
 //! core/harness — headless driver: input queue → editor core → display list.
 //!
-//! The `Harness` owns an `EditorState`, a FIFO input queue, and a per-step
+//! The `Harness` owns an `EditorState`, a FIFO input queue, and a per-display
 //! arena. Each `step()` applies exactly one queued event through the
 //! `EditorState` (all mutations via the command layer, decision #15), then
-//! rebuilds the `DisplayList` from scratch in the step arena — the arena is
-//! reset each step with `retain_capacity` so the per-step-rebuild loop shape
-//! already matches the zero-alloc GPU frame loop that arrives later. The
-//! current display list stays valid until the next applied step.
+//! rebuilds the `DisplayList` from scratch in the arena — reset with
+//! `retain_capacity` so the loop shape already matches the zero-alloc GPU
+//! frame loop that arrives later. `refreshDisplay()` performs the same rebuild
+//! after an out-of-band transaction without consuming an event.
 //!
-//! Every applied step also folds the display list into a rolling Wyhash
-//! (`display_hasher`), which makes `runScript` a deterministic replay
-//! oracle: same seed + event count ⇒ identical result, always.
+//! Only an applied `step()` folds the display list into the rolling Wyhash
+//! (`display_hasher`), which keeps `runScript`'s deterministic replay oracle
+//! defined solely by its queued events. Refreshes never alter replay hashes.
 
 const std = @import("std");
 const state_mod = @import("../editor/state.zig");
@@ -35,7 +35,7 @@ pub const InputEvent = union(enum) {
 
 /// Render-ready snapshot of the editor content (v1):
 /// `cursor_col` counts BYTES from the line start. All `lines` slices are
-/// arena-owned copies valid until the next applied step.
+/// arena-owned copies valid until the next display rebuild.
 pub const DisplayList = struct {
     lines: []const []const u8,
     cursor_line: usize, // 0-based
@@ -131,7 +131,8 @@ pub const Harness = struct {
                 _ = try ed.redo();
             },
         }
-        try self.rebuildDisplay();
+        try self.refreshDisplay();
+        self.foldDisplayHash();
         return true;
     }
 
@@ -142,7 +143,7 @@ pub const Harness = struct {
         return applied;
     }
 
-    /// The current display list; valid until the next applied step.
+    /// The current display list; valid until the next display rebuild.
     pub fn display(self: *const Harness) *const DisplayList {
         return &self.display_list;
     }
@@ -152,9 +153,19 @@ pub const Harness = struct {
         return &self.editor_state;
     }
 
-    /// Rebuilds the display list in the step arena (reset each step,
-    /// retaining capacity, so the loop pattern matches the later zero-alloc
-    /// GPU frame loop) and folds it into the rolling display hash.
+    /// Rebuilds the current display without applying a queued event.
+    ///
+    /// This is for command-layer mutations performed through `editor()` by a
+    /// subsystem such as staging. It deliberately does not fold the rebuilt
+    /// list into the replay hash: replay semantics remain one hash fold per
+    /// successfully applied queued event.
+    pub fn refreshDisplay(self: *Harness) !void {
+        try self.rebuildDisplay();
+    }
+
+    /// Rebuilds the display list in the step arena (reset while retaining
+    /// capacity, so the loop pattern matches the zero-allocation GPU frame
+    /// path).
     fn rebuildDisplay(self: *Harness) !void {
         _ = self.step_arena.reset(.retain_capacity);
         const arena = self.step_arena.allocator();
@@ -173,7 +184,10 @@ pub const Harness = struct {
             .cursor_col = cur - line_start,
             .generation = ed.history.generation(),
         };
+    }
 
+    /// Folds the already rebuilt display into the queued-event replay hash.
+    fn foldDisplayHash(self: *Harness) void {
         const d = &self.display_list;
         for (d.lines) |line| {
             self.display_hasher.update(line);
@@ -199,8 +213,11 @@ pub const ReplayResult = struct {
 /// (length capped small) so scripts exercise codepoint boundaries densely.
 const script_texts = [_][]const u8{
     "hello", "world", "nitro", "rope", "ed", "a",
-    "é",     "日本",   "🚀",     "é日本🚀", "\n",  " ",
-    "\n\n",  "ok",    "z",
+    "é",
+    "日本",
+    "🚀",
+    "é日本🚀",
+    "\n",    " ",     "\n\n",  "ok",   "z",
 };
 
 /// Picks one deterministic event by weighted PRNG index: inserts ~40%,
@@ -277,6 +294,40 @@ test "zero events leaves an empty one-line document at generation 0" {
     try testing.expectEqual(@as(usize, 0), d.cursor_line);
     try testing.expectEqual(@as(usize, 0), d.cursor_col);
     try testing.expectEqual(@as(u64, 0), d.generation);
+}
+
+test "out-of-band transaction stays stale until an explicit display refresh" {
+    var harness = Harness.init(testing.allocator);
+    defer harness.deinit();
+    try harness.push(.{ .insert_text = "old" });
+    try testing.expectEqual(@as(usize, 1), try harness.run());
+
+    const hash_before = harness.display_hasher.final();
+    const ed = harness.editor();
+    try ed.applyTransaction(
+        .{ .ops = &.{.{ .insert = .{ .at = 3, .text = "\nnew" } }} },
+        .{ .undo_cursor = 3, .redo_cursor = 7 },
+    );
+    try ed.cursorTo(7);
+
+    // No queued event rebuilt the list: all display fields still describe
+    // the old editor version.
+    var d = harness.display();
+    try testing.expectEqual(@as(usize, 1), d.lines.len);
+    try testing.expectEqualStrings("old", d.lines[0]);
+    try testing.expectEqual(@as(usize, 0), d.cursor_line);
+    try testing.expectEqual(@as(usize, 3), d.cursor_col);
+    try testing.expectEqual(@as(u64, 1), d.generation);
+
+    try harness.refreshDisplay();
+    d = harness.display();
+    try testing.expectEqual(@as(usize, 2), d.lines.len);
+    try testing.expectEqualStrings("old", d.lines[0]);
+    try testing.expectEqualStrings("new", d.lines[1]);
+    try testing.expectEqual(@as(usize, 1), d.cursor_line);
+    try testing.expectEqual(@as(usize, 3), d.cursor_col);
+    try testing.expectEqual(@as(u64, 2), d.generation);
+    try testing.expectEqual(hash_before, harness.display_hasher.final());
 }
 
 test "undo to empty drains every transaction to an empty cursor-0 buffer" {

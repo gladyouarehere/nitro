@@ -13,36 +13,62 @@
 //!    into `text_buf`; insert events borrow slices of it until applied).
 //!    Every appended event is pushed to the harness and applied via
 //!    harness.run(). Any input event resets the caret blink timer.
-//! 2. Cursor-follow scroll: update the discrete logical `scroll_top`, then
+//! 2. Stream/staging driver (only with `RunOptions.stream_demo`, the Phase 2
+//!    DoD demo): stage an empty replacement at the cursor and reserve the
+//!    known full stream size during setup, then per frame push the next chunk
+//!    of scripted text and advance the typewriter reveal. Pushing precedes
+//!    revealing AND stays strictly ahead of it — `staging.revealedBytes`,
+//!    the single source of the rate rule, catching up to the end of the
+//!    accumulated text flips the edit to `.staged` and makes further pushes
+//!    fail, so the chunk cadence is a floor and a faster reveal pulls chunks
+//!    in early.
+//!    `stream_elapsed` accumulates the SAME capped
+//!    animation delta the springs use, so no extra clock exists. The edit
+//!    commits (one undo step, through the command layer, decision #15) only
+//!    once the whole text is pushed, fully revealed and every span is at
+//!    rest, which is what makes the commit reflow nothing.
+//! 3. Cursor-follow scroll: update the discrete logical `scroll_top`, then
 //!    retarget the presentation scroll spring in document pixels. Cursor x/y
 //!    targets are likewise derived from the complete logical cursor line.
-//!    All three springs step exactly once from one capped monotonic delta.
-//! 3. Per-frame arena reset (`.retain_capacity`) -> build quads. THIS arena
+//!    All three springs step exactly once from one capped monotonic delta,
+//!    and so does the span animator.
+//! 4. Per-frame arena reset (`.retain_capacity`) -> build quads. THIS arena
 //!    is the allocator the zero-alloc frame-path contract (batcher docs,
 //!    perf rule #2) refers to: every per-frame allocation — UTF-8 decode,
-//!    line layout, batch buffers — comes from it, so steady-state frames are
-//!    heap-neutral (capacity is retained across frames; only glyph-cache and
-//!    GPU-side growth touch the long-lived allocator).
-//! 4. Document text: intersect the animated fractional scroll with the content
+//!    line layout, staged preview text, batch buffers — comes from it, so
+//!    steady-state frames are heap-neutral (capacity is retained across
+//!    frames; only glyph-cache and GPU-side growth touch the long-lived
+//!    allocator). Animated spans live in stack arrays and never allocate.
+//! 5. Document text: intersect the animated fractional scroll with the content
 //!    viewport, then shape visible lines at document y minus animated scroll.
+//!    The line source is the harness display list, except while an edit is
+//!    staged, when it is staging's arena-owned byte preview. The preview is
+//!    PRESENTATION ONLY: it never enters the harness, editor core, replay
+//!    hash, or latency samples — cursor line/col, scroll policy, and every
+//!    measurement keep coming from the harness display list. Visible lines
+//!    are shaped with `shape.layoutRun` under that line's animated spans, so
+//!    an arriving glyph expands from zero width and its neighbours slide
+//!    instead of the paragraph reflowing (perf rule #4). A span's scale
+//!    doubles as its opacity multiplier: text fades in exactly as fast as it
+//!    widens, and revealed-but-uncommitted glyphs draw in `staged_color`.
 //!    A content scissor keeps text, caret, and IME geometry below the overlay.
-//! 5. Cursor: pixel x target = sum of glyph advances over the codepoints that
+//! 6. Cursor: pixel x target = sum of glyph advances over the codepoints that
 //!    START within the first `cursor_col` bytes (a column landing mid-codepoint
 //!    counts that codepoint's full advance; bucket-0 atlas lookups are fine
 //!    because advances are subpixel-bucket independent). The animated x is
 //!    offset by the content left inset only while rendering. The 2px solid
 //!    caret remains blink-gated.
-//! 6. IME: platform.composition.text is drawn from the same animated caret
+//! 7. IME: platform.composition.text is drawn from the same animated caret
 //!    point; platform.setCaretArea anchors the candidate window every frame
 //!    (window coordinates — scaled from drawable pixels for
 //!    HIGH_PIXEL_DENSITY), even when the content scissor clips the caret.
-//! 7. Latency overlay (risk #4 honesty): rolling 120-frame ring of full
+//! 8. Latency overlay (risk #4 honesty): rolling 120-frame ring of full
 //!    frame times (p50/p99/max) and an input-process->submit window recorded
 //!    ONLY on frames whose pump appended >= 1 event. Its start is taken after
 //!    the SDL pump and its endpoint is the successful vkQueueSubmit return.
 //!    The photon number is pure vblank estimation — 1/vsync_hz minus the
 //!    measured acquire wait, floored at 0 — and is labeled "est".
-//! 8. Queue every lazy atlas write discovered while building the frame, then
+//! 9. Queue every lazy atlas write discovered while building the frame, then
 //!    Renderer.draw (resize -> explicit recreate; device loss -> the renderer
 //!    recovers internally, drops the frame, and uploads a full atlas snapshot).
 //!
@@ -56,6 +82,9 @@ const spring_mod = @import("../ui/root.zig").spring;
 const atlas_mod = @import("../text/atlas.zig");
 const shape = @import("../text/shape.zig");
 const harness_mod = @import("../core/harness.zig");
+const anim_mod = @import("../ui/root.zig").anim;
+const staging_mod = @import("staging.zig");
+const rope_mod = @import("../buffer/rope.zig");
 
 // Version lives in main (the exe root); a file-level import cycle on a
 // comptime const is fine in Zig and keeps the version single-sourced.
@@ -71,6 +100,15 @@ pub const RunOptions = struct {
     /// Smoke/demo: inject these characters one per frame through the real
     /// input -> state -> render path (exercises input-process->submit).
     type_demo: ?[]const u8 = null,
+    /// Phase 2 DoD demo: stage this text as a streaming AI insert at the
+    /// cursor and reveal it with the typewriter + span animation.
+    stream_demo: ?[]const u8 = null,
+    /// Typewriter reveal rate for `stream_demo`, in codepoints per second.
+    stream_chars_per_second: f32 = 60.0,
+    /// Bytes handed to `Staging.push` per simulated stream chunk.
+    stream_chunk_bytes: usize = 4,
+    /// Frames between two simulated stream chunks.
+    stream_frames_per_chunk: usize = 2,
     font_path: []const u8 = "/usr/share/fonts/TTF/DejaVuSans.ttf",
     font_px: u32 = 20,
 };
@@ -87,6 +125,12 @@ pub const RunStats = struct {
     input_sample_count: u64,
     /// Display refresh used for the photon estimate.
     vsync_hz: f32,
+    /// `--stream` demo outcome: bytes the typewriter actually revealed and
+    /// whether the staged edit reached `Staging.commit`. Both stay at
+    /// zero/false when no stream demo ran, which is what keeps the stats
+    /// line unchanged for every other invocation.
+    stream_revealed_bytes: usize = 0,
+    stream_committed: bool = false,
 };
 
 // ---------------------------------------------------------------------------
@@ -110,6 +154,10 @@ pub const default_refresh_hz: f32 = 60.0;
 pub const text_color: [4]u8 = .{ 0xD8, 0xD8, 0xDC, 255 };
 pub const cursor_color: [4]u8 = .{ 0xE8, 0xE8, 0xEC, 255 };
 pub const ime_color: [4]u8 = .{ 0x8A, 0xD8, 0xB4, 255 };
+/// Revealed-but-uncommitted (staged) text: a distinct hue is the only signal
+/// that these glyphs are a proposal living in the shadow rope, not document
+/// content. It becomes `text_color` the instant the edit commits.
+pub const staged_color: [4]u8 = .{ 0x7A, 0xB8, 0xF0, 255 };
 
 pub const font_read_limit: std.Io.Limit = .limited(64 * 1024 * 1024);
 /// After a frame's events are applied, recycle text_buf: keep capacity under
@@ -279,6 +327,108 @@ pub fn blinkVisible(elapsed_ms: u64) bool {
 }
 
 // ---------------------------------------------------------------------------
+// Animated text presentation (pure parts)
+// ---------------------------------------------------------------------------
+
+/// A document split into lines: `lines[i]` starts at `starts[i]` bytes. Two
+/// parallel slices, because the render loop wants the line texts in exactly
+/// the shape the harness display list already has (`[]const []const u8`) and
+/// only the staged-window mapping needs the offsets.
+pub const Document = struct {
+    lines: []const []const u8,
+    starts: []const usize,
+};
+
+/// Split `bytes` on '\n' exactly the way the harness builds its display list:
+/// newline count + 1 lines, so a trailing newline yields a final empty line.
+/// The line slices alias `bytes`; `allocator` only holds the two spines.
+pub fn splitDocument(allocator: std.mem.Allocator, bytes: []const u8) !Document {
+    const count = std.mem.countScalar(u8, bytes, '\n') + 1;
+    const lines = try allocator.alloc([]const u8, count);
+    const starts = try allocator.alloc(usize, count);
+    var offset: usize = 0;
+    var i: usize = 0;
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    while (it.next()) |line| : (i += 1) {
+        lines[i] = line;
+        starts[i] = offset;
+        offset += line.len + 1; // the consumed '\n'
+    }
+    std.debug.assert(i == count);
+    return .{ .lines = lines, .starts = starts };
+}
+
+/// A line index and a codepoint column within that line.
+pub const DocPoint = struct { line: usize, col: usize };
+
+/// Line index and codepoint column of byte `offset` in `text`. Used to seed
+/// the span walk from the shadow document itself, so an arriving glyph's
+/// codepoint index is derived from the bytes that will be shaped rather than
+/// assumed. Offsets past the end clamp to the end.
+pub fn docPointAt(text: []const u8, offset: usize) DocPoint {
+    var point: DocPoint = .{ .line = 0, .col = 0 };
+    for (text[0..@min(offset, text.len)]) |b| {
+        if (b == '\n') {
+            point.line += 1;
+            point.col = 0;
+        } else if ((b & 0xC0) != 0x80) {
+            // Continuation bytes belong to the codepoint already counted.
+            point.col += 1;
+        }
+    }
+    return point;
+}
+
+/// A codepoint range within one shaped line.
+pub const CpRange = struct { first: usize, count: usize };
+
+/// Codepoint indices of `line` (whose first byte sits at document offset
+/// `line_start`) that fall inside the document byte window `window`. The
+/// window is contiguous, so the result is the contiguous run of codepoints
+/// the staged colour applies to; an untouched line yields `count == 0`.
+pub fn stagedCodepointRange(line: []const u8, line_start: usize, window: rope_mod.Range) CpRange {
+    var first: usize = 0;
+    var count: usize = 0;
+    var index: usize = 0;
+    for (line, 0..) |b, i| {
+        if ((b & 0xC0) == 0x80) continue; // mid-codepoint
+        const at = line_start + i;
+        if (at >= window.start and at < window.end) {
+            if (count == 0) first = index;
+            count += 1;
+        }
+        index += 1;
+    }
+    return .{ .first = first, .count = count };
+}
+
+/// `base` with its alpha multiplied by an animated span opacity. A span's
+/// scale IS its opacity multiplier (see ui/anim), so a glyph fades in exactly
+/// as fast as it widens. Non-finite input degrades to fully opaque rather
+/// than poisoning the frame.
+pub fn scaledColor(base: [4]u8, alpha: f32) [4]u8 {
+    const a = if (std.math.isFinite(alpha)) std.math.clamp(alpha, 0.0, 1.0) else 1.0;
+    const scaled = @round(@as(f32, @floatFromInt(base[3])) * a);
+    return .{
+        base[0],
+        base[1],
+        base[2],
+        @intFromFloat(std.math.clamp(scaled, 0.0, 255.0)),
+    };
+}
+
+/// Minimum animated sprite width worth a quad, in pixels.
+pub const min_glyph_px: f32 = 0.25;
+
+/// Whether an animated glyph is worth vertices: a sub-quarter-pixel or
+/// fully transparent quad costs bandwidth and shows nothing.
+pub fn glyphVisible(scale_x: f32, sprite_w: u16, alpha: f32) bool {
+    if (!std.math.isFinite(scale_x) or !std.math.isFinite(alpha)) return false;
+    if (alpha <= 1.0 / 255.0) return false;
+    return @as(f32, @floatFromInt(sprite_w)) * scale_x >= min_glyph_px;
+}
+
+// ---------------------------------------------------------------------------
 // Latency measurement (pure parts)
 // ---------------------------------------------------------------------------
 
@@ -384,20 +534,17 @@ pub fn formatInputLine(buf: []u8, p99_ns: u64, sample_count: u64, photon_ms: f32
 }
 
 pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
-    if (stats.input_sample_count == 0) {
-        return std.fmt.bufPrint(
-            buf,
-            "nitro: frames={d} frame p50={d:.2}ms p99={d:.2}ms max={d:.2}ms input-process->submit p99=n/a input_samples=0 vsync={d:.0}Hz",
-            .{
-                stats.frames,
-                nsToMs(stats.frame_p50_ns),
-                nsToMs(stats.frame_p99_ns),
-                nsToMs(stats.frame_max_ns),
-                stats.vsync_hz,
-            },
-        ) catch buf[0..0];
-    }
-    return std.fmt.bufPrint(
+    const head = if (stats.input_sample_count == 0) std.fmt.bufPrint(
+        buf,
+        "nitro: frames={d} frame p50={d:.2}ms p99={d:.2}ms max={d:.2}ms input-process->submit p99=n/a input_samples=0 vsync={d:.0}Hz",
+        .{
+            stats.frames,
+            nsToMs(stats.frame_p50_ns),
+            nsToMs(stats.frame_p99_ns),
+            nsToMs(stats.frame_max_ns),
+            stats.vsync_hz,
+        },
+    ) catch return buf[0..0] else std.fmt.bufPrint(
         buf,
         "nitro: frames={d} frame p50={d:.2}ms p99={d:.2}ms max={d:.2}ms input-process->submit p99={d:.2}ms input_samples={d} vsync={d:.0}Hz",
         .{
@@ -409,7 +556,17 @@ pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
             stats.input_sample_count,
             stats.vsync_hz,
         },
-    ) catch buf[0..0];
+    ) catch return buf[0..0];
+
+    // The stream segment appears only for a `--stream` run, so every other
+    // invocation's line is byte-identical to what it was before staging
+    // existed. A truncated tail keeps the head rather than losing the line.
+    if (stats.stream_revealed_bytes == 0 and !stats.stream_committed) return head;
+    const tail = std.fmt.bufPrint(buf[head.len..], " stream_revealed={d}B stream_committed={}", .{
+        stats.stream_revealed_bytes,
+        stats.stream_committed,
+    }) catch return head;
+    return buf[0 .. head.len + tail.len];
 }
 
 /// Estimated input->photon latency (risk #4 honesty): pure vblank math —
@@ -521,6 +678,39 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     var scroll_spring = spring_mod.Spring.init(0, .{});
     var cursor_x_spring = spring_mod.Spring.init(0, .{});
     var cursor_y_spring = spring_mod.Spring.init(0, .{});
+    // Staging borrows `h`'s editor (a stable pointer into the Harness local),
+    // so it must be declared AFTER `h`: reverse-order defers then run
+    // `staging.deinit()` before `h.deinit()`, never the other way round.
+    var staging = staging_mod.Staging.init(allocator, h.editor());
+    defer staging.deinit();
+    var animator = anim_mod.Animator.init(.{});
+    // Live `stream_demo` edit, pre-staged at the user's current cursor so all
+    // staging-buffer growth happens before the frame loop.
+    var staged_edit: ?staging_mod.Id = null;
+    if (options.stream_demo) |stream_text| {
+        const at = h.editor().cursor;
+        const id = try staging.stage(at, at, "");
+        try staging.reserve(id, stream_text.len);
+        staged_edit = id;
+    }
+    // Reveal clock for the staged edit: the sum of the same capped animation
+    // deltas the springs consume. Never a wall clock.
+    var stream_elapsed: f32 = 0;
+    // Bytes of `stream_demo` already handed to `Staging.push`.
+    var stream_pushed: usize = 0;
+    // Bytes already revealed, i.e. already given an animated span.
+    var stream_revealed: usize = 0;
+    // Shadow-document line the next revealed codepoint lands on, and its
+    // codepoint column there. Seeded from the shadow, advanced per reveal.
+    var stream_line: usize = 0;
+    var stream_col: usize = 0;
+    // Frames since the stream started, for the chunk cadence.
+    var stream_frames: usize = 0;
+    // The demo has committed (or been dropped); never stage a second time.
+    var stream_done = false;
+    // Set only by a real `Staging.commit`, never by the stale-drop path, so
+    // the smoke line distinguishes "landed" from "abandoned".
+    var stream_committed = false;
     var demo_frames: usize = 0;
     var frames: u64 = 0;
     var blink_reset_ns: u64 = nowNs(io);
@@ -581,7 +771,68 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             };
         }
 
-        // -- 2. cursor-follow targets ---------------------------------------
+        // -- 2. stream/staging driver ---------------------------------------
+        // The scripted AI insert lives outside the document until it commits
+        // through the command layer (decision #15). Reveal work touches
+        // neither harness/history nor a clock: it uses the same capped
+        // `animation_dt` the springs consume.
+        if (options.stream_demo) |stream_text| stream: {
+            if (stream_done) break :stream;
+            const id = staged_edit orelse break :stream;
+            // A document edit under the staged range moves the offsets the
+            // edit was built against. Compare, never assume (risk #6): drop
+            // the demo instead of committing a stale transaction.
+            if (staging.isStale(id)) {
+                staging.reject(id);
+                animator.clear();
+                staged_edit = null;
+                stream_done = true;
+                break :stream;
+            }
+            const edit = staging.get(id).?;
+            if (stream_pushed == stream_text.len and
+                edit.visible == edit.text.items.len and
+                animator.atRest())
+            {
+                // Fully streamed, fully revealed, every span settled: the
+                // commit is a relayout of text that is already at scale 1,
+                // so it moves nothing on screen (perf rule #4).
+                try staging.commit(id);
+                try h.refreshDisplay();
+                staged_edit = null;
+                stream_done = true;
+                stream_committed = true;
+                break :stream;
+            }
+            // Push before revealing, and keep the feed strictly ahead of the
+            // reveal: when `staging.revealedBytes` — the single source of the
+            // rate rule — would catch up to the end of the ACCUMULATED text,
+            // it flips the edit to `.staged`, after which `push` returns
+            // error.NotStreaming. The cadence below is therefore a floor —
+            // one chunk every `stream_frames_per_chunk` frames — and a reveal
+            // faster than that cadence pulls the next chunks in early.
+            const chunk_frames = @max(1, options.stream_frames_per_chunk);
+            const chunk_bytes = @max(1, options.stream_chunk_bytes);
+            const next_elapsed = stream_elapsed + animation_dt;
+            var due = stream_frames % chunk_frames == 0;
+            while (stream_pushed < stream_text.len and
+                (due or staging_mod.revealedBytes(
+                    edit.text.items,
+                    next_elapsed,
+                    options.stream_chars_per_second,
+                ) >= edit.text.items.len))
+            {
+                const end = @min(stream_text.len, stream_pushed + chunk_bytes);
+                try staging.push(id, stream_text[stream_pushed..end]);
+                stream_pushed = end;
+                due = false;
+            }
+            stream_frames += 1;
+            stream_elapsed = next_elapsed;
+            _ = staging.reveal(id, stream_elapsed, options.stream_chars_per_second);
+        }
+
+        // -- 3. cursor-follow targets ---------------------------------------
         const display = h.display();
         const px_size = platform.pixelSize();
         const content_h_px = contentHeightPx(px_size[1], options.font_px);
@@ -595,7 +846,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             scroll_margin_lines,
         );
 
-        // -- 3. arena reset -> build the frame ------------------------------
+        // -- 4. arena reset -> build the frame ------------------------------
         _ = frame_arena.reset(.retain_capacity);
         const arena = frame_arena.allocator();
         batcher.reset();
@@ -612,16 +863,61 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
         const scroll_y_target = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
 
+        // Document source: while an edit is staged the frame renders its
+        // arena-owned preview instead of the harness display list. The
+        // preview is PRESENTATION ONLY — the cursor targets above, the scroll
+        // policy and every latency sample keep coming from `display`, so
+        // nothing here can reach editor history or replay hashes.
+        var doc_lines: []const []const u8 = display.lines;
+        var doc_starts: []const usize = &.{};
+        var staged_window: ?rope_mod.Range = null;
+        if (staging.live().len > 0) {
+            const preview_bytes = try staging.previewBytes(arena);
+            const doc = try splitDocument(arena, preview_bytes);
+            doc_lines = doc.lines;
+            doc_starts = doc.starts;
+            if (staged_edit) |id| {
+                if (staging.shadowRange(id)) |range| {
+                    staged_window = range;
+                    // Nothing revealed yet: (re)seed the span walk from the
+                    // shadow itself, so an arriving glyph's codepoint index is
+                    // derived from the bytes about to be shaped, never guessed.
+                    if (stream_revealed == 0) {
+                        const seed = docPointAt(preview_bytes, range.start);
+                        stream_line = seed.line;
+                        stream_col = seed.col;
+                    }
+                    // One insert span per codepoint the reveal just exposed:
+                    // every arriving character expands from zero width while
+                    // its neighbours slide by exactly that advance.
+                    var at = @min(range.start + stream_revealed, range.end);
+                    while (at < range.end) : (at += 1) {
+                        const b = preview_bytes[at];
+                        if ((b & 0xC0) == 0x80) continue; // mid-codepoint
+                        if (b == '\n') {
+                            stream_line += 1;
+                            stream_col = 0;
+                        } else {
+                            _ = animator.begin(.insert, stream_line, stream_col, 1);
+                            stream_col += 1;
+                        }
+                    }
+                    stream_revealed = range.end - range.start;
+                }
+            }
+        }
+
         scroll_spring.retarget(scroll_y_target);
         cursor_x_spring.retarget(cursor_x_target);
         cursor_y_spring.retarget(cursor_y_target);
         scroll_spring.step(animation_dt);
         cursor_x_spring.step(animation_dt);
         cursor_y_spring.step(animation_dt);
+        animator.step(animation_dt);
 
         const visible = visibleLineRange(
             scroll_spring.value,
-            display.lines.len,
+            doc_lines.len,
             content_h_px,
             line_h_px,
         );
@@ -632,21 +928,54 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             .h = content_h_px,
         });
 
-        for (display.lines[visible.first..][0..visible.count], visible.first..) |line, line_index| {
+        // Animated spans are read into stack arrays, so animation adds no
+        // allocation at all to the frame path (perf rule #2). With no live
+        // span every line passes an empty slice, which `layoutRun` shapes
+        // exactly like the static `layoutLine` path.
+        var line_spans: [anim_mod.max_spans]anim_mod.Span = undefined;
+        var shaped_spans: [anim_mod.max_spans]shape.Span = undefined;
+        for (doc_lines[visible.first..][0..visible.count], visible.first..) |line, line_index| {
             const baseline = lineTopY(
                 line_index,
                 scroll_spring.value,
                 options.font_px,
             ) + baselineOffset(options.font_px);
             const cps = try shape.decode(arena, line);
-            const placed = try shape.layoutLine(arena, &font, cps, content_left_px, baseline);
-            for (placed) |p| {
+            const span_count = animator.lineSpans(line_index, &line_spans);
+            for (line_spans[0..span_count], 0..) |s, i| {
+                // A span's scale doubles as its opacity multiplier, so a
+                // glyph fades in exactly as fast as it widens.
+                shaped_spans[i] = .{
+                    .first = s.first,
+                    .count = s.count,
+                    .scale = s.scale.value,
+                    .alpha = s.scale.value,
+                };
+            }
+            const placed = try shape.layoutRun(
+                arena,
+                &font,
+                cps,
+                shaped_spans[0..span_count],
+                content_left_px,
+                baseline,
+            );
+            // Revealed-but-uncommitted glyphs are the staged window of this
+            // line, mapped from shadow bytes to codepoint indices.
+            const staged_cps: CpRange = if (staged_window) |window|
+                stagedCodepointRange(line, doc_starts[line_index], window)
+            else
+                .{ .first = 0, .count = 0 };
+            for (placed, 0..) |p, i| {
                 if (p.glyph.sprite.w == 0 or p.glyph.sprite.h == 0) continue;
+                if (!glyphVisible(p.scale_x, p.glyph.sprite.w, p.alpha)) continue;
+                const is_staged = i >= staged_cps.first and
+                    i - staged_cps.first < staged_cps.count;
                 batcher.glyph(
                     .{
                         .x = p.x,
                         .y = p.y,
-                        .w = @floatFromInt(p.glyph.sprite.w),
+                        .w = @as(f32, @floatFromInt(p.glyph.sprite.w)) * p.scale_x,
                         .h = @floatFromInt(p.glyph.sprite.h),
                     },
                     normalizedSpriteUv(
@@ -654,12 +983,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                         atlas_u_scale,
                         atlas_v_scale,
                     ),
-                    text_color,
+                    scaledColor(if (is_staged) staged_color else text_color, p.alpha),
                 );
             }
         }
 
-        // -- 4. caret --------------------------------------------------------
+        // -- 5. caret --------------------------------------------------------
         const caret = renderedCaret(
             cursor_x_spring.value,
             cursor_y_spring.value,
@@ -674,7 +1003,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             );
         }
 
-        // -- 5. IME composition --------------------------------------------
+        // -- 6. IME composition --------------------------------------------
         if (platform.composition.text.len > 0) {
             const comp_cps = try shape.decode(arena, platform.composition.text);
             const comp_placed = try shape.layoutLine(
@@ -710,7 +1039,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         );
         batcher.popScissor();
 
-        // -- 6. latency overlay ---------------------------------------------
+        // -- 7. latency overlay ---------------------------------------------
         const last_stats = renderer.stats();
         const frame_p = ringPercentiles(&frame_ring, &scratch);
         const input_p = ringPercentiles(&input_ring, &scratch);
@@ -757,7 +1086,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
 
-        // -- 7. atlas sync + submit -----------------------------------------
+        // -- 8. atlas sync + submit -----------------------------------------
 
         // Every lookup above has now contributed its lazy cache miss. Queue
         // their union before this frame can sample the atlas; keep CPU dirty
@@ -795,7 +1124,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
 
-        // -- 8. measure ------------------------------------------------------
+        // -- 9. measure ------------------------------------------------------
         const submit_end_ns = renderer.stats().submit_end_ns;
         const frame_end = nowNs(io);
         frames += 1;
@@ -813,6 +1142,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         .input_process_to_submit_p99_ns = input_p.p99_ns,
         .input_sample_count = @intCast(input_ring.len),
         .vsync_hz = vsync_hz,
+        .stream_revealed_bytes = stream_revealed,
+        .stream_committed = stream_committed,
     };
     var stats_buf: [256]u8 = undefined;
     std.debug.print("{s}\n", .{formatRunStatsLine(&stats_buf, stats)});
@@ -1074,10 +1405,144 @@ test "stderr stats expose the input ring sample count and render empty as n/a" {
     );
 }
 
+test "the stats line grows a stream segment only for a stream run" {
+    var stats: RunStats = .{
+        .frames = 360,
+        .frame_p50_ns = 500_000,
+        .frame_p99_ns = 1_190_000,
+        .frame_max_ns = 2_000_000,
+        .input_process_to_submit_p99_ns = 650_000,
+        .input_sample_count = 120,
+        .vsync_hz = 200,
+    };
+    var buf: [256]u8 = undefined;
+    const without = formatRunStatsLine(&buf, stats);
+    try testing.expect(std.mem.indexOf(u8, without, "stream_") == null);
+
+    stats.stream_revealed_bytes = 41;
+    stats.stream_committed = true;
+    try testing.expectEqualStrings(
+        "nitro: frames=360 frame p50=0.50ms p99=1.19ms max=2.00ms input-process->submit p99=0.65ms input_samples=120 vsync=200Hz stream_revealed=41B stream_committed=true",
+        formatRunStatsLine(&buf, stats),
+    );
+
+    // An abandoned stream is reported as revealed-but-uncommitted, never as
+    // absent: a stale drop must not look like a run that never streamed.
+    stats.stream_committed = false;
+    try testing.expect(std.mem.endsWith(
+        u8,
+        formatRunStatsLine(&buf, stats),
+        "stream_revealed=41B stream_committed=false",
+    ));
+
+    // No room for the tail: the head survives instead of the line vanishing.
+    var tight: [130]u8 = undefined;
+    stats.stream_committed = true;
+    const clipped = formatRunStatsLine(&tight, stats);
+    try testing.expect(std.mem.startsWith(u8, clipped, "nitro: frames=360"));
+    try testing.expect(std.mem.indexOf(u8, clipped, "stream_") == null);
+}
+
 test "photonEstimateMs is vblank math floored at zero" {
     try testing.expectApproxEqAbs(@as(f32, 5.0), photonEstimateMs(200.0, 0), 0.0001);
     try testing.expectApproxEqAbs(@as(f32, 3.0), photonEstimateMs(200.0, 2_000_000), 0.0001);
     try testing.expectEqual(@as(f32, 0), photonEstimateMs(200.0, 10_000_000)); // floor
     try testing.expectEqual(@as(f32, 0), photonEstimateMs(0, 0));
     try testing.expectEqual(@as(f32, 0), photonEstimateMs(std.math.nan(f32), 0));
+}
+
+test "splitDocument matches the harness display split and records byte offsets" {
+    const doc = try splitDocument(testing.allocator, "fn main() {\n    x\n}\n");
+    defer testing.allocator.free(doc.lines);
+    defer testing.allocator.free(doc.starts);
+
+    // A trailing newline yields a final empty line, exactly like the harness.
+    try testing.expectEqual(@as(usize, 4), doc.lines.len);
+    try testing.expectEqualStrings("fn main() {", doc.lines[0]);
+    try testing.expectEqualStrings("    x", doc.lines[1]);
+    try testing.expectEqualStrings("}", doc.lines[2]);
+    try testing.expectEqualStrings("", doc.lines[3]);
+    try testing.expectEqualSlices(usize, &.{ 0, 12, 18, 20 }, doc.starts);
+
+    const empty = try splitDocument(testing.allocator, "");
+    defer testing.allocator.free(empty.lines);
+    defer testing.allocator.free(empty.starts);
+    try testing.expectEqual(@as(usize, 1), empty.lines.len);
+    try testing.expectEqual(@as(usize, 0), empty.starts[0]);
+}
+
+test "docPointAt counts lines and codepoint columns, not bytes" {
+    const text = "aé🚀\nxy";
+    try testing.expectEqual(DocPoint{ .line = 0, .col = 0 }, docPointAt(text, 0));
+    try testing.expectEqual(DocPoint{ .line = 0, .col = 1 }, docPointAt(text, 1));
+    // Inside the 2-byte 'é': its continuation byte adds no column.
+    try testing.expectEqual(DocPoint{ .line = 0, .col = 2 }, docPointAt(text, 2));
+    try testing.expectEqual(DocPoint{ .line = 0, .col = 2 }, docPointAt(text, 3));
+    // End of line 0: 3 codepoints.
+    try testing.expectEqual(DocPoint{ .line = 0, .col = 3 }, docPointAt(text, 7));
+    // Past the newline the column restarts.
+    try testing.expectEqual(DocPoint{ .line = 1, .col = 0 }, docPointAt(text, 8));
+    try testing.expectEqual(DocPoint{ .line = 1, .col = 2 }, docPointAt(text, 10));
+    // Offsets past the end clamp instead of reading out of bounds.
+    try testing.expectEqual(DocPoint{ .line = 1, .col = 2 }, docPointAt(text, 999));
+}
+
+test "stagedCodepointRange maps a document byte window to line codepoints" {
+    // Document: "ab\ncdéf\n" — line 1 starts at byte 3 and holds 4 codepoints.
+    const line = "cdéf";
+    // Window covering "dé" (bytes 4..7).
+    try testing.expectEqual(
+        CpRange{ .first = 1, .count = 2 },
+        stagedCodepointRange(line, 3, .{ .start = 4, .end = 7 }),
+    );
+    // A window ending mid-codepoint still stages the codepoint it starts in.
+    try testing.expectEqual(
+        CpRange{ .first = 2, .count = 1 },
+        stagedCodepointRange(line, 3, .{ .start = 5, .end = 6 }),
+    );
+    // Whole line.
+    try testing.expectEqual(
+        CpRange{ .first = 0, .count = 4 },
+        stagedCodepointRange(line, 3, .{ .start = 0, .end = 99 }),
+    );
+    // Untouched line: no staged run at all.
+    try testing.expectEqual(
+        CpRange{ .first = 0, .count = 0 },
+        stagedCodepointRange(line, 3, .{ .start = 0, .end = 3 }),
+    );
+    // Empty window.
+    try testing.expectEqual(
+        CpRange{ .first = 0, .count = 0 },
+        stagedCodepointRange(line, 3, .{ .start = 5, .end = 5 }),
+    );
+}
+
+test "scaledColor multiplies alpha only and is identity at full opacity" {
+    try testing.expectEqual(text_color, scaledColor(text_color, 1.0));
+    try testing.expectEqual(
+        [4]u8{ 0xD8, 0xD8, 0xDC, 128 },
+        scaledColor(text_color, 0.5),
+    );
+    try testing.expectEqual(
+        [4]u8{ 0x7A, 0xB8, 0xF0, 0 },
+        scaledColor(staged_color, 0.0),
+    );
+    // Out-of-range and non-finite factors clamp instead of wrapping.
+    try testing.expectEqual(text_color, scaledColor(text_color, 4.0));
+    try testing.expectEqual(
+        [4]u8{ 0xD8, 0xD8, 0xDC, 0 },
+        scaledColor(text_color, -1.0),
+    );
+    try testing.expectEqual(text_color, scaledColor(text_color, std.math.nan(f32)));
+}
+
+test "glyphVisible drops sub-quarter-pixel and fully transparent quads" {
+    try testing.expect(glyphVisible(1.0, 12, 1.0));
+    // A span at 3% of a 12px sprite is still a quarter pixel wide.
+    try testing.expect(glyphVisible(0.03, 12, 1.0));
+    try testing.expect(!glyphVisible(0.01, 12, 1.0));
+    try testing.expect(!glyphVisible(0.0, 12, 1.0));
+    try testing.expect(!glyphVisible(1.0, 12, 0.0));
+    try testing.expect(!glyphVisible(std.math.nan(f32), 12, 1.0));
+    try testing.expect(!glyphVisible(1.0, 12, std.math.nan(f32)));
 }

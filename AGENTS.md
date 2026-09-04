@@ -58,9 +58,11 @@ Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without in
 ```sh
 zig build                        # build editor + sidecar (debug)
 zig build -Doptimize=ReleaseFast # release
-zig build test                   # unit tests (98+; use --summary all — silent on success)
+zig build test                   # unit tests (155+; use --summary all — silent on success)
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
+./zig-out/bin/nitro run --frames 40000 --stream "…" --cps 45  # live streamed AI-edit demo to commit
+./zig-out/bin/nitro stream                       # headless Phase 2 DoD: insert-expand + deletion-collapse invariant lines
 ./zig-out/bin/nitro replay [seed] [events]       # headless deterministic replay
 ```
 

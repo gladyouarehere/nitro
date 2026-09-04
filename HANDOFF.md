@@ -6,23 +6,45 @@ linker recipe), vendor/VENDOR.md (pinned third-party code). This file is restart
 deleted once superseded.
 
 ## Where the project stands
-- Phase 2 — Fluidity: the spring-engine roadmap item is complete. A 16-byte analytic critically
-  damped scalar spring drives document scroll and caret x/y render coordinates; logical editor state
-  stays immediate. Animated text/caret/IME is clipped below the overlay, and SDL candidate placement
-  follows the rendered caret. No panel exists yet; future panel motion uses the same primitive.
-- Native text is visibly working: printable ASCII is prewarmed in all four subpixel buckets, lazy
-  Unicode bakes queue dirty R8 atlas subregions through frame-safe persistent staging, sampler UVs are
-  normalized, and y-down editor coordinates render upright at top-left. Vulkan 1.3 dynamic rendering
-  is queried/enabled, and both pipelines track swapchain format changes transactionally.
+- Phase 2 — Fluidity: complete (both roadmap items + DoD, 2026-09-04). Phase 3 — Intelligence is
+  next: tree-sitter incremental highlighting on the rope, then the LSP client (stdio JSON-RPC).
+- Phase 2 modules/APIs added this session:
+  - `src/text/shape.zig`: Span/layoutRun/runWidth — layout-stable span layout; PlacedGlyph gained
+    scale_x/alpha so only following glyphs move and y is never scaled.
+  - `src/ui/anim.zig`: fixed 128-span spring animator, insert-preferential eviction; insert expands
+    0→1, delete collapses 1→0, scale doubles as opacity.
+  - `src/editor/staging.zig`: staged branch (O(1) rope snapshot + anchors), typewriter revealedBytes,
+    arena-owned previewBytes frame preview, StaleEdit generation gates, error.NotCodepointBoundary
+    enforcement at stage time (three behavior tests), commit as ONE applyTransaction undo step
+    (seam + rebase), reserve() preallocation; pinned shadow/base released when the pool empties.
+    shadow() remains for branch mechanics/debug and is frame-unsafe when dirty.
+  - `src/editor/state.zig`: pub Seam + applyTransaction.
+  - `src/core/harness.zig`: public refreshDisplay (rebuilds without folding the replay hash).
+  - `src/editor/run.zig`: frame loop pre-stages/reserves the stream, renders previewBytes while
+    staged, refreshes display after commit; RunStats stream_revealed_bytes/stream_committed.
+  - `src/main.zig`: `run --stream/--cps/--chunk/--chunk-frames`; `stream` subcommand printing both
+    demo lines; CLI guards `--at` boundary + `--stream` UTF-8 (verified: usage + clean exit, no
+    Vulkan init on bad input).
+- Verified (exact): `zig build test --summary all` → 156/156 pass, 0 fail, 0 skip (3/3 steps
+  succeeded; +3 staging codepoint-boundary tests, −2 deleted mirror tests under review dedup);
+  `zig build` and `zig build -Doptimize=ReleaseFast` exit 0; `zig fmt --check` clean across the
+  changed union. `./zig-out/bin/nitro replay 42 1000` → content_hash 3295499639128179655,
+  display_hash 2353964954527251259, generation 664; `replay 7 500` → content_hash
+  14787283938390550478, display_hash 3303601275975989653, generation 355. `./zig-out/bin/nitro
+  stream` prints both invariant demo lines (stream + collapse, static_match/shortened_match, zero
+  prefix drift). ReleaseFast live GPU stream: `run --frames 40000 --stream <154B multiline ASCII>
+  --cps 45 --chunk 3 --chunk-frames 2` → exit 0, frame p50=0.08ms p99=0.76ms max=0.78ms,
+  stream_revealed=154B stream_committed=true, 120Hz. Typing regression: `run --frames 600 --type
+  <240 ASCII bytes>` → 120 samples, input-process→submit p99 1.08ms, frame p50 0.11ms p99 1.36ms
+  max 1.58ms (far under the 5ms contract). CLI guards verified: `stream --at 999` prints usage and
+  exits cleanly; `run --stream` with invalid UTF-8 argv prints "--stream TEXT must be valid UTF-8"
+  + usage and never initializes Vulkan. Forced VK_LAYER_KHRONOS_validation on the live streaming
+  path: 0 errors, 0 warnings.
 - Phase 1 — Skeleton editor: all 9 roadmap items and the DoD remain complete.
-- Verified (exact): `zig build test --summary all` → 98/98 tests; `zig build` and ReleaseFast exit 0;
-  active-window pixel capture of `./zig-out/bin/nitro run --type "hello from nitro"` visibly confirmed
-  upright overlay and editor text; sustained ReleaseFast Unicode input over a full 120-sample window
-  produced frame p99 0.52ms and input-processing→submit p99 1.02ms at reported 60Hz;
-  `./zig-out/bin/nitro replay 42 1000` retained deterministic hashes and generation 664.
 - Full stack green: platform/sdl → core harness/state → buffer rope → editor commands → text
-  atlas/shape → UI analytic springs + fixed-stack scissored batcher → Vulkan. Per-frame animation is
-  allocation-free and survives resize/device-loss stalls with a bounded monotonic delta.
+  atlas/shape → staged branch/preview + span spring animator → UI analytic springs + fixed-stack
+  scissored batcher → Vulkan. Per-frame animation is allocation-free and survives resize/
+  device-loss stalls with a bounded monotonic delta.
 - Toolchain: zig 0.16.0 (PATH, not an Arch package); glslangValidator 1.4.357 (shaders → committed
   .spv blobs; regen command in AGENTS.md).
 
@@ -30,11 +52,12 @@ deleted once superseded.
 1. `./install_arch_packages.sh --with-ime` → enable an IME in the session → type CJK into nitro →
    watch SDL_EVENT_TEXT_EDITING composition + commit (risk #9). Plumbing is in; a live daemon is
    needed. `fcitx5` 5.1.21 is installed but no daemon has been configured/run.
-2. ~~validation layers~~ **DONE (2026-09-04)**: `vulkan-validation-layers` 1.4.357.0-1.1 is installed;
-   the debug build enables the layer automatically. Not yet *acted on* — no smoke run has been audited
-   for validation output since the new atlas-upload/pipeline-replacement code landed. Do this first.
-3. Fault-inject device loss (RenderDoc / driver reset) to exercise the recreate path (risk #5).
-4. X11: real submit→photon via VK_GOOGLE_display_timing (currently estimate-labeled, risk #4).
+2. Fault-inject device loss (RenderDoc / driver reset) to exercise the recreate path (risk #5).
+3. X11: real submit→photon via VK_GOOGLE_display_timing (currently estimate-labeled, risk #4).
+
+Closed: ~~validation layers~~ **DONE (2026-09-04)**: `vulkan-validation-layers`
+1.4.357.0-1.1 installed; forced `VK_LAYER_KHRONOS_validation` on the live streaming path →
+0 errors, 0 warnings.
 
 ## New machine? Run this first
 `./install_arch_packages.sh --with-zig` provisions an Arch/CachyOS host: measured pacman set, GPU ICD
@@ -44,10 +67,10 @@ in DEPENDENCIES.md → "Resolution commands". Note `ttf-dejavu` is a hard runtim
 `src/editor/run.zig:74` hard-codes `/usr/share/fonts/TTF/DejaVuSans.ttf`.
 
 ## Next up
-1. Phase 2 layout-stable animation: span shrink/expand with no reflow during motion.
-2. Then staged/shadow buffer mechanics and the scripted streaming-insert DoD demo.
-3. Residual platform verification: IME daemon, validation layers, device-loss injection, X11 timing.
-4. Phase 3 will need tree-sitter vendored by hash (DEPENDENCIES.md policy).
+1. Phase 3 tree-sitter incremental highlighting on the rope (vendor by hash per DEPENDENCIES.md
+   policy).
+2. LSP client (stdio JSON-RPC).
+3. Residual platform verification: IME daemon, device-loss injection, X11 timing.
 
 ## Phase 1 gate — RESOLVED (2026-09-04)
 - Native `linkLibC` was broken on this host (GCC 16 `crt1.o` `.sframe` → unhandled `R_X86_64_PC64`
@@ -58,7 +81,8 @@ in DEPENDENCIES.md → "Resolution commands". Note `ttf-dejavu` is a hard runtim
 ## Dependency facts (measured, see DEPENDENCIES.md)
 - SDL3 3.4.14 system package; pkg-config name is lowercase `sdl3` (`-lSDL3`).
 - Vulkan: system loader libvulkan 1.4.357; headers VENDORED (`vendor/Vulkan-Headers/include/`,
-  tag v1.4.357, sha256 in vendor/VENDOR.md). Validation layers NOT installed (see residual #2).
+  tag v1.4.357, sha256 in vendor/VENDOR.md). Validation layers installed
+  (`vulkan-validation-layers` 1.4.357.0-1.1); the debug build enables the layer automatically.
 - stb_truetype: VENDORED (`vendor/stb`, sha256 in vendor/VENDOR.md) — consumed via src/text/stb_impl.c.
 - tree-sitter 0.26.9 system lib; consumable headers come from vendored source in Phase 3 (hash-pinned).
 - C compilers: GCC 16.2.1, clang 22.1.8.

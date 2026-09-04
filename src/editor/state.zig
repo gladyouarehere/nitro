@@ -20,10 +20,12 @@ const commands = @import("commands.zig");
 
 /// View model: rope content + undo history + codepoint-aligned byte cursor.
 pub const EditorState = struct {
-    /// Cursor seam per history-stack entry, one parallel list per stack:
-    /// the offsets where undo/redo land the cursor in the frame each
-    /// transition creates (see `applySingle`).
-    const Seam = struct { undo_cursor: usize, redo_cursor: usize };
+    /// Cursor seam for one history-stack entry: the offsets where undo/redo
+    /// land the cursor in the frame each transition creates. `undo_cursor`
+    /// MUST be a codepoint boundary in the frame `undo` restores and
+    /// `redo_cursor` a boundary in the frame `redo` restores, so the
+    /// cursor-on-boundary invariant survives every transition.
+    pub const Seam = struct { undo_cursor: usize, redo_cursor: usize };
     undo_seams: std.ArrayList(Seam) = .empty,
     redo_seams: std.ArrayList(Seam) = .empty,
 
@@ -66,10 +68,23 @@ pub const EditorState = struct {
         return self.cursor;
     }
 
-    /// Reserves one seam slot and applies a single-op transaction.
-    /// Reserving first keeps the seam stack exactly parallel to the
-    /// history stacks even if `apply` fails (it mutates nothing then).
-    /// The seam is computed from the FORWARD op:
+    /// Applies `tx` atomically through the command layer (decision #15) with
+    /// an explicit cursor seam. Reserving the seam slot first keeps the seam
+    /// stacks exactly parallel to the history stacks even when `apply` fails
+    /// (it mutates nothing then). Does NOT move the cursor — callers do.
+    /// `seam.undo_cursor` MUST be a codepoint boundary in the frame `undo`
+    /// restores and `seam.redo_cursor` a boundary in the frame `redo`
+    /// restores.
+    pub fn applyTransaction(self: *EditorState, tx: commands.Transaction, seam: Seam) !void {
+        self.rebind();
+        try self.undo_seams.ensureUnusedCapacity(self.allocator, 1);
+        try self.history.apply(tx);
+        self.undo_seams.appendAssumeCapacity(seam);
+        self.redo_seams.clearRetainingCapacity();
+    }
+
+    /// Applies a single-op transaction with the seam derived from the
+    /// FORWARD op:
     ///   insert -> undo_cursor = at (the restored frame's insertion
     ///             point, a boundary), redo_cursor = at + text.len;
     ///   delete -> undo_cursor = del.end (end of the restored text, a
@@ -78,15 +93,11 @@ pub const EditorState = struct {
     /// All four offsets are codepoint boundaries in the frame where the
     /// cursor is set, preserving the valid-UTF-8 invariant.
     fn applySingle(self: *EditorState, op: commands.EditOp) !void {
-        self.rebind();
-        try self.undo_seams.ensureUnusedCapacity(self.allocator, 1);
-        try self.history.apply(.{ .ops = &.{op} });
         const seam: Seam = switch (op) {
             .insert => |ins| .{ .undo_cursor = ins.at, .redo_cursor = ins.at + ins.text.len },
             .delete => |del| .{ .undo_cursor = del.end, .redo_cursor = del.start },
         };
-        self.undo_seams.appendAssumeCapacity(seam);
-        self.redo_seams.clearRetainingCapacity();
+        try self.applyTransaction(.{ .ops = &.{op} }, seam);
     }
 
     /// Inserts `text` at the cursor; cursor advances past it. An empty text
