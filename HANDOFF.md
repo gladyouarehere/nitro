@@ -6,8 +6,13 @@ linker recipe), vendor/VENDOR.md (pinned third-party code). This file is restart
 deleted once superseded.
 
 ## Where the project stands
-- Phase 2 — Fluidity: complete (both roadmap items + DoD, 2026-09-04). Phase 3 — Intelligence is
-  next: tree-sitter incremental highlighting on the rope, then the LSP client (stdio JSON-RPC).
+- Phase 2 (Fluidity) and Phase 3 (Intelligence) are complete. Phase 4 — AI-native editing has
+  crash-safe persistence (prerequisite gate, risk #8) and the sidecar binary done (2026-09-05).
+  Remaining Phase 4: ghost-text completions, streaming AI edits, per-hunk accept/reject UI (see
+  "Next up" below). Phase 4 DoD: an AI edit streams into a file with the fluid animations at full
+  frame rate; kill -9 on sidecar or editor mid-stream loses no user work. Tracked residuals live in
+  PROGRESS.md "Current Status" (X11 presentation timing, IME daemon, LSP server→client requests
+  answered MethodNotFound, didChange full-doc sync copies text once per change).
 - Phase 2 modules/APIs added this session:
   - `src/text/shape.zig`: Span/layoutRun/runWidth — layout-stable span layout; PlacedGlyph gained
     scale_x/alpha so only following glyphs move and y is never scaled.
@@ -52,7 +57,10 @@ deleted once superseded.
 1. `./install_arch_packages.sh --with-ime` → enable an IME in the session → type CJK into nitro →
    watch SDL_EVENT_TEXT_EDITING composition + commit (risk #9). Plumbing is in; a live daemon is
    needed. `fcitx5` 5.1.21 is installed but no daemon has been configured/run.
-2. Fault-inject device loss (RenderDoc / driver reset) to exercise the recreate path (risk #5).
+2. ~~Fault-inject device loss (RenderDoc / driver reset) to exercise the recreate path (risk #5).~~
+   **DONE (2026-09-05)**: `NITRO_FAULT_DEVICE_LOST`/`_SITE`/`_REPEAT` fault injection added to
+   src/gpu/vulkan.zig; the recreate path was exercised at all four call sites (fence/acquire/
+   submit/present), incl. a 25× repeat stress — see PROGRESS 2026-09-05.
 3. X11: real submit→photon via VK_GOOGLE_display_timing (currently estimate-labeled, risk #4).
 
 Closed: ~~validation layers~~ **DONE (2026-09-04)**: `vulkan-validation-layers`
@@ -66,11 +74,34 @@ auto-detected from sysfs PCI display-class vendor IDs, plus the SHA-256-pinned z
 in DEPENDENCIES.md → "Resolution commands". Note `ttf-dejavu` is a hard runtime dependency:
 `src/editor/run.zig:74` hard-codes `/usr/share/fonts/TTF/DejaVuSans.ttf`.
 
-## Next up
-1. Phase 3 tree-sitter incremental highlighting on the rope (vendor by hash per DEPENDENCIES.md
-   policy).
-2. LSP client (stdio JSON-RPC).
-3. Residual platform verification: IME daemon, device-loss injection, X11 timing.
+## Next up (restart from here)
+
+Ghost-text completions are complete (2026-09-05): `src/ai/client.zig` owns the
+worker-threaded sidecar pipes and fixed SPSC result events; `src/editor/ghost.zig`
+owns request/generation/cursor guarding, bounded preview bytes, the opacity spring,
+and one-transaction acceptance. In the editor, Ctrl+Space requests, Tab accepts,
+Escape dismisses, ordinary input supersedes, and a 450ms idle debounce requests
+when a real sidecar model is configured. `nitro ghost` and `run --ghost ...` are
+offline deterministic exercise paths; see the newest PROGRESS entry for evidence.
+
+Recommended next goal (lowest unchecked roadmap item):
+**Streaming AI edits: token typewriter, deletion collapse, char-diff morph, stable
+anchoring; adversarial-stream tests.** The Phase 2 staging/typewriter/collapse
+machinery already exists; connect it to real sidecar chunks without weakening the
+generation guards or persistence gate. Per-hunk accept/reject remains after that.
+
+Verify the world before starting: `zig build test --summary all` → 291/291 pass
+(0 fail); `zig build` and `zig build -Doptimize=ReleaseFast` exit 0. Replay
+fingerprints remain `replay 7 500` → 14787283938390550478 /
+3303601275975989653 / 355 and `replay 42 1000` → 16639508288403462086 /
+7361550693311097886 / 667.
+
+Probe the sidecar manually: pipe JSON lines (one per line, each starting `{"v":1,...}`) into
+`./zig-out/bin/sidecar` — `hello` first, then `generate` with `"provider":"llama_cpp"` and a
+base_url pointing at any local OpenAI-compatible server.
+
+Harness note: the `fast` worker flavor currently routes to an anthropic model that is hard
+rate-limited; prefer `good` sessions or expect 429s.
 
 ## Phase 1 gate — RESOLVED (2026-09-04)
 - Native `linkLibC` was broken on this host (GCC 16 `crt1.o` `.sframe` → unhandled `R_X86_64_PC64`

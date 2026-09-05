@@ -23,6 +23,16 @@ pub const EditOp = union(enum) {
     delete: struct { start: usize, end: usize }, // byte offsets, start <= end
 };
 
+/// Optional hook invoked once per successfully applied forward/inverse op
+/// (apply, undo, redo) with the byte range the op rewrote and the inserted
+/// bytes (empty for deletes). Runs on the caller's thread — the frame thread
+/// for the editor loop — and must NOT mutate the rope; it observes. The
+/// syntax layer uses this to derive TSInputEdits for incremental parsing.
+pub const MutationObserver = struct {
+    ctx: *anyopaque,
+    onMutation: *const fn (ctx: *anyopaque, start: usize, old_end: usize, new_end: usize, inserted: []const u8) void,
+};
+
 /// Caller-owned ops/text; apply() copies everything it needs before returning.
 pub const Transaction = struct { ops: []const EditOp, label: []const u8 = "" };
 
@@ -55,6 +65,8 @@ pub const History = struct {
     undo_stack: std.ArrayList(Entry) = .empty,
     redo_stack: std.ArrayList(Entry) = .empty,
     gen: u64 = 0,
+    /// Optional per-op mutation hook (see `MutationObserver`). Not owned.
+    observer: ?MutationObserver = null,
 
     pub fn init(allocator: std.mem.Allocator, buffer: *rope.Rope) History {
         return .{ .allocator = allocator, .buffer = buffer };
@@ -99,6 +111,12 @@ pub const History = struct {
         self.redo_stack.clearRetainingCapacity();
         self.undo_stack.appendAssumeCapacity(entry);
         self.gen += 1;
+    }
+
+    /// Fires the mutation observer, if installed. Called only AFTER the rope
+    /// op succeeded, with offsets valid in the frame the op just produced.
+    fn notify(self: *History, start: usize, old_end: usize, new_end: usize, inserted: []const u8) void {
+        if (self.observer) |o| o.onMutation(o.ctx, start, old_end, new_end, inserted);
     }
 
     /// Undoes one whole transaction by running its inverse (reverse op order:
@@ -190,7 +208,10 @@ pub const History = struct {
         }
 
         for (tx.ops, 0..) |op, i| switch (op) {
-            .insert => |ins| try self.buffer.insert(ins.at, ins.text),
+            .insert => |ins| {
+                try self.buffer.insert(ins.at, ins.text);
+                self.notify(ins.at, ins.at, ins.at + ins.text.len, ins.text);
+            },
             .delete => |del| {
                 // Capture the deleted bytes BEFORE the delete, in this op's frame.
                 const captured = try self.buffer.slice(self.allocator, .{ .start = del.start, .end = del.end });
@@ -200,6 +221,7 @@ pub const History = struct {
                 };
                 records[i] = .{ .delete = .{ .start = del.start, .text = captured } };
                 try self.buffer.delete(.{ .start = del.start, .end = del.end });
+                self.notify(del.start, del.end, del.start, "");
             },
         };
 
@@ -237,15 +259,27 @@ pub const History = struct {
 
     fn execForward(self: *History, rec: OpRecord) !void {
         switch (rec) {
-            .insert => |ins| try self.buffer.insert(ins.at, ins.text),
-            .delete => |del| try self.buffer.delete(.{ .start = del.start, .end = del.start + del.text.len }),
+            .insert => |ins| {
+                try self.buffer.insert(ins.at, ins.text);
+                self.notify(ins.at, ins.at, ins.at + ins.text.len, ins.text);
+            },
+            .delete => |del| {
+                try self.buffer.delete(.{ .start = del.start, .end = del.start + del.text.len });
+                self.notify(del.start, del.start + del.text.len, del.start, "");
+            },
         }
     }
 
     fn execInverse(self: *History, rec: OpRecord) !void {
         switch (rec) {
-            .insert => |ins| try self.buffer.delete(.{ .start = ins.at, .end = ins.at + ins.text.len }),
-            .delete => |del| try self.buffer.insert(del.start, del.text),
+            .insert => |ins| {
+                try self.buffer.delete(.{ .start = ins.at, .end = ins.at + ins.text.len });
+                self.notify(ins.at, ins.at + ins.text.len, ins.at, "");
+            },
+            .delete => |del| {
+                try self.buffer.insert(del.start, del.text);
+                self.notify(del.start, del.start, del.start + del.text.len, del.text);
+            },
         }
     }
 
@@ -298,6 +332,7 @@ test "generation is monotonic; failures leave it and content untouched" {
     try testing.expectEqual(@as(u64, 1), hist.generation());
     try testing.expect(try hist.undo());
     try testing.expectEqual(@as(u64, 2), hist.generation());
+
     try testing.expect(try hist.redo());
     try testing.expectEqual(@as(u64, 3), hist.generation());
     try expectContent(&hist, "abc");
@@ -403,4 +438,52 @@ test "invalid UTF-8 insert text is rejected with zero mutation" {
     } }));
     try expectContent(&hist, "hello");
     try testing.expectEqual(@as(u64, 0), hist.generation());
+}
+
+const ObsRec = struct { start: usize, old_end: usize, new_end: usize, text: []const u8 };
+fn expectObs(rec: ObsRec, start: usize, old_end: usize, new_end: usize, text: []const u8) !void {
+    try testing.expectEqual(start, rec.start);
+    try testing.expectEqual(old_end, rec.old_end);
+    try testing.expectEqual(new_end, rec.new_end);
+    try testing.expectEqualStrings(text, rec.text);
+}
+
+test "mutation observer sees apply, undo and redo ops" {
+    var buf = rope.Rope.init(testing.allocator);
+    defer buf.deinit();
+    var hist = History.init(testing.allocator, &buf);
+    defer hist.deinit();
+
+    var records: std.ArrayList(ObsRec) = .empty;
+    defer records.deinit(testing.allocator);
+    hist.observer = .{
+        .ctx = &records,
+        .onMutation = struct {
+            fn on(ctx: *anyopaque, start: usize, old_end: usize, new_end: usize, inserted: []const u8) void {
+                const r: *std.ArrayList(ObsRec) = @ptrCast(@alignCast(ctx));
+                r.append(std.testing.allocator, .{
+                    .start = start,
+                    .old_end = old_end,
+                    .new_end = new_end,
+                    .text = inserted,
+                }) catch unreachable;
+            }
+        }.on,
+    };
+
+    try hist.apply(.{ .ops = &.{.{ .insert = .{ .at = 0, .text = "ab" } }} });
+    try hist.apply(.{ .ops = &.{.{ .delete = .{ .start = 1, .end = 2 } }} });
+    try testing.expectEqual(@as(usize, 2), records.items.len);
+    try expectObs(records.items[0], 0, 0, 2, "ab");
+    try expectObs(records.items[1], 1, 2, 1, "");
+
+    records.clearRetainingCapacity();
+    try testing.expect(try hist.undo()); // re-inserts "b"
+    try testing.expectEqual(@as(usize, 1), records.items.len);
+    try expectObs(records.items[0], 1, 1, 2, "b");
+
+    records.clearRetainingCapacity();
+    try testing.expect(try hist.redo()); // deletes "b" again
+    try testing.expectEqual(@as(usize, 1), records.items.len);
+    try expectObs(records.items[0], 1, 2, 1, "");
 }

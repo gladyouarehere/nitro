@@ -31,6 +31,9 @@ pub const InputEvent = union(enum) {
     cursor_end, // end of the cursor's line
     undo,
     redo,
+    completion_request,
+    completion_accept,
+    completion_dismiss,
 };
 
 /// Render-ready snapshot of the editor content (v1):
@@ -130,6 +133,10 @@ pub const Harness = struct {
             .redo => {
                 _ = try ed.redo();
             },
+            // Presentation/controller commands are intercepted by the real
+            // editor runner. The headless harness deliberately treats them
+            // as non-mutating events.
+            .completion_request, .completion_accept, .completion_dismiss => {},
         }
         try self.refreshDisplay();
         self.foldDisplayHash();

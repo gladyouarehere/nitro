@@ -1,16 +1,18 @@
 //! nitro — entry point and CLI dispatch.
 //!
 //! - `nitro` (no args): launches the interactive editor (editor/run).
-//! - `nitro run [--frames N] [--type TEXT] [--stream TEXT] [--cps F]
-//!   [--chunk N] [--chunk-frames N]`: same, self-terminating after N
-//!   presented frames (CI smoke); prints RunStats on exit. `--type` injects
-//!   TEXT one codepoint per frame through the real input path; `--stream`
-//!   stages TEXT at the cursor as a streaming AI insert and reveals it with
-//!   the typewriter + span animation (`--cps` reveal rate, `--chunk` bytes
-//!   per simulated stream chunk, `--chunk-frames` frames between chunks).
+//! - `nitro run [--frames N] [--type TEXT] [--stream TEXT] [--ghost TEXT]`
+//!   launches the real editor. `--type` injects text through input; `--stream`
+//!   drives the Phase 2 edit animation; `--ghost` injects an offline
+//!   completion and `--ghost-accept-frame N` accepts it deterministically.
+//!   Real sidecar completions use `--ai-provider`, `--ai-model`,
+//!   `--ai-base-url`, and `--sidecar`; Ctrl+Space requests, Tab accepts, and
+//!   Escape dismisses.
 //! - `nitro stream [--frames N] [--cps F] [--at N] [--text TEXT]`: the
 //!   headless deterministic Phase 2 insert-expand plus deletion-collapse demo
 //!   (no window, fixed frame deltas); prints one statistics line for each.
+//! - `nitro ghost`: deterministic offline ghost lifecycle smoke (multiline
+//!   preview, spring fade, replacement, staleness, cancellation, acceptance).
 //! - `nitro replay [seed] [events]`: deterministic headless replay through
 //!   core/harness, prints the ReplayResult fields.
 //! - `nitro --version` / `nitro version`: prints `nitro {version}`.
@@ -18,14 +20,18 @@
 
 const std = @import("std");
 const harness_mod = @import("core/harness.zig");
+const ai_protocol = @import("ai/protocol.zig");
 
 /// Semantic version of the nitro editor (keep in sync with build.zig.zon).
 pub const version = "0.0.0";
 
 fn printUsage() void {
     std.debug.print(
-        "usage: nitro [run [--frames N] [--type TEXT] [--stream TEXT] [--cps F] [--chunk N] [--chunk-frames N]\n" ++
-            "             | stream [--frames N] [--cps F] [--at N] [--text TEXT]  (insert-expand + deletion-collapse)\n" ++
+        "usage: nitro [run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT] [--cps F] [--chunk N] [--chunk-frames N]\n" ++
+            "                  [--ghost TEXT] [--ghost-accept-frame N]\n" ++
+            "                  [--ai-provider NAME] [--ai-model NAME] [--ai-base-url URL] [--sidecar PATH]\n" ++
+            "             | stream [--frames N] [--cps F] [--at N] [--text TEXT]\n" ++
+            "             | ghost\n" ++
             "             | replay [seed] [events]\n" ++
             "             | version]\n",
         .{},
@@ -43,6 +49,7 @@ pub fn main(init: std.process.Init) !void {
         var options: editor.run.RunOptions = .{};
         var type_demo: ?[]const u8 = null;
         var stream_demo: ?[]const u8 = null;
+        var ghost_demo: ?[]const u8 = null;
         while (args.next()) |arg| {
             if (std.mem.eql(u8, arg, "--frames")) {
                 const n = args.next() orelse {
@@ -53,6 +60,11 @@ pub fn main(init: std.process.Init) !void {
                     printUsage();
                     return;
                 };
+            } else if (std.mem.eql(u8, arg, "--file")) {
+                options.file_path = args.next() orelse {
+                    printUsage();
+                    return;
+                };
             } else if (std.mem.eql(u8, arg, "--type")) {
                 type_demo = args.next() orelse {
                     printUsage();
@@ -60,6 +72,44 @@ pub fn main(init: std.process.Init) !void {
                 };
             } else if (std.mem.eql(u8, arg, "--stream")) {
                 stream_demo = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--ghost")) {
+                ghost_demo = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--ghost-accept-frame")) {
+                const v = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                options.ghost_accept_frame = std.fmt.parseInt(u64, v, 10) catch {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--ai-provider")) {
+                const name = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                options.ai_provider = ai_protocol.Provider.fromWire(name) orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--ai-model")) {
+                options.ai_model = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--ai-base-url")) {
+                options.ai_base_url = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--sidecar")) {
+                options.sidecar_path = args.next() orelse {
                     printUsage();
                     return;
                 };
@@ -97,6 +147,7 @@ pub fn main(init: std.process.Init) !void {
         }
         options.type_demo = type_demo;
         options.stream_demo = stream_demo;
+        options.ghost_demo = ghost_demo;
         // Invalid UTF-8 argv would surface later as error.InvalidUtf8 escaping
         // run(); reject it here with a usage message instead.
         if (stream_demo) |text| {
@@ -105,6 +156,28 @@ pub fn main(init: std.process.Init) !void {
                 printUsage();
                 return;
             }
+        }
+        if (ghost_demo) |text| {
+            if (!std.unicode.utf8ValidateSlice(text)) {
+                std.debug.print("--ghost TEXT must be valid UTF-8\n", .{});
+                printUsage();
+                return;
+            }
+        }
+        if (stream_demo != null and ghost_demo != null) {
+            std.debug.print("--stream and --ghost are mutually exclusive\n", .{});
+            printUsage();
+            return;
+        }
+        if (options.ghost_accept_frame != null and ghost_demo == null) {
+            std.debug.print("--ghost-accept-frame requires --ghost\n", .{});
+            printUsage();
+            return;
+        }
+        if (ghost_demo != null and options.ai_model != null) {
+            std.debug.print("--ghost and --ai-model are mutually exclusive: --ghost drives the deterministic offline demo, which --ai-model's idle debounce would replace\n", .{});
+            printUsage();
+            return;
         }
         // RunStats are printed by run() itself on exit.
         _ = try editor.run.run(init.gpa, init.io, options);
@@ -184,6 +257,16 @@ pub fn main(init: std.process.Init) !void {
             "{s}\n",
             .{editor.stream.formatCollapseStatsLine(&collapse_buf, collapse_stats)},
         );
+        return;
+    }
+    if (std.mem.eql(u8, sub, "ghost")) {
+        if (args.next() != null) {
+            printUsage();
+            return;
+        }
+        const stats = try editor.ghost.runDemo(init.gpa);
+        var buf: [256]u8 = undefined;
+        std.debug.print("{s}\n", .{editor.ghost.formatDemoStats(&buf, stats)});
         return;
     }
     if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "version")) {

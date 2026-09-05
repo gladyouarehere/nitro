@@ -3,8 +3,11 @@
 const std = @import("std");
 
 pub const harness = @import("harness.zig");
+pub const spsc = @import("spsc.zig");
 
 test {
     _ = harness;
+    _ = spsc;
+    std.testing.refAllDecls(spsc);
     std.testing.refAllDecls(harness);
 }

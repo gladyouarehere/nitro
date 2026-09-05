@@ -32,9 +32,20 @@
 //!   OUT_OF_DATE or SUBOPTIMAL at present → mark dirty, rebuild before the
 //!   next acquire. A resize is allowed to stutter once (risk #5).
 //! - Device loss (risk #5): any VK_ERROR_DEVICE_LOST (fence wait, acquire,
-//!   submit, present) triggers a full device-scoped destroy + re-init
-//!   (instance and surface survive; everything else is recreated) and
-//!   `draw` returns error.DeviceLost so the caller drops the frame.
+//!   submit, present, or the explicit `recreate` resize rebuild) triggers a
+//!   full device-scoped destroy + re-init (instance and surface survive;
+//!   everything else is recreated) and the call returns error.DeviceLost so
+//!   the caller drops the frame and re-uploads its textures. Completed
+//!   recoveries are counted in `device_lost_recoveries`.
+//! - Device-loss fault injection (how the above is verified without a real
+//!   driver reset): `NITRO_FAULT_DEVICE_LOST=<frame>`,
+//!   `NITRO_FAULT_DEVICE_LOST_SITE=fence|acquire|submit|present` (default
+//!   `submit`) and `NITRO_FAULT_DEVICE_LOST_REPEAT=<n>` (default 1) are read
+//!   ONCE, at init. On the armed presented-frame serial the chosen call site
+//!   substitutes VK_ERROR_DEVICE_LOST for the driver's result, so mapping,
+//!   propagation and recovery are the identical code path. Disarmed cost on
+//!   the frame path is a single integer compare per site: `armed_frame`
+//!   holds a sentinel no real frame serial can equal (see FaultInjector).
 //!
 //! FrameStats honesty (perf contract rule 6): `acquire_wait_ns` covers
 //! fence-wait + swapchain acquire — the true CPU throttle point.
@@ -412,6 +423,102 @@ pub const FrameStats = struct {
     submit_end_ns: u64,
 };
 
+// ---------------------------------------------------------------------------
+// Device-loss fault injection (risk #5 verification)
+// ---------------------------------------------------------------------------
+
+/// The call site that fabricates the synthetic failure.
+pub const FaultSite = enum {
+    /// vkWaitForFences — the per-frame CPU throttle.
+    fence,
+    /// vkAcquireNextImageKHR.
+    acquire,
+    /// vkQueueSubmit.
+    submit,
+    /// vkQueuePresentKHR.
+    present,
+};
+
+/// The exact value a resetting driver returns, so the injected failure is
+/// mapped by `check`/`mapResult` like any other VkResult.
+const device_lost_result: c.VkResult = c.VK_ERROR_DEVICE_LOST;
+
+/// Env-gated synthetic device loss. Parsed once at init (`Renderer.init`);
+/// `fire` is the only thing the frame path touches.
+pub const FaultInjector = struct {
+    /// Presented-frame serial (0-based) whose draw fabricates the failure.
+    /// `disarmed` cannot be reached by a real serial, so the frame-path test
+    /// needs no optional unwrap, no flag and no second field.
+    armed_frame: u64 = disarmed,
+    site: FaultSite = default_site,
+    /// Injections left at `armed_frame`. A dropped frame does not advance the
+    /// presented-frame serial, so `repeat` > 1 fires on that many consecutive
+    /// draw attempts — back-to-back recovery.
+    remaining: u32 = 0,
+
+    /// 2^64-1 frames at 1000 fps is ~585 million years.
+    pub const disarmed: u64 = std.math.maxInt(u64);
+    /// Documented default site: the queue submit, where a driver reset is
+    /// most commonly first reported.
+    pub const default_site: FaultSite = .submit;
+
+    pub const frame_env = "NITRO_FAULT_DEVICE_LOST";
+    pub const site_env = "NITRO_FAULT_DEVICE_LOST_SITE";
+    pub const repeat_env = "NITRO_FAULT_DEVICE_LOST_REPEAT";
+
+    pub fn armed(self: FaultInjector) bool {
+        return self.armed_frame != disarmed;
+    }
+
+    /// Pure spec → config. An absent frame spec disarms (the feature is off),
+    /// and so does ANY present-but-unparsable spec: a typo must never inject
+    /// at a site or frame the operator did not ask for.
+    pub fn parse(
+        frame_spec: ?[]const u8,
+        site_spec: ?[]const u8,
+        repeat_spec: ?[]const u8,
+    ) FaultInjector {
+        const spec = frame_spec orelse return .{};
+        const frame = std.fmt.parseInt(u64, spec, 10) catch return .{};
+        if (frame == disarmed) return .{};
+        const site = if (site_spec) |s|
+            std.meta.stringToEnum(FaultSite, s) orelse return .{}
+        else
+            default_site;
+        const repeat: u32 = if (repeat_spec) |r|
+            std.fmt.parseInt(u32, r, 10) catch return .{}
+        else
+            1;
+        if (repeat == 0) return .{};
+        return .{ .armed_frame = frame, .site = site, .remaining = repeat };
+    }
+
+    /// Frame-path test, and the whole state machine. Disarmed cost is one
+    /// compare of two already-loaded integers; `site` is comptime, so the
+    /// second compare folds into the branch and is only reached on the armed
+    /// serial. Consumes one injection when it fires and disarms for good once
+    /// `remaining` is exhausted.
+    pub inline fn fire(self: *FaultInjector, comptime site: FaultSite, serial: u64) bool {
+        if (self.armed_frame != serial) return false;
+        if (self.site != site) return false;
+        self.remaining -= 1;
+        if (self.remaining == 0) self.armed_frame = disarmed;
+        return true;
+    }
+
+    /// The renderer's only environment read, performed once at init.
+    fn fromEnv() FaultInjector {
+        return parse(envValue(frame_env), envValue(site_env), envValue(repeat_env));
+    }
+
+    /// Absent and empty are the same thing: unset.
+    fn envValue(comptime name: [:0]const u8) ?[]const u8 {
+        const raw = std.c.getenv(name.ptr) orelse return null;
+        const value = std.mem.span(raw);
+        return if (value.len == 0) null else value;
+    }
+};
+
 const frames_in_flight = 2;
 const max_textures = 64;
 
@@ -543,6 +650,15 @@ pub const Renderer = struct {
     last_submit_ns: u64 = 0,
     last_submit_end_ns: u64 = 0,
 
+    /// Successfully presented frames since process start; survives a device
+    /// loss, and is the "frame N" the fault injector arms against.
+    frames_presented: u64 = 0,
+    /// Completed device-loss recoveries (destroy + re-init) this session.
+    /// Surfaced by the run loop as `device_lost_recoveries`.
+    device_lost_recoveries: u64 = 0,
+    /// Synthetic device loss; configured once, from init.
+    fault: FaultInjector = .{},
+
     /// Uploaded textures. NOTE: a device-loss recovery clears this list —
     /// Texture ids are only valid until then; re-upload after recovery.
     textures: std.ArrayList(TextureRes) = .empty,
@@ -556,7 +672,14 @@ pub const Renderer = struct {
     // ------------------------------------------------------------------ //
 
     pub fn init(allocator: std.mem.Allocator, sdl_window: *anyopaque) !Renderer {
-        var r: Renderer = .{ .gpa = allocator, .sdl_window = sdl_window };
+        // The renderer's ONLY environment lookup: the frame path compares
+        // integers that already live in this struct (perf contract rule 2/3).
+        const fault = FaultInjector.fromEnv();
+        if (fault.armed()) std.debug.print(
+            "nitro/vulkan: device-loss fault injection armed — site={s} frame={d} repeat={d}\n",
+            .{ @tagName(fault.site), fault.armed_frame, fault.remaining },
+        );
+        var r: Renderer = .{ .gpa = allocator, .sdl_window = sdl_window, .fault = fault };
         errdefer r.deinit();
 
         // -- instance -------------------------------------------------
@@ -666,11 +789,13 @@ pub const Renderer = struct {
     }
 
     /// Explicit swapchain rebuild (resize notifications that bypass draw's
-    /// internal handling). Safe to call any time the device is alive.
+    /// internal handling). Safe to call any time the device is alive. A
+    /// device loss here recovers exactly like one inside `draw` and is
+    /// reported as error.DeviceLost, so the caller re-uploads its textures.
     pub fn recreate(self: *Renderer) !void {
         self.swapchain_dirty = false;
         _ = c.vkDeviceWaitIdle(self.dev.device);
-        try self.createSwapchain();
+        self.createSwapchain() catch |e| return self.mapDeviceLost(e);
     }
 
     /// Uploads an R8 coverage texture into a device-local image. Each texture
@@ -892,14 +1017,17 @@ pub const Renderer = struct {
         const acquire_start = monotonicNowNs();
         self.waitFrame(frame) catch |e| return self.mapDeviceLost(e);
         var image_index: u32 = 0;
-        var acq = c.vkAcquireNextImageKHR(
-            dev.device,
-            dev.swapchain,
-            ~@as(u64, 0),
-            frame.image_available,
-            null,
-            &image_index,
-        );
+        var acq = if (self.faultFires(.acquire))
+            device_lost_result
+        else
+            c.vkAcquireNextImageKHR(
+                dev.device,
+                dev.swapchain,
+                ~@as(u64, 0),
+                frame.image_available,
+                null,
+                &image_index,
+            );
         if (acq == c.VK_ERROR_OUT_OF_DATE_KHR) {
             self.recreateSwapchain() catch |e| return self.mapDeviceLost(e);
             acq = c.vkAcquireNextImageKHR(
@@ -926,20 +1054,25 @@ pub const Renderer = struct {
         self.last_submit_ns = self.last_submit_end_ns - submit_start;
 
         // ---- present ----------------------------------------------------
-        const pres = c.vkQueuePresentKHR(dev.present_queue, &.{
+        const present_info = c.VkPresentInfoKHR{
             .sType = u(c.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR),
             .waitSemaphoreCount = 1,
             .pWaitSemaphores = one(c.VkSemaphore, dev.present_ready[image_index]),
             .swapchainCount = 1,
             .pSwapchains = one(c.VkSwapchainKHR, dev.swapchain),
             .pImageIndices = one(u32, image_index),
-        });
+        };
+        const pres = if (self.faultFires(.present))
+            device_lost_result
+        else
+            c.vkQueuePresentKHR(dev.present_queue, &present_info);
         if (pres == c.VK_ERROR_OUT_OF_DATE_KHR or pres == c.VK_SUBOPTIMAL_KHR) {
             self.swapchain_dirty = true;
         } else if (pres < 0) {
             return self.mapDeviceLost(mapResult(pres));
         }
 
+        self.frames_presented += 1;
         self.frame_index = (self.frame_index + 1) % frames_in_flight;
     }
 
@@ -947,14 +1080,29 @@ pub const Renderer = struct {
     // Internals
     // ------------------------------------------------------------------ //
 
+    /// One injected failure is indistinguishable from the driver's: the
+    /// fabricated VkResult replaces the call's return value, and every
+    /// mapping, propagation and recovery step below is the shared one.
+    inline fn faultFires(self: *Renderer, comptime site: FaultSite) bool {
+        if (!self.fault.fire(site, self.frames_presented)) return false;
+        std.debug.print(
+            "nitro/vulkan: fault injection — synthetic VK_ERROR_DEVICE_LOST at {s} on frame {d}\n",
+            .{ @tagName(site), self.frames_presented },
+        );
+        return true;
+    }
+
     fn waitFrame(self: *Renderer, frame: *Frame) !void {
-        try check(c.vkWaitForFences(
-            self.dev.device,
-            1,
-            &frame.fence,
-            c.VK_TRUE,
-            ~@as(u64, 0),
-        ));
+        try check(if (self.faultFires(.fence))
+            device_lost_result
+        else
+            c.vkWaitForFences(
+                self.dev.device,
+                1,
+                &frame.fence,
+                c.VK_TRUE,
+                ~@as(u64, 0),
+            ));
         try check(c.vkResetFences(self.dev.device, 1, &frame.fence));
     }
 
@@ -1162,7 +1310,7 @@ pub const Renderer = struct {
         const wait_stage = [_]c.VkPipelineStageFlags{
             u(c.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT),
         };
-        try check(c.vkQueueSubmit(dev.graphics_queue, 1, &.{
+        const submit_info = c.VkSubmitInfo{
             .sType = u(c.VK_STRUCTURE_TYPE_SUBMIT_INFO),
             .waitSemaphoreCount = 1,
             .pWaitSemaphores = one(c.VkSemaphore, frame.image_available),
@@ -1171,7 +1319,11 @@ pub const Renderer = struct {
             .pCommandBuffers = one(c.VkCommandBuffer, cmd),
             .signalSemaphoreCount = 1,
             .pSignalSemaphores = one(c.VkSemaphore, dev.present_ready[image_index]),
-        }, frame.fence));
+        };
+        try check(if (self.faultFires(.submit))
+            device_lost_result
+        else
+            c.vkQueueSubmit(dev.graphics_queue, 1, &submit_info, frame.fence));
         // The borrowed CPU pixels have been copied to fence-protected staging,
         // and a successful submit now owns every recorded dirty region.
         for (self.textures.items) |*texture| {
@@ -1192,6 +1344,11 @@ pub const Renderer = struct {
     fn mapDeviceLost(self: *Renderer, err: anyerror) anyerror {
         if (err == error.DeviceLost) {
             self.recoverFromDeviceLoss() catch |re| return re;
+            self.device_lost_recoveries += 1;
+            std.debug.print(
+                "nitro/vulkan: device lost — device-scoped state recreated (recovery #{d})\n",
+                .{self.device_lost_recoveries},
+            );
             return error.DeviceLost;
         }
         return err;
@@ -1874,9 +2031,9 @@ pub const Renderer = struct {
         if (dev.present_ready.len > 0) self.gpa.free(dev.present_ready);
         if (dev.views.len > 0) self.gpa.free(dev.views);
         if (dev.images.len > 0) self.gpa.free(dev.images);
-        dev.present_ready = dev.present_ready[0..0];
-        dev.views = dev.views[0..0];
-        dev.images = dev.images[0..0];
+        dev.present_ready = &.{};
+        dev.views = &.{};
+        dev.images = &.{};
         dev.swapchain = null;
     }
 
@@ -2150,4 +2307,66 @@ test "texture row copy preserves texels outside the dirty region" {
         0xaa, 5,    6,    0xaa,
         0xaa, 9,    10,   0xaa,
     }, &dst);
+}
+
+test "device-loss fault injector arms only on a complete, valid spec" {
+    const off = FaultInjector.parse(null, null, null);
+    try testing.expect(!off.armed());
+    try testing.expectEqual(FaultInjector.disarmed, off.armed_frame);
+    try testing.expectEqual(@as(u32, 0), off.remaining);
+
+    // Frame alone is enough: the site defaults, and one injection is armed.
+    const default_cfg = FaultInjector.parse("120", null, null);
+    try testing.expect(default_cfg.armed());
+    try testing.expectEqual(@as(u64, 120), default_cfg.armed_frame);
+    try testing.expectEqual(FaultSite.submit, default_cfg.site);
+    try testing.expectEqual(@as(u32, 1), default_cfg.remaining);
+
+    // Every documented site name reaches its own tag.
+    const specs = [_][]const u8{ "fence", "acquire", "submit", "present" };
+    const sites = [_]FaultSite{ .fence, .acquire, .submit, .present };
+    for (specs, sites) |spec, want| {
+        const cfg = FaultInjector.parse("7", spec, null);
+        try testing.expectEqual(want, cfg.site);
+        try testing.expectEqual(@as(u64, 7), cfg.armed_frame);
+    }
+
+    // Frame 0 — the very first presented frame — is a legal target.
+    try testing.expectEqual(@as(u64, 0), FaultInjector.parse("0", "fence", null).armed_frame);
+    try testing.expectEqual(@as(u32, 3), FaultInjector.parse("5", "present", "3").remaining);
+}
+
+test "a garbage fault spec disarms instead of guessing" {
+    try testing.expect(!FaultInjector.parse("banana", "fence", null).armed());
+    try testing.expect(!FaultInjector.parse("-1", "fence", null).armed());
+    try testing.expect(!FaultInjector.parse("12.5", "fence", null).armed());
+    // The disarmed sentinel is not a usable frame number.
+    try testing.expect(!FaultInjector.parse("18446744073709551615", "fence", null).armed());
+    // A misspelled site must not silently inject at the default site.
+    try testing.expect(!FaultInjector.parse("120", "sumbit", null).armed());
+    try testing.expect(!FaultInjector.parse("120", "", null).armed());
+    // Zero repeats means "no injection", not "one".
+    try testing.expect(!FaultInjector.parse("120", "submit", "0").armed());
+    try testing.expect(!FaultInjector.parse("120", "submit", "many").armed());
+}
+
+test "fault injector fires per repeat, only at the armed site and serial" {
+    var fault = FaultInjector.parse("2", "acquire", "2");
+
+    // Wrong serial: nothing fires and no injection is consumed.
+    try testing.expect(!fault.fire(.acquire, 1));
+    try testing.expect(!fault.fire(.acquire, 3));
+    // Right serial, wrong site: the other three sites stay silent.
+    try testing.expect(!fault.fire(.fence, 2));
+    try testing.expect(!fault.fire(.submit, 2));
+    try testing.expect(!fault.fire(.present, 2));
+    try testing.expectEqual(@as(u32, 2), fault.remaining);
+
+    // A dropped frame does not advance the serial, so a repeat count fires on
+    // consecutive draw attempts; exhaustion disarms permanently.
+    try testing.expect(fault.fire(.acquire, 2));
+    try testing.expect(fault.fire(.acquire, 2));
+    try testing.expect(!fault.fire(.acquire, 2));
+    try testing.expect(!fault.armed());
+    try testing.expect(!fault.fire(.acquire, 3));
 }

@@ -127,7 +127,8 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - [x] Vulkan 2D backend: instance/device/swapchain/queues, hand-rolled allocator, 2 pipelines
       (textured quads, solid quads), mailbox/FIFO present, validation in debug, RenderDoc-friendly,
       device-loss recreate path (risk #5), sync model documented in-tree (2026-09-04; validation
-      layers absent on host — debug path skips gracefully, device-loss path not fault-injected yet)
+      layers present on host — debug path enables them; device-loss recreate path fault-injected
+      and verified via NITRO_FAULT_DEVICE_LOST, 2026-09-05 — see PROGRESS)
 - [x] Glyph atlas baker (stb_truetype), GPU texture upload; glyph cache keyed (font, size,
       subpixel-bucket) — decision #16 shaped-run layout wired into the batcher (2026-09-04)
 - [x] Quad batcher: one arena-built vertex buffer per frame, scissor-per-pane (2026-09-04)
@@ -156,17 +157,18 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
       154-byte multiline stream committed over 40000 frames at frame p99 0.34ms.
 
 ### Phase 3 — Intelligence plumbing
-- [ ] tree-sitter incremental highlighting on rope
-- [ ] LSP client (stdio JSON-RPC): diagnostics, hover, completion basics
+- [x] tree-sitter incremental highlighting on rope (2026-09-05)
+- [x] LSP client (stdio JSON-RPC): diagnostics, hover, completion basics (2026-09-05)
 - DoD: editing a Zig/C file shows live highlights + diagnostics with no frame stalls
+- DoD met (2026-09-05): live clangd diagnostics + tree-sitter highlights on a typed C file — frame p99 1.40ms, input-process→submit p99 1.29ms (ReleaseFast, full 120-sample window).
 
 ### Phase 4 — AI-native editing
-- [ ] Crash-safe persistence (write-ahead from rope snapshots, debounced) — **prerequisite gate**,
-      nothing is committed to disk by the sidecar before this lands (risk #8)
-- [ ] Sidecar binary: provider streaming (SSE) → JSON-lines stdio protocol; versioned schema shared
+- [x] Crash-safe persistence (write-ahead from rope snapshots, debounced) — **prerequisite gate**,
+      nothing is committed to disk by the sidecar before this lands (risk #8) (2026-09-05)
+- [x] Sidecar binary: provider streaming (SSE) → JSON-lines stdio protocol; versioned schema shared
       via comptime-imported module; cancellation semantics (editor cancel → sidecar aborts request);
-      API keys via env/config, never in repo
-- [ ] Ghost-text completions (multi-line, spring fade-in)
+      API keys via env/config, never in repo (2026-09-05)
+- [x] Ghost-text completions (multi-line, spring fade-in) (2026-09-05)
 - [ ] Streaming AI edits: token typewriter, deletion collapse, char-diff morph, stable anchoring;
       adversarial-stream tests (model revising earlier text mid-stream → re-anchor tail only)
 - [ ] Per-hunk accept/reject UI drawn inline

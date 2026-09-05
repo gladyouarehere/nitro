@@ -56,15 +56,23 @@ Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without in
 ```
 
 ```sh
-zig build                        # build editor + sidecar (debug)
+zig build                        # build editor (./zig-out/bin/nitro) + sidecar (./zig-out/bin/sidecar)
 zig build -Doptimize=ReleaseFast # release
-zig build test                   # unit tests (155+; use --summary all — silent on success)
+zig build test                   # unit tests (use --summary all — silent on success)
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
+./zig-out/bin/nitro run --frames 900 --file foo.c     # file-backed crash-safe autosave; C-family highlighting + live clangd diagnostics
 ./zig-out/bin/nitro run --frames 40000 --stream "…" --cps 45  # live streamed AI-edit demo to commit
+./zig-out/bin/nitro run --frames 300 --ghost $'one\n two' --ghost-accept-frame 120  # offline live ghost render/accept
+./zig-out/bin/nitro run --ai-provider llama_cpp --ai-model MODEL --ai-base-url http://127.0.0.1:8080/v1/chat/completions  # Ctrl+Space request, Tab accept, Esc dismiss
+./zig-out/bin/nitro ghost                        # deterministic offline ghost lifecycle smoke
 ./zig-out/bin/nitro stream                       # headless Phase 2 DoD: insert-expand + deletion-collapse invariant lines
 ./zig-out/bin/nitro replay [seed] [events]       # headless deterministic replay
+./zig-out/bin/sidecar                            # stdio JSON-lines AI daemon, protocol v1 (src/ai) — driven by the editor; probe manually by piping JSON lines
 ```
+Device-loss fault injection for the editor binary (risk #5): `NITRO_FAULT_DEVICE_LOST=<frame>` fires
+a real VK_ERROR_DEVICE_LOST on that frame; `NITRO_FAULT_DEVICE_LOST_SITE=fence|acquire|submit|present`
+selects the call site (default submit); `NITRO_FAULT_DEVICE_LOST_REPEAT=<n>` repeats it (default 1).
 
 Regenerate the committed SPIR-V blobs after editing `src/gpu/shaders/*.glsl`
 (glslang 1.4.357; blobs are pinned artifacts — commit what you generate):
@@ -88,18 +96,16 @@ nitro/
 ├── HANDOFF.md         # restart handoff note (deletable)
 ├── DEPENDENCIES.md    # measured host deps + linker recipe
 ├── install_arch_packages.sh  # provision an Arch host (pacman deps + pinned zig)
-├── build.zig          # build script (coreModule: libc + SDL3 + vulkan + stb)
-├── vendor/            # hash-pinned: Vulkan-Headers, stb_truetype (see vendor/VENDOR.md)
+├── vendor/            # hash-pinned: Vulkan-Headers, stb_truetype, tree-sitter + tree-sitter-c (see vendor/VENDOR.md)
 ├── src/
-│   ├── main.zig       # dispatch: default=editor, run, replay, version
-│   ├── core/          # headless harness: input queue → editor core → display list
-│   ├── platform/      # SDL3 shell: window, input, text-events/IME (src/platform/sdl.zig)
+│   ├── main.zig       # dispatch: default=editor, run, stream, ghost, replay, version
+│   ├── core/          # headless harness: input queue → editor core → display list; shared SPSC primitive
 │   ├── gpu/           # raw Vulkan 1.3 renderer + shaders/ (GLSL sources + pinned .spv)
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
 │   ├── text/          # stb_truetype atlas, identity shaper, line layout
 │   ├── ui/            # quad batcher (frozen 20-byte Vertex, scissor ops), spring.zig
-│   ├── editor/        # commands (transactions), state, run loop (editable view)
-│   ├── lsp/           # JSON-RPC client (Phase 3)
-│   └── ai/            # sidecar protocol (Phase 4)
+│   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence
+│   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI client)
+│   └── ai/            # sidecar protocol + editor-side sidecar client (Phase 4)
 └── sidecar/           # AI sidecar binary (Phase 4)
 ```

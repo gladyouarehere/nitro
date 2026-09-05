@@ -166,13 +166,19 @@ fn insertNode(gpa: std.mem.Allocator, node_opt: ?*Node, at: usize, text: []const
         .internal => |children| {
             var off: usize = 0;
             var idx: usize = children.len - 1;
+            var found = false;
             for (children, 0..) |child, j| {
                 if (at < off + child.bytes) {
                     idx = j;
+                    found = true;
                     break;
                 }
                 off += child.bytes;
             }
+            // `at == length` (append): the loop consumed every child, so
+            // `off` is the total; the insert belongs at the END of the last
+            // child, i.e. at `last.bytes` within it — not at its start.
+            if (!found) off -= children[idx].bytes;
             const child_new = try insertNode(gpa, children[idx], at - off, text);
             var kids: std.ArrayList(*Node) = .empty;
             defer {
@@ -388,6 +394,23 @@ pub const Rope = struct {
         return snap;
     }
 
+    /// O(1), allocation-free snapshot of content only. The immutable root is
+    /// retained, while the anchor table is deliberately left empty.
+    ///
+    /// Node refcounts are non-atomic: both this retain and the matching
+    /// `deinit()` must run on the rope's owner thread. Between those calls, a
+    /// worker may safely perform const, read-only traversal or materialize
+    /// bytes, but must not mutate, retain, release, snapshot, or deinitialize
+    /// this value.
+    pub fn contentSnapshot(self: *const Rope) Rope {
+        if (self.root) |root| retainNode(root);
+        return .{
+            .gpa = self.gpa,
+            .root = self.root,
+            .anchors = .empty,
+        };
+    }
+
     /// Number of tree nodes currently reachable from this rope (debug/stat
     /// helper for the node-accounting checks in GOAL.md risk #2).
     pub fn nodeCount(self: *const Rope) usize {
@@ -475,7 +498,6 @@ pub const Rope = struct {
         }
     }
 };
-
 
 const AnchorPair = struct {
     rope_anchor: Rope.Anchor,
@@ -757,6 +779,54 @@ test "snapshot: anchor table is per-rope" {
     try std.testing.expectEqual(@as(usize, 5), s.anchorOffset(anchor)); // still lives in snapshot
 }
 
+test "content snapshot pins byte-exact content without anchors across source edits" {
+    const a = std.testing.allocator;
+    var source = Rope.init(a);
+    defer source.deinit();
+
+    var original: [max_leaf_bytes + 37]u8 = undefined;
+    for (&original, 0..) |*byte, i| {
+        byte.* = 'a' + @as(u8, @intCast(i % 26));
+    }
+    original[17] = 0;
+    original[max_leaf_bytes + 3] = '\n';
+
+    try source.insert(0, &original);
+    _ = try source.createAnchor(17, .right);
+
+    var saved = source.contentSnapshot();
+    defer saved.deinit();
+    try std.testing.expectEqual(@as(usize, 0), saved.anchors.items.len);
+
+    try source.delete(.{ .start = 8, .end = 29 });
+    try source.insert(source.length(), "source changed");
+    try std.testing.expect(source.length() != saved.length());
+
+    const saved_bytes = try saved.bytes(a);
+    defer a.free(saved_bytes);
+    try std.testing.expectEqualSlices(u8, &original, saved_bytes);
+}
+
+test "content snapshot creation performs no allocator work after setup" {
+    const a = std.testing.allocator;
+    var source = Rope.init(a);
+    defer source.deinit();
+
+    try source.insert(0, "persist me");
+    _ = try source.createAnchor(4, .left);
+
+    const owning_allocator = source.gpa;
+    source.gpa = std.testing.failing_allocator;
+    var saved = source.contentSnapshot();
+    source.gpa = owning_allocator;
+    saved.gpa = owning_allocator;
+    defer saved.deinit();
+
+    try std.testing.expectEqual(source.root, saved.root);
+    try std.testing.expectEqual(@as(usize, 0), saved.anchors.items.len);
+    try std.testing.expectEqual(source.length(), saved.length());
+}
+
 test "snapshot churn: refcounts reclaim under testing allocator" {
     const a = std.testing.allocator;
     var r = Rope.init(a);
@@ -781,8 +851,16 @@ test "fuzz: rope agrees with gap-buffer oracle" {
     const a = std.testing.allocator;
     const seeds = [_]u64{ 1, 42, 0xC0FFEE, 0xDEADBEEF };
     const frag_pool = [_][]const u8{
-        "a",  "Z",  "9",  "\n", " ", "é", "ü", "ß", "ÿ",
-        "日", "本", "語", "😀", "🚀",
+        "a", "Z", "9", "\n", " ",
+        "é",
+        "ü",
+        "ß",
+        "ÿ",
+        "日",
+        "本",
+        "語",
+        "😀",
+        "🚀",
     };
     const ops: usize = 2500;
 
@@ -895,4 +973,24 @@ test "fuzz: rope agrees with gap-buffer oracle" {
             }
         }
     }
+}
+test "append at end of a multi-leaf rope lands at length (regression)" {
+    // A single insert larger than max_leaf_bytes builds a multi-leaf tree;
+    // appending at `length` used to target the LAST child's START instead of
+    // its end, silently corrupting the middle of the document.
+    const testing = std.testing;
+    var r = Rope.init(testing.allocator);
+    defer r.deinit();
+    const seed = "a" ** 500 ++ "bcdef"; // 505 bytes -> leaves 500 + 5
+    try r.insert(0, seed);
+    try testing.expectEqual(@as(usize, 505), r.length());
+    try r.insert(r.length(), "X");
+    const bytes = try r.bytes(testing.allocator);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(seed ++ "X", bytes);
+    // And an insert at an interior boundary stays correct.
+    try r.insert(500, "Y");
+    const bytes2 = try r.bytes(testing.allocator);
+    defer testing.allocator.free(bytes2);
+    try testing.expectEqualStrings("a" ** 500 ++ "YbcdefX", bytes2);
 }

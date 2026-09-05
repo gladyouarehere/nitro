@@ -2,19 +2,250 @@
 
 ## Current Status
 
-- **Phase:** 3 — Intelligence; next up tree-sitter incremental highlighting on the rope, then the
-  LSP client (stdio JSON-RPC)
-- **Working code:** Phase 2 complete — shaped-run span layout, fixed-storage spring animator
-  (insert expands 0→1, delete collapses 1→0, scale doubles as opacity), staged branch/preview with
-  generation staleness and codepoint-boundary enforcement (three behavior tests), one-transaction
-  staged commit with undo,
-  arena-owned per-frame preview, immediate Harness display refresh after commit.
-- **Blockers:** none on the roadmap. Residual live IME daemon, device-loss fault injection and X11
-  real presentation timing remain deferred; the validation-layer residual is closed
-  (see HANDOFF.md).
+- **Phase:** 4 — AI-native editing; crash-safe persistence, sidecar binary, and
+  multi-line spring-faded ghost-text completions complete; next roadmap item:
+  streaming AI edits
+- **Working code:** the editor now owns a worker-threaded sidecar client with fixed
+  SPSC result events and double staleness guards (latest request id plus document
+  generation/cursor seam). Ctrl+Space or a 450ms idle debounce requests a
+  completion when configured; streamed multi-line ghost bytes render inline from
+  frame-arena previews with a critically damped opacity spring, never touching the
+  rope/history; Tab accepts through one typed insert transaction and the existing
+  persistence schedule, while Escape/ordinary input/replacement cancel cleanly.
+  `nitro ghost` and `run --ghost` exercise the lifecycle offline. The sidecar and
+  crash-safe WAL/checkpoint path remain complete, as do tree-sitter highlighting,
+  clangd diagnostics, and all prior phases.
+- **Blockers:** none on the roadmap. Residuals (deferred, tracked): X11 real presentation timing,
+  live IME daemon check; server→client requests are answered MethodNotFound (no workspace/
+  configuration support yet); full-document didChange sync copies the text once per change (v1,
+  documented).
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-05 — Phase 4: ghost-text review fixes (degrade-not-die, CLI guard, teardown hardening)
+- Phase: 4 — Goal: Ghost-text completions (multi-line, spring fade-in)
+- Did: src/editor/run.zig — honest comment rewrite on the ghost controller (request assembly is
+  the documented allocation exception, same v1 posture as LSP didChange); issueCompletion now
+  degrades instead of killing the editor (one stderr line per session via
+  completion_warning_reported; the requested generation/cursor is marked on failure to prevent
+  retry-spin). src/main.zig — new guard rejecting --ghost + --ai-model (mirrors the --stream
+  mutual-exclusion guard, clean exit before Vulkan init). src/ai/client.zig — attachWorker
+  errdefer now calls worker.deinit() before destroy on Thread.spawn failure, plus an
+  editor-tree-only import comment. AGENTS.md — repo-layout descriptions updated (core/ + shared
+  SPSC primitive, editor/ + ghost completions, lsp/ transports shared, ai/ + editor-side client,
+  main.zig + stream,ghost).
+- Changed/deleted: modified src/editor/run.zig, src/main.zig, src/ai/client.zig, AGENTS.md,
+  PROGRESS.md; no files created or deleted.
+- Verified: gate re-run all green: `zig fmt --check` clean; `zig build` and
+  `zig build -Doptimize=ReleaseFast` exit 0; `zig build test --summary all` → 291/291 pass.
+  `nitro ghost` identical output; `run --ghost` smoke identical claims (ghost_frames=120
+  ghost_lines=3 ghost_accepted=true). New guard exercised: --ghost + --ai-model prints
+  "--ghost and --ai-model are mutually exclusive..." + usage, exit 0, no window. Replay
+  fingerprints unchanged: `replay 7 500` → 14787283938390550478 / 3303601275975989653 / 355;
+  `replay 42 1000` → 16639508288403462086 / 7361550693311097886 / 667.
+- Notes/deviations: no stats-line or behavior drift on normal paths (verified via unchanged
+  smoke/replay outputs).
+
+## 2026-09-05 — Phase 4: ghost-text completions (multi-line, spring fade-in)
+- Phase: 4 — Goal: Ghost-text completions (multi-line, spring fade-in)
+- Did: Sidecar client (src/ai/client.zig): worker-threaded stdio JSON-lines over child pipes
+  reusing src/ai/protocol.zig parse/write with zero new wire code; fixed SPSC result events via
+  the SPSC primitive moved to src/core; request-id staleness drops by comparison. Ghost layer
+  (src/editor/ghost.zig): request+generation+cursor triple guard, bounded setup-reserved preview
+  buffer, critically damped opacity spring fade-in, arena-owned previewBytes composition, accept
+  as ONE insertText transaction, Escape/typing/supersede cancellation. run.zig wiring:
+  Ctrl+Space or a 450ms idle debounce when --ai-provider/--ai-model are configured; preview
+  renders inline multi-line dimmed. Offline paths: `nitro ghost` deterministic lifecycle demo
+  and `run --ghost TEXT --ghost-accept-frame N` smoke.
+- Changed/deleted: created src/editor/ghost.zig, src/ai/client.zig; moved src/lsp/spsc.zig →
+  src/core/spsc.zig; modified src/core/root.zig, src/core/harness.zig, src/platform/sdl.zig,
+  src/editor/root.zig, src/editor/run.zig, src/main.zig, src/lsp/root.zig, src/lsp/client.zig,
+  src/tests.zig, AGENTS.md, GOAL.md, HANDOFF.md, PROGRESS.md.
+- Verified: `zig fmt --check` clean on all 12 touched source files; `zig build` and
+  `zig build -Doptimize=ReleaseFast` exit 0; `zig build test --summary all` → 291/291 pass
+  (263 src + 28 sidecar), 0 fail. `./zig-out/bin/nitro ghost` → lines=3 rope_unchanged=true
+  fade=0.053->1.000 monotonic=true replaced=true stale_drops=1 cancellations=1 accepted=true
+  generation=3, exit 0. `run --frames 240 --ghost $'first line\nsecond line\nthird line'
+  --ghost-accept-frame 120` → ghost_frames=120 ghost_lines=3 ghost_alpha=0.000->0.216
+  ghost_accepted=true, exit 0. File-backed smoke: temp 33-byte .c file,
+  `run --frames 600 --file <tmp> --ghost $'one\ntwo\nthree' --ghost-accept-frame 200` →
+  ghost_accepted=true and the file afterwards contains the accepted three-line text appended
+  after the original content. Replay fingerprints unchanged: `replay 7 500` →
+  14787283938390550478 / 3303601275975989653 / 355; `replay 42 1000` →
+  16639508288403462086 / 7361550693311097886 / 667.
+- Notes/deviations: sidecar death disables ghost without respawn; ghost never mutates
+  rope/history until accept; preview bounded by max_completion_bytes; X11 real presentation
+  timing and live IME daemon residuals unchanged. No model backend was exercised (offline
+  verification only; --ai-provider/--ai-model paths compile and are wired but need a live
+  provider to exercise).
+
+## 2026-09-05 — Phase 4: sidecar binary (SSE providers → versioned JSON-lines stdio)
+- Phase: 4 — Goal: Sidecar binary: provider streaming (SSE) → JSON-lines stdio protocol; versioned
+  schema shared via comptime-imported module; cancellation semantics; API keys via env/config
+- Did: The versioned editor↔sidecar wire schema lives in src/ai/{root,protocol,jsonlines}.zig
+  (protocol v1; `\n`-framed JSON lines; every message carries `"v"`; version mismatch is an explicit
+  terminal error + exit 1; exactly one terminal (`done`/`error`) per request id ever; unknown,
+  duplicate, and stale ids are dropped, stale get one `stale_id` terminal). The sidecar binary is
+  sidecar/src/main.zig + sidecar/src/session.zig: stdio pump, handshake hello→ready with capabilities
+  + authenticated providers, bounded 8-slot request table, one worker thread per generate, and
+  std.http.Client TLS with incremental (never buffered) body reads → sidecar/src/sse.zig parser →
+  sidecar/src/provider.zig StreamDecoder → `chunk` lines flushed per message. Cancellation:
+  `cancel {id}` sets an atomic slot flag and shuts the provider socket down, waking a kernel-parked
+  read; the worker emits that id's single terminal and the session stays healthy. Providers: openai,
+  anthropic (SSE event dialect), openrouter, llama_cpp. Keys come from env (OPENAI_API_KEY /
+  ANTHROPIC_API_KEY / OPENROUTER_API_KEY) or NITRO_SIDECAR_CONFIG JSON, env wins; keys are wiped
+  after use and `redact()`ed out of any provider-derived error text. std.http exists ONLY in the
+  sidecar (risk #10). build.zig: `ai` module from src/ai/root.zig comptime-imported by the sidecar;
+  sidecar test step wired into `zig build test`.
+- Changed/deleted: created src/ai/root.zig, src/ai/protocol.zig, src/ai/jsonlines.zig,
+  sidecar/src/main.zig, sidecar/src/session.zig, sidecar/src/sse.zig, sidecar/src/provider.zig;
+  modified build.zig, AGENTS.md, GOAL.md, PROGRESS.md; no files deleted.
+- Verified: `zig build` and `zig build -Doptimize=ReleaseFast` → exit 0. `zig build test --summary
+  all` → 285/285 pass, 0 fail, 0 leaks (257 src + 28 sidecar; sidecar tests run an in-process
+  std.http.Server on 127.0.0.1:0 — offline, deterministic: handshake ordering, OpenAI/Anthropic
+  chunk-boundary-hostile streams dribbled in 1–7 byte writes, junk-frame recovery, cancel latency,
+  stale/duplicate ids, version mismatch, HTTP 500 / missing key / invalid base URL). `zig fmt
+  --check` clean (build.zig, src/ai/*, src/tests.zig, sidecar/src/*). Real-binary E2E (child
+  process, JSON lines over pipes, local SSE fake provider): handshake `ready` with capabilities;
+  OpenAI-shaped stream → 2 chunks (seq 0,1) "Hello, E2E world" then done{stop,usage};
+  Anthropic-shaped → 2 chunks "Bonjour E2E" then done{stop,usage}; never-ending stream → first
+  chunk observed, cancel → done{finish_reason:cancelled} ~0.4ms after the cancel line; a subsequent
+  request on the same process streamed fully and finished; sidecar exit 0.
+- Notes/deviations: keys are env-first over NITRO_SIDECAR_CONFIG and never persist anywhere;
+  std.http is confined to the sidecar per risk #10. Editor-side consumption (ghost text, streaming
+  AI edits, per-hunk accept/reject UI) remains — Phase 4 is not done.
+
+## 2026-09-05 — risk #5 residual closed: device-loss fault injection + verified recreate path
+- Phase: 1 — Goal: Vulkan device-loss recreate path fault-injected and verified (risk #5 residual)
+- Did: src/gpu/vulkan.zig gained a FaultInjector (env `NITRO_FAULT_DEVICE_LOST=<frame>`,
+  `NITRO_FAULT_DEVICE_LOST_SITE=fence|acquire|submit|present` — default submit,
+  `NITRO_FAULT_DEVICE_LOST_REPEAT=<n>` — default 1; parsed once at init, fail-closed on any garbage
+  spec; disarmed frame-path cost is one integer compare). faultFires() wraps all four call sites
+  (fence/acquire/submit/present), substituting a real VK_ERROR_DEVICE_LOST VkResult so the mapping →
+  recoverFromDeviceLoss (device-scoped destroy + re-init, instance/surface survive) → counted
+  recovery → frame dropped is the identical path a real driver reset takes.
+  RunStats.device_lost_recoveries is surfaced in the stats line (src/editor/run.zig). gpu tests are
+  now registered in src/tests.zig (they previously were not built).
+- Changed/deleted: modified src/gpu/vulkan.zig, src/editor/run.zig, src/tests.zig, AGENTS.md,
+  GOAL.md, PROGRESS.md; no files deleted.
+- Verified: `zig build`, `zig build -Doptimize=ReleaseFast` exit 0; `zig fmt --check` clean on the
+  three touched files; `zig build test --summary all` → 285/285, 0 fail. Each site
+  (fence/acquire/submit/present) with `NITRO_FAULT_DEVICE_LOST=120 … run --frames 300 --type
+  "hello world"`: exit 0, recovery #1 logged, device_lost_recoveries=1; frame p50 0.05–0.08ms,
+  p99 0.67–0.99ms. Stress `_REPEAT=25`: device_lost_recoveries=25, exit 0. Control (env unset):
+  device_lost_recoveries=0, frame p50 0.08ms p99 2.01ms. Replay fingerprints unchanged: `replay 7
+  500` → 14787283938390550478 / 3303601275975989653 / 355; `replay 42 1000` →
+  16639508288403462086 / 7361550693311097886 / 667.
+- Notes/deviations: the injected VkResult takes the exact production recovery path, so a real
+  driver reset is now exercised end to end on demand; the env vars are documented in AGENTS.md
+  Commands.
+
+## 2026-09-05 — Phase 4: crash-safe persistence prerequisite
+- Phase: 4 — Goal: Crash-safe persistence (write-ahead from rope snapshots, debounced)
+- Did: Added `Rope.contentSnapshot`, an allocation-free O(1) content-only root pin whose refcount
+  lifetime stays on the owner thread while a worker may read immutable nodes. Added
+  `src/editor/persistence.zig`: bounded SPSC snapshot/completion handoff; immediate per-generation
+  versioned WAL records (SHA-256 base/payload hashes plus session identity); 250ms-debounced source
+  checkpoints; clean-shutdown flush; startup recovery/stale-WAL cleanup; bounded retry while the
+  newest snapshot remains pinned; and finite conflict handling. Filesystem hardening holds an
+  exclusive per-source lock, rejects non-regular/symlink sources, uses unique exclusive 0600
+  same-directory temps, syncs files plus the real parent-directory fd, preserves source mode and
+  safe ownership, strips setuid/setgid if foreign ownership cannot be reproduced, caps payloads at
+  the existing 16 MiB file-open limit, and binds every checkpoint to the exact session/base/payload.
+  Integrated file-backed loading/recovery and generation scheduling into `run.zig` after ordinary
+  input and staged commits; staged previews never enter the journal. Async persistence errors keep
+  the interactive document alive and retry; a close is refused until flush succeeds.
+- Changed/deleted: created `src/editor/persistence.zig`; modified `src/buffer/rope.zig`,
+  `src/editor/root.zig`, `src/editor/run.zig`, `AGENTS.md`, `GOAL.md`, `PROGRESS.md`; no files deleted.
+- Verified: `zig fmt src/buffer/rope.zig src/editor/persistence.zig src/editor/root.zig
+  src/editor/run.zig` and the matching `zig fmt --check` → clean. `zig build test --summary all` →
+  229/229 pass, 0 fail; `zig build` and `zig build -Doptimize=ReleaseFast` → exit 0. Supervised
+  ReleaseFast crash smoke opened a 14-byte C file, continuously typed 4,000 sequential `/*eNNNN*/`
+  records, produced a 14.4 KiB WAL while the source stayed unchanged, then received SIGKILL after
+  11.7s; reopening with `run --frames 5 --file ...` exited 0, restored the durable WAL payload to a
+  14,660-byte source, and removed the WAL. Persisted-input smoke:
+  `run --frames 600 --file .../latency.txt --type <288 ASCII bytes>` → frame p50 0.08ms, p99 0.97ms,
+  max 1.03ms; input-process→submit p99 1.20ms over 120 samples; source grew exactly 17→305 bytes and
+  no WAL remained. `replay 7 500` unchanged at 14787283938390550478 / 3303601275975989653 / 355;
+  `replay 42 1000` unchanged at 16639508288403462086 / 7361550693311097886 / 667.
+- Notes/deviations: Persistence currently supports regular files up to 16 MiB, matching `--file`;
+  a second Nitro session for the same source is rejected instead of sharing a journal. The durable
+  process-crash recovery path is now the gate the sidecar must use; provider/sidecar work remains the
+  next roadmap item. The zero-byte `.nitro-lock` file is persistent by design; the OS lock is held
+  only for the live session.
+
+## 2026-09-05 — Phase 3: LSP client (stdio JSON-RPC) + clangd diagnostics in the editor
+- Phase: 3 — Goal: LSP client (diagnostics, hover, completion basics)
+- Did: src/lsp/{jsonrpc,protocol,position,client,spsc}.zig — Content-Length framed JSON-RPC with
+  partial/garbage-stream recovery; UTF-16↔byte position mapping with CRLF/CR/LF terminators and
+  surrogate-snap semantics (oracle property tests); worker-threaded client over a Transport seam with
+  SPSC handoff both directions, singly-owned ring payloads, generation counters + deadlines (stale
+  diagnostics/responses dropped by comparison), initialize/didOpen/didChange full sync, hover and
+  completion request plumbing, cancellation, and JSON-RPC -32601 MethodNotFound answers to
+  server→client requests; PipeTransport over child fds (poll-based read, raw linux write) with a
+  Client.spawn factory that owns child + Io.Threaded + worker teardown. Editor integration in
+  run.zig: `--file` with a C-family extension spawns clangd, handshake → didOpen → 300ms-debounced
+  full didChange (version = doc_version) → diagnostics snapshotted to byte spans (view-side
+  staleness gate on display generation) → severity underlines drawn as solid quads; server_exited
+  freezes all syncing without respawn; teardown on every exit path. Fixed during cutover:
+  PipeTransport.write did not compile on Zig 0.16 (std.posix.write removed), Client.spawn's errdefer
+  captured a const local; a real /bin/cat child test now forces the write-path analysis.
+- Changed/deleted: created src/lsp/spsc.zig, src/lsp/jsonrpc.zig, src/lsp/position.zig,
+  src/lsp/protocol.zig, src/lsp/client.zig; modified src/lsp/root.zig, src/editor/run.zig (LSP
+  integration; the temporary editor-side transport shim was deleted in favor of the lsp API),
+  src/main.zig (--file), AGENTS.md, GOAL.md, PROGRESS.md; no files deleted.
+- Verified: `zig build test --summary all` → 212/212 pass, 0 fail, 0 leaks (38→40 lsp tests
+  including the real-child /bin/cat transport test; +4 editor helper tests); `zig build` and
+  `zig build -Doptimize=ReleaseFast` exit 0; `zig fmt --check` clean. Live clangd 22.1.8:
+  `run --frames 900 --file /tmp/diag.c` (intentional missing semicolon) → lsp_diag_spans=2
+  lsp_diag_frames=373, frame p99 2.15ms over the 900-frame window (includes the documented
+  first-frame outlier; steady state ≈1.1ms); Phase 3 DoD typed smoke (ReleaseFast, 40000 frames,
+  20 statements typed, highlights + diagnostics live): frame p50 0.09ms p99 1.40ms max 1.51ms,
+  input-process→submit p99 1.29ms (n=120), lsp_diag_spans=21 lsp_diag_frames=37075. `replay 7 500`
+  unchanged (14787283938390550478 / 3303601275975989653 / 355); `replay 42 1000` →
+  16639508288403462086 / 7361550693311097886 / 667 (the rope-fix fingerprint from the entry below).
+- Notes/deviations: diagnostics render only after the debounce fires and the snapshot generation
+  matches the display generation, so short runs ending inside the debounce window legitimately show
+  lsp_diag_frames=0; full-document sync copies the text once per change (accepted v1 cost);
+  server→client requests are answered MethodNotFound — no workspace/configuration support yet;
+  Client stays value semantics (the editor's heap wrapper frees the struct).
+
+## 2026-09-05 — Phase 3: tree-sitter incremental highlighting on the rope
+- Phase: 3 — Goal: tree-sitter incremental highlighting
+- Did: vendored tree-sitter v0.26.13 (C runtime) and tree-sitter-c v0.24.2 (grammar), hash-pinned in
+  vendor/VENDOR.md. src/editor/highlight.zig: all tree-sitter state (parser/tree/query/cursor + a
+  private byte buffer) lives on one worker thread; the frame thread receives per-op events through a
+  new commands.History MutationObserver (fires on apply/undo/redo after the rope op succeeds —
+  decision #15), coalesces them into inline TSInputEdit records in a bounded lock-free SPSC ring,
+  and drains results with strict generation comparison (risk #6). Chained ts_tree_edit + incremental
+  reparse per request; oversized inserts (>32B) or chain poisoning fall back to a documented rare
+  full-reparse path. A minimal predicate-free adaptation of the grammar's highlights.scm maps
+  captures to TokenKind → a fixed 8-color palette painted through the existing glyph color
+  parameter; per-codepoint lineKinds mapping with overlap precedence. run.zig lifecycle plus
+  `--file` seeding (including an h.refreshDisplay() fix so the display list reflects the seeded
+  generation). REAL BUG FIX: rope insertNode with at == length inserted at the LAST LEAF'S START
+  instead of its end, corrupting multi-leaf appends; fixed in src/buffer/rope.zig
+  (found=false ⇒ off -= children[idx].bytes) with a regression test that fails pre-fix. The old
+  replay 42/1000 fingerprint encoded the corrupted content.
+- Changed/deleted: created src/editor/highlight.zig, vendor/tree-sitter/**, vendor/tree-sitter-c/**;
+  modified build.zig, vendor/VENDOR.md, src/buffer/rope.zig, src/editor/{commands,state,root,run}.zig,
+  src/main.zig, AGENTS.md, GOAL.md, PROGRESS.md; no files deleted.
+- Verified: `zig build test --summary all` → 206/206 at landing (210 after the integration's helper
+  tests), 0 fail; property test proves incremental tokens == from-scratch reparse tokens over 120
+  seeded randomized edits through the real command layer; TSInputEdit chains verified across
+  multi-byte UTF-8 (2-byte and 4-byte codepoints, insert/delete/backspace); threaded worker
+  end-to-end test; generation staleness drop test. `zig build`, `zig build -Doptimize=ReleaseFast`,
+  `zig fmt --check` all clean. Live ReleaseFast smoke: seeded 596B C file + 172-char typed stream →
+  frame p50 0.10ms p99 1.00ms max 1.11ms, input-process→submit p99 0.86ms (n=120). `replay 7 500`
+  byte-identical (14787283938390550478 / 3303601275975989653 / 355); `replay 42 1000` NEW fingerprint
+  16639508288403462086 / 7361550693311097886 / 667 (pre-fix content was corrupt; do not "restore"
+  the old hash).
+- Notes/deviations: rope refcounts are non-atomic, so the worker never touches the rope — it owns a
+  private byte buffer and receives ownership-transferring edit records; worker wakeup is an adaptive
+  50µs–2ms sleep-poll (Zig 0.16 has no Io-free semaphore); upstream's ALL-CAPS @constant rule is
+  dropped (its regex predicate is unsupported); C grammar only — a Zig grammar is deliberately out
+  of Phase 3 scope.
 
 ## 2026-09-04 — Phase 2 layout-stable staging and stream animation
 - Phase: 2 — Goal: both remaining Phase 2 goals

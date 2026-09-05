@@ -1,0 +1,1630 @@
+//! Crash-safe, debounced persistence for file-backed editor buffers.
+//!
+//! The owner thread only captures/releases O(1) rope snapshots and exchanges
+//! fixed-size messages with the worker. The worker owns every filesystem call
+//! and every full-content materialization in threaded mode. A snapshot crosses
+//! back in its completion unchanged: rope node refcounts are never touched by
+//! the worker.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const rope_mod = @import("../buffer/rope.zig");
+const spsc = @import("../core/spsc.zig");
+
+const Rope = rope_mod.Rope;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+pub const ContentHash = [32]u8;
+pub const default_debounce_ns: u64 = 250 * std.time.ns_per_ms;
+
+pub const LoadResult = struct {
+    bytes: []u8,
+    base_hash: ContentHash,
+    recovered: bool,
+};
+
+const magic = "NITROWAL";
+const version: u16 = 2;
+const session_id_len: usize = 16;
+const header_len: usize = 108;
+const max_payload_bytes: usize = 16 * 1024 * 1024;
+const request_capacity = 8;
+const completion_capacity = 8;
+const worker_idle_ns: u64 = 250_000;
+const wal_retry_initial_ns: u64 = 10 * std.time.ns_per_ms;
+const wal_retry_max_ns: u64 = std.time.ns_per_s;
+
+const SessionId = [session_id_len]u8;
+
+const ParsedRecord = struct {
+    base_hash: ContentHash,
+    generation: u64,
+    payload_hash: ContentHash,
+    session_id: SessionId,
+    payload: []const u8,
+};
+
+fn contentHash(bytes: []const u8) ContentHash {
+    var digest: ContentHash = undefined;
+    Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
+fn payloadByteLimit(limit: std.Io.Limit) usize {
+    if (limit == .unlimited) return max_payload_bytes;
+    return @min(@intFromEnum(limit), max_payload_bytes);
+}
+
+fn sourceReadLimit(limit: std.Io.Limit) std.Io.Limit {
+    return .limited(payloadByteLimit(limit) + 1);
+}
+
+fn walPayloadReadLimit(limit: std.Io.Limit) std.Io.Limit {
+    return sourceReadLimit(limit);
+}
+
+fn journalReadLimit(limit: std.Io.Limit) std.Io.Limit {
+    return .limited(@intFromEnum(walPayloadReadLimit(limit)) + header_len);
+}
+
+fn parseRecord(bytes: []const u8, payload_limit: std.Io.Limit) !ParsedRecord {
+    if (bytes.len < header_len) return error.InvalidJournal;
+    if (!std.mem.eql(u8, bytes[0..magic.len], magic)) return error.InvalidJournal;
+    if (std.mem.readInt(u16, bytes[8..][0..2], .little) != version) return error.UnsupportedJournal;
+    if (std.mem.readInt(u16, bytes[10..][0..2], .little) != header_len) return error.UnsupportedJournal;
+
+    const payload_len_u64 = std.mem.readInt(u64, bytes[52..][0..8], .little);
+    if (payload_len_u64 > std.math.maxInt(usize)) return error.JournalTooLarge;
+    const payload_len: usize = @intCast(payload_len_u64);
+    if (payload_limit != .unlimited and payload_len >= @intFromEnum(payload_limit))
+        return error.JournalTooLarge;
+    if (payload_len != bytes.len - header_len) return error.InvalidJournal;
+
+    const payload = bytes[header_len..];
+    const expected_hash: ContentHash = bytes[60..92].*;
+    const actual_hash = contentHash(payload);
+    if (!std.mem.eql(u8, &expected_hash, &actual_hash)) return error.InvalidJournal;
+
+    return .{
+        .base_hash = bytes[12..44].*,
+        .generation = std.mem.readInt(u64, bytes[44..][0..8], .little),
+        .payload_hash = expected_hash,
+        .session_id = bytes[92..108].*,
+        .payload = payload,
+    };
+}
+
+fn makePath(allocator: std.mem.Allocator, path: []const u8, suffix: []const u8) ![]u8 {
+    return std.mem.concat(allocator, u8, &.{ path, suffix });
+}
+
+/// Loads the source and, when safe, exposes the byte-exact payload of its WAL.
+/// Invalid, unsupported, oversized, or conflicting WALs are reported and left
+/// untouched. A valid WAL whose payload is already the source is stale and is
+/// removed.
+pub fn load(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    limit: std.Io.Limit,
+) !LoadResult {
+    const cwd = std.Io.Dir.cwd();
+    var source_file = try openRegularFile(io, path);
+    defer source_file.close(io);
+    const source = try readOpenedSourceAlloc(allocator, io, source_file, limit);
+    errdefer allocator.free(source);
+    const source_hash = contentHash(source);
+
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
+    const wal_bytes = readRegularPathAlloc(
+        allocator,
+        io,
+        wal_path,
+        journalReadLimit(limit),
+        error.JournalTooLarge,
+    ) catch |err| switch (err) {
+        error.FileNotFound => return .{ .bytes = source, .base_hash = source_hash, .recovered = false },
+        else => return err,
+    };
+    defer allocator.free(wal_bytes);
+
+    const record = try parseRecord(wal_bytes, walPayloadReadLimit(limit));
+    if (std.mem.eql(u8, &source_hash, &record.payload_hash)) {
+        const wal_fingerprint = contentHash(wal_bytes);
+        try requirePathFingerprint(
+            io,
+            wal_path,
+            wal_fingerprint,
+            journalReadLimit(limit),
+            error.JournalTooLarge,
+        );
+        try cwd.deleteFile(io, wal_path);
+        try syncParent(io, wal_path);
+        return .{ .bytes = source, .base_hash = source_hash, .recovered = false };
+    }
+    if (!std.mem.eql(u8, &source_hash, &record.base_hash)) return error.SourceConflict;
+
+    const recovered = try allocator.dupe(u8, record.payload);
+    allocator.free(source);
+    return .{ .bytes = recovered, .base_hash = source_hash, .recovered = true };
+}
+
+const WalWork = struct {
+    snapshot: Rope,
+    generation: u64,
+};
+
+const CheckpointRequest = struct {
+    generation: u64,
+    base_hash: ContentHash,
+    payload_hash: ContentHash,
+    session_id: SessionId,
+};
+
+const Request = union(enum) {
+    wal: WalWork,
+    checkpoint: CheckpointRequest,
+    shutdown,
+};
+
+const CheckpointResult = struct {
+    request: CheckpointRequest,
+    applied: bool,
+    err: ?anyerror,
+};
+
+const Completion = union(enum) {
+    wal: struct {
+        work: WalWork,
+        base_hash: ?ContentHash,
+        payload_hash: ?ContentHash,
+        err: ?anyerror,
+    },
+    checkpoint: CheckpointResult,
+    shutdown,
+};
+
+const ErrorKind = enum { wal, checkpoint };
+const ErrorEvent = struct {
+    kind: ErrorKind,
+    generation: u64,
+    err: anyerror,
+};
+
+/// Heap-stable asynchronous write-ahead journal. Once `create` returns, the
+/// pointer must remain at the same address until `destroy`.
+pub const Journal = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []u8,
+    wal_path: []u8,
+    lock_path: []u8,
+    wal_tmp_path: []u8,
+    source_tmp_path: []u8,
+    session_lock: std.Io.File,
+    session_id: SessionId,
+    debounce_ns: u64,
+    threaded: bool,
+
+    requests: spsc.Spsc(Request, request_capacity) = .{},
+    completions: spsc.Spsc(Completion, completion_capacity) = .{},
+    thread: ?std.Thread = null,
+
+    // Owner-thread state.
+    pending: ?WalWork = null,
+    latest_generation: ?u64 = null,
+    durable_generation: ?u64 = null,
+    durable_payload_hash: ?ContentHash = null,
+    durable_base_hash: ?ContentHash = null,
+    durable_snapshot: ?WalWork = null,
+    checkpointed_generation: ?u64 = null,
+    last_change_ns: u64 = 0,
+    wal_inflight: usize = 0,
+    checkpoint_inflight: ?CheckpointRequest = null,
+    wal_retry_blocked: bool = false,
+    wal_retry_after_ns: u64 = 0,
+    wal_retry_failures: u6 = 0,
+    checkpoint_retry_blocked: bool = false,
+    error_event: ?ErrorEvent = null,
+    shutdown_seen: bool = false,
+
+    // Worker-only state after the thread starts.
+    worker_base_hash: ContentHash,
+    worker_exit: bool = false,
+
+    pub fn create(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        base_hash: ContentHash,
+        debounce_ns: u64,
+        threaded: bool,
+    ) !*Journal {
+        var session_id: SessionId = undefined;
+        try io.randomSecure(&session_id);
+        const session_hex = std.fmt.bytesToHex(session_id, .lower);
+
+        const owned_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned_path);
+        const wal_path = try makePath(allocator, path, ".nitro-wal");
+        errdefer allocator.free(wal_path);
+        const lock_path = try makePath(allocator, path, ".nitro-lock");
+        errdefer allocator.free(lock_path);
+        const wal_tmp_path = try makeUniquePath(allocator, path, ".nitro-wal.tmp-", &session_hex);
+        errdefer allocator.free(wal_tmp_path);
+        const source_tmp_path = try makeUniquePath(allocator, path, ".nitro-tmp-", &session_hex);
+        errdefer allocator.free(source_tmp_path);
+
+        var session_lock = try acquireSessionLock(io, lock_path);
+        errdefer session_lock.close(io);
+        var source = try openRegularFile(io, path);
+        defer source.close(io);
+        const source_metadata = try metadataForOpenFile(io, source);
+        try restrictExistingWal(io, wal_path, restrictedWalPermissions(source_metadata.stat.permissions));
+
+        const self = try allocator.create(Journal);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .path = owned_path,
+            .wal_path = wal_path,
+            .lock_path = lock_path,
+            .wal_tmp_path = wal_tmp_path,
+            .source_tmp_path = source_tmp_path,
+            .session_lock = session_lock,
+            .session_id = session_id,
+            .debounce_ns = debounce_ns,
+            .threaded = threaded,
+            .worker_base_hash = base_hash,
+        };
+        if (threaded) self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+        return self;
+    }
+
+    /// Captures the changed generation in O(1), attempting an immediate SPSC
+    /// handoff. If the bounded queue is full, only the newest owner-held
+    /// snapshot is retained; superseded snapshots are released here.
+    pub fn note(self: *Journal, buffer: *const Rope, generation: u64, now_ns: u64) void {
+        if (self.latest_generation) |latest| {
+            if (generation <= latest) return;
+        }
+
+        const work: WalWork = .{
+            .snapshot = buffer.contentSnapshot(),
+            .generation = generation,
+        };
+        self.latest_generation = generation;
+        self.last_change_ns = now_ns;
+        self.wal_retry_blocked = false;
+        self.wal_retry_after_ns = 0;
+        self.wal_retry_failures = 0;
+        self.checkpoint_retry_blocked = false;
+
+        if (self.pending) |*old| old.snapshot.deinit();
+        self.pending = null;
+        self.requests.push(.{ .wal = work }) catch {
+            self.pending = work;
+            return;
+        };
+        self.wal_inflight += 1;
+    }
+
+    /// Non-blocking owner-thread progress. In threaded mode this performs only
+    /// bounded-ring operations, comparisons, and owner-thread snapshot drops.
+    pub fn poll(self: *Journal, now_ns: u64) !void {
+        _ = self.drainAllCompletions(now_ns);
+        if (self.wal_retry_blocked and now_ns >= self.wal_retry_after_ns)
+            self.wal_retry_blocked = false;
+        _ = self.submitPending(false, now_ns);
+        _ = self.scheduleCheckpoint(now_ns, false);
+
+        if (!self.threaded) {
+            while (true) {
+                var progressed = self.processOne();
+                if (self.drainAllCompletions(now_ns)) progressed = true;
+                if (self.wal_retry_blocked and now_ns >= self.wal_retry_after_ns)
+                    self.wal_retry_blocked = false;
+                if (self.submitPending(false, now_ns)) progressed = true;
+                if (self.scheduleCheckpoint(now_ns, false)) progressed = true;
+                if (!progressed) break;
+            }
+        }
+
+        if (self.error_event) |event| {
+            self.error_event = null;
+            return event.err;
+        }
+    }
+
+    /// Clean-shutdown barrier. It may block, but all snapshot traversal and IO
+    /// still occur on the worker when threaded. The newest generation is first
+    /// made durable in the WAL, then atomically checkpointed to the source.
+    pub fn flush(self: *Journal) !void {
+        const target = self.latest_generation orelse return;
+        if (self.checkpointed_generation != null and self.checkpointed_generation.? >= target) return;
+
+        self.error_event = null;
+        self.wal_retry_blocked = false;
+        var retried_wal = false;
+
+        while (self.durable_generation == null or self.durable_generation.? < target) {
+            _ = self.submitPending(true, 0);
+            self.blockingStep();
+
+            if (self.error_event) |event| {
+                self.error_event = null;
+                if (event.kind == .wal and event.generation == target and self.pending != null and !retried_wal) {
+                    retried_wal = true;
+                    self.wal_retry_blocked = false;
+                    continue;
+                }
+                if (event.generation >= target) return event.err;
+            }
+        }
+
+        self.checkpoint_retry_blocked = false;
+        while (self.checkpointed_generation == null or self.checkpointed_generation.? < target) {
+            _ = self.scheduleCheckpoint(0, true);
+            self.blockingStep();
+            if (self.error_event) |event| {
+                self.error_event = null;
+                if (event.kind == .checkpoint and event.generation == target) return event.err;
+            }
+        }
+    }
+
+    /// Joins the worker and releases every snapshot on the owner thread. A
+    /// failed checkpoint is intentionally ignored here because its already
+    /// durable WAL must survive destruction for the next `load`.
+    pub fn destroy(self: *Journal) void {
+        self.flush() catch {
+            self.flushWalOnly() catch {};
+        };
+        self.shutdownWorker();
+
+        if (self.pending) |*work| work.snapshot.deinit();
+        self.pending = null;
+        while (self.requests.pop()) |request| switch (request) {
+            .wal => |work| {
+                var snapshot = work.snapshot;
+                snapshot.deinit();
+            },
+            else => {},
+        };
+        if (self.durable_snapshot) |*work| work.snapshot.deinit();
+        self.durable_snapshot = null;
+        _ = self.drainAllCompletions(0);
+
+        const allocator = self.allocator;
+        self.session_lock.close(self.io);
+        allocator.free(self.source_tmp_path);
+        allocator.free(self.wal_tmp_path);
+        allocator.free(self.lock_path);
+        allocator.free(self.wal_path);
+        allocator.free(self.path);
+        allocator.destroy(self);
+    }
+
+    fn rememberError(self: *Journal, event: ErrorEvent) void {
+        if (self.error_event == null) self.error_event = event;
+    }
+
+    fn drainOneCompletion(self: *Journal, now_ns: u64) bool {
+        const completion = self.completions.pop() orelse return false;
+        switch (completion) {
+            .wal => |done| {
+                std.debug.assert(self.wal_inflight > 0);
+                self.wal_inflight -= 1;
+                if (done.err) |err| {
+                    if (self.latest_generation != null and done.work.generation == self.latest_generation.? and
+                        (self.durable_generation == null or self.durable_generation.? < done.work.generation))
+                    {
+                        if (self.pending) |*old| old.snapshot.deinit();
+                        self.pending = done.work;
+                        const shift: u6 = @min(self.wal_retry_failures, 6);
+                        const delay = @min(wal_retry_initial_ns << shift, wal_retry_max_ns);
+                        self.wal_retry_after_ns = now_ns +| delay;
+                        self.wal_retry_failures +|= 1;
+                        self.wal_retry_blocked = true;
+                    } else {
+                        var snapshot = done.work.snapshot;
+                        snapshot.deinit();
+                    }
+                    self.rememberError(.{ .kind = .wal, .generation = done.work.generation, .err = err });
+                } else {
+                    if (self.durable_generation == null or done.work.generation > self.durable_generation.?) {
+                        if (self.durable_snapshot) |*old| old.snapshot.deinit();
+                        self.durable_snapshot = done.work;
+                        self.durable_generation = done.work.generation;
+                        self.durable_payload_hash = done.payload_hash.?;
+                        self.durable_base_hash = done.base_hash.?;
+                    } else {
+                        var snapshot = done.work.snapshot;
+                        snapshot.deinit();
+                    }
+                    if (self.latest_generation != null and done.work.generation == self.latest_generation.?) {
+                        self.wal_retry_blocked = false;
+                        self.wal_retry_after_ns = 0;
+                        self.wal_retry_failures = 0;
+                    }
+                }
+            },
+            .checkpoint => |done| {
+                self.checkpoint_inflight = null;
+                if (done.err) |err| {
+                    self.checkpoint_retry_blocked = true;
+                    self.rememberError(.{
+                        .kind = .checkpoint,
+                        .generation = done.request.generation,
+                        .err = err,
+                    });
+                } else if (done.applied) {
+                    if (self.checkpointed_generation == null or
+                        done.request.generation > self.checkpointed_generation.?)
+                    {
+                        self.checkpointed_generation = done.request.generation;
+                    }
+                    if (self.durable_snapshot) |*durable| {
+                        if (durable.generation <= done.request.generation) {
+                            durable.snapshot.deinit();
+                            self.durable_snapshot = null;
+                        }
+                    }
+                    self.checkpoint_retry_blocked = false;
+                }
+            },
+            .shutdown => self.shutdown_seen = true,
+        }
+        return true;
+    }
+
+    fn drainAllCompletions(self: *Journal, now_ns: u64) bool {
+        var any = false;
+        while (self.drainOneCompletion(now_ns)) any = true;
+        return any;
+    }
+
+    fn submitPending(self: *Journal, force: bool, now_ns: u64) bool {
+        if (self.pending == null) return false;
+        if (self.wal_retry_blocked and !force and now_ns < self.wal_retry_after_ns) return false;
+        const work = self.pending.?;
+        self.requests.push(.{ .wal = work }) catch return false;
+        self.pending = null;
+        self.wal_inflight += 1;
+        return true;
+    }
+
+    fn scheduleCheckpoint(self: *Journal, now_ns: u64, force: bool) bool {
+        const generation = self.latest_generation orelse return false;
+        if (self.checkpointed_generation != null and self.checkpointed_generation.? >= generation) return false;
+        if (self.durable_generation == null or self.durable_generation.? < generation) return false;
+        if (self.pending != null or self.checkpoint_inflight != null) return false;
+        if (self.checkpoint_retry_blocked and !force) return false;
+        if (!force and now_ns -| self.last_change_ns < self.debounce_ns) return false;
+        const request: CheckpointRequest = .{
+            .generation = generation,
+            .base_hash = self.durable_base_hash.?,
+            .payload_hash = self.durable_payload_hash.?,
+            .session_id = self.session_id,
+        };
+        self.requests.push(.{ .checkpoint = request }) catch return false;
+        self.checkpoint_inflight = request;
+        return true;
+    }
+
+    fn blockingStep(self: *Journal) void {
+        if (self.threaded) {
+            _ = self.drainAllCompletions(0);
+            sleepNs(worker_idle_ns);
+            _ = self.drainAllCompletions(0);
+        } else {
+            _ = self.processOne();
+            _ = self.drainAllCompletions(0);
+        }
+    }
+
+    fn flushWalOnly(self: *Journal) !void {
+        const target = self.latest_generation orelse return;
+        self.error_event = null;
+        self.wal_retry_blocked = false;
+        var retried = false;
+        while (self.durable_generation == null or self.durable_generation.? < target) {
+            _ = self.submitPending(true, 0);
+            self.blockingStep();
+            if (self.error_event) |event| {
+                self.error_event = null;
+                if (event.kind == .wal and event.generation == target and self.pending != null and !retried) {
+                    retried = true;
+                    self.wal_retry_blocked = false;
+                    continue;
+                }
+                if (event.generation >= target) return event.err;
+            }
+        }
+    }
+
+    fn shutdownWorker(self: *Journal) void {
+        if (self.threaded) {
+            while (true) {
+                self.requests.push(.shutdown) catch {
+                    _ = self.drainAllCompletions(0);
+                    sleepNs(worker_idle_ns);
+                    continue;
+                };
+                break;
+            }
+            while (!self.shutdown_seen) {
+                _ = self.drainAllCompletions(0);
+                if (!self.shutdown_seen) sleepNs(worker_idle_ns);
+            }
+            if (self.thread) |thread| thread.join();
+            self.thread = null;
+        } else {
+            while (self.processOne()) _ = self.drainAllCompletions(0);
+        }
+    }
+
+    fn workerMain(self: *Journal) void {
+        while (true) {
+            if (!self.processOne()) {
+                sleepNs(worker_idle_ns);
+                continue;
+            }
+            // `worker_exit` is written and read only by the worker. The
+            // shutdown completion is published before this loop returns.
+            if (self.worker_exit) return;
+        }
+    }
+
+    fn processOne(self: *Journal) bool {
+        const request = self.requests.pop() orelse return false;
+        switch (request) {
+            .wal => |work| {
+                const durable = self.writeWal(&work.snapshot, work.generation) catch |err| {
+                    self.pushCompletion(.{ .wal = .{
+                        .work = work,
+                        .base_hash = null,
+                        .payload_hash = null,
+                        .err = err,
+                    } });
+                    return true;
+                };
+                self.pushCompletion(.{ .wal = .{
+                    .work = work,
+                    .base_hash = durable.base_hash,
+                    .payload_hash = durable.payload_hash,
+                    .err = null,
+                } });
+            },
+            .checkpoint => |checkpoint_request| {
+                const applied = self.checkpoint(checkpoint_request) catch |err| {
+                    self.pushCompletion(.{ .checkpoint = .{
+                        .request = checkpoint_request,
+                        .applied = false,
+                        .err = err,
+                    } });
+                    return true;
+                };
+                self.pushCompletion(.{ .checkpoint = .{
+                    .request = checkpoint_request,
+                    .applied = applied,
+                    .err = null,
+                } });
+            },
+            .shutdown => {
+                self.worker_exit = true;
+                self.pushCompletion(.shutdown);
+            },
+        }
+        return true;
+    }
+
+    fn pushCompletion(self: *Journal, completion: Completion) void {
+        while (true) {
+            self.completions.push(completion) catch {
+                sleepNs(worker_idle_ns);
+                continue;
+            };
+            return;
+        }
+    }
+
+    const DurableWal = struct {
+        base_hash: ContentHash,
+        payload_hash: ContentHash,
+    };
+
+    fn writeWal(self: *Journal, snapshot: *const Rope, generation: u64) !DurableWal {
+        if (snapshot.length() > max_payload_bytes) return error.PayloadTooLarge;
+        const payload = try snapshot.bytes(std.heap.page_allocator);
+        defer std.heap.page_allocator.free(payload);
+        const payload_hash = contentHash(payload);
+
+        var header: [header_len]u8 = undefined;
+        @memcpy(header[0..8], magic);
+        std.mem.writeInt(u16, header[8..][0..2], version, .little);
+        std.mem.writeInt(u16, header[10..][0..2], header_len, .little);
+        header[12..44].* = self.worker_base_hash;
+        std.mem.writeInt(u64, header[44..][0..8], generation, .little);
+        std.mem.writeInt(u64, header[52..][0..8], @intCast(payload.len), .little);
+        header[60..92].* = payload_hash;
+        header[92..108].* = self.session_id;
+
+        const source_metadata = try readSourceMetadata(self.io, self.path);
+        const wal_permissions = restrictedWalPermissions(source_metadata.stat.permissions);
+        const prior_fingerprint = try self.validWalFingerprint();
+        const tmp_identity = try writeSyncedTemp(
+            self.io,
+            self.wal_tmp_path,
+            &.{ &header, payload },
+            wal_permissions,
+        );
+        const cwd = std.Io.Dir.cwd();
+        errdefer deleteOwnedTemp(self.io, self.wal_tmp_path, tmp_identity) catch {};
+        try self.requireWalFingerprint(prior_fingerprint);
+        try cwd.rename(self.wal_tmp_path, cwd, self.wal_path, self.io);
+        try syncParent(self.io, self.wal_path);
+        return .{ .base_hash = self.worker_base_hash, .payload_hash = payload_hash };
+    }
+
+    fn validWalFingerprint(self: *Journal) !?ContentHash {
+        const bytes = readRegularPathAlloc(
+            std.heap.page_allocator,
+            self.io,
+            self.wal_path,
+            .limited(header_len + max_payload_bytes + 1),
+            error.JournalTooLarge,
+        ) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer std.heap.page_allocator.free(bytes);
+        const record = try parseRecord(bytes, .limited(max_payload_bytes + 1));
+        if (!std.mem.eql(u8, &record.base_hash, &self.worker_base_hash) and
+            !std.mem.eql(u8, &record.payload_hash, &self.worker_base_hash))
+        {
+            return error.JournalConflict;
+        }
+        return contentHash(bytes);
+    }
+
+    fn requireWalFingerprint(self: *Journal, expected: ?ContentHash) !void {
+        const actual = try self.validWalFingerprint();
+        if (expected == null or actual == null) {
+            if (expected != null or actual != null) return error.JournalConflict;
+            return;
+        }
+        if (!std.mem.eql(u8, &expected.?, &actual.?)) return error.JournalConflict;
+    }
+
+    fn requireCheckpointWal(self: *Journal, request: CheckpointRequest) !void {
+        const wal_bytes = readRegularPathAlloc(
+            std.heap.page_allocator,
+            self.io,
+            self.wal_path,
+            .limited(header_len + max_payload_bytes + 1),
+            error.JournalTooLarge,
+        ) catch |err| switch (err) {
+            error.FileNotFound => return error.JournalConflict,
+            else => return err,
+        };
+        defer std.heap.page_allocator.free(wal_bytes);
+        const record = try parseRecord(wal_bytes, .limited(max_payload_bytes + 1));
+        if (record.generation != request.generation or
+            !std.mem.eql(u8, &record.base_hash, &request.base_hash) or
+            !std.mem.eql(u8, &record.payload_hash, &request.payload_hash) or
+            !std.mem.eql(u8, &record.session_id, &request.session_id))
+        {
+            return error.JournalConflict;
+        }
+    }
+
+    fn checkpoint(self: *Journal, request: CheckpointRequest) !bool {
+        const cwd = std.Io.Dir.cwd();
+        const wal_bytes = readRegularPathAlloc(
+            std.heap.page_allocator,
+            self.io,
+            self.wal_path,
+            .limited(header_len + max_payload_bytes + 1),
+            error.JournalTooLarge,
+        ) catch |err| switch (err) {
+            error.FileNotFound => {
+                const current_hash = try readRegularPathHash(self.io, self.path);
+                if (!std.mem.eql(u8, &current_hash, &request.payload_hash))
+                    return error.JournalConflict;
+                self.worker_base_hash = request.payload_hash;
+                return true;
+            },
+            else => return err,
+        };
+        defer std.heap.page_allocator.free(wal_bytes);
+        const record = try parseRecord(wal_bytes, .limited(max_payload_bytes + 1));
+        if (record.generation != request.generation or
+            !std.mem.eql(u8, &record.base_hash, &request.base_hash) or
+            !std.mem.eql(u8, &record.payload_hash, &request.payload_hash) or
+            !std.mem.eql(u8, &record.session_id, &request.session_id))
+        {
+            return error.JournalConflict;
+        }
+
+        var source_file = openRegularFile(self.io, self.path) catch |err| switch (err) {
+            error.FileNotFound => return error.SourceConflict,
+            else => return err,
+        };
+        defer source_file.close(self.io);
+        const source_metadata = try metadataForOpenFile(self.io, source_file);
+        const source = try readOpenedSourceAlloc(
+            std.heap.page_allocator,
+            self.io,
+            source_file,
+            .unlimited,
+        );
+        defer std.heap.page_allocator.free(source);
+        const source_hash = contentHash(source);
+
+        if (std.mem.eql(u8, &source_hash, &record.payload_hash)) {
+            self.worker_base_hash = record.payload_hash;
+            try self.requireCheckpointWal(request);
+            try cwd.deleteFile(self.io, self.wal_path);
+            try syncParent(self.io, self.wal_path);
+            return true;
+        }
+        if (!std.mem.eql(u8, &source_hash, &record.base_hash)) return error.SourceConflict;
+
+        const tmp_identity = try writeSourceTemp(
+            self.io,
+            self.source_tmp_path,
+            record.payload,
+            source_metadata,
+        );
+        errdefer deleteOwnedTemp(self.io, self.source_tmp_path, tmp_identity) catch {};
+
+        // The durable WAL is bound to this exact request, and source identity
+        // and bytes are rechecked last, immediately before replacement.
+        try self.requireCheckpointWal(request);
+        try requireSourceUnchanged(self.io, self.path, source_metadata.identity, source_hash);
+        try cwd.rename(self.source_tmp_path, cwd, self.path, self.io);
+        self.worker_base_hash = record.payload_hash;
+        try syncParent(self.io, self.path);
+        // Deletion follows the durable source rename. A crash before this
+        // unlink leaves a valid stale WAL which `load` recognizes and cleans.
+        try self.requireCheckpointWal(request);
+        try cwd.deleteFile(self.io, self.wal_path);
+        try syncParent(self.io, self.wal_path);
+        return true;
+    }
+
+    fn destroyWithoutCheckpoint(self: *Journal) void {
+        self.flushWalOnly() catch {};
+        self.shutdownWorker();
+        if (self.pending) |*work| work.snapshot.deinit();
+        self.pending = null;
+        _ = self.drainAllCompletions(0);
+        if (self.durable_snapshot) |*work| work.snapshot.deinit();
+        self.durable_snapshot = null;
+        const allocator = self.allocator;
+        self.session_lock.close(self.io);
+        allocator.free(self.source_tmp_path);
+        allocator.free(self.wal_tmp_path);
+        allocator.free(self.lock_path);
+        allocator.free(self.wal_path);
+        allocator.free(self.path);
+        allocator.destroy(self);
+    }
+};
+
+const FileIdentity = struct {
+    inode: std.Io.File.INode,
+    device_major: u32 = 0,
+    device_minor: u32 = 0,
+};
+
+const SourceMetadata = struct {
+    stat: std.Io.File.Stat,
+    identity: FileIdentity,
+    uid: ?std.Io.File.Uid = null,
+    gid: ?std.Io.File.Gid = null,
+};
+
+fn makeUniquePath(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    prefix: []const u8,
+    session_hex: []const u8,
+) ![]u8 {
+    return std.mem.concat(allocator, u8, &.{ path, prefix, session_hex });
+}
+
+fn openRegularFile(io: std.Io, path: []const u8) !std.Io.File {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{
+        .allow_directory = false,
+        .follow_symlinks = false,
+    });
+    errdefer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return error.UnsupportedSourceType;
+    return file;
+}
+
+fn metadataForOpenFile(io: std.Io, file: std.Io.File) !SourceMetadata {
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return error.UnsupportedSourceType;
+    var result: SourceMetadata = .{
+        .stat = stat,
+        .identity = .{ .inode = stat.inode },
+    };
+    if (builtin.os.tag == .linux) {
+        var linux_stat: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            file.handle,
+            "",
+            std.os.linux.AT.EMPTY_PATH | std.os.linux.AT.SYMLINK_NOFOLLOW,
+            std.os.linux.STATX.BASIC_STATS,
+            &linux_stat,
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.SourceMetadataUnavailable;
+        result.identity.device_major = linux_stat.dev_major;
+        result.identity.device_minor = linux_stat.dev_minor;
+        result.uid = @intCast(linux_stat.uid);
+        result.gid = @intCast(linux_stat.gid);
+    }
+    return result;
+}
+
+fn readSourceMetadata(io: std.Io, path: []const u8) !SourceMetadata {
+    var file = try openRegularFile(io, path);
+    defer file.close(io);
+    return metadataForOpenFile(io, file);
+}
+
+fn readOpenedFileAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    limit: std.Io.Limit,
+    too_large: anyerror,
+) ![]u8 {
+    var file_reader = file.reader(io, &.{});
+    return file_reader.interface.allocRemaining(allocator, limit) catch |err| switch (err) {
+        error.ReadFailed => return file_reader.err.?,
+        error.StreamTooLong => return too_large,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+fn readOpenedSourceAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    limit: std.Io.Limit,
+) ![]u8 {
+    const bytes = try readOpenedFileAlloc(
+        allocator,
+        io,
+        file,
+        sourceReadLimit(limit),
+        error.SourceTooLarge,
+    );
+    if (bytes.len > payloadByteLimit(limit)) {
+        allocator.free(bytes);
+        return error.SourceTooLarge;
+    }
+    return bytes;
+}
+
+fn readRegularSourcePathAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    limit: std.Io.Limit,
+) ![]u8 {
+    var file = try openRegularFile(io, path);
+    defer file.close(io);
+    return readOpenedSourceAlloc(allocator, io, file, limit);
+}
+
+fn readRegularPathAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    limit: std.Io.Limit,
+    too_large: anyerror,
+) ![]u8 {
+    var file = try openRegularFile(io, path);
+    defer file.close(io);
+    return readOpenedFileAlloc(allocator, io, file, limit, too_large);
+}
+
+fn readRegularPathHash(io: std.Io, path: []const u8) !ContentHash {
+    const bytes = try readRegularSourcePathAlloc(
+        std.heap.page_allocator,
+        io,
+        path,
+        .unlimited,
+    );
+    defer std.heap.page_allocator.free(bytes);
+    return contentHash(bytes);
+}
+
+fn requirePathFingerprint(
+    io: std.Io,
+    path: []const u8,
+    expected: ContentHash,
+    limit: std.Io.Limit,
+    too_large: anyerror,
+) !void {
+    const bytes = try readRegularPathAlloc(
+        std.heap.page_allocator,
+        io,
+        path,
+        limit,
+        too_large,
+    );
+    defer std.heap.page_allocator.free(bytes);
+    const actual = contentHash(bytes);
+    if (!std.mem.eql(u8, &actual, &expected)) return error.JournalConflict;
+}
+
+fn sameIdentity(a: FileIdentity, b: FileIdentity) bool {
+    return a.inode == b.inode and
+        a.device_major == b.device_major and
+        a.device_minor == b.device_minor;
+}
+
+fn requireSourceUnchanged(
+    io: std.Io,
+    path: []const u8,
+    expected_identity: FileIdentity,
+    expected_hash: ContentHash,
+) !void {
+    var file = openRegularFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => return error.SourceConflict,
+        else => return err,
+    };
+    defer file.close(io);
+    const metadata = try metadataForOpenFile(io, file);
+    if (!sameIdentity(metadata.identity, expected_identity)) return error.SourceConflict;
+    const bytes = try readOpenedSourceAlloc(
+        std.heap.page_allocator,
+        io,
+        file,
+        .unlimited,
+    );
+    defer std.heap.page_allocator.free(bytes);
+    const actual_hash = contentHash(bytes);
+    if (!std.mem.eql(u8, &actual_hash, &expected_hash)) return error.SourceConflict;
+}
+
+fn privatePermissions() std.Io.File.Permissions {
+    if (std.posix.mode_t != u0) return .fromMode(0o600);
+    return .default_file;
+}
+
+fn restrictedWalPermissions(source: std.Io.File.Permissions) std.Io.File.Permissions {
+    if (std.posix.mode_t != u0) return .fromMode(source.toMode() & 0o600);
+    return source;
+}
+
+fn permissionsWithoutPrivilegeBits(source: std.Io.File.Permissions) std.Io.File.Permissions {
+    if (std.posix.mode_t != u0)
+        return .fromMode(source.toMode() & ~@as(std.posix.mode_t, 0o6000));
+    return source;
+}
+
+fn restrictExistingWal(
+    io: std.Io,
+    wal_path: []const u8,
+    permissions: std.Io.File.Permissions,
+) !void {
+    var wal = openRegularFile(io, wal_path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer wal.close(io);
+    try wal.setPermissions(io, permissions);
+}
+fn acquireSessionLock(io: std.Io, lock_path: []const u8) !std.Io.File {
+    const cwd = std.Io.Dir.cwd();
+    var lock_file = cwd.createFile(io, lock_path, .{
+        .read = true,
+        .truncate = false,
+        .exclusive = true,
+        .lock = .exclusive,
+
+        .lock_nonblocking = true,
+        .permissions = privatePermissions(),
+    }) catch |err| switch (err) {
+        error.PathAlreadyExists => try cwd.openFile(io, lock_path, .{
+            .mode = .read_write,
+            .allow_directory = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .follow_symlinks = false,
+        }),
+        else => return err,
+    };
+    errdefer lock_file.close(io);
+    const stat = try lock_file.stat(io);
+    if (stat.kind != .file) return error.UnsupportedLockType;
+    return lock_file;
+}
+
+fn writeSyncedTemp(
+    io: std.Io,
+    tmp_path: []const u8,
+    parts: []const []const u8,
+    permissions: std.Io.File.Permissions,
+) !FileIdentity {
+    const cwd = std.Io.Dir.cwd();
+    var file = try cwd.createFile(io, tmp_path, .{
+        .exclusive = true,
+        .permissions = permissions,
+    });
+    defer file.close(io);
+    const identity = (try metadataForOpenFile(io, file)).identity;
+    errdefer deleteOwnedTemp(io, tmp_path, identity) catch {};
+    for (parts) |part| try file.writeStreamingAll(io, part);
+    try file.sync(io);
+    return identity;
+}
+
+fn writeSourceTemp(
+    io: std.Io,
+    tmp_path: []const u8,
+    payload: []const u8,
+    source_metadata: SourceMetadata,
+) !FileIdentity {
+    const cwd = std.Io.Dir.cwd();
+    var file = try cwd.createFile(io, tmp_path, .{
+        .exclusive = true,
+        .permissions = privatePermissions(),
+    });
+    defer file.close(io);
+    const identity = (try metadataForOpenFile(io, file)).identity;
+    errdefer deleteOwnedTemp(io, tmp_path, identity) catch {};
+    try file.writeStreamingAll(io, payload);
+    var permissions = source_metadata.stat.permissions;
+    if (source_metadata.uid != null or source_metadata.gid != null) {
+        file.setOwner(io, source_metadata.uid, source_metadata.gid) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => {
+                permissions = permissionsWithoutPrivilegeBits(permissions);
+            },
+            else => return err,
+        };
+    }
+    try file.setPermissions(io, permissions);
+    try file.sync(io);
+    return identity;
+}
+
+fn deleteOwnedTemp(io: std.Io, path: []const u8, expected: FileIdentity) !void {
+    var file = openRegularFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer file.close(io);
+    const actual = try metadataForOpenFile(io, file);
+    if (!sameIdentity(expected, actual.identity)) return error.TempConflict;
+    try std.Io.Dir.cwd().deleteFile(io, path);
+}
+
+fn syncParent(io: std.Io, path: []const u8) !void {
+    // Zig 0.16's std.Io has file sync but no directory-sync operation. The
+    // project is Linux-first, so use an fd opened for real directory access.
+    if (builtin.os.tag != .linux) return;
+    const parent = std.fs.path.dirname(path) orelse ".";
+    var dir = try std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true });
+    defer dir.close(io);
+    while (true) switch (std.os.linux.errno(std.os.linux.fsync(dir.handle))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.DirectorySyncFailed,
+    };
+}
+
+fn sleepNs(ns: u64) void {
+    var request: std.os.linux.timespec = .{
+        .sec = @intCast(ns / std.time.ns_per_s),
+        .nsec = @intCast(ns % std.time.ns_per_s),
+    };
+    var remaining: std.os.linux.timespec = undefined;
+    _ = std.os.linux.nanosleep(&request, &remaining);
+}
+
+fn testPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![]u8 {
+    var dir_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &dir_path);
+    return std.mem.concat(allocator, u8, &.{ dir_path[0..n], "/", name });
+}
+
+fn testWrite(path: []const u8, bytes: []const u8) !void {
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = bytes });
+}
+
+fn testRead(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(1024 * 1024));
+}
+
+fn testExists(path: []const u8) bool {
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return false;
+    return true;
+}
+
+fn testWriteRecord(
+    path: []const u8,
+    base_hash: ContentHash,
+    generation: u64,
+    session_id: SessionId,
+    payload: []const u8,
+) !void {
+    var header: [header_len]u8 = undefined;
+    @memcpy(header[0..8], magic);
+    std.mem.writeInt(u16, header[8..][0..2], version, .little);
+    std.mem.writeInt(u16, header[10..][0..2], header_len, .little);
+    header[12..44].* = base_hash;
+    std.mem.writeInt(u64, header[44..][0..8], generation, .little);
+    std.mem.writeInt(u64, header[52..][0..8], @intCast(payload.len), .little);
+    header[60..92].* = contentHash(payload);
+    header[92..108].* = session_id;
+
+    var file = try std.Io.Dir.cwd().createFile(std.testing.io, path, .{
+        .permissions = privatePermissions(),
+    });
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, &header);
+    try file.writeStreamingAll(std.testing.io, payload);
+    try file.sync(std.testing.io);
+}
+
+test "persistence syncs a real parent directory descriptor" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "directory-sync.txt");
+    defer allocator.free(path);
+    try testWrite(path, "source");
+    try syncParent(std.testing.io, path);
+}
+
+test "persistence holds an exclusive per-source session lock" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "locked.txt");
+    defer allocator.free(path);
+    try testWrite(path, "source");
+
+    const first = try Journal.create(
+        allocator,
+        std.testing.io,
+        path,
+        contentHash("source"),
+        default_debounce_ns,
+        false,
+    );
+    defer first.destroy();
+    try std.testing.expectError(error.WouldBlock, Journal.create(
+        allocator,
+        std.testing.io,
+        path,
+        contentHash("source"),
+        default_debounce_ns,
+        false,
+    ));
+}
+
+test "persistence refuses source and temporary symlinks" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "source.txt");
+    defer allocator.free(path);
+    const source_link = try testPath(allocator, &tmp, "source-link.txt");
+    defer allocator.free(source_link);
+    const victim = try testPath(allocator, &tmp, "victim.txt");
+    defer allocator.free(victim);
+    try testWrite(path, "base");
+    try testWrite(victim, "untouched");
+    try std.Io.Dir.cwd().symLink(std.testing.io, path, source_link, .{});
+    try std.testing.expectError(error.SymLinkLoop, Journal.create(
+        allocator,
+        std.testing.io,
+        source_link,
+        contentHash("base"),
+        default_debounce_ns,
+        false,
+    ));
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "edited");
+    const journal = try Journal.create(
+        allocator,
+        std.testing.io,
+        path,
+        contentHash("base"),
+        default_debounce_ns,
+        false,
+    );
+    try std.Io.Dir.cwd().symLink(std.testing.io, victim, journal.wal_tmp_path, .{});
+    journal.note(&rope, 1, 0);
+    try std.testing.expectError(error.PathAlreadyExists, journal.poll(0));
+    const victim_after = try testRead(allocator, victim);
+    defer allocator.free(victim_after);
+    try std.testing.expectEqualStrings("untouched", victim_after);
+    const temp_stat = try std.Io.Dir.cwd().statFile(
+        std.testing.io,
+        journal.wal_tmp_path,
+        .{ .follow_symlinks = false },
+    );
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, temp_stat.kind);
+    journal.destroyWithoutCheckpoint();
+}
+
+test "persistence checkpoint preserves source mode" {
+    if (std.posix.mode_t == u0) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "mode.txt");
+    defer allocator.free(path);
+    try testWrite(path, "before");
+    var source_file = try openRegularFile(std.testing.io, path);
+    try source_file.setPermissions(std.testing.io, .fromMode(0o640));
+    source_file.close(std.testing.io);
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "after");
+    const journal = try Journal.create(
+        allocator,
+        std.testing.io,
+        path,
+        contentHash("before"),
+        default_debounce_ns,
+        false,
+    );
+    defer journal.destroy();
+    journal.note(&rope, 1, 0);
+    try journal.flush();
+
+    const stat = try std.Io.Dir.cwd().statFile(std.testing.io, path, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o640), stat.permissions.toMode() & 0o7777);
+}
+
+test "persistence ownership fallback strips only set-id mode bits" {
+    if (std.posix.mode_t == u0) return error.SkipZigTest;
+
+    const group_writable = permissionsWithoutPrivilegeBits(.fromMode(0o640));
+    try std.testing.expectEqual(
+        @as(std.posix.mode_t, 0o640),
+        group_writable.toMode() & 0o7777,
+    );
+    const executable = permissionsWithoutPrivilegeBits(.fromMode(0o755));
+    try std.testing.expectEqual(
+        @as(std.posix.mode_t, 0o755),
+        executable.toMode() & 0o7777,
+    );
+    const privileged = permissionsWithoutPrivilegeBits(.fromMode(0o6755));
+    try std.testing.expectEqual(
+        @as(std.posix.mode_t, 0o755),
+        privileged.toMode() & 0o7777,
+    );
+}
+
+test "persistence source size boundary matches journal payload boundary" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "source-boundary.txt");
+    defer allocator.free(path);
+    const lock_path = try makePath(allocator, path, ".nitro-lock");
+    defer allocator.free(lock_path);
+
+    var source_file = try std.Io.Dir.cwd().createFile(std.testing.io, path, .{});
+    try source_file.setLength(std.testing.io, max_payload_bytes);
+    source_file.close(std.testing.io);
+
+    {
+        const loaded = try load(
+            allocator,
+            std.testing.io,
+            path,
+            .limited(max_payload_bytes),
+        );
+        defer allocator.free(loaded.bytes);
+        try std.testing.expectEqual(max_payload_bytes, loaded.bytes.len);
+        try std.testing.expect(!loaded.recovered);
+    }
+
+    source_file = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{
+        .mode = .read_write,
+    });
+    try source_file.setLength(std.testing.io, max_payload_bytes + 1);
+    source_file.close(std.testing.io);
+    try std.testing.expectError(
+        error.SourceTooLarge,
+        load(allocator, std.testing.io, path, .unlimited),
+    );
+    try std.testing.expect(!testExists(lock_path));
+}
+
+test "persistence rejects oversized journal before materializing it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "oversized.txt");
+    defer allocator.free(path);
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
+    try testWrite(path, "base");
+    var wal_file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{
+        .permissions = privatePermissions(),
+    });
+    try wal_file.setLength(std.testing.io, header_len + max_payload_bytes + 1);
+    wal_file.close(std.testing.io);
+
+    try std.testing.expectError(
+        error.JournalTooLarge,
+        load(allocator, std.testing.io, path, .unlimited),
+    );
+}
+
+test "persistence binds checkpoint to exact WAL payload and terminates conflict" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "exact.txt");
+    defer allocator.free(path);
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
+    try testWrite(path, "base");
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "expected");
+    const journal = try Journal.create(
+        allocator,
+        std.testing.io,
+        path,
+        contentHash("base"),
+        default_debounce_ns,
+        false,
+    );
+    journal.note(&rope, 7, 0);
+    try journal.poll(0);
+    try testWriteRecord(wal_path, contentHash("base"), 7, journal.session_id, "other");
+
+    try std.testing.expectError(error.JournalConflict, journal.flush());
+    try std.testing.expect(journal.durable_snapshot != null);
+    try std.testing.expectError(error.JournalConflict, journal.flush());
+    const preserved = try testRead(allocator, wal_path);
+    defer allocator.free(preserved);
+    const record = try parseRecord(preserved, .limited(max_payload_bytes + 1));
+    try std.testing.expectEqualStrings("other", record.payload);
+    journal.destroyWithoutCheckpoint();
+}
+
+test "persistence retries a failed WAL from a later poll" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "retry.txt");
+    defer allocator.free(path);
+    try testWrite(path, "base");
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "latest");
+    const journal = try Journal.create(
+        allocator,
+        std.testing.io,
+        path,
+        contentHash("base"),
+        default_debounce_ns,
+        false,
+    );
+    try testWrite(journal.wal_tmp_path, "collision");
+    journal.note(&rope, 1, 0);
+    try std.testing.expectError(error.PathAlreadyExists, journal.poll(0));
+    try std.testing.expect(journal.pending != null);
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, journal.wal_tmp_path);
+
+    try journal.poll(wal_retry_initial_ns - 1);
+    try std.testing.expect(journal.pending != null);
+    try journal.poll(wal_retry_initial_ns);
+    try std.testing.expectEqual(@as(?u64, 1), journal.durable_generation);
+    try std.testing.expect(journal.pending == null);
+    journal.destroyWithoutCheckpoint();
+}
+test "persistence recovers byte-exact content from the crash window WAL" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "document.txt");
+    defer allocator.free(path);
+    try testWrite(path, "base\n");
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "edited \xf0\x9f\x8c\x8d\nsecond line\n");
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("base\n"), default_debounce_ns, false);
+    journal.note(&rope, 1, 0);
+    try journal.poll(0);
+
+    const source_before = try testRead(allocator, path);
+    defer allocator.free(source_before);
+    try std.testing.expectEqualStrings("base\n", source_before);
+    journal.destroyWithoutCheckpoint();
+
+    const loaded = try load(allocator, std.testing.io, path, .limited(1024 * 1024));
+    defer allocator.free(loaded.bytes);
+    try std.testing.expect(loaded.recovered);
+    try std.testing.expectEqualStrings("edited \xf0\x9f\x8c\x8d\nsecond line\n", loaded.bytes);
+}
+
+test "persistence debounce leaves source unchanged until due" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "debounce.txt");
+    defer allocator.free(path);
+    try testWrite(path, "old");
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "new");
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("old"), default_debounce_ns, false);
+    defer journal.destroy();
+    journal.note(&rope, 1, 10);
+    try journal.poll(10);
+    try journal.poll(10 + default_debounce_ns - 1);
+
+    const before = try testRead(allocator, path);
+    defer allocator.free(before);
+    try std.testing.expectEqualStrings("old", before);
+    try journal.poll(10 + default_debounce_ns);
+    const after = try testRead(allocator, path);
+    defer allocator.free(after);
+    try std.testing.expectEqualStrings("new", after);
+}
+
+test "persistence flush checkpoints exact latest UTF-8 and removes WAL" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "flush.txt");
+    defer allocator.free(path);
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
+    try testWrite(path, "seed");
+
+    const expected = "Gr\xc3\xbc\xc3\x9fe, \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x91\x8b\n";
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, expected);
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("seed"), default_debounce_ns, false);
+    defer journal.destroy();
+    journal.note(&rope, 9, 0);
+    try journal.flush();
+
+    const actual = try testRead(allocator, path);
+    defer allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expect(!testExists(wal_path));
+}
+
+test "persistence preserves corrupt and externally conflicted journals" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "conflict.txt");
+    defer allocator.free(path);
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
+    try testWrite(path, "base");
+
+    const torn = "NITROWAL\x01\x00torn";
+    try testWrite(wal_path, torn);
+    try std.testing.expectError(error.InvalidJournal, load(allocator, std.testing.io, path, .limited(1024 * 1024)));
+    const torn_after = try testRead(allocator, wal_path);
+    defer allocator.free(torn_after);
+    try std.testing.expectEqualStrings(torn, torn_after);
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path);
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "journal edit");
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("base"), default_debounce_ns, false);
+    journal.note(&rope, 1, 0);
+    try journal.poll(0);
+    journal.destroyWithoutCheckpoint();
+    const wal_before = try testRead(allocator, wal_path);
+    defer allocator.free(wal_before);
+
+    const corrupt = try allocator.dupe(u8, wal_before);
+    defer allocator.free(corrupt);
+    corrupt[corrupt.len - 1] ^= 0xff;
+    try testWrite(wal_path, corrupt);
+    try std.testing.expectError(error.InvalidJournal, load(allocator, std.testing.io, path, .limited(1024 * 1024)));
+    const corrupt_after = try testRead(allocator, wal_path);
+    defer allocator.free(corrupt_after);
+    try std.testing.expectEqualSlices(u8, corrupt, corrupt_after);
+    try testWrite(wal_path, wal_before);
+
+    try testWrite(path, "external edit");
+    try std.testing.expectError(error.SourceConflict, load(allocator, std.testing.io, path, .limited(1024 * 1024)));
+    const source_after = try testRead(allocator, path);
+    defer allocator.free(source_after);
+    try std.testing.expectEqualStrings("external edit", source_after);
+    const wal_after = try testRead(allocator, wal_path);
+    defer allocator.free(wal_after);
+    try std.testing.expectEqualSlices(u8, wal_before, wal_after);
+}
+
+test "persistence coalesces rapid generations to latest recovery and checkpoint" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "rapid.txt");
+    defer allocator.free(path);
+    try testWrite(path, "zero");
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("zero"), default_debounce_ns, false);
+    for (1..21) |generation| {
+        try rope.insert(rope.length(), if (generation % 2 == 0) "\xce\xb2" else "a");
+        journal.note(&rope, @intCast(generation), 0);
+    }
+    try journal.poll(0);
+    journal.destroyWithoutCheckpoint();
+
+    const recovered = try load(allocator, std.testing.io, path, .limited(1024 * 1024));
+    defer allocator.free(recovered.bytes);
+    const expected = try rope.bytes(allocator);
+    defer allocator.free(expected);
+    try std.testing.expect(recovered.recovered);
+    try std.testing.expectEqualSlices(u8, expected, recovered.bytes);
+
+    var recovered_rope = Rope.init(allocator);
+    defer recovered_rope.deinit();
+    try recovered_rope.insert(0, recovered.bytes);
+    const checkpoint = try Journal.create(allocator, std.testing.io, path, recovered.base_hash, default_debounce_ns, false);
+    defer checkpoint.destroy();
+    checkpoint.note(&recovered_rope, 20, 0);
+    try checkpoint.flush();
+    const source = try testRead(allocator, path);
+    defer allocator.free(source);
+    try std.testing.expectEqualSlices(u8, expected, source);
+}
+
+test "persistence removes clean stale WAL after completed source replacement" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "stale.txt");
+    defer allocator.free(path);
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
+    try testWrite(path, "before");
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "after \xe2\x9c\x93");
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("before"), default_debounce_ns, false);
+    journal.note(&rope, 1, 0);
+    try journal.poll(0);
+    journal.destroyWithoutCheckpoint();
+    try std.testing.expect(testExists(wal_path));
+
+    try testWrite(path, "after \xe2\x9c\x93");
+    const loaded = try load(allocator, std.testing.io, path, .limited(1024 * 1024));
+    defer allocator.free(loaded.bytes);
+    try std.testing.expect(!loaded.recovered);
+    try std.testing.expectEqualStrings("after \xe2\x9c\x93", loaded.bytes);
+    try std.testing.expect(!testExists(wal_path));
+}

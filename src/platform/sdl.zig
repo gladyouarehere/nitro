@@ -36,6 +36,18 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
         // Everything below ignores repeats.
         c.SDLK_HOME => return if (!repeat) .cursor_home else null,
         c.SDLK_END => return if (!repeat) .cursor_end else null,
+        c.SDLK_SPACE => {
+            if (!ctrl or repeat or composition_len > 0) return null;
+            return .completion_request;
+        },
+        c.SDLK_TAB => {
+            if (repeat or composition_len > 0) return null;
+            return .completion_accept;
+        },
+        c.SDLK_ESCAPE => {
+            if (repeat or composition_len > 0) return null;
+            return .completion_dismiss;
+        },
         c.SDLK_RETURN, c.SDLK_KP_ENTER => {
             if (repeat) return null;
             if (composition_len > 0) return null; // IME confirms the commit with Return
@@ -218,6 +230,19 @@ test "key mapping matrix" {
     try expectMap(c.SDLK_RETURN, none, false, 3, null);
     try expectMap(c.SDLK_KP_ENTER, none, false, 1, null);
 
+    // Ghost completion controls are non-repeating and stay out of an active
+    // IME composition: Ctrl+Space requests, Tab accepts, Escape dismisses.
+    try expectMap(c.SDLK_SPACE, ctrl, false, 0, .completion_request);
+    try expectMap(c.SDLK_SPACE, none, false, 0, null);
+    try expectMap(c.SDLK_SPACE, ctrl, true, 0, null);
+    try expectMap(c.SDLK_SPACE, ctrl, false, 1, null);
+    try expectMap(c.SDLK_TAB, none, false, 0, .completion_accept);
+    try expectMap(c.SDLK_TAB, none, true, 0, null);
+    try expectMap(c.SDLK_TAB, none, false, 1, null);
+    try expectMap(c.SDLK_ESCAPE, none, false, 0, .completion_dismiss);
+    try expectMap(c.SDLK_ESCAPE, none, true, 0, null);
+    try expectMap(c.SDLK_ESCAPE, none, false, 1, null);
+
     // Ctrl+Z undo, Ctrl+Shift+Z redo, Ctrl+Y redo; everything else ignored.
     try expectMap(c.SDLK_Z, ctrl, false, 0, .undo);
     try expectMap(c.SDLK_Z, ctrl | shift, false, 0, .redo);
@@ -235,7 +260,6 @@ test "key mapping matrix" {
 
     // Unmapped keys produce nothing (letters arrive as TEXT_INPUT).
     try expectMap(c.SDLK_A, none, false, 0, null);
-    try expectMap(c.SDLK_ESCAPE, none, false, 0, null);
 }
 
 test "updateComposition replaces and clears owned text" {

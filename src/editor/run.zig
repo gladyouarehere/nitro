@@ -1,10 +1,12 @@
-//! editor/run — the interactive editable view and latency overlay.
+//! editor/run — interactive view, latency overlay, and durable file sessions.
 //!
 //! Owns the real window loop: SDL platform -> headless harness -> per-frame
 //! arena layout -> quad batch -> Vulkan present, plus the honest latency
-//! overlay. Motion is presentation-only: critically damped springs animate
-//! document scroll and caret geometry here without entering the deterministic
-//! editor core.
+//! overlay. File-backed sessions feed immutable rope snapshots to the
+//! persistence worker; the frame thread only queues snapshots and drains
+//! acknowledgements. Motion is presentation-only: critically damped springs
+//! animate document scroll and caret geometry here without entering the
+//! deterministic editor core.
 //!
 //! ---------------------------------------------------------------------------
 //! Frame loop
@@ -27,19 +29,30 @@
 //!    commits (one undo step, through the command layer, decision #15) only
 //!    once the whole text is pushed, fully revealed and every span is at
 //!    rest, which is what makes the commit reflow nothing.
-//! 3. Cursor-follow scroll: update the discrete logical `scroll_top`, then
+//! 2.1 Ghost completion controller: Ctrl+Space or the 450ms idle debounce
+//!    queues a versioned sidecar request; Tab accepts, Escape and ordinary
+//!    input cancel. Pipe IO/JSON stay on the AI worker. Fixed SPSC events are
+//!    checked against latest request id, command generation, and cursor seam.
+//!    Multi-line bytes are composed only in the frame arena and use a
+//!    critically damped opacity spring; acceptance is one EditorState insert.
+//! 3. Persistence: after ordinary input and a possible staged commit, compare
+//!    the command-history generation once. A changed generation queues one
+//!    O(1) content snapshot, then non-blocking `Journal.poll` drains worker
+//!    acknowledgements and drives the debounce. Staged preview bytes never
+//!    enter the journal. Clean exit explicitly flushes the newest generation.
+//! 4. Cursor-follow scroll: update the discrete logical `scroll_top`, then
 //!    retarget the presentation scroll spring in document pixels. Cursor x/y
 //!    targets are likewise derived from the complete logical cursor line.
 //!    All three springs step exactly once from one capped monotonic delta,
 //!    and so does the span animator.
-//! 4. Per-frame arena reset (`.retain_capacity`) -> build quads. THIS arena
+//! 5. Per-frame arena reset (`.retain_capacity`) -> build quads. THIS arena
 //!    is the allocator the zero-alloc frame-path contract (batcher docs,
 //!    perf rule #2) refers to: every per-frame allocation — UTF-8 decode,
 //!    line layout, staged preview text, batch buffers — comes from it, so
 //!    steady-state frames are heap-neutral (capacity is retained across
 //!    frames; only glyph-cache and GPU-side growth touch the long-lived
 //!    allocator). Animated spans live in stack arrays and never allocate.
-//! 5. Document text: intersect the animated fractional scroll with the content
+//! 6. Document text: intersect the animated fractional scroll with the content
 //!    viewport, then shape visible lines at document y minus animated scroll.
 //!    The line source is the harness display list, except while an edit is
 //!    staged, when it is staging's arena-owned byte preview. The preview is
@@ -52,27 +65,29 @@
 //!    doubles as its opacity multiplier: text fades in exactly as fast as it
 //!    widens, and revealed-but-uncommitted glyphs draw in `staged_color`.
 //!    A content scissor keeps text, caret, and IME geometry below the overlay.
-//! 6. Cursor: pixel x target = sum of glyph advances over the codepoints that
+//! 7. Cursor: pixel x target = sum of glyph advances over the codepoints that
 //!    START within the first `cursor_col` bytes (a column landing mid-codepoint
 //!    counts that codepoint's full advance; bucket-0 atlas lookups are fine
 //!    because advances are subpixel-bucket independent). The animated x is
 //!    offset by the content left inset only while rendering. The 2px solid
 //!    caret remains blink-gated.
-//! 7. IME: platform.composition.text is drawn from the same animated caret
+//! 8. IME: platform.composition.text is drawn from the same animated caret
 //!    point; platform.setCaretArea anchors the candidate window every frame
 //!    (window coordinates — scaled from drawable pixels for
 //!    HIGH_PIXEL_DENSITY), even when the content scissor clips the caret.
-//! 8. Latency overlay (risk #4 honesty): rolling 120-frame ring of full
+//! 9. Latency overlay (risk #4 honesty): rolling 120-frame ring of full
 //!    frame times (p50/p99/max) and an input-process->submit window recorded
 //!    ONLY on frames whose pump appended >= 1 event. Its start is taken after
 //!    the SDL pump and its endpoint is the successful vkQueueSubmit return.
 //!    The photon number is pure vblank estimation — 1/vsync_hz minus the
 //!    measured acquire wait, floored at 0 — and is labeled "est".
-//! 9. Queue every lazy atlas write discovered while building the frame, then
+//! 10. Queue every lazy atlas write discovered while building the frame, then
 //!    Renderer.draw (resize -> explicit recreate; device loss -> the renderer
 //!    recovers internally, drops the frame, and uploads a full atlas snapshot).
+//! 11. Record successful-submit latency and advance the presented-frame count.
 //!
-//! Exit: max_frames reached or window closed; RunStats printed to stderr.
+//! Exit: max_frames reached or window closed; durable file sessions flush,
+//! then RunStats are printed to stderr.
 
 const std = @import("std");
 const platform_mod = @import("../platform/sdl.zig");
@@ -84,7 +99,13 @@ const shape = @import("../text/shape.zig");
 const harness_mod = @import("../core/harness.zig");
 const anim_mod = @import("../ui/root.zig").anim;
 const staging_mod = @import("staging.zig");
+const highlight_mod = @import("highlight.zig");
 const rope_mod = @import("../buffer/rope.zig");
+const persistence_mod = @import("persistence.zig");
+const ghost_mod = @import("ghost.zig");
+const state_mod = @import("state.zig");
+const ai_client_mod = @import("../ai/client.zig");
+const ai_protocol = @import("../ai/protocol.zig");
 
 // Version lives in main (the exe root); a file-level import cycle on a
 // comptime const is fine in Zig and keeps the version single-sourced.
@@ -109,9 +130,103 @@ pub const RunOptions = struct {
     stream_chunk_bytes: usize = 4,
     /// Frames between two simulated stream chunks.
     stream_frames_per_chunk: usize = 2,
+    /// Open this file as a durable editor session. Startup recovery, command-
+    /// layer seeding, write-ahead snapshots, and debounced checkpoints are
+    /// automatic; no-file sessions remain memory-only.
+    file_path: ?[]const u8 = null,
+    /// Offline deterministic completion injected through the same ghost
+    /// controller as sidecar chunks. It is display-only unless accepted.
+    ghost_demo: ?[]const u8 = null,
+    /// Accept `ghost_demo` on this presented-frame index.
+    ghost_accept_frame: ?u64 = null,
+    /// Optional real sidecar completion configuration. When `ai_model` is
+    /// present, Ctrl+Space and the idle debounce issue streamed requests.
+    ai_provider: ai_protocol.Provider = .llama_cpp,
+    ai_model: ?[]const u8 = null,
+    ai_base_url: ?[]const u8 = null,
+    sidecar_path: []const u8 = "./zig-out/bin/sidecar",
     font_path: []const u8 = "/usr/share/fonts/TTF/DejaVuSans.ttf",
     font_px: u32 = 20,
 };
+
+// ---------------------------------------------------------------------------
+// LSP diagnostics (Phase 3)
+// ---------------------------------------------------------------------------
+
+const lsp_mod = @import("../lsp/root.zig");
+
+/// One server diagnostic reduced to renderable byte offsets over the LSP
+/// document mirror.
+pub const DiagSpan = struct { start: usize, end: usize, severity: u8 };
+
+/// C-family language id for a path's extension, or null when the file is
+/// outside the LSP scope (Phase 3 scope: C-family servers only).
+pub fn languageIdForPath(path: []const u8) ?[]const u8 {
+    const ext_start = std.mem.lastIndexOfScalar(u8, path, '.') orelse return null;
+    const ext = path[ext_start + 1 ..];
+    for ([_][]const u8{ "c", "h" }) |e| {
+        if (std.ascii.eqlIgnoreCase(ext, e)) return "c";
+    }
+    for ([_][]const u8{ "cpp", "cxx", "cc", "c++", "hpp", "hxx", "hh" }) |e| {
+        if (std.ascii.eqlIgnoreCase(ext, e)) return "cpp";
+    }
+    return null;
+}
+
+/// Underline color for an LSP severity (1=Error 2=Warning 3=Information 4=Hint).
+pub fn severityColor(severity: u8) [4]u8 {
+    return switch (severity) {
+        1 => .{ 0xE0, 0x5C, 0x5C, 255 }, // error: red
+        2 => .{ 0xE5, 0xC0, 0x7B, 255 }, // warning: yellow
+        else => .{ 0x61, 0xAF, 0xEF, 255 }, // info/hint/unknown: blue
+    };
+}
+
+/// Index of the FIRST codepoint at-or-after `byte` within one line (a
+/// byte inside a multi-byte codepoint snaps forward past it; past-the-end
+/// clamps to the codepoint count). End-exclusive span ends therefore map
+/// to the correct exclusive codepoint index.
+pub fn cpIndexAtByte(line: []const u8, byte: usize) usize {
+    var cp: usize = 0;
+    var i: usize = 0;
+    const clamped = @min(byte, line.len);
+    while (i < clamped) {
+        i += 1;
+        while (i < line.len and (line[i] & 0xC0) == 0x80) i += 1;
+        cp += 1;
+    }
+    return cp;
+}
+
+/// Converts server diagnostics to sorted byte spans over `text` (the LSP
+/// mirror whose `index` maps the UTF-16 positions). Reversed ranges are
+/// normalized; empty ranges are kept as a one-codepoint underline tick.
+pub fn diagnosticSpans(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    index: *const lsp_mod.position.LineIndex,
+    items: []const lsp_mod.protocol.Diagnostic,
+) ![]DiagSpan {
+    const position = lsp_mod.position;
+    const spans = try allocator.alloc(DiagSpan, items.len);
+    errdefer allocator.free(spans);
+    for (items, 0..) |item, i| {
+        const start = position.positionToByte(text, index, item.range.start);
+        const end = position.positionToByte(text, index, item.range.end);
+        spans[i] = .{
+            .start = @min(start, end),
+            .end = @max(start, end),
+            .severity = item.severity orelse 3,
+        };
+    }
+    std.mem.sort(DiagSpan, spans, {}, diagSpanLessThan);
+    return spans;
+}
+
+fn diagSpanLessThan(_: void, a: DiagSpan, b: DiagSpan) bool {
+    if (a.start != b.start) return a.start < b.start;
+    return a.end < b.end;
+}
 
 pub const RunStats = struct {
     frames: u64,
@@ -125,12 +240,34 @@ pub const RunStats = struct {
     input_sample_count: u64,
     /// Display refresh used for the photon estimate.
     vsync_hz: f32,
+    /// Completed device-loss recoveries (destroy + re-init) the renderer
+    /// performed this session — risk #5 evidence. Zero unless the driver
+    /// reset or the fault injector fired.
+    device_lost_recoveries: u64 = 0,
     /// `--stream` demo outcome: bytes the typewriter actually revealed and
     /// whether the staged edit reached `Staging.commit`. Both stay at
     /// zero/false when no stream demo ran, which is what keeps the stats
     /// line unchanged for every other invocation.
     stream_revealed_bytes: usize = 0,
     stream_committed: bool = false,
+    /// LSP diagnostics evidence (Phase 3): number of diagnostic byte spans
+    /// in the render store at exit and the number of frames that drew at
+    /// least one underline. Both stay zero when no LSP session ran.
+    lsp_diag_spans: usize = 0,
+    lsp_diag_frames: u64 = 0,
+    lsp_active: bool = false,
+    /// Ghost completion evidence. The fields stay zero/false if neither the
+    /// offline demo nor a real sidecar proposal became visible.
+    ghost_visible_frames: u64 = 0,
+    ghost_lines: usize = 0,
+    ghost_alpha_first: f32 = 0,
+    ghost_alpha_peak: f32 = 0,
+    ghost_alpha_last: f32 = 0,
+    ghost_accepted: bool = false,
+    ghost_stale_drops: u64 = 0,
+    ghost_cancellations: u64 = 0,
+    ghost_request_drops: u64 = 0,
+    ai_active: bool = false,
 };
 
 // ---------------------------------------------------------------------------
@@ -158,8 +295,31 @@ pub const ime_color: [4]u8 = .{ 0x8A, 0xD8, 0xB4, 255 };
 /// that these glyphs are a proposal living in the shadow rope, not document
 /// content. It becomes `text_color` the instant the edit commits.
 pub const staged_color: [4]u8 = .{ 0x7A, 0xB8, 0xF0, 255 };
+/// Display-only completion text. Alpha is multiplied by the ghost spring;
+/// unlike staged edits, ghost layout uses full advances immediately.
+pub const ghost_color: [4]u8 = .{ 0x78, 0x82, 0x91, 255 };
+
+/// Fixed syntax palette (Phase 3), indexed by `highlight.TokenKind`. `none`
+/// is the default text color; the rest are a small dark-theme set.
+pub const token_colors = [8][4]u8{
+    text_color, // none
+    .{ 0x6A, 0x73, 0x7D, 255 }, // comment: gray
+    .{ 0xC7, 0x92, 0xEA, 255 }, // keyword: purple
+    .{ 0xE5, 0xC0, 0x7B, 255 }, // type: gold
+    .{ 0x89, 0xCA, 0x78, 255 }, // string: green
+    .{ 0xF7, 0x8C, 0x6C, 255 }, // number: orange
+    .{ 0x61, 0xAF, 0xEF, 255 }, // function: blue
+    .{ 0xE0, 0x7B, 0xBE, 255 }, // constant: magenta
+};
+
+/// Capture-class color for a token kind.
+pub fn tokenColor(kind: highlight_mod.TokenKind) [4]u8 {
+    return token_colors[@intFromEnum(kind)];
+}
 
 pub const font_read_limit: std.Io.Limit = .limited(64 * 1024 * 1024);
+/// Read limit for `--file` seeding.
+pub const source_read_limit: std.Io.Limit = .limited(16 * 1024 * 1024);
 /// After a frame's events are applied, recycle text_buf: keep capacity under
 /// this threshold (zero-alloc steady state), free it beyond (a paste-heavy
 /// session must not pin megabytes forever).
@@ -536,17 +696,18 @@ pub fn formatInputLine(buf: []u8, p99_ns: u64, sample_count: u64, photon_ms: f32
 pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
     const head = if (stats.input_sample_count == 0) std.fmt.bufPrint(
         buf,
-        "nitro: frames={d} frame p50={d:.2}ms p99={d:.2}ms max={d:.2}ms input-process->submit p99=n/a input_samples=0 vsync={d:.0}Hz",
+        "nitro: frames={d} frame p50={d:.2}ms p99={d:.2}ms max={d:.2}ms input-process->submit p99=n/a input_samples=0 vsync={d:.0}Hz device_lost_recoveries={d}",
         .{
             stats.frames,
             nsToMs(stats.frame_p50_ns),
             nsToMs(stats.frame_p99_ns),
             nsToMs(stats.frame_max_ns),
             stats.vsync_hz,
+            stats.device_lost_recoveries,
         },
     ) catch return buf[0..0] else std.fmt.bufPrint(
         buf,
-        "nitro: frames={d} frame p50={d:.2}ms p99={d:.2}ms max={d:.2}ms input-process->submit p99={d:.2}ms input_samples={d} vsync={d:.0}Hz",
+        "nitro: frames={d} frame p50={d:.2}ms p99={d:.2}ms max={d:.2}ms input-process->submit p99={d:.2}ms input_samples={d} vsync={d:.0}Hz device_lost_recoveries={d}",
         .{
             stats.frames,
             nsToMs(stats.frame_p50_ns),
@@ -555,28 +716,92 @@ pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
             nsToMs(stats.input_process_to_submit_p99_ns),
             stats.input_sample_count,
             stats.vsync_hz,
+            stats.device_lost_recoveries,
         },
     ) catch return buf[0..0];
 
     // The stream segment appears only for a `--stream` run, so every other
     // invocation's line is byte-identical to what it was before staging
     // existed. A truncated tail keeps the head rather than losing the line.
-    if (stats.stream_revealed_bytes == 0 and !stats.stream_committed) return head;
-    const tail = std.fmt.bufPrint(buf[head.len..], " stream_revealed={d}B stream_committed={}", .{
-        stats.stream_revealed_bytes,
-        stats.stream_committed,
-    }) catch return head;
-    return buf[0 .. head.len + tail.len];
+    var end = head.len;
+    if (stats.stream_revealed_bytes != 0 or stats.stream_committed) {
+        const tail = std.fmt.bufPrint(buf[end..], " stream_revealed={d}B stream_committed={}", .{
+            stats.stream_revealed_bytes,
+            stats.stream_committed,
+        }) catch return buf[0..end];
+        end += tail.len;
+    }
+    // The LSP segment appears only for sessions with a server attached.
+    if (stats.lsp_active) {
+        const tail = std.fmt.bufPrint(buf[end..], " lsp_diag_spans={d} lsp_diag_frames={d}", .{
+            stats.lsp_diag_spans,
+            stats.lsp_diag_frames,
+        }) catch return buf[0..end];
+        end += tail.len;
+    }
+    if (stats.ai_active or stats.ghost_visible_frames != 0 or stats.ghost_accepted or
+        stats.ghost_stale_drops != 0 or stats.ghost_cancellations != 0 or
+        stats.ghost_request_drops != 0)
+    {
+        const tail = std.fmt.bufPrint(
+            buf[end..],
+            " ghost_frames={d} ghost_lines={d} ghost_alpha={d:.3}->{d:.3} peak={d:.3} ghost_accepted={} ghost_stale={d} ghost_cancelled={d} ghost_request_drops={d}",
+            .{
+                stats.ghost_visible_frames,
+                stats.ghost_lines,
+                stats.ghost_alpha_first,
+                stats.ghost_alpha_last,
+                stats.ghost_alpha_peak,
+                stats.ghost_accepted,
+                stats.ghost_stale_drops,
+                stats.ghost_cancellations,
+                stats.ghost_request_drops,
+            },
+        ) catch return buf[0..end];
+        end += tail.len;
+    }
+    return buf[0..end];
 }
 
 /// Estimated input->photon latency (risk #4 honesty): pure vblank math —
-/// 1/vsync_hz minus this frame's measured acquire wait, floored at 0. The
 /// real value is not observable from the CPU; the overlay labels it "est".
+/// 1/vsync_hz minus this frame's measured acquire wait, floored at 0. The
 pub fn photonEstimateMs(vsync_hz: f32, acquire_wait_ns: u64) f32 {
     if (!std.math.isFinite(vsync_hz) or vsync_hz <= 0) return 0;
     return @max(0.0, 1000.0 / vsync_hz - nsToMs(acquire_wait_ns));
 }
 
+/// Deinitializes and frees a heap-allocated LSP client (Client.deinit
+/// assumes value semantics and does not free the struct itself).
+fn deinitClient(c: *lsp_mod.client.Client, allocator: std.mem.Allocator) void {
+    c.deinit();
+    allocator.destroy(c);
+}
+
+fn deinitAiClient(c: *ai_client_mod.Client, allocator: std.mem.Allocator) void {
+    c.deinit();
+    allocator.destroy(c);
+}
+
+fn issueCompletion(
+    allocator: std.mem.Allocator,
+    client: *ai_client_mod.Client,
+    ghost: *ghost_mod.Ghost,
+    editor: *state_mod.EditorState,
+    options: RunOptions,
+) !i64 {
+    const document = try editor.buffer.bytes(allocator);
+    defer allocator.free(document);
+    const id = try client.requestCompletion(
+        options.ai_provider,
+        options.ai_model.?,
+        options.ai_base_url,
+        document,
+        editor.cursor,
+    );
+    if (ghost.begin(id, editor.history.generation(), editor.cursor)) |old| client.cancel(old);
+    return id;
+}
 // ---------------------------------------------------------------------------
 // The run loop
 // ---------------------------------------------------------------------------
@@ -683,9 +908,175 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     // `staging.deinit()` before `h.deinit()`, never the other way round.
     var staging = staging_mod.Staging.init(allocator, h.editor());
     defer staging.deinit();
+    // Ghost storage is fully reserved before the loop. Its spring and preview
+    // are presentation-only; acceptance calls EditorState.insertText.
+    var ghost = try ghost_mod.Ghost.init(allocator);
+    defer ghost.deinit();
+    // Syntax highlighter (Phase 3): owns the tree-sitter parser + worker
+    // thread. The frame thread only observes mutations, feeds the request
+    // ring, and drains token results — it never parses (decision #12).
+    var highlight = try highlight_mod.Highlighter.create(allocator, true);
+    defer highlight.destroy();
+    highlight.observe(h.editor());
+
+    // A journal pins immutable rope roots for its worker. Declare its teardown
+    // after the highlighter and before the editor-owner defers: destroy joins
+    // the persistence worker and releases every pin on this frame thread while
+    // `h` is still alive, including on errors after work was submitted.
+    var journal: ?*persistence_mod.Journal = null;
+    defer if (journal) |j| j.destroy();
+    var journal_noted_gen = h.editor().history.generation();
+
+    if (options.file_path) |path| {
+        const loaded = persistence_mod.load(
+            allocator,
+            io,
+            path,
+            source_read_limit,
+        ) catch |err| switch (err) {
+            error.FileNotFound => return error.SourceNotFound,
+            else => return err,
+        };
+        // One transaction through the command layer seeds either source or
+        // recovered WAL content (decision #15). Until ownership transfers to
+        // the highlighter below, every failing path releases the loaded bytes.
+        h.editor().insertText(loaded.bytes) catch |err| {
+            allocator.free(loaded.bytes);
+            return err;
+        };
+        // The direct seed insert bypassed the harness event loop: rebuild the
+        // display list before any renderer, highlighter, or LSP consumer sees
+        // the document.
+        h.refreshDisplay() catch |err| {
+            allocator.free(loaded.bytes);
+            return err;
+        };
+        // Transfers the one owned allocation exactly once. The rope already
+        // holds its command-layer copy.
+        highlight.provideFullSource(loaded.bytes);
+
+        journal = try persistence_mod.Journal.create(
+            allocator,
+            io,
+            path,
+            loaded.base_hash,
+            persistence_mod.default_debounce_ns,
+            true,
+        );
+        journal_noted_gen = h.editor().history.generation();
+        // Recovery must checkpoint even if the user exits without editing.
+        // The recovered WAL is already durable; note schedules its source
+        // replacement through the same generation-gated state machine.
+        if (loaded.recovered) {
+            journal.?.note(
+                &h.editor().buffer,
+                journal_noted_gen,
+                nowNs(io),
+            );
+        }
+    } else {
+        highlight.provideFullSource(try h.editor().buffer.bytes(allocator));
+    }
+    highlight.schedule(h.editor().history.generation());
+    // If a later subsystem fails after accepting a command but before the
+    // ordinary per-frame gate, submit that newest generation before journal
+    // teardown joins its worker. Already-noted generations remain one-shot.
+    errdefer {
+        if (journal) |j| {
+            const generation = h.editor().history.generation();
+            if (generation != journal_noted_gen) {
+                j.note(&h.editor().buffer, generation, nowNs(io));
+                journal_noted_gen = generation;
+            }
+        }
+    }
     var animator = anim_mod.Animator.init(.{});
     // Live `stream_demo` edit, pre-staged at the user's current cursor so all
     // staging-buffer growth happens before the frame loop.
+
+    // LSP client (Phase 3): attached only for C-family files when a server
+    // binary can be spawned. Everything below runs through the client's
+    // non-blocking API; the frame thread never waits on the server.
+    const lsp_debounce_ns: u64 = 300 * std.time.ns_per_ms;
+    var lsp_client: ?*lsp_mod.client.Client = null;
+    var lsp_language: ?[]const u8 = null;
+    var lsp_phase: enum { initializing, ready, failed } = .initializing;
+    // Editor generation of the last sync issued to the server; the view
+    // renders diagnostics only when their snapshot generation matches the
+    // current display generation (risk #6, view side).
+    var lsp_synced_gen: u64 = 0;
+    var lsp_dirty_since_ns: u64 = 0;
+    var lsp_dirty_gen: u64 = 0;
+    var lsp_snapshot_version: i64 = -1;
+    var diag_spans: []DiagSpan = &.{};
+    var diag_gen: u64 = 0;
+    var lsp_diag_frames: u64 = 0;
+    defer allocator.free(diag_spans);
+    defer if (lsp_client) |c| deinitClient(c, allocator);
+    lsp_setup: {
+        const lang = languageIdForPath(options.file_path orelse break :lsp_setup) orelse
+            break :lsp_setup;
+        lsp_language = lang;
+        const c = allocator.create(lsp_mod.client.Client) catch break :lsp_setup;
+        // The uri wants an absolute file:// path; getcwd via the raw syscall
+        // (the server resolves relative references against its own cwd, which
+        // this process spawned it with).
+        var cwd_buf: [4096]u8 = undefined;
+        const cwd_len = std.os.linux.getcwd(&cwd_buf, cwd_buf.len);
+        const raw = options.file_path.?;
+        const abs = if (raw.len > 0 and raw[0] == '/')
+            raw
+        else if (cwd_len > 1)
+            std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd_buf[0..cwd_len], raw }) catch break :lsp_setup
+        else
+            raw;
+        const uri = std.fmt.allocPrint(allocator, "file://{s}", .{abs}) catch {
+            if (abs.ptr != raw.ptr) allocator.free(abs);
+            break :lsp_setup;
+        };
+        if (abs.ptr != raw.ptr) allocator.free(abs);
+        c.* = lsp_mod.client.Client.init(allocator, uri, lang) catch {
+            allocator.free(uri);
+            break :lsp_setup;
+        };
+        // Same spawn candidates as before the lsp-module fixes; the client's
+        // own spawn path builds the PipeTransport, wires the worker thread,
+        // and owns child + Io.Threaded for teardown.
+        const candidates = [_][]const []const u8{
+            &.{"clangd"},
+            &.{"/usr/bin/clangd"},
+            &.{"/usr/local/bin/clangd"},
+        };
+        var spawned = false;
+        for (candidates) |argv| {
+            c.spawn(argv) catch continue;
+            spawned = true;
+            break;
+        }
+        if (!spawned) {
+            deinitClient(c, allocator);
+            break :lsp_setup;
+        }
+        c.initialize() catch {
+            deinitClient(c, allocator);
+            break :lsp_setup;
+        };
+        lsp_client = c;
+    }
+    // AI sidecar (Phase 4): explicit configuration enables real requests.
+    // The child pipes are owned by a worker; the frame thread touches only
+    // fixed SPSC events. A dead sidecar disables completion for this session.
+    var ai_client: ?*ai_client_mod.Client = null;
+    defer if (ai_client) |c| deinitAiClient(c, allocator);
+    if (options.ai_model != null) {
+        const client = try allocator.create(ai_client_mod.Client);
+        errdefer allocator.destroy(client);
+        client.* = ai_client_mod.Client.init(allocator);
+        errdefer client.deinit();
+        try client.spawn(&.{options.sidecar_path});
+        ai_client = client;
+    }
+
     var staged_edit: ?staging_mod.Id = null;
     if (options.stream_demo) |stream_text| {
         const at = h.editor().cursor;
@@ -693,15 +1084,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         try staging.reserve(id, stream_text.len);
         staged_edit = id;
     }
+    // Offline smoke injection follows the same request/chunk/terminal API as
+    // the sidecar consumer and therefore exercises the actual render/accept
+    // path without provider credentials or network access.
+    if (options.ghost_demo) |text| {
+        _ = ghost.begin(1, h.editor().history.generation(), h.editor().cursor);
+        _ = try ghost.append(1, 0, text, h.editor().history.generation(), h.editor().cursor);
+        _ = ghost.finish(1, h.editor().history.generation(), h.editor().cursor);
+    }
     // Reveal clock for the staged edit: the sum of the same capped animation
     // deltas the springs consume. Never a wall clock.
     var stream_elapsed: f32 = 0;
-    // Bytes of `stream_demo` already handed to `Staging.push`.
-    var stream_pushed: usize = 0;
     // Bytes already revealed, i.e. already given an animated span.
     var stream_revealed: usize = 0;
-    // Shadow-document line the next revealed codepoint lands on, and its
-    // codepoint column there. Seeded from the shadow, advanced per reveal.
+    // Bytes of `stream_demo` already handed to `Staging.push`.
+    var stream_pushed: usize = 0;
     var stream_line: usize = 0;
     var stream_col: usize = 0;
     // Frames since the stream started, for the chunk cadence.
@@ -719,6 +1116,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     var input_ring: LatencyRing = .{};
     var meter: InputProcessSubmitMeter = .{};
     var scratch: [latency_window]u64 = undefined;
+    var persistence_warning_reported = false;
+    const completion_idle_ns: u64 = 450 * std.time.ns_per_ms;
+    var completion_dirty_ns = previous_animation_ns;
+    var completion_observed_generation = h.editor().history.generation();
+    var completion_requested_generation: u64 = std.math.maxInt(u64);
+    var completion_requested_cursor: usize = std.math.maxInt(usize);
+    var completion_observed_cursor = h.editor().cursor;
+    var completion_warning_reported = false;
+    var ghost_visible_frames: u64 = 0;
+    var ghost_lines: usize = 0;
+    var ghost_alpha_first: f32 = 0;
+    var ghost_alpha_peak: f32 = 0;
+    var ghost_alpha_last: f32 = 0;
+    var ghost_accepted = false;
 
     while (true) {
         if (options.max_frames) |cap| {
@@ -742,7 +1153,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
         const pumped = platform.pump(&events, &text_buf);
-        if (pumped.quit) break;
+        const quit_requested = pumped.quit;
         const appended = events.items.len - pre;
         if (appended > 0) {
             // Start the latency window immediately after the completed SDL
@@ -753,7 +1164,32 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             blink_reset_ns = nowNs(io);
             meter.onInputProcessed(appended, input_process_start_ns);
         }
-        for (events.items[pre..]) |event| try h.push(event);
+        var manual_completion = false;
+        for (events.items[pre..]) |event| {
+            switch (event) {
+                .completion_request => manual_completion = true,
+                .completion_accept => {
+                    const request = ghost.activeRequest();
+                    if (try ghost.accept(h.editor())) {
+                        ghost_accepted = true;
+                        if (request) |id| if (ai_client) |client| client.cancel(id);
+                        try h.refreshDisplay();
+                    }
+                },
+                .completion_dismiss => if (ghost.cancel()) |id| {
+                    if (ai_client) |client| client.cancel(id);
+                },
+                else => {
+                    // Any ordinary edit or cursor command supersedes a proposal
+                    // immediately; the post-apply generation/cursor comparison
+                    // remains the second guard.
+                    if (ghost.cancel()) |id| {
+                        if (ai_client) |client| client.cancel(id);
+                    }
+                    try h.push(event);
+                },
+            }
+        }
         _ = try h.run();
         // Insert events borrow text_buf bytes only until applied; the queue
         // is drained now, so the buffer can be recycled.
@@ -762,13 +1198,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             text_buf.clearAndFree(allocator);
         } else {
             text_buf.clearRetainingCapacity();
-        }
-
-        if (pumped.resized) {
-            renderer.recreate() catch |err| switch (err) {
-                error.DeviceLost => try recoverAtlas(&renderer, &atlas_texture, &font),
-                else => return err,
-            };
         }
 
         // -- 2. stream/staging driver ---------------------------------------
@@ -832,7 +1261,142 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             _ = staging.reveal(id, stream_elapsed, options.stream_chars_per_second);
         }
 
-        // -- 3. cursor-follow targets ---------------------------------------
+        // -- 2.1 ghost completion controller -------------------------------
+        // First invalidate against the post-command currencies, then drain
+        // fixed SPSC events. Chunk/terminal draining is allocation-free; the
+        // documented exception is request assembly below: issueCompletion
+        // copies the document and allocPrints the prompt once per issued
+        // request — the same v1 posture as the LSP didChange full-text copy.
+        const completion_generation = h.editor().history.generation();
+        const completion_cursor = h.editor().cursor;
+        if (completion_generation != completion_observed_generation or
+            completion_cursor != completion_observed_cursor)
+        {
+            completion_observed_generation = completion_generation;
+            completion_observed_cursor = completion_cursor;
+            completion_dirty_ns = frame_start;
+        }
+        if (ghost.invalidate(completion_generation, completion_cursor)) |id| {
+            if (ai_client) |client| client.cancel(id);
+        }
+        if (ai_client) |client| {
+            while (client.nextEvent()) |event| {
+                switch (event) {
+                    .ready => {},
+                    .chunk => |chunk| {
+                        const kept = ghost.append(
+                            chunk.id,
+                            chunk.seq,
+                            chunk.text(),
+                            completion_generation,
+                            completion_cursor,
+                        ) catch false;
+                        if (!kept) client.cancel(chunk.id);
+                    },
+                    .done => |done| {
+                        if (done.finish_reason == .cancelled) {
+                            _ = ghost.cancel();
+                        } else {
+                            _ = ghost.finish(done.id, completion_generation, completion_cursor);
+                        }
+                    },
+                    .failure, .sidecar_exited => {
+                        _ = ghost.cancel();
+                    },
+                }
+            }
+            const may_request = options.stream_demo == null and client.ready and client.server_alive;
+            const idle_due = frame_start -| completion_dirty_ns >= completion_idle_ns and
+                (completion_requested_generation != completion_generation or
+                    completion_requested_cursor != completion_cursor);
+            if (may_request and (manual_completion or (!ghost.active() and idle_due))) {
+                if (issueCompletion(allocator, client, &ghost, h.editor(), options)) |_| {
+                    completion_requested_generation = completion_generation;
+                    completion_requested_cursor = completion_cursor;
+                } else |err| {
+                    // Degrade, never die: a completion request is optional,
+                    // recoverable functionality. One stderr line per session.
+                    if (!completion_warning_reported) {
+                        std.debug.print(
+                            "nitro: completion request failed ({s}); ghost disabled this session\n",
+                            .{@errorName(err)},
+                        );
+                        completion_warning_reported = true;
+                    }
+                    // Mark requested anyway so a persistent failure cannot
+                    // retry-spin every frame; Ctrl+Space still retries.
+                    completion_requested_generation = completion_generation;
+                    completion_requested_cursor = completion_cursor;
+                }
+            }
+        }
+        if (options.ghost_accept_frame) |accept_frame| {
+            if (frames == accept_frame and try ghost.accept(h.editor())) {
+                ghost_accepted = true;
+                try h.refreshDisplay();
+            }
+        }
+
+        // -- 3. write-ahead persistence ------------------------------------
+        // Compare once after both ordinary command input and the only staged
+        // operation that can mutate the document. `note` captures an O(1)
+        // immutable content root; `poll` only drains worker acknowledgements.
+        // Preview/reveal frames keep the same generation and never enter the
+        // journal. A close barrier therefore sees every accepted mutation
+        // from this frame.
+        if (journal) |j| {
+            const generation = h.editor().history.generation();
+            const persistence_now = nowNs(io);
+            if (generation != journal_noted_gen) {
+                j.note(&h.editor().buffer, generation, persistence_now);
+                journal_noted_gen = generation;
+            }
+            j.poll(persistence_now) catch |err| {
+                if (!persistence_warning_reported) {
+                    std.debug.print(
+                        "nitro: asynchronous persistence failed ({s}); retrying\n",
+                        .{@errorName(err)},
+                    );
+                    persistence_warning_reported = true;
+                }
+            };
+            if (quit_requested) {
+                if (j.flush()) |_| {
+                    break;
+                } else |err| {
+                    std.debug.print(
+                        "nitro: close ignored because persistence flush failed ({s}); editor remains open\n",
+                        .{@errorName(err)},
+                    );
+                }
+            }
+        } else if (quit_requested) {
+            // Unsaved sessions have no durability barrier and need no final
+            // render after their close request has been processed.
+            break;
+        }
+
+        // Schedule persistence before any later platform/render failure can
+        // abort this frame after an accepted editor mutation.
+        if (pumped.resized) {
+            renderer.recreate() catch |err| switch (err) {
+                error.DeviceLost => try recoverAtlas(&renderer, &atlas_texture, &font),
+                else => return err,
+            };
+        }
+
+        // -- 3.1 highlight worker feed ---------------------------------------
+        // Mutations this frame (queued events and any stream commit) were
+        // observed by the highlighter; ship them to the parse worker. The
+        // full-source path is the rare repair/overflow fallback (one
+        // allocation on an input frame, never steady state).
+        if (highlight.needsFullSource()) {
+            highlight.provideFullSource(try h.editor().buffer.bytes(allocator));
+        }
+        highlight.schedule(h.editor().history.generation());
+        highlight.collect(h.display().generation);
+
+        // -- 4. cursor-follow targets ---------------------------------------
         const display = h.display();
         const px_size = platform.pixelSize();
         const content_h_px = contentHeightPx(px_size[1], options.font_px);
@@ -846,7 +1410,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             scroll_margin_lines,
         );
 
-        // -- 4. arena reset -> build the frame ------------------------------
+        // -- 5. arena reset -> build the frame ------------------------------
         _ = frame_arena.reset(.retain_capacity);
         const arena = frame_arena.allocator();
         batcher.reset();
@@ -871,6 +1435,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         var doc_lines: []const []const u8 = display.lines;
         var doc_starts: []const usize = &.{};
         var staged_window: ?rope_mod.Range = null;
+        var ghost_window: ?rope_mod.Range = null;
         if (staging.live().len > 0) {
             const preview_bytes = try staging.previewBytes(arena);
             const doc = try splitDocument(arena, preview_bytes);
@@ -905,6 +1470,75 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                     stream_revealed = range.end - range.start;
                 }
             }
+        } else if (ghost.visible()) {
+            const preview_bytes = try ghost.previewBytes(arena, h.editor());
+            const doc = try splitDocument(arena, preview_bytes);
+            doc_lines = doc.lines;
+            doc_starts = doc.starts;
+            ghost_window = ghost.range();
+        }
+
+        // -- 5.1 LSP sync + diagnostics --------------------------------------
+        // Everything here is non-blocking: poll() drains an SPSC ring,
+        // changeDocument only queues a wire copy. The didChange debounce
+        // waits for ~300ms of mutation silence after a generation bump so
+        // clangd sees settled documents, not every keystroke.
+        // A dead server (EOF, broken pipe, failed dispatch reply) stops all
+        // syncing and polling for the rest of the run — no respawn attempts.
+        if (lsp_client) |c| {
+            if (!c.server_alive) {
+                lsp_phase = .failed;
+            } else {
+                const gen = h.editor().history.generation();
+                if (gen != lsp_synced_gen and gen != lsp_dirty_gen) {
+                    lsp_dirty_gen = gen;
+                    lsp_dirty_since_ns = frame_start;
+                }
+                if (lsp_phase == .ready and
+                    gen != lsp_synced_gen and
+                    frame_start -| lsp_dirty_since_ns >= lsp_debounce_ns)
+                {
+                    const text = try h.editor().buffer.bytes(allocator);
+                    defer allocator.free(text);
+                    try c.changeDocument(text);
+                    lsp_synced_gen = gen;
+                }
+                try c.poll();
+                while (c.nextResponse()) |resp_const| {
+                    var resp = resp_const;
+                    defer resp.deinit(allocator);
+                    if (lsp_phase == .initializing and resp.kind == .initialize) {
+                        // Handshake complete (poll already queued `initialized`):
+                        // open the document, version = client doc_version.
+                        const text = try h.editor().buffer.bytes(allocator);
+                        defer allocator.free(text);
+                        try c.openDocument(text);
+                        lsp_synced_gen = gen;
+                        lsp_phase = .ready;
+                    }
+                }
+                while (c.nextFailure()) |failure_const| {
+                    var failure = failure_const;
+                    defer failure.deinit(allocator);
+                    if (failure.kind == .initialize) lsp_phase = .failed;
+                }
+                // Snapshot new diagnostics into render-ready byte spans over the
+                // client's document mirror. Only versions the client itself
+                // accepted (== its doc_version) reach the store; the view drops
+                // them again unless their generation still matches the document.
+                if (c.latestDiagnostics()) |d| {
+                    if (d.version != null and
+                        d.version.? == c.doc_version and
+                        d.version.? != lsp_snapshot_version)
+                    {
+                        const spans = try diagnosticSpans(allocator, c.doc, &c.index, d.items);
+                        allocator.free(diag_spans);
+                        diag_spans = spans;
+                        diag_gen = lsp_synced_gen;
+                        lsp_snapshot_version = d.version.?;
+                    }
+                }
+            } // server_alive
         }
 
         scroll_spring.retarget(scroll_y_target);
@@ -914,6 +1548,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         cursor_x_spring.step(animation_dt);
         cursor_y_spring.step(animation_dt);
         animator.step(animation_dt);
+        ghost.step(animation_dt);
+        if (ghost.visible()) {
+            const alpha = ghost.opacity.value;
+            if (ghost_visible_frames == 0) ghost_alpha_first = alpha;
+            ghost_visible_frames += 1;
+            ghost_alpha_last = alpha;
+            ghost_alpha_peak = @max(ghost_alpha_peak, alpha);
+            ghost_lines = @max(ghost_lines, std.mem.countScalar(u8, ghost.text.items, '\n') + 1);
+        }
 
         const visible = visibleLineRange(
             scroll_spring.value,
@@ -932,15 +1575,30 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         // allocation at all to the frame path (perf rule #2). With no live
         // span every line passes an empty slice, which `layoutRun` shapes
         // exactly like the static `layoutLine` path.
+        //
+        // Syntax tokens come from the highlight worker; they are valid for
+        // the committed document, so while a staged preview renders (its
+        // bytes are NOT what the worker parsed) the text stays unpainted.
+        const hl_tokens: []const highlight_mod.TokenSpan =
+            if (staged_window == null and ghost_window == null) (highlight.tokens() orelse &.{}) else &.{};
+        // Byte offset of the first visible line (display lines are
+        // consecutive; each line's text excludes its '\n').
+        var doc_line_start: usize = 0;
+        for (doc_lines[0..visible.first]) |l| doc_line_start += l.len + 1;
+        var drew_diag = false;
         var line_spans: [anim_mod.max_spans]anim_mod.Span = undefined;
         var shaped_spans: [anim_mod.max_spans]shape.Span = undefined;
         for (doc_lines[visible.first..][0..visible.count], visible.first..) |line, line_index| {
+            const line_start = doc_line_start;
+            doc_line_start += line.len + 1;
             const baseline = lineTopY(
                 line_index,
                 scroll_spring.value,
                 options.font_px,
             ) + baselineOffset(options.font_px);
             const cps = try shape.decode(arena, line);
+            // Per-codepoint syntax kinds for this line (frame-arena owned).
+            const kinds = try highlight_mod.lineKinds(arena, hl_tokens, line, line_start);
             const span_count = animator.lineSpans(line_index, &line_spans);
             for (line_spans[0..span_count], 0..) |s, i| {
                 // A span's scale doubles as its opacity multiplier, so a
@@ -966,11 +1624,26 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 stagedCodepointRange(line, doc_starts[line_index], window)
             else
                 .{ .first = 0, .count = 0 };
+            const ghost_cps: CpRange = if (ghost_window) |window|
+                stagedCodepointRange(line, doc_starts[line_index], window)
+            else
+                .{ .first = 0, .count = 0 };
             for (placed, 0..) |p, i| {
                 if (p.glyph.sprite.w == 0 or p.glyph.sprite.h == 0) continue;
-                if (!glyphVisible(p.scale_x, p.glyph.sprite.w, p.alpha)) continue;
                 const is_staged = i >= staged_cps.first and
                     i - staged_cps.first < staged_cps.count;
+                const is_ghost = i >= ghost_cps.first and
+                    i - ghost_cps.first < ghost_cps.count;
+                const effective_alpha = p.alpha * (if (is_ghost) ghost.opacity.value else 1.0);
+                if (!glyphVisible(p.scale_x, p.glyph.sprite.w, effective_alpha)) continue;
+                const base_color: [4]u8 = if (is_staged)
+                    staged_color
+                else if (is_ghost)
+                    ghost_color
+                else if (i < kinds.len)
+                    tokenColor(kinds[i])
+                else
+                    text_color;
                 batcher.glyph(
                     .{
                         .x = p.x,
@@ -983,12 +1656,40 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                         atlas_u_scale,
                         atlas_v_scale,
                     ),
-                    scaledColor(if (is_staged) staged_color else text_color, p.alpha),
+                    scaledColor(base_color, effective_alpha),
                 );
             }
+            // Diagnostic underlines: severity-colored 2px strips under the
+            // covered text of this line, drawn only while the snapshot's
+            // generation still matches the document (risk #6, view side).
+            if (staged_window == null and ghost_window == null and diag_gen == display.generation) {
+                for (diag_spans) |span| {
+                    if (span.end <= line_start or span.start >= line_start + line.len) continue;
+                    const local_start = if (span.start > line_start) span.start - line_start else 0;
+                    const local_end = @min(span.end -| line_start, line.len);
+                    const cp0 = cpIndexAtByte(line, local_start);
+                    const cp1 = cpIndexAtByte(line, local_end);
+                    if (cp0 >= placed.len) continue;
+                    const last = @min(@max(cp1, cp0 + 1), placed.len);
+                    const x0 = placed[cp0].x;
+                    const end_glyph = placed[last - 1];
+                    const x1 = end_glyph.x + end_glyph.glyph.advance * end_glyph.scale_x;
+                    batcher.quad(
+                        .{
+                            .x = x0,
+                            .y = lineTopY(line_index, scroll_spring.value, options.font_px) + line_h_px - 3,
+                            .w = @max(cursor_width_px, x1 - x0),
+                            .h = 2,
+                        },
+                        severityColor(span.severity),
+                    );
+                    drew_diag = true;
+                }
+            }
         }
+        if (drew_diag) lsp_diag_frames += 1;
 
-        // -- 5. caret --------------------------------------------------------
+        // -- 7. caret --------------------------------------------------------
         const caret = renderedCaret(
             cursor_x_spring.value,
             cursor_y_spring.value,
@@ -1003,7 +1704,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             );
         }
 
-        // -- 6. IME composition --------------------------------------------
+        // -- 8. IME composition --------------------------------------------
         if (platform.composition.text.len > 0) {
             const comp_cps = try shape.decode(arena, platform.composition.text);
             const comp_placed = try shape.layoutLine(
@@ -1039,7 +1740,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         );
         batcher.popScissor();
 
-        // -- 7. latency overlay ---------------------------------------------
+        // -- 9. latency overlay ---------------------------------------------
         const last_stats = renderer.stats();
         const frame_p = ringPercentiles(&frame_ring, &scratch);
         const input_p = ringPercentiles(&input_ring, &scratch);
@@ -1086,7 +1787,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
 
-        // -- 8. atlas sync + submit -----------------------------------------
+        // -- 10. atlas sync + submit ----------------------------------------
 
         // Every lookup above has now contributed its lazy cache miss. Queue
         // their union before this frame can sample the atlas; keep CPU dirty
@@ -1124,13 +1825,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
 
-        // -- 9. measure ------------------------------------------------------
+        // -- 11. measure ----------------------------------------------------
         const submit_end_ns = renderer.stats().submit_end_ns;
         const frame_end = nowNs(io);
         frames += 1;
         frame_ring.record(frame_end - frame_start);
         if (meter.onSubmit(submit_end_ns)) |delta| input_ring.record(delta);
     }
+
+    // Clean shutdown is the one persistence operation allowed to wait on the
+    // frame thread: checkpoint the newest queued generation and remove its
+    // durable WAL before reporting successful completion.
+    if (journal) |j| try j.flush();
 
     const frame_p = ringPercentiles(&frame_ring, &scratch);
     const input_p = ringPercentiles(&input_ring, &scratch);
@@ -1142,10 +1848,25 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         .input_process_to_submit_p99_ns = input_p.p99_ns,
         .input_sample_count = @intCast(input_ring.len),
         .vsync_hz = vsync_hz,
+        .device_lost_recoveries = renderer.device_lost_recoveries,
         .stream_revealed_bytes = stream_revealed,
         .stream_committed = stream_committed,
+        .lsp_diag_spans = diag_spans.len,
+        .lsp_diag_frames = lsp_diag_frames,
+        .lsp_active = lsp_client != null,
+        .ghost_visible_frames = ghost_visible_frames,
+        .ghost_lines = ghost_lines,
+        .ghost_alpha_first = ghost_alpha_first,
+        .ghost_alpha_peak = ghost_alpha_peak,
+        .ghost_alpha_last = ghost_alpha_last,
+        .ghost_accepted = ghost_accepted,
+        .ghost_stale_drops = ghost.stale_drops,
+        .ghost_cancellations = ghost.cancellations,
+        .ghost_request_drops = ghost.request_drops +
+            (if (ai_client) |client| client.stale_events_dropped else 0),
+        .ai_active = ai_client != null,
     };
-    var stats_buf: [256]u8 = undefined;
+    var stats_buf: [512]u8 = undefined;
     std.debug.print("{s}\n", .{formatRunStatsLine(&stats_buf, stats)});
     return stats;
 }
@@ -1393,16 +2114,54 @@ test "stderr stats expose the input ring sample count and render empty as n/a" {
     };
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings(
-        "nitro: frames=360 frame p50=0.50ms p99=1.19ms max=2.00ms input-process->submit p99=0.65ms input_samples=120 vsync=200Hz",
+        "nitro: frames=360 frame p50=0.50ms p99=1.19ms max=2.00ms input-process->submit p99=0.65ms input_samples=120 vsync=200Hz device_lost_recoveries=0",
         formatRunStatsLine(&buf, stats),
     );
 
     stats.input_process_to_submit_p99_ns = 99_000_000;
     stats.input_sample_count = 0;
     try testing.expectEqualStrings(
-        "nitro: frames=360 frame p50=0.50ms p99=1.19ms max=2.00ms input-process->submit p99=n/a input_samples=0 vsync=200Hz",
+        "nitro: frames=360 frame p50=0.50ms p99=1.19ms max=2.00ms input-process->submit p99=n/a input_samples=0 vsync=200Hz device_lost_recoveries=0",
         formatRunStatsLine(&buf, stats),
     );
+}
+
+// A recovered device loss must be visible in the smoke line — that counter
+// is the only proof a run survived one (risk #5).
+test "the stats line reports recovered device losses in both head variants" {
+    var stats: RunStats = .{
+        .frames = 360,
+        .frame_p50_ns = 500_000,
+        .frame_p99_ns = 1_190_000,
+        .frame_max_ns = 2_000_000,
+        .input_process_to_submit_p99_ns = 650_000,
+        .input_sample_count = 120,
+        .vsync_hz = 200,
+        .device_lost_recoveries = 3,
+    };
+    var buf: [320]u8 = undefined;
+    try testing.expect(std.mem.endsWith(
+        u8,
+        formatRunStatsLine(&buf, stats),
+        "vsync=200Hz device_lost_recoveries=3",
+    ));
+
+    stats.input_sample_count = 0;
+    try testing.expect(std.mem.endsWith(
+        u8,
+        formatRunStatsLine(&buf, stats),
+        "input_samples=0 vsync=200Hz device_lost_recoveries=3",
+    ));
+
+    // The counter belongs to the always-present head, so an optional tail
+    // never displaces it.
+    stats.stream_revealed_bytes = 41;
+    stats.stream_committed = true;
+    try testing.expect(std.mem.indexOf(
+        u8,
+        formatRunStatsLine(&buf, stats),
+        "device_lost_recoveries=3 stream_revealed=41B",
+    ) != null);
 }
 
 test "the stats line grows a stream segment only for a stream run" {
@@ -1422,7 +2181,7 @@ test "the stats line grows a stream segment only for a stream run" {
     stats.stream_revealed_bytes = 41;
     stats.stream_committed = true;
     try testing.expectEqualStrings(
-        "nitro: frames=360 frame p50=0.50ms p99=1.19ms max=2.00ms input-process->submit p99=0.65ms input_samples=120 vsync=200Hz stream_revealed=41B stream_committed=true",
+        "nitro: frames=360 frame p50=0.50ms p99=1.19ms max=2.00ms input-process->submit p99=0.65ms input_samples=120 vsync=200Hz device_lost_recoveries=0 stream_revealed=41B stream_committed=true",
         formatRunStatsLine(&buf, stats),
     );
 
@@ -1436,7 +2195,7 @@ test "the stats line grows a stream segment only for a stream run" {
     ));
 
     // No room for the tail: the head survives instead of the line vanishing.
-    var tight: [130]u8 = undefined;
+    var tight: [160]u8 = undefined;
     stats.stream_committed = true;
     const clipped = formatRunStatsLine(&tight, stats);
     try testing.expect(std.mem.startsWith(u8, clipped, "nitro: frames=360"));
@@ -1545,4 +2304,71 @@ test "glyphVisible drops sub-quarter-pixel and fully transparent quads" {
     try testing.expect(!glyphVisible(1.0, 12, 0.0));
     try testing.expect(!glyphVisible(std.math.nan(f32), 12, 1.0));
     try testing.expect(!glyphVisible(1.0, 12, std.math.nan(f32)));
+}
+
+test "tokenColor maps every kind to a distinct opaque palette entry" {
+    const kinds = [_]highlight_mod.TokenKind{
+        .none, .comment, .keyword, .type, .string, .number, .function, .constant,
+    };
+    try testing.expectEqual(text_color, tokenColor(.none));
+    for (kinds) |a| {
+        // Palette rows exist for every kind and are fully opaque.
+        const ca = tokenColor(a);
+        try testing.expectEqual(@as(u8, 255), ca[3]);
+        for (kinds) |b| {
+            if (a == b) continue;
+            const cb = tokenColor(b);
+            try testing.expect(!std.meta.eql(ca, cb)); // distinct hues
+        }
+    }
+}
+
+test "languageIdForPath maps C-family extensions only" {
+    try testing.expectEqual(@as(?[]const u8, "c"), languageIdForPath("/tmp/a.c"));
+    try testing.expectEqual(@as(?[]const u8, "c"), languageIdForPath("foo.H"));
+    try testing.expectEqual(@as(?[]const u8, "cpp"), languageIdForPath("x.cpp"));
+    try testing.expectEqual(@as(?[]const u8, "cpp"), languageIdForPath("x.CPP"));
+    try testing.expectEqual(@as(?[]const u8, "cpp"), languageIdForPath("x.hpp"));
+    try testing.expectEqual(@as(?[]const u8, null), languageIdForPath("x.zig"));
+    try testing.expectEqual(@as(?[]const u8, null), languageIdForPath("noext"));
+}
+
+test "severityColor distinguishes error, warning and info" {
+    try testing.expect(!std.meta.eql(severityColor(1), severityColor(2)));
+    try testing.expect(!std.meta.eql(severityColor(1), severityColor(3)));
+    // Unknown and hint severities fall back to the info color.
+    try testing.expect(std.meta.eql(severityColor(3), severityColor(4)));
+    try testing.expect(std.meta.eql(severityColor(3), severityColor(9)));
+}
+
+test "cpIndexAtByte counts codepoints, clamps past the end" {
+    const line = "abé🚀c"; // a(0) b(1) é(2..3) 🚀(4..7) c(8)
+    try testing.expectEqual(@as(usize, 0), cpIndexAtByte(line, 0));
+    try testing.expectEqual(@as(usize, 2), cpIndexAtByte(line, 2));
+    try testing.expectEqual(@as(usize, 3), cpIndexAtByte(line, 3)); // snaps forward out of é
+    try testing.expectEqual(@as(usize, 3), cpIndexAtByte(line, 4));
+    try testing.expectEqual(@as(usize, 4), cpIndexAtByte(line, 8));
+    try testing.expectEqual(@as(usize, 5), cpIndexAtByte(line, 99));
+}
+
+test "diagnosticSpans maps UTF-16 ranges to sorted byte spans" {
+    const text = "int x;\nconst char *s = \"héé\";\n";
+    var index = try lsp_mod.position.LineIndex.init(testing.allocator, text);
+    defer index.deinit();
+    const items = [_]lsp_mod.protocol.Diagnostic{
+        // warning on line 1, columns 12..14 (UTF-16): covers the first é.
+        .{ .range = .{ .start = .{ .line = 1, .character = 12 }, .end = .{ .line = 1, .character = 14 } }, .severity = 2, .message = "" },
+        // error on line 0, columns 4..5: the 'x'.
+        .{ .range = .{ .start = .{ .line = 0, .character = 4 }, .end = .{ .line = 0, .character = 5 } }, .severity = 1, .message = "" },
+    };
+    const spans = try diagnosticSpans(testing.allocator, text, &index, &items);
+    defer testing.allocator.free(spans);
+    try testing.expectEqual(@as(usize, 2), spans.len);
+    // Sorted by start byte; UTF-16 columns map to bytes (line 1 col 12:
+    // 'const char *s' is 13 bytes... char 12 lands inside the quote area).
+    try testing.expectEqual(@as(usize, 4), spans[0].start);
+    try testing.expectEqual(@as(usize, 5), spans[0].end);
+    try testing.expectEqual(@as(u8, 1), spans[0].severity);
+    try testing.expect(spans[1].start >= 7 + 12);
+    try testing.expectEqual(@as(u8, 2), spans[1].severity);
 }

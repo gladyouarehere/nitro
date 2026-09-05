@@ -6,9 +6,11 @@ test {
     _ = @import("core/root.zig");
     _ = @import("platform/root.zig");
     _ = @import("buffer/root.zig");
+    _ = @import("gpu/root.zig");
     _ = @import("text/root.zig");
     _ = @import("ui/root.zig");
     _ = @import("editor/root.zig");
     _ = @import("lsp/root.zig");
     _ = @import("ai/root.zig");
+    _ = @import("ai/client.zig");
 }

@@ -83,6 +83,14 @@ pub const EditorState = struct {
         self.redo_seams.clearRetainingCapacity();
     }
 
+    /// Installs a per-op mutation observer on the command layer (see
+    /// `commands.MutationObserver`). Used by the syntax layer to track buffer
+    /// edits for incremental parsing; runs on the caller's thread.
+    pub fn setMutationObserver(self: *EditorState, observer: commands.MutationObserver) void {
+        self.rebind();
+        self.history.observer = observer;
+    }
+
     /// Applies a single-op transaction with the seam derived from the
     /// FORWARD op:
     ///   insert -> undo_cursor = at (the restored frame's insertion
