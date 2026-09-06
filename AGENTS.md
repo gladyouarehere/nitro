@@ -61,6 +61,7 @@ zig build -Doptimize=ReleaseFast # release
 zig build test                   # unit tests (use --summary all — silent on success)
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
+./zig-out/bin/nitro run --frames 900 --zoom 2.75 --type "…"  # fractional analytic-outline zoom smoke
 ./zig-out/bin/nitro run --frames 900 --file foo.c     # file-backed session, explicit-save persistence (Ctrl+S/--save-frame writes; nothing autosaves); C-family highlighting + live clangd diagnostics
 ./zig-out/bin/nitro run --frames 40000 --stream "…" --cps 45  # live streamed AI-edit demo to commit
 ./zig-out/bin/nitro run --frames 1600 --edit "TEXT" [--edit-revise "TEXT"]  # offline stream into interactive per-hunk review
@@ -136,7 +137,7 @@ Regenerate the committed SPIR-V blobs after editing `src/gpu/shaders/*.glsl`
 
 ```sh
 cd src/gpu/shaders
-for s in quad.vert quad_text.frag quad_solid.frag; do
+for s in quad.vert text.vert glyph.comp quad_text.frag quad_solid.frag; do
   glslangValidator -V --target-env vulkan1.3 -o $s.spv $s
 done
 ```
@@ -159,8 +160,8 @@ nitro/
 │   ├── core/          # headless harness: input queue → editor core → display list; shared SPSC primitive
 │   ├── gpu/           # raw Vulkan 1.3 renderer + shaders/ (GLSL sources + pinned .spv)
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
-│   ├── text/          # stb_truetype atlas, identity shaper, line layout
-│   ├── ui/            # quad batcher (frozen 20-byte Vertex, scissor ops), spring.zig
+│   ├── text/          # stb_truetype outline extraction, identity shaper, line layout
+│   ├── ui/            # solid + analytic-glyph batcher (frozen 20-byte Vertex, scissor ops), spring.zig
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI client)
 │   └── ai/            # sidecar protocol + editor-side sidecar client (Phase 4)

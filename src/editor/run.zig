@@ -65,8 +65,8 @@
 //!    perf rule #2) refers to: every per-frame allocation — UTF-8 decode,
 //!    line layout, staged preview text, batch buffers — comes from it, so
 //!    steady-state frames are heap-neutral (capacity is retained across
-//!    frames; only glyph-cache and GPU-side growth touch the long-lived
-//!    allocator). Animated spans live in stack arrays and never allocate.
+//!    frames; immutable outline and fixed GPU capacity live outside the
+//!    loop). Animated spans live in stack arrays and never allocate.
 //! 6. Document text: intersect the animated fractional scroll with the content
 //!    viewport, then shape visible lines at document y minus animated scroll.
 //!    The line source is the harness display list, except while an edit is
@@ -82,7 +82,7 @@
 //!    A content scissor keeps text, caret, and IME geometry below the overlay.
 //! 7. Cursor: pixel x target = sum of glyph advances over the codepoints that
 //!    START within the first `cursor_col` bytes (a column landing mid-codepoint
-//!    counts that codepoint's full advance; bucket-0 atlas lookups are fine
+//!    counts that codepoint's full advance; outline metrics are allocation-free
 //!    because advances are subpixel-bucket independent). The animated x is
 //!    offset by the content left inset only while rendering. The 2px solid
 //!    caret remains blink-gated.
@@ -96,9 +96,10 @@
 //!    the SDL pump and its endpoint is the successful vkQueueSubmit return.
 //!    The photon number is pure vblank estimation — 1/vsync_hz minus the
 //!    measured acquire wait, floored at 0 — and is labeled "est".
-//! 10. Queue every lazy atlas write discovered while building the frame, then
-//!    Renderer.draw (resize -> explicit recreate; device loss -> the renderer
-//!    recovers internally, drops the frame, and uploads a full atlas snapshot).
+//! 10. Renderer.draw dispatches visible outline preparation on compute, then
+//!    renders exact analytic coverage (resize -> explicit recreate; device loss
+//!    -> the renderer recovers internally, drops the frame, and re-uploads the
+//!    immutable font outlines).
 //! 11. Record successful-submit latency and advance the presented-frame count.
 //!
 //! Exit: max_frames reached or window closed; file sessions without an
@@ -109,7 +110,7 @@ const platform_mod = @import("../platform/sdl.zig");
 const renderer_mod = @import("../gpu/vulkan.zig");
 const batcher_mod = @import("../ui/batcher.zig");
 const spring_mod = @import("../ui/root.zig").spring;
-const atlas_mod = @import("../text/atlas.zig");
+const outline_mod = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
 const harness_mod = @import("../core/harness.zig");
 const anim_mod = @import("../ui/root.zig").anim;
@@ -188,6 +189,9 @@ pub const RunOptions = struct {
     child_environ: ?*const std.process.Environ.Map = null,
     font_path: []const u8 = "/usr/share/fonts/TTF/DejaVuSans.ttf",
     font_px: u32 = 20,
+    /// Static outline zoom. Geometry remains fractional; no raster atlas is
+    /// regenerated because the GPU evaluates the same immutable curves.
+    zoom: f32 = 1.0,
 };
 
 // ---------------------------------------------------------------------------
@@ -325,6 +329,16 @@ pub const RunStats = struct {
     hunk_rejected: u64 = 0,
     hunk_control_draw_frames: u64 = 0,
     hunk_arena_growths: u64 = 0,
+    /// Analytic-renderer evidence. `analytic_curves != 0` enables the stats
+    /// segment; timestamps may remain unavailable on conforming hardware.
+    analytic_curves: usize = 0,
+    analytic_zoom: f32 = 0,
+    analytic_gpu_compute_ns: u64 = 0,
+    analytic_gpu_graphics_ns: u64 = 0,
+    analytic_gpu_overlap_ns: u64 = 0,
+    analytic_gpu_overlap_frames: u64 = 0,
+    analytic_gpu_samples: u64 = 0,
+    analytic_independent_queue: bool = false,
 };
 
 // ---------------------------------------------------------------------------
@@ -392,21 +406,6 @@ pub fn lineHeight(font_px: u32) f32 {
 
 pub fn baselineOffset(font_px: u32) f32 {
     return @round(@as(f32, @floatFromInt(font_px)) * baseline_scale);
-}
-
-/// Convert a glyph sprite's atlas-texel bounds to normalized sampler
-/// coordinates using the atlas's stable, precomputed reciprocal extent.
-fn normalizedSpriteUv(
-    sprite: atlas_mod.Sprite,
-    u_scale: f32,
-    v_scale: f32,
-) batcher_mod.UvRect {
-    return .{
-        .u0 = @as(f32, @floatFromInt(sprite.x)) * u_scale,
-        .v0 = @as(f32, @floatFromInt(sprite.y)) * v_scale,
-        .u1 = @as(f32, @floatFromInt(@as(u32, sprite.x) + @as(u32, sprite.w))) * u_scale,
-        .v1 = @as(f32, @floatFromInt(@as(u32, sprite.y) + @as(u32, sprite.h))) * v_scale,
-    };
 }
 
 /// Content starts below the overlay strip (3 lines) plus one pad gap.
@@ -638,15 +637,26 @@ pub fn scaledColor(base: [4]u8, alpha: f32) [4]u8 {
     };
 }
 
-/// Minimum animated sprite width worth a quad, in pixels.
+/// Minimum animated outline width worth a quad, in pixels.
 pub const min_glyph_px: f32 = 0.25;
 
 /// Whether an animated glyph is worth vertices: a sub-quarter-pixel or
 /// fully transparent quad costs bandwidth and shows nothing.
-pub fn glyphVisible(scale_x: f32, sprite_w: u16, alpha: f32) bool {
-    if (!std.math.isFinite(scale_x) or !std.math.isFinite(alpha)) return false;
+pub fn glyphVisible(scale_x: f32, glyph_width: f32, alpha: f32) bool {
+    if (!std.math.isFinite(scale_x) or !std.math.isFinite(glyph_width) or
+        !std.math.isFinite(alpha)) return false;
     if (alpha <= 1.0 / 255.0) return false;
-    return @as(f32, @floatFromInt(sprite_w)) * scale_x >= min_glyph_px;
+    return glyph_width * scale_x >= min_glyph_px;
+}
+
+/// Integer layout cadence paired with fractional outline scaling. Baselines
+/// remain pixel-crisp while glyph geometry itself keeps the exact zoom.
+pub fn zoomedLayoutFontPx(base_px: u32, zoom: f32) u32 {
+    if (base_px == 0 or !std.math.isFinite(zoom) or zoom <= 0) return 0;
+    const scaled = @as(f32, @floatFromInt(base_px)) * zoom;
+    if (scaled >= @as(f32, @floatFromInt(std.math.maxInt(u32))))
+        return std.math.maxInt(u32);
+    return @max(1, @as(u32, @intFromFloat(@round(scaled))));
 }
 
 // ---------------------------------------------------------------------------
@@ -787,6 +797,31 @@ pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
     // invocation's line is byte-identical to what it was before staging
     // existed. A truncated tail keeps the head rather than losing the line.
     var end = head.len;
+    if (stats.analytic_curves != 0) {
+        const compute_avg = if (stats.analytic_gpu_samples == 0)
+            0
+        else
+            stats.analytic_gpu_compute_ns / stats.analytic_gpu_samples;
+        const graphics_avg = if (stats.analytic_gpu_samples == 0)
+            0
+        else
+            stats.analytic_gpu_graphics_ns / stats.analytic_gpu_samples;
+        const tail = std.fmt.bufPrint(
+            buf[end..],
+            " analytic_curves={d} zoom={d:.3} gpu_compute_avg={d:.3}ms gpu_graphics_avg={d:.3}ms gpu_overlap={d:.3}ms overlap_frames={d}/{d} independent_compute={}",
+            .{
+                stats.analytic_curves,
+                stats.analytic_zoom,
+                nsToMs(compute_avg),
+                nsToMs(graphics_avg),
+                nsToMs(stats.analytic_gpu_overlap_ns),
+                stats.analytic_gpu_overlap_frames,
+                stats.analytic_gpu_samples,
+                stats.analytic_independent_queue,
+            },
+        ) catch return buf[0..end];
+        end += tail.len;
+    }
     if (stats.stream_revealed_bytes != 0 or stats.stream_committed) {
         const tail = std.fmt.bufPrint(buf[end..], " stream_revealed={d}B stream_committed={}", .{
             stats.stream_revealed_bytes,
@@ -1009,15 +1044,13 @@ fn windowScale(p: *const platform_mod.Platform) f32 {
     return @as(f32, @floatFromInt(@max(w, 0))) / @as(f32, @floatFromInt(px[0]));
 }
 
-/// After device loss the renderer rebuilt the device and discarded its
-/// texture list and queued updates. Upload the complete current CPU atlas and
-/// adopt the fresh texture id.
-fn recoverAtlas(
+/// After device loss the renderer rebuilt every device-scoped resource.
+/// Re-upload the immutable CPU outline table before the next draw.
+fn recoverOutlines(
     renderer: *renderer_mod.Renderer,
-    texture: *renderer_mod.Texture,
-    font: *const atlas_mod.Atlas,
+    font: *const outline_mod.Font,
 ) !void {
-    texture.* = try renderer.uploadTexture(font.pixels(), font.width(), font.height());
+    try renderer.uploadOutlines(font.curves);
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunStats {
@@ -1041,14 +1074,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     };
     defer allocator.free(font_bytes);
 
-    var font = try atlas_mod.Atlas.init(allocator, font_bytes, options.font_px);
+    if (!std.math.isFinite(options.zoom) or options.zoom < 0.1 or options.zoom > 32.0)
+        return error.InvalidZoom;
+    const layout_font_px = zoomedLayoutFontPx(options.font_px, options.zoom);
+    if (layout_font_px == 0) return error.InvalidFont;
+    var font = try outline_mod.Font.init(allocator, font_bytes, options.font_px);
     defer font.deinit();
-    try font.warmPrintableAscii();
-    const atlas_u_scale = 1.0 / @as(f32, @floatFromInt(font.width()));
-    const atlas_v_scale = 1.0 / @as(f32, @floatFromInt(font.height()));
-
-    var atlas_texture = try renderer.uploadTexture(font.pixels(), font.width(), font.height());
-    font.clearDirty();
+    font.setPixelHeight(@as(f32, @floatFromInt(options.font_px)) * options.zoom);
+    try renderer.uploadOutlines(font.curves);
 
     var h = harness_mod.Harness.init(allocator);
     defer h.deinit();
@@ -1061,7 +1094,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     // The per-frame arena: reset with .retain_capacity every frame. This is
     // the arena the zero-alloc frame-path contract refers to — all decode,
     // layout and batch allocations come from it, so steady-state frames are
-    // heap-neutral; only glyph-cache/GPU growth touches `allocator`.
+    // heap-neutral; immutable outline and GPU capacity was allocated above.
     var frame_arena = std.heap.ArenaAllocator.init(allocator);
     defer frame_arena.deinit();
     var batcher = batcher_mod.Batcher.init(frame_arena.allocator());
@@ -1804,7 +1837,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         // abort this frame after an accepted editor mutation.
         if (pumped.resized) {
             renderer.recreate() catch |err| switch (err) {
-                error.DeviceLost => try recoverAtlas(&renderer, &atlas_texture, &font),
+                error.DeviceLost => try recoverOutlines(&renderer, &font),
                 else => return err,
             };
         }
@@ -1823,9 +1856,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         // -- 4. cursor-follow targets ---------------------------------------
         const display = h.display();
         const px_size = platform.pixelSize();
-        const content_h_px = contentHeightPx(px_size[1], options.font_px);
-        const line_h_px = lineHeight(options.font_px);
-        const visible_rows = linesOnScreen(px_size[1], options.font_px);
+        const content_h_px = contentHeightPx(px_size[1], layout_font_px);
+        const line_h_px = lineHeight(layout_font_px);
+        const visible_rows = linesOnScreen(px_size[1], layout_font_px);
         scroll_top = clampScroll(
             scroll_top,
             display.cursor_line,
@@ -1852,7 +1885,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         const prefix = cursor_line_text[0..@min(display.cursor_col, cursor_line_text.len)];
         var cursor_x_target: f32 = 0;
         const prefix_cps = try shape.decode(arena, prefix);
-        for (prefix_cps) |cp| cursor_x_target += (try font.glyph(cp, 0.0)).advance;
+        for (prefix_cps) |cp| cursor_x_target += (try font.glyph(cp)).advance;
         const cursor_y_target =
             @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
 
@@ -2038,7 +2071,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         );
         batcher.pushScissor(.{
             .x = 0,
-            .y = contentTopPx(options.font_px),
+            .y = contentTopPx(layout_font_px),
             .w = @floatFromInt(px_size[0]),
             .h = content_h_px,
         });
@@ -2066,8 +2099,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             const baseline = lineTopY(
                 line_index,
                 scroll_spring.value,
-                options.font_px,
-            ) + baselineOffset(options.font_px);
+                layout_font_px,
+            ) + baselineOffset(layout_font_px);
             const cps = try shape.decode(arena, line);
             // Per-codepoint syntax kinds for this line (frame-arena owned).
             const kinds = try highlight_mod.lineKinds(arena, hl_tokens, line, line_start);
@@ -2114,14 +2147,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 else
                     1;
                 line_byte += byte_len;
-                if (p.glyph.sprite.w == 0 or p.glyph.sprite.h == 0) continue;
+                if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
                 const review_decision = edit_controller.decisionAt(absolute_byte);
                 const is_staged = !edit_controller.reviewing() and
                     i >= staged_cps.first and i - staged_cps.first < staged_cps.count;
                 const is_ghost = i >= ghost_cps.first and
                     i - ghost_cps.first < ghost_cps.count;
                 const effective_alpha = p.alpha * (if (is_ghost) ghost.opacity.value else 1.0);
-                if (!glyphVisible(p.scale_x, p.glyph.sprite.w, effective_alpha)) continue;
+                if (!glyphVisible(p.scale_x, p.glyph.width, effective_alpha)) continue;
                 const base_color: [4]u8 = if (review_decision) |decision|
                     switch (decision) {
                         .unresolved => staged_color,
@@ -2140,14 +2173,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                     .{
                         .x = p.x,
                         .y = p.y,
-                        .w = @as(f32, @floatFromInt(p.glyph.sprite.w)) * p.scale_x,
-                        .h = @floatFromInt(p.glyph.sprite.h),
+                        .w = p.glyph.width * p.scale_x,
+                        .h = p.glyph.height,
                     },
-                    normalizedSpriteUv(
-                        p.glyph.sprite,
-                        atlas_u_scale,
-                        atlas_v_scale,
-                    ),
+                    p.glyph.curve_first,
+                    p.glyph.curve_count,
                     scaledColor(base_color, effective_alpha),
                 );
             }
@@ -2169,7 +2199,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                     batcher.quad(
                         .{
                             .x = x0,
-                            .y = lineTopY(line_index, scroll_spring.value, options.font_px) + line_h_px - 3,
+                            .y = lineTopY(line_index, scroll_spring.value, layout_font_px) + line_h_px - 3,
                             .w = @max(cursor_width_px, x1 - x0),
                             .h = 2,
                         },
@@ -2217,7 +2247,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 }
                 const x = @max(content_left_px, control_right - label_width);
                 control_right = x - 10;
-                const y = lineTopY(hunk.line, scroll_spring.value, options.font_px);
+                const y = lineTopY(hunk.line, scroll_spring.value, layout_font_px);
                 const background: [4]u8 = switch (hunk.decision) {
                     .unresolved => hunk_unresolved_color,
                     .accepted => hunk_accepted_color,
@@ -2243,22 +2273,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                     &font,
                     label_cps,
                     x,
-                    y + baselineOffset(options.font_px),
+                    y + baselineOffset(layout_font_px),
                 );
                 for (controls) |p| {
-                    if (p.glyph.sprite.w == 0 or p.glyph.sprite.h == 0) continue;
+                    if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
                     batcher.glyph(
                         .{
                             .x = p.x,
                             .y = p.y,
-                            .w = @floatFromInt(p.glyph.sprite.w),
-                            .h = @floatFromInt(p.glyph.sprite.h),
+                            .w = p.glyph.width,
+                            .h = p.glyph.height,
                         },
-                        normalizedSpriteUv(
-                            p.glyph.sprite,
-                            atlas_u_scale,
-                            atlas_v_scale,
-                        ),
+                        p.glyph.curve_first,
+                        p.glyph.curve_count,
                         text_color,
                     );
                 }
@@ -2271,7 +2298,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             cursor_x_spring.value,
             cursor_y_spring.value,
             scroll_spring.value,
-            options.font_px,
+            layout_font_px,
         );
         const elapsed_ms = (nowNs(io) -| blink_reset_ns) / std.time.ns_per_ms;
         if (blinkVisible(elapsed_ms)) {
@@ -2289,22 +2316,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 &font,
                 comp_cps,
                 caret.x,
-                caret.y + baselineOffset(options.font_px),
+                caret.y + baselineOffset(layout_font_px),
             );
             for (comp_placed) |p| {
-                if (p.glyph.sprite.w == 0 or p.glyph.sprite.h == 0) continue;
+                if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
                 batcher.glyph(
                     .{
                         .x = p.x,
                         .y = p.y,
-                        .w = @floatFromInt(p.glyph.sprite.w),
-                        .h = @floatFromInt(p.glyph.sprite.h),
+                        .w = p.glyph.width,
+                        .h = p.glyph.height,
                     },
-                    normalizedSpriteUv(
-                        p.glyph.sprite,
-                        atlas_u_scale,
-                        atlas_v_scale,
-                    ),
+                    p.glyph.curve_first,
+                    p.glyph.curve_count,
                     ime_color,
                 );
             }
@@ -2350,49 +2374,26 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 &font,
                 cps,
                 content_left_px,
-                top_pad_px + @as(f32, @floatFromInt(i)) * lineHeight(options.font_px) +
-                    baselineOffset(options.font_px),
+                top_pad_px + @as(f32, @floatFromInt(i)) * lineHeight(layout_font_px) +
+                    baselineOffset(layout_font_px),
             );
             for (placed) |p| {
-                if (p.glyph.sprite.w == 0 or p.glyph.sprite.h == 0) continue;
+                if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
                 batcher.glyph(
                     .{
                         .x = p.x,
                         .y = p.y,
-                        .w = @floatFromInt(p.glyph.sprite.w),
-                        .h = @floatFromInt(p.glyph.sprite.h),
+                        .w = p.glyph.width,
+                        .h = p.glyph.height,
                     },
-                    normalizedSpriteUv(
-                        p.glyph.sprite,
-                        atlas_u_scale,
-                        atlas_v_scale,
-                    ),
+                    p.glyph.curve_first,
+                    p.glyph.curve_count,
                     text_color,
                 );
             }
         }
 
-        // -- 10. atlas sync + submit ----------------------------------------
-
-        // Every lookup above has now contributed its lazy cache miss. Queue
-        // their union before this frame can sample the atlas; keep CPU dirty
-        // state intact if queueing fails.
-        if (font.dirtyRect()) |dirty| {
-            const region: renderer_mod.TextureRegion = .{
-                .x = dirty.x,
-                .y = dirty.y,
-                .width = dirty.width,
-                .height = dirty.height,
-            };
-            try renderer.queueTextureUpdate(
-                atlas_texture,
-                font.pixels(),
-                font.width(),
-                font.height(),
-                region,
-            );
-            font.clearDirty();
-        }
+        // -- 10. analytic compute + submit ----------------------------------
 
         const batch = try batcher.finish();
         // Honest review-arena evidence: compare the post-finish capacity
@@ -2405,14 +2406,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
         const clear_color = [4]f32{ 0.07, 0.07, 0.09, 1.0 };
-        if (renderer.draw(batch, atlas_texture, clear_color)) |_| {} else |err| {
+        if (renderer.draw(batch, clear_color)) |_| {} else |err| {
             meter.onDrop();
             switch (err) {
-                // Device loss was recovered internally; texture ids and
-                // queued updates died with the old device. Drop this frame and
-                // upload the complete current CPU atlas before continuing.
+                // Device loss was recovered internally; device buffers died
+                // with the old device. Drop this frame and restore the
+                // immutable outline table before continuing.
                 error.DeviceLost => {
-                    try recoverAtlas(&renderer, &atlas_texture, &font);
+                    try recoverOutlines(&renderer, &font);
                     continue;
                 },
                 else => return err,
@@ -2446,6 +2447,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
 
     const frame_p = ringPercentiles(&frame_ring, &scratch);
     const input_p = ringPercentiles(&input_ring, &scratch);
+    const analytic = renderer.analyticStats();
     const stats: RunStats = .{
         .frames = frames,
         .frame_p50_ns = frame_p.p50_ns,
@@ -2482,8 +2484,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         .hunk_arena_growths = hunk_arena_growths,
         .explicit_saves = explicit_saves,
         .unsaved_close_discards = unsaved_close_discards,
+        .analytic_curves = font.curves.len,
+        .analytic_zoom = options.zoom,
+        .analytic_gpu_compute_ns = analytic.compute_ns,
+        .analytic_gpu_graphics_ns = analytic.graphics_ns,
+        .analytic_gpu_overlap_ns = analytic.overlap_ns,
+        .analytic_gpu_overlap_frames = analytic.overlap_frames,
+        .analytic_gpu_samples = analytic.samples,
+        .analytic_independent_queue = analytic.independent_queue,
     };
-    var stats_buf: [512]u8 = undefined;
+    var stats_buf: [1024]u8 = undefined;
     std.debug.print("{s}\n", .{formatRunStatsLine(&stats_buf, stats)});
     return stats;
 }
@@ -2494,33 +2504,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
 
 const testing = std.testing;
 
-test "sprite UVs are exact normalized atlas fractions, not raw texels" {
-    const sprite: atlas_mod.Sprite = .{ .x = 256, .y = 512, .w = 128, .h = 256 };
-    const uv = normalizedSpriteUv(sprite, 1.0 / 1024.0, 1.0 / 2048.0);
-
-    try testing.expectEqual(
-        batcher_mod.UvRect{ .u0 = 0.25, .v0 = 0.25, .u1 = 0.375, .v1 = 0.375 },
-        uv,
-    );
-    try testing.expect(uv.u0 != @as(f32, @floatFromInt(sprite.x)));
-    try testing.expect(uv.v0 != @as(f32, @floatFromInt(sprite.y)));
-}
-
-test "sprite UVs stay within the normalized range at atlas edges" {
-    const uv = normalizedSpriteUv(
-        .{ .x = 1000, .y = 2000, .w = 24, .h = 48 },
-        1.0 / 1024.0,
-        1.0 / 2048.0,
-    );
-
-    try testing.expectEqual(@as(f32, 0.9765625), uv.u0);
-    try testing.expectEqual(@as(f32, 0.9765625), uv.v0);
-    try testing.expectEqual(@as(f32, 1.0), uv.u1);
-    try testing.expectEqual(@as(f32, 1.0), uv.v1);
-    inline for (.{ uv.u0, uv.v0, uv.u1, uv.v1 }) |coordinate| {
-        try testing.expect(coordinate >= 0.0);
-        try testing.expect(coordinate <= 1.0);
-    }
+test "fractional outline zoom keeps a pixel-crisp layout cadence" {
+    try testing.expectEqual(@as(u32, 20), zoomedLayoutFontPx(20, 1.0));
+    try testing.expectEqual(@as(u32, 27), zoomedLayoutFontPx(20, 1.333));
+    try testing.expectEqual(@as(u32, 55), zoomedLayoutFontPx(20, 2.75));
+    try testing.expectEqual(@as(u32, 2), zoomedLayoutFontPx(20, 0.1));
+    try testing.expectEqual(@as(u32, 0), zoomedLayoutFontPx(0, 1.0));
+    try testing.expectEqual(@as(u32, 0), zoomedLayoutFontPx(20, std.math.nan(f32)));
 }
 
 test "content geometry reserves the overlay and floors row capacity" {
@@ -2755,6 +2745,38 @@ test "the stats line grows the explicit-save segment only for save evidence" {
     );
 }
 
+test "the stats line exposes analytic GPU samples and observed queue overlap" {
+    const stats: RunStats = .{
+        .frames = 360,
+        .frame_p50_ns = 500_000,
+        .frame_p99_ns = 1_190_000,
+        .frame_max_ns = 2_000_000,
+        .input_process_to_submit_p99_ns = 650_000,
+        .input_sample_count = 120,
+        .vsync_hz = 200.0,
+        .analytic_curves = 123_456,
+        .analytic_zoom = 2.75,
+        .analytic_gpu_compute_ns = 900_000,
+        .analytic_gpu_graphics_ns = 2_100_000,
+        .analytic_gpu_overlap_ns = 450_000,
+        .analytic_gpu_overlap_frames = 2,
+        .analytic_gpu_samples = 3,
+        .analytic_independent_queue = true,
+    };
+    var buf: [512]u8 = undefined;
+    const line = formatRunStatsLine(&buf, stats);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        line,
+        "analytic_curves=123456 zoom=2.750 gpu_compute_avg=0.300ms gpu_graphics_avg=0.700ms",
+    ) != null);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        line,
+        "gpu_overlap=0.450ms overlap_frames=2/3 independent_compute=true",
+    ));
+}
+
 test "stderr stats expose the input ring sample count and render empty as n/a" {
     var stats: RunStats = .{
         .frames = 360,
@@ -2948,14 +2970,15 @@ test "scaledColor multiplies alpha only and is identity at full opacity" {
     try testing.expectEqual(text_color, scaledColor(text_color, std.math.nan(f32)));
 }
 
-test "glyphVisible drops sub-quarter-pixel and fully transparent quads" {
+test "glyphVisible drops sub-quarter-pixel and fully transparent outlines" {
     try testing.expect(glyphVisible(1.0, 12, 1.0));
-    // A span at 3% of a 12px sprite is still a quarter pixel wide.
+    // A span at 3% of a 12px outline is still a quarter pixel wide.
     try testing.expect(glyphVisible(0.03, 12, 1.0));
     try testing.expect(!glyphVisible(0.01, 12, 1.0));
     try testing.expect(!glyphVisible(0.0, 12, 1.0));
     try testing.expect(!glyphVisible(1.0, 12, 0.0));
     try testing.expect(!glyphVisible(std.math.nan(f32), 12, 1.0));
+    try testing.expect(!glyphVisible(1.0, std.math.nan(f32), 1.0));
     try testing.expect(!glyphVisible(1.0, 12, std.math.nan(f32)));
 }
 

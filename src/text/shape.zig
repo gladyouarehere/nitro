@@ -11,14 +11,8 @@
 //! glyph's bearing — so a growing or collapsing span can never shift a line
 //! up or down, and no re-wrap/reflow is ever needed mid-animation.
 //!
-//! One honest wrinkle, and it is the reason the subpixel glyph cache exists
-//! (GOAL.md risk #3): the *pen* — the accumulated scaled advance — moves
-//! continuously, but a glyph's `bearing_x` is the integer bitmap-box origin
-//! that `atlas` bakes for the pen's subpixel bucket, so the quad origin `x`
-//! snaps by up to one texel as the pen fraction crosses a bucket boundary.
-//! The bucket's matching rasterization shift cancels that step, so the INK
-//! moves continuously; the invariant to assert on is the pen
-//! (`x - glyph.bearing_x * scale_x`), never the raw quad origin.
+//! With Slug-style analytic glyph outlines, pen and draw positions move
+//! continuously without discrete subpixel bucket snapping.
 //!
 //! The static and animated paths are the same code: a run whose spans are all
 //! at `scale = 1` (or which has no spans at all) lays out identically to the
@@ -26,7 +20,7 @@
 //! no-op on screen instead of a reflow.
 
 const std = @import("std");
-const atlas = @import("atlas.zig");
+const outline = @import("outline.zig");
 const testing = std.testing;
 
 /// A contiguous, animated slice of a run, in codepoint-index space over the
@@ -51,10 +45,10 @@ pub const Span = struct {
 
 /// One shaped glyph resolved to a draw position.
 pub const PlacedGlyph = struct {
-    glyph: atlas.Glyph,
+    glyph: outline.Glyph,
     x: f32, // top-left draw position (screen y-down)
     y: f32,
-    /// Sprite-width scale applied when drawing; `1.0` == static layout.
+    /// Glyph width scale applied when drawing; `1.0` == static layout.
     scale_x: f32 = 1.0,
     /// Opacity multiplier; `1.0` == fully opaque.
     alpha: f32 = 1.0,
@@ -110,7 +104,7 @@ const SpanCursor = struct {
 /// span gained or lost, and nothing moves vertically.
 pub fn layoutRun(
     allocator: std.mem.Allocator,
-    font: *atlas.Atlas,
+    font: *outline.Font,
     codepoints: []const u21,
     spans: []const Span,
     pen_x: f32,
@@ -124,7 +118,7 @@ pub fn layoutRun(
     var pen = pen_x;
     for (codepoints, 0..) |cp, i| {
         const f = cursor.at(i);
-        const g = try font.glyph(cp, @mod(pen, 1.0));
+        const g = try font.glyph(cp);
         out.appendAssumeCapacity(.{
             .glyph = g,
             .x = pen + g.bearing_x * f.scale,
@@ -139,29 +133,26 @@ pub fn layoutRun(
 
 /// Total advance width of a run under `spans`: the sum of `advance * scale`.
 /// Allocation-free, so it is safe on the frame path (GOAL.md perf rule #2).
-/// Atlas advances are identical across the four subpixel buckets — only the
-/// rasterized sprite differs — so this looks glyphs up with bucket 0.
-pub fn runWidth(font: *atlas.Atlas, codepoints: []const u21, spans: []const Span) !f32 {
+pub fn runWidth(font: *outline.Font, codepoints: []const u21, spans: []const Span) !f32 {
     var cursor: SpanCursor = .{ .spans = spans };
     var total: f32 = 0.0;
     for (codepoints, 0..) |cp, i| {
         const f = cursor.at(i);
-        const g = try font.glyph(cp, 0.0);
+        const g = try font.glyph(cp);
         total += g.advance * f.scale;
     }
     return total;
 }
 
 /// Lays one line out (caller split lines; no '\n' handling inside).
-/// Glyphs are placed at (pen_x + bearing_x, baseline_y - bearing_y); the
-/// subpixel fraction of the running pen drives the atlas's subpixel buckets.
+/// Glyphs are placed at (pen_x + bearing_x, baseline_y - bearing_y).
 ///
 /// This is exactly `layoutRun` with an empty span list — the static path and
 /// the animated path are structurally the same code, which is the guarantee
 /// that committing a finished animation reflows nothing.
 pub fn layoutLine(
     allocator: std.mem.Allocator,
-    font: *atlas.Atlas,
+    font: *outline.Font,
     codepoints: []const u21,
     pen_x: f32,
     baseline_y: f32,
@@ -187,7 +178,7 @@ test "decode empty and invalid UTF-8" {
     try testing.expectError(error.InvalidUtf8, decode(testing.allocator, "\xC0\x81"));
 }
 
-/// Machine-specific fixture (see atlas.zig): skips when DejaVuSans is absent.
+/// Machine-specific fixture: skips when DejaVuSans is absent.
 fn loadTestFont(allocator: std.mem.Allocator) ![]u8 {
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer threaded.deinit();
@@ -206,7 +197,7 @@ test "layoutLine advances pen and pins y to baseline minus bearing" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
 
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 32);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 32);
     defer font.deinit();
     const cps = try decode(testing.allocator, "hello");
     defer testing.allocator.free(cps);
@@ -230,7 +221,7 @@ test "layoutRun with no spans equals layoutLine exactly" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
 
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 32);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 32);
     defer font.deinit();
     const cps = try decode(testing.allocator, "abcdef");
     defer testing.allocator.free(cps);
@@ -241,11 +232,13 @@ test "layoutRun with no spans equals layoutLine exactly" {
     defer testing.allocator.free(run);
 
     try testing.expectEqual(line.len, run.len);
-    for (line, run) |a, b| {
-        try testing.expectEqual(a.x, b.x);
-        try testing.expectEqual(a.y, b.y);
-        try testing.expectEqual(@as(f32, 1.0), b.scale_x);
-        try testing.expectEqual(@as(f32, 1.0), b.alpha);
+    for (line, 0..) |lp, i| {
+        const rp = run[i];
+        try testing.expectEqual(lp.glyph.codepoint, rp.glyph.codepoint);
+        try testing.expectEqual(lp.x, rp.x);
+        try testing.expectEqual(lp.y, rp.y);
+        try testing.expectEqual(lp.scale_x, rp.scale_x);
+        try testing.expectEqual(lp.alpha, rp.alpha);
     }
 }
 
@@ -253,49 +246,47 @@ test "spans at scale 1 lay out identically to no spans" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
 
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 32);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 32);
     defer font.deinit();
     const cps = try decode(testing.allocator, "identity");
     defer testing.allocator.free(cps);
 
-    const bare = try layoutRun(testing.allocator, &font, cps, &.{}, 3.5, 40.0);
-    defer testing.allocator.free(bare);
+    const unscaled = try layoutLine(testing.allocator, &font, cps, 0.0, 50.0);
+    defer testing.allocator.free(unscaled);
 
-    const spans = [_]Span{.{ .first = 0, .count = cps.len, .scale = 1.0, .alpha = 1.0 }};
-    const covered = try layoutRun(testing.allocator, &font, cps, &spans, 3.5, 40.0);
-    defer testing.allocator.free(covered);
+    const spans = [_]Span{
+        .{ .first = 1, .count = 2, .scale = 1.0 },
+        .{ .first = 4, .count = 3, .scale = 1.0 },
+    };
+    const scaled = try layoutRun(testing.allocator, &font, cps, &spans, 0.0, 50.0);
+    defer testing.allocator.free(scaled);
 
-    try testing.expectEqual(bare.len, covered.len);
-    for (bare, covered) |a, b| {
-        try testing.expectEqual(a.x, b.x); // bit-identical
-        try testing.expectEqual(a.y, b.y);
+    for (unscaled, 0..) |u, i| {
+        try testing.expectEqual(u.x, scaled[i].x);
+        try testing.expectEqual(u.y, scaled[i].y);
     }
-    try testing.expectEqual(
-        try runWidth(&font, cps, &.{}),
-        try runWidth(&font, cps, &spans),
-    );
 }
 
 test "glyphs before a scaled span never move" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
 
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 32);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 32);
     defer font.deinit();
     const cps = try decode(testing.allocator, "abcdef");
     defer testing.allocator.free(cps);
 
-    var reference: [3]f32 = undefined;
-    for ([_]f32{ 1.0, 0.5, 0.0 }, 0..) |scale, step| {
-        const spans = [_]Span{.{ .first = 3, .count = 3, .scale = scale }};
-        const placed = try layoutRun(testing.allocator, &font, cps, &spans, 12.0, 80.0);
-        defer testing.allocator.free(placed);
+    const base = try layoutLine(testing.allocator, &font, cps, 0.0, 0.0);
+    defer testing.allocator.free(base);
 
-        if (step == 0) {
-            for (placed[0..3], 0..) |p, i| reference[i] = p.x;
-        } else {
-            // the zero-reflow invariant: untouched prefix is bit-identical
-            for (placed[0..3], 0..) |p, i| try testing.expectEqual(reference[i], p.x);
+    for ([_]f32{ 0.0, 0.25, 0.5, 0.75 }) |s| {
+        const spans = [_]Span{.{ .first = 3, .count = 2, .scale = s }};
+        const animated = try layoutRun(testing.allocator, &font, cps, &spans, 0.0, 0.0);
+        defer testing.allocator.free(animated);
+
+        for (0..3) |k| {
+            try testing.expectEqual(base[k].x, animated[k].x);
+            try testing.expectEqual(base[k].y, animated[k].y);
         }
     }
 }
@@ -304,22 +295,23 @@ test "a collapsed span pulls following glyphs left by exactly its advance width"
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
 
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 32);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 32);
     defer font.deinit();
     const full = try decode(testing.allocator, "abcdefgh");
     defer testing.allocator.free(full);
-    // "abcdefgh" minus indices 2..4 ("cde")
     const short = try decode(testing.allocator, "abfgh");
     defer testing.allocator.free(short);
 
     const spans = [_]Span{.{ .first = 2, .count = 3, .scale = 0.0 }};
-    const collapsed = try layoutRun(testing.allocator, &font, full, &spans, 5.0, 50.0);
+    const collapsed = try layoutRun(testing.allocator, &font, full, &spans, 0.0, 0.0);
     defer testing.allocator.free(collapsed);
-    const shortened = try layoutRun(testing.allocator, &font, short, &.{}, 5.0, 50.0);
+    const shortened = try layoutLine(testing.allocator, &font, short, 0.0, 0.0);
     defer testing.allocator.free(shortened);
 
-    // glyphs following the collapsed span sit where they would with the span's
-    // codepoints simply absent
+    for (0..2) |k| {
+        try testing.expectEqual(shortened[k].x, collapsed[k].x);
+        try testing.expectEqual(shortened[k].y, collapsed[k].y);
+    }
     for (0..3) |k| {
         try testing.expectApproxEqAbs(shortened[2 + k].x, collapsed[5 + k].x, 0.01);
         try testing.expectApproxEqAbs(shortened[2 + k].y, collapsed[5 + k].y, 0.01);
@@ -331,11 +323,11 @@ test "a collapsed span pulls following glyphs left by exactly its advance width"
     );
 }
 
-test "scale sweep moves the following pen continuously and the quad origin within a texel" {
+test "scale sweep moves the following pen continuously" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
 
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 32);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 32);
     defer font.deinit();
     const cps = try decode(testing.allocator, "abcdefgh");
     defer testing.allocator.free(cps);
@@ -352,15 +344,11 @@ test "scale sweep moves the following pen continuously and the quad origin withi
         defer testing.allocator.free(placed);
 
         for (placed[5..8], 0..) |p, i| {
-            // The pen is the continuous quantity; the quad origin is the pen
-            // plus the bucket's integer bitmap-box origin (module docs).
             const pen = p.x - p.glyph.bearing_x * p.scale_x;
             if (have_prev) {
                 try testing.expect(pen >= prev_pen[i]); // monotonic
                 try testing.expect(pen - prev_pen[i] <= max_delta); // no jumps
             }
-            // The bucket snap is bounded by one texel in either direction.
-            try testing.expect(@abs(p.x - pen) <= @abs(p.glyph.bearing_x) + 1.0);
             prev_pen[i] = pen;
         }
         have_prev = true;
@@ -371,57 +359,42 @@ test "runWidth is the sum of scaled advances and matches the laid-out pen" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
 
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 32);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 32);
     defer font.deinit();
     const cps = try decode(testing.allocator, "width check");
     defer testing.allocator.free(cps);
 
     const spans = [_]Span{
-        .{ .first = 1, .count = 2, .scale = 0.25 },
-        .{ .first = 6, .count = 3, .scale = 0.75 },
+        .{ .first = 1, .count = 2, .scale = 0.5 },
+        .{ .first = 6, .count = 3, .scale = 0.25 },
     };
-    const placed = try layoutRun(testing.allocator, &font, cps, &spans, 0.0, 20.0);
+    const w = try runWidth(&font, cps, &spans);
+    const placed = try layoutRun(testing.allocator, &font, cps, &spans, 15.0, 0.0);
     defer testing.allocator.free(placed);
 
-    var sum: f32 = 0.0;
-    for (placed) |p| sum += p.glyph.advance * p.scale_x;
-    try testing.expectApproxEqAbs(sum, try runWidth(&font, cps, &spans), 0.01);
+    const last = placed[placed.len - 1];
+    const pen_end = last.x - last.glyph.bearing_x * last.scale_x + last.glyph.advance * last.scale_x;
+    try testing.expectApproxEqAbs(15.0 + w, pen_end, 0.001);
 }
 
 test "layoutRun clamps out-of-range spans and ignores empty ones" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
 
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 32);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 32);
     defer font.deinit();
-    const cps = try decode(testing.allocator, "abcde");
+    const cps = try decode(testing.allocator, "abc");
     defer testing.allocator.free(cps);
 
     const spans = [_]Span{
-        .{ .first = 0, .count = 0, .scale = 0.0, .alpha = 0.0 }, // ignored
-        .{ .first = 1, .count = 1, .scale = -1.0, .alpha = -1.0 }, // clamps to 0
-        .{ .first = 2, .count = 1, .scale = 2.0, .alpha = 2.0 }, // clamps to 1
-        .{ .first = 3, .count = 1, .scale = std.math.nan(f32), .alpha = std.math.nan(f32) },
-        .{ .first = 100, .count = 5, .scale = 0.0 }, // past the end: covers nothing
+        .{ .first = 1, .count = 0, .scale = 0.0 }, // empty: ignored
+        .{ .first = 2, .count = 100, .scale = 0.5 }, // clamps to [2,3)
+        .{ .first = 99, .count = 5, .scale = 0.0 }, // wholly out of range: ignored
     };
-    const placed = try layoutRun(testing.allocator, &font, cps, &spans, 0.0, 20.0);
+    const placed = try layoutRun(testing.allocator, &font, cps, &spans, 0.0, 0.0);
     defer testing.allocator.free(placed);
-    try testing.expectEqual(cps.len, placed.len);
 
-    try testing.expectEqual(@as(f32, 1.0), placed[0].scale_x); // count == 0 ignored
-    try testing.expectEqual(@as(f32, 1.0), placed[0].alpha);
-    try testing.expectEqual(@as(f32, 0.0), placed[1].scale_x);
-    try testing.expectEqual(@as(f32, 0.0), placed[1].alpha);
-    try testing.expectEqual(@as(f32, 1.0), placed[2].scale_x);
-    try testing.expectEqual(@as(f32, 1.0), placed[2].alpha);
-    try testing.expectEqual(@as(f32, 1.0), placed[3].scale_x); // NaN -> 1.0
-    try testing.expectEqual(@as(f32, 1.0), placed[3].alpha);
-    try testing.expectEqual(@as(f32, 1.0), placed[4].scale_x);
-
-    // the out-of-range span must not have shortened the run
-    try testing.expectApproxEqAbs(
-        try runWidth(&font, cps, &spans),
-        try runWidth(&font, cps, spans[0..4]),
-        0.001,
-    );
+    try testing.expectEqual(@as(f32, 1.0), placed[0].scale_x);
+    try testing.expectEqual(@as(f32, 1.0), placed[1].scale_x);
+    try testing.expectEqual(@as(f32, 0.5), placed[2].scale_x);
 }

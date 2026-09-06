@@ -37,7 +37,7 @@ pub const version = "0.0.0";
 fn printUsage() void {
     std.debug.print(
         "usage: nitro [run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT] [--cps F] [--chunk N] [--chunk-frames N]\n" ++
-            "                  [--ghost TEXT] [--ghost-accept-frame N] [--save-frame N]\n" ++
+            "                  [--zoom FLOAT] [--ghost TEXT] [--ghost-accept-frame N] [--save-frame N]\n" ++
             "                  [--edit TEXT] [--edit-revise TEXT] [--edit-all] [--edit-decisions ar...]\n" ++
             "                  [--ai-provider NAME] [--ai-model NAME] [--ai-base-url URL] [--sidecar PATH]\n" ++
             "             | stream [--frames N] [--cps F] [--at N] [--text TEXT]\n" ++
@@ -83,6 +83,21 @@ pub fn main(init: std.process.Init) !void {
                     printUsage();
                     return;
                 };
+            } else if (std.mem.eql(u8, arg, "--zoom")) {
+                const v = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                const z = std.fmt.parseFloat(f32, v) catch {
+                    printUsage();
+                    return;
+                };
+                if (z < 0.1 or z > 32.0 or !std.math.isFinite(z)) {
+                    std.debug.print("--zoom FLOAT must be between 0.1 and 32.0\n", .{});
+                    printUsage();
+                    return;
+                }
+                options.zoom = z;
             } else if (std.mem.eql(u8, arg, "--stream")) {
                 stream_demo = args.next() orelse {
                     printUsage();

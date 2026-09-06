@@ -2,63 +2,37 @@
 
 ## Current Status
 
-- **Phase:** 4 — AI-native editing complete; all Phase 4 roadmap
-  checkboxes are verified and the Phase 4 DoD is met (2026-09-06). Next
-  roadmap item: Phase 5 MSDF atlas → Slug-style analytic glyph rendering.
-- **Working code:** streamed AI replacements no longer auto-commit. After
-  terminal input is fully revealed and every keyed diff spring rests,
-  `editor/streaming.Controller` freezes bounded, deterministic review hunks
-  (maximal adjacent non-equal Myers runs; equal runs separate hunks). The
-  final composite remains on screen. Alt+Up/Down navigates, Alt+Enter
-  accepts, and Alt+Backspace rejects the selected hunk. Unresolved hunks
-  retain diff visualization; accepted proposed bytes and rejected original
-  bytes render independently with selected/state chips inline in the content
-  surface. Resolving every hunk builds the exact mixed UTF-8 composite and
-  applies it through one typed transaction/undo step; reject-all and no-op
-  proposals drop without a history generation or persistence write. Stale
-  anchored ranges discard safely. Controller review state is fixed-bounded
-  and the mixed buffer is pre-reserved before streaming; steady review
-  frames use only the retained frame arena. Freezing fails cleanly
-  (`error.TooManyRuns`), never via a stripped-in-release assert, if a plan
-  ever exceeded the reserved run capacity; while review is active the
-  presentation scroll follows the selected hunk on screen
-  (`scroll_margin_lines`) without touching cursor, history, display list,
-  or replay hashes; and the review-arena growth stat compares each frame
-  against a pre-reset capacity baseline so first-control-frame growth is
-  observable.
-- **Live/offline proof:** `--edit` keeps its current-line behavior and now
-  stops in interactive review. `--edit-all --edit-decisions ar...` targets a
-  complete document and injects deterministic decisions only after a
-  successfully submitted control frame (controls on screen; review
-  scroll-follow makes an off-screen selected hunk reachable first).
-  Conditional RunStats report hunk total/accepted/rejected, control-draw
-  frames, and review-arena growths. ReleaseFast SDL/Vulkan two-hunk
-  mixed/accept-all/reject-all file runs are byte-exact with no WAL; controls
-  drew for two frames and arena growths measured zero on the honest baseline
-  (a far-apart-hunk run proves the scroll-follow: without it no control
-  frame ever draws and no decision can land). Steady review is covered by
-  permanent no-rediff and never-arms-unreconciled regression tests. The
-  Phase 4 DoD was re-proven against the review lifecycle (same day): a
-  ReleaseFast file-backed streamed edit + review + mixed commit ran at
-  frame p99 1.44ms (input-process→submit p99 0.04ms over the 2 injected
-  review decisions); kill -9 on the editor mid-stream, parked in review
-  with all hunks undecided, and after a partial decision left the source
-  byte-identical with no WAL (staged bytes are never journaled); kill -9
-  immediately after the commit survived via WAL recovery on reopen; and
-  kill -9 on a sidecar child mid-request cancelled the in-flight request
-  without any document mutation while the editor kept running.
-- **Persistence model:** file-backed sessions are explicit-save (2026-09-06). `note` pins the
-  newest generation in memory only; nothing touches disk between Ctrl+S / --save-frame saves;
-  a save runs WAL→durable→checkpoint→WAL-removed exactly like the old close flush. Teardown
-  never writes either: `Journal.destroy` frees everything without a filesystem call (the
-  `discard` twin is gone), so an internal error exit leaves the source at its last explicit
-  save, and only a scripted `run --frames N` batch driver may flush at exit (dropped once that
-  run saved explicitly). Interactive close with unsaved changes warns once per generation and
-  discards on the second close, never silently saving. Dirty state is an explicit `unsaved`
-  flag — set by any generation change and by a WAL recovery, cleared by a successful save — so a
-  recovered session opens marked `[modified]`. Crash story: a kill -9 after an edit but before an
-  explicit save loses that commit (file intact, no WAL); stale-WAL recovery in `load` is
-  untouched.
+- **Phase:** 5 — Frontier. Atlas-free analytic glyph rendering is complete
+  (2026-09-06); the next roadmap item is HDR output on Wayland.
+- **Working code:** `text/outline.zig` pre-extracts every font line,
+  quadratic, and cubic segment once into a flat immutable curve table.
+  Shaping returns exact fractional metrics at any scale. The editor emits a
+  compact glyph job per visible outline; a dedicated compute queue (when
+  exposed by the driver) transforms those curves into screen-local polynomial
+  coefficients while the previous frame renders. The fragment shader computes
+  exact signed box-filter coverage from the curves — no texture, distance
+  field, flattening tolerance, subpixel bucket, or frame-time glyph bake.
+  Binary-semaphore synchronization waits at the fragment consumer so vertex
+  work can overlap compute; per-slot fences cover job/prepared-buffer reuse.
+  Fence-completed timestamps expose compute, graphics, and actually observed
+  cross-frame overlap rather than inferring it from queue topology.
+- **Zoom/performance proof:** `run --zoom FLOAT` changes exact outline scale
+  without regenerating or uploading glyph data, and line/caret/overlay
+  geometry follows a pixel-crisp rounded cadence. On the reference host
+  (NVIDIA RTX 5070, proprietary driver 610.57.04 — the log entry below calls
+  it "RADV" in error; the RADV half of the risk-#5 matrix is still pending a
+  second GPU),
+  a ReleaseFast 900-frame 2.75× run with a full 120-sample typing window
+  measured frame p99 2.79ms and input-process→submit p99 2.45ms; compute
+  averaged 0.009ms, graphics 0.123ms, with 6.063ms of timestamp-observed
+  overlap across 772/898 completed samples on an independent compute queue.
+  A 1.333× streamed edit resolved 8/8 inline hunks and committed through the
+  unchanged transaction path at frame p99 3.64ms; review-arena growth was 0.
+  Debug Vulkan validation was clean, and two consecutive injected submit-site
+  device losses rebuilt the device and restored the immutable outline table.
+- **Persistence model:** unchanged: file-backed sessions write only on
+  explicit Ctrl+S / --save-frame (plus documented scripted batch-driver exit
+  flush); staged AI bytes never enter the journal before commit.
 - **Blockers:** none on the roadmap. Residuals (deferred, tracked): X11 real
   presentation timing; live IME daemon check; server→client LSP requests are
   answered MethodNotFound; full-document didChange sync copies the text once
@@ -71,6 +45,57 @@
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-06 — REVISION — direct atlas-free analytic text with measured compute overlap
+- Phase: 5 — Goal: MSDF atlas → Slug-style analytic glyph rendering (zoom-perfect text,
+  compute queue overlap)
+- Did: replaced the fixed R8 stb_truetype bitmap atlas, subpixel buckets, lazy frame-time baking,
+  texture staging, sampling descriptors, and dirty-region uploads with the final analytic path.
+  `outline.Font` extracts every glyph's exact line/quadratic/cubic contours and unrounded metrics
+  once at startup into a 48-byte std430-compatible curve table (149,799 curves for DejaVu Sans);
+  zoom only changes the metric scale. The shaped-run and spring animation contracts are retained,
+  now with continuous outline positions. Each visible glyph emits a 32-byte job; compute transforms
+  its source curves once into screen-local polynomial coefficients/conservative bounds, and the
+  fragment shader integrates clipped `x dy` exactly over each pixel's box to preserve winding and
+  holes without flattening or a resolution-dependent field. The renderer prefers a dedicated
+  compute family, falls back to a second graphics-family queue or the shared queue, uses CONCURRENT
+  buffers cross-family, and makes graphics wait on `compute_done` only at FRAGMENT_SHADER. Two
+  frame slots/fences protect all reuse. Four timestamp queries per slot report real compute time,
+  fragment→completion time, and intersection with the previous graphics interval. Added `--zoom`,
+  propagated its rounded layout cadence through scrolling/caret/overlay geometry, exposed analytic
+  GPU evidence in RunStats, and preserved device-loss by re-uploading the immutable table after
+  recreation.
+- Changed/deleted: created src/text/outline.zig, src/gpu/shaders/glyph.comp,
+  src/gpu/shaders/glyph.comp.spv, src/gpu/shaders/text.vert,
+  src/gpu/shaders/text.vert.spv; modified src/main.zig, src/editor/run.zig,
+  src/editor/stream.zig, src/text/root.zig, src/text/shape.zig, src/ui/anim.zig,
+  src/ui/batcher.zig, src/gpu/vulkan.zig, src/gpu/shaders/quad_text.frag,
+  src/gpu/shaders/quad_text.frag.spv, build.zig, install_arch_packages.sh,
+  DEPENDENCIES.md, AGENTS.md, GOAL.md, PROGRESS.md; deleted src/text/atlas.zig.
+- Verified: `zig fmt --check` and `git diff --check` clean; all three new/changed SPIR-V blobs
+  regenerate byte-identically with `glslangValidator -V --target-env vulkan1.3` (Arch package
+  glslang 1:1.4.357.0-1; SHA-256 glyph.comp 1a65ed99..., text.vert 970416f6...,
+  quad_text.frag b2e3084b...) and pass `spirv-val --target-env vulkan1.3`; `zig build`,
+  `zig build -Doptimize=ReleaseFast`, and `zig build test --summary all` green (309/309 tests).
+  ReleaseFast `run --frames 900 --zoom 2.75 --type` (300 ASCII bytes) → frame p50=0.38ms
+  p99=2.79ms max=2.99ms, input-process→submit p99=2.45ms over 120 samples,
+  analytic_curves=149799, compute avg=0.009ms, graphics avg=0.123ms, observed overlap=6.063ms
+  on 772/898 samples, independent_compute=true. ReleaseFast streamed-edit smoke at zoom 1.333 →
+  frames=1600, frame p99=3.64ms, 8/8 hunks accepted, edit_committed=true,
+  control_draw_frames=8, arena_growths=0. Debug validation smoke at zoom 2.75 emitted no validation
+  diagnostics. Submit-site `NITRO_FAULT_DEVICE_LOST=10` with repeat=2 survived two device rebuilds,
+  restored outlines, and presented 180 frames. Headless stream/collapse/morph/ghost invariants pass;
+  replay hashes remain `7 500` → 14787283938390550478 / 3303601275975989653 / 355 and `42 1000`
+  → 16639508288403462086 / 7361550693311097886 / 667. Hyprland test rule was removed immediately
+  after both smoke batches; `hyprctl configerrors` empty.
+- Notes/deviations: Core Decision #6 is revised: the temporary HarfBuzz-before-renderer/MSDF
+  intermediate sequence was skipped because the final owned analytic representation is now
+  implemented and measured; retaining an atlas/MSDF transition would add cache/upload complexity
+  that the end state deletes. This does not remove HarfBuzz from the shaping roadmap: layout still
+  consumes shaped runs, and HarfBuzz remains the next shaping upgrade for ligatures/bidi/fallback.
+  The first short (39-input-sample) ReleaseFast smoke included startup acquire outliers and reported
+  10.16ms input p99; the contract run therefore used the required full 120-sample rolling window and
+  measured 2.45ms. The compositor rule was runtime-only; no user config file was changed.
 
 ## 2026-09-06 — Explicit-save follow-up: teardown no longer writes (the last implicit save path)
 - Phase: 4 — Goal: close the hole left by the explicit-save change — teardown still persisted

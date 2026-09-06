@@ -11,8 +11,8 @@ const std = @import("std");
 //   vendor/tree-sitter-c), compiled into coreModule and consumed only by the
 //   syntax layer (src/editor/highlight.zig) on its worker thread.
 // The headless core (src/{core,buffer,editor,...}, decision #14) stays
-// C-free; only the platform shell (SDL3), the renderer (Vulkan), the glyph
-// baker (stb) and the syntax layer (tree-sitter) consume C, so the editor
+// C-free; only the platform shell (SDL3), the renderer (Vulkan), the outline
+// extractor (stb) and the syntax layer (tree-sitter) consume C, so the editor
 // root module links libc.
 // Phase 1 gate (2026-09-04): native linkLibC dies on this host — GCC 16's
 // crt1.o .sframe sections hit an unhandled R_X86_64_PC64 in Zig 0.16.0's
@@ -78,7 +78,7 @@ pub fn build(b: *std.Build) void {
 }
 
 /// The editor module: pure-Zig headless core + SDL3 platform shell + raw
-/// Vulkan renderer + stb_truetype glyph baking (C interop).
+/// Vulkan renderer + stb_truetype outline extraction (C interop).
 /// Linker recipe per DEPENDENCIES.md (verified on this host): Zig's bundled
 /// glibc via the target query, system SDL3 + Vulkan loader, explicit
 /// /usr/include + /usr/lib (the zig cross-target search path does not include

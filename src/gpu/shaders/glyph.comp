@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x=64) in;
+struct Curve { vec2 p0; vec2 p1; vec2 p2; vec2 p3; uvec4 meta; };
+struct Job { vec4 rect; uvec4 range; };
+struct Prepared { vec4 x; vec4 y; vec4 bounds; uvec4 meta; };
+layout(std430,set=0,binding=0) readonly buffer Outlines { Curve curves[]; };
+layout(std430,set=0,binding=1) readonly buffer Jobs { Job jobs[]; };
+layout(std430,set=0,binding=2) writeonly buffer Output { Prepared prepared[]; };
+void main() {
+    Job j=jobs[gl_WorkGroupID.x];
+    for(uint k=gl_LocalInvocationID.x;k<j.range.y;k+=64) {
+        Curve c=curves[j.range.x+k];
+        vec2 p0=c.p0*j.rect.zw,p1=c.p1*j.rect.zw,p2=c.p2*j.rect.zw,p3=c.p3*j.rect.zw;
+        uint degree=c.meta.x;
+        vec2 a=vec2(0),b=vec2(0),d=p1-p0;
+        vec2 lo=min(p0,p1),hi=max(p0,p1);
+        if(degree>=2) { b=p0-2*p1+p2;d=2*(p1-p0);lo=min(lo,p2);hi=max(hi,p2); }
+        if(degree==3) { a=-p0+3*p1-3*p2+p3;b=3*(p0-2*p1+p2);d=3*(p1-p0);lo=min(lo,p3);hi=max(hi,p3); }
+        prepared[j.range.z+k]=Prepared(vec4(p0.x,d.x,b.x,a.x),vec4(p0.y,d.y,b.y,a.y),vec4(lo,hi),uvec4(degree,0,0,0));
+    }
+}

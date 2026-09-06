@@ -35,11 +35,9 @@
 //! tail of its line, so index-keyed comparison would measure the insertion
 //! (a whole advance width) instead of the motion (a spring increment).
 //!
-//! The continuous quantity is the PEN, `x - bearing_x * scale_x`, never the
-//! raw quad origin `x`: `bearing_x` is the integer bitmap-box origin baked per
-//! subpixel bucket, so `x` legitimately snaps by up to one texel when the pen
-//! fraction crosses a bucket boundary while the ink moves smoothly (risk #3,
-//! and see `shape.zig`'s header).
+//! The continuous quantity is the PEN, `x - bearing_x * scale_x`. With analytic
+//! outline rendering, ink moves smoothly and continuously without discrete
+//! subpixel bucket snapping.
 //!
 //! Perf rule #2 (no allocation on the frame path) is measured too: every
 //! per-frame allocation comes from one `ArenaAllocator` that is reset with
@@ -77,7 +75,7 @@
 const std = @import("std");
 const state = @import("state.zig");
 const staging = @import("staging.zig");
-const atlas = @import("../text/atlas.zig");
+const outline = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
 const anim = @import("../ui/root.zig").anim;
 
@@ -101,7 +99,7 @@ pub const Options = struct {
     dt_seconds: f32 = 1.0 / 60.0,
     /// Hard stop, so a misconfigured script cannot run forever.
     max_frames: usize = 900,
-    /// Pixel height the `Atlas` handed to `runScripted` was built at.
+    /// Pixel height the `Font` handed to `runScripted` was built at.
     font_px: u32 = 20,
 };
 
@@ -205,9 +203,8 @@ const Sample = struct {
     /// Continuous pen position, `x - bearing_x * scale_x`. Every motion claim
     /// in this file is made about this number and never about `x`.
     pen: f32,
-    /// Top-left draw x, exactly as laid out. Snaps by up to one texel when the
-    /// pen crosses a subpixel bucket, so it is only ever compared for
-    /// bit-identity across a commit, never differenced across frames.
+    /// Top-left draw x, exactly as laid out. Compared for bit-identity
+    /// across a commit, never differenced across frames.
     x: f32,
     /// Top-left draw y, exactly as laid out.
     y: f32,
@@ -282,31 +279,31 @@ const SpanSource = union(enum) {
     }
 };
 
-/// Runs the scripted demo against an already-built atlas and returns what it
-/// measured. `font` must have been built at `options.font_px`.
+/// Runs the scripted demo against an already-loaded font and returns what it
+/// measured. `font` must have been initialized at `options.font_px`.
 ///
 /// Owns its own `EditorState`: the document is created from `options.base`,
 /// streamed into, committed and dropped. Errors propagate — an out-of-range
 /// `options.at` is `error.OutOfBounds` from `Staging.stage`, not a clamp.
-pub fn runScripted(allocator: std.mem.Allocator, font: *atlas.Atlas, options: Options) !Stats {
+pub fn runScripted(allocator: std.mem.Allocator, font: *outline.Font, options: Options) !Stats {
     var editor = state.EditorState.init(allocator);
     defer editor.deinit();
     try seed(&editor, options);
     return drive(&editor, font, options);
 }
 
-/// Loads a font and bakes its atlas at `font_px`, warm for printable ASCII.
+/// Loads a font and initializes it at `font_px`.
 /// The duplicated font-load half of `runWithFont`/`runCollapseWithFont`.
 ///
-/// Returns the font bytes together with the atlas because the atlas only
-/// borrows them (`atlas.Atlas.font_bytes`): the caller must keep the bytes
-/// alive for exactly as long as the atlas, freeing them after `deinit`.
-fn loadAtlas(
+/// Returns the font bytes together with the font because the font only
+/// borrows them (`outline.Font`): the caller must keep the bytes
+/// alive for exactly as long as the font, freeing them after `deinit`.
+fn loadFont(
     allocator: std.mem.Allocator,
     io: std.Io,
     font_path: []const u8,
     font_px: u32,
-) !struct { bytes: []u8, atlas: atlas.Atlas } {
+) !struct { bytes: []u8, font: outline.Font } {
     const font_bytes = std.Io.Dir.cwd().readFileAlloc(
         io,
         font_path,
@@ -318,13 +315,11 @@ fn loadAtlas(
     };
     errdefer allocator.free(font_bytes);
 
-    var font = try atlas.Atlas.init(allocator, font_bytes, font_px);
-    errdefer font.deinit();
-    try font.warmPrintableAscii();
-    return .{ .bytes = font_bytes, .atlas = font };
+    const font = try outline.Font.init(allocator, font_bytes, font_px);
+    return .{ .bytes = font_bytes, .font = font };
 }
 
-/// Loads a font, builds the atlas at `options.font_px` and runs the demo.
+/// Loads a font, initializes it at `options.font_px` and runs the demo.
 /// The CLI entry point; `error.FontNotFound` for a missing font file.
 pub fn runWithFont(
     allocator: std.mem.Allocator,
@@ -332,10 +327,10 @@ pub fn runWithFont(
     font_path: []const u8,
     options: Options,
 ) !Stats {
-    var loaded = try loadAtlas(allocator, io, font_path, options.font_px);
+    var loaded = try loadFont(allocator, io, font_path, options.font_px);
     defer allocator.free(loaded.bytes);
-    defer loaded.atlas.deinit();
-    return runScripted(allocator, &loaded.atlas, options);
+    defer loaded.font.deinit();
+    return runScripted(allocator, &loaded.font, options);
 }
 
 /// One-line summary of a run, for stderr. Truncates to an empty slice rather
@@ -363,8 +358,8 @@ pub fn formatStatsLine(buf: []u8, stats: Stats) []const u8 {
     ) catch buf[0..0];
 }
 
-/// Runs the scripted deletion collapse against an already-built atlas and
-/// returns what it measured. `font` must have been built at
+/// Runs the scripted deletion collapse against an already-loaded font and
+/// returns what it measured. `font` must have been initialized at
 /// `options.font_px`.
 ///
 /// Owns its own `EditorState`: the document is created from `options.base`,
@@ -372,7 +367,7 @@ pub fn formatStatsLine(buf: []u8, stats: Stats) []const u8 {
 /// from staging; a range crossing a newline is `error.MultilineCollapse`.
 pub fn runCollapse(
     allocator: std.mem.Allocator,
-    font: *atlas.Atlas,
+    font: *outline.Font,
     options: CollapseOptions,
 ) !CollapseStats {
     var editor = state.EditorState.init(allocator);
@@ -382,8 +377,7 @@ pub fn runCollapse(
     try seed(&editor, .{ .base = options.base, .at = options.start });
     return driveCollapse(&editor, font, options);
 }
-
-/// Loads a font, builds the atlas at `options.font_px` and runs the collapse.
+/// Loads a font, initializes it at `options.font_px` and runs the collapse.
 /// The CLI entry point; `error.FontNotFound` for a missing font file.
 pub fn runCollapseWithFont(
     allocator: std.mem.Allocator,
@@ -391,10 +385,10 @@ pub fn runCollapseWithFont(
     font_path: []const u8,
     options: CollapseOptions,
 ) !CollapseStats {
-    var loaded = try loadAtlas(allocator, io, font_path, options.font_px);
+    var loaded = try loadFont(allocator, io, font_path, options.font_px);
     defer allocator.free(loaded.bytes);
-    defer loaded.atlas.deinit();
-    return runCollapse(allocator, &loaded.atlas, options);
+    defer loaded.font.deinit();
+    return runCollapse(allocator, &loaded.font, options);
 }
 
 /// One-line summary of a collapse run, for stderr. Truncates to an empty
@@ -432,7 +426,7 @@ fn seed(editor: *state.EditorState, options: Options) !void {
 /// The frame loop. `editor` must already hold `options.base` (see `seed`);
 /// exposed to the tests in this file so they can inspect the document, the
 /// history generation and undo after the commit.
-fn drive(editor: *state.EditorState, font: *atlas.Atlas, options: Options) !Stats {
+fn drive(editor: *state.EditorState, font: *outline.Font, options: Options) !Stats {
     const allocator = editor.allocator;
 
     var pool = staging.Staging.init(allocator, editor);
@@ -617,7 +611,7 @@ fn drive(editor: *state.EditorState, font: *atlas.Atlas, options: Options) !Stat
 /// document, the history generation and undo after the commit.
 fn driveCollapse(
     editor: *state.EditorState,
-    font: *atlas.Atlas,
+    font: *outline.Font,
     options: CollapseOptions,
 ) !CollapseStats {
     const allocator = editor.allocator;
@@ -837,7 +831,7 @@ fn feed(
 fn layoutFrame(
     frame_arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
-    font: *atlas.Atlas,
+    font: *outline.Font,
     text: []const u8,
     spans: SpanSource,
     font_px: u32,
@@ -977,7 +971,7 @@ fn matchesStatic(
 /// exactly the set of glyphs the deletion removed.
 fn matchesShortened(
     scratch: std.mem.Allocator,
-    font: *atlas.Atlas,
+    font: *outline.Font,
     shortened: []const u8,
     final_frame: []const Sample,
     font_px: u32,
@@ -1077,7 +1071,7 @@ fn baselineFor(line_index: usize, font_px: u32) f32 {
 
 const testing = std.testing;
 
-/// Machine-specific fixture (see atlas.zig): skips when DejaVuSans is absent.
+/// Machine-specific fixture: skips when DejaVuSans is absent.
 fn loadTestFont(allocator: std.mem.Allocator) ![]u8 {
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer threaded.deinit();
@@ -1096,7 +1090,7 @@ test "scripted stream reveals every byte and commits exactly one undo step" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
     const options: Options = .{};
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, options.font_px);
+    var font = try outline.Font.init(testing.allocator, font_bytes, options.font_px);
     defer font.deinit();
 
     var editor = state.EditorState.init(testing.allocator);
@@ -1127,7 +1121,7 @@ test "scripted stream reveals every byte and commits exactly one undo step" {
 test "text before the staged region never moves" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const stats = try runScripted(testing.allocator, &font, .{});
@@ -1137,7 +1131,7 @@ test "text before the staged region never moves" {
 test "the animated run never reflows" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const stats = try runScripted(testing.allocator, &font, .{});
@@ -1148,7 +1142,7 @@ test "the animated run never reflows" {
 test "the commit fires at rest with exactly the expected bytes" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const stats = try runScripted(testing.allocator, &font, .{});
@@ -1159,7 +1153,7 @@ test "pen motion stays bounded per frame" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
     const options: Options = .{};
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, options.font_px);
+    var font = try outline.Font.init(testing.allocator, font_bytes, options.font_px);
     defer font.deinit();
 
     const stats = try runScripted(testing.allocator, &font, options);
@@ -1181,7 +1175,7 @@ test "pen motion stays bounded per frame" {
 test "the span pool never overflows a long stream" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const stats = try runScripted(testing.allocator, &font, .{
@@ -1197,7 +1191,7 @@ test "the span pool never overflows a long stream" {
 test "steady-state frames do not grow the frame arena" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const stats = try runScripted(testing.allocator, &font, .{});
@@ -1209,7 +1203,7 @@ test "steady-state frames do not grow the frame arena" {
 test "the scripted demo is deterministic" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const first = try runScripted(testing.allocator, &font, .{});
@@ -1221,7 +1215,7 @@ test "a zero-length stream commits nothing and stays at rest" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
     const options: Options = .{ .text = "" };
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, options.font_px);
+    var font = try outline.Font.init(testing.allocator, font_bytes, options.font_px);
     defer font.deinit();
 
     var editor = state.EditorState.init(testing.allocator);
@@ -1282,7 +1276,7 @@ test "a collapsing range gives its exact advance width to its neighbours" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
     const options: CollapseOptions = .{};
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, options.font_px);
+    var font = try outline.Font.init(testing.allocator, font_bytes, options.font_px);
     defer font.deinit();
 
     const stats = try runCollapse(testing.allocator, &font, options);
@@ -1296,7 +1290,7 @@ test "a collapsing range gives its exact advance width to its neighbours" {
 test "text before a collapsing range never moves" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const stats = try runCollapse(testing.allocator, &font, .{});
@@ -1306,7 +1300,7 @@ test "text before a collapsing range never moves" {
 test "a collapse never reflows" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const stats = try runCollapse(testing.allocator, &font, .{});
@@ -1317,7 +1311,7 @@ test "a collapse never reflows" {
 test "the committed deletion relayout is bit-identical to the animated rest state" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const stats = try runCollapse(testing.allocator, &font, .{});
@@ -1329,7 +1323,7 @@ test "a collapse commits one undoable step" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
     const options: CollapseOptions = .{};
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, options.font_px);
+    var font = try outline.Font.init(testing.allocator, font_bytes, options.font_px);
     defer font.deinit();
 
     var editor = state.EditorState.init(testing.allocator);
@@ -1358,7 +1352,7 @@ test "a collapse commits one undoable step" {
 test "follower motion is bounded per frame" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const stats = try runCollapse(testing.allocator, &font, .{});
@@ -1375,7 +1369,7 @@ test "an empty collapse range is inert" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
     const options: CollapseOptions = .{ .start = 18, .end = 18 };
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, options.font_px);
+    var font = try outline.Font.init(testing.allocator, font_bytes, options.font_px);
     defer font.deinit();
 
     const stats = try runCollapse(testing.allocator, &font, options);
@@ -1393,7 +1387,7 @@ test "an empty collapse range is inert" {
 test "the collapse scenario is deterministic" {
     const font_bytes = try loadTestFont(testing.allocator);
     defer testing.allocator.free(font_bytes);
-    var font = try atlas.Atlas.init(testing.allocator, font_bytes, 20);
+    var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
     const first = try runCollapse(testing.allocator, &font, .{});

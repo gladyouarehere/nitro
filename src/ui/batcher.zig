@@ -40,7 +40,7 @@ const std = @import("std");
 pub const Vertex = extern struct {
     /// Screen pixels, y-down.
     pos: [2]f32,
-    /// Atlas texels; the solid pipeline ignores uv.
+    /// Text: glyph-job index and corner ordinal; solid ignores these lanes.
     uv: [2]f32,
     /// RGBA.
     color: [4]u8,
@@ -65,10 +65,20 @@ pub const Batch = struct {
     ops: []const DrawOp,
     vertices: []const Vertex,
     indices: []const u16,
+    glyphs: []const GlyphJob,
 };
 
-/// Atlas-texel UV window for a glyph quad.
-pub const UvRect = struct { u0: f32, v0: f32, u1: f32, v1: f32 };
+/// GPU compute input; screen rectangle plus source/destination curve ranges.
+pub const GlyphJob = extern struct {
+    rect: [4]f32,
+    first: u32,
+    count: u32,
+    output: u32,
+    pad: u32 = 0,
+};
+
+const UvRect = struct { u0: f32, v0: f32, u1: f32, v1: f32 };
+pub const max_frame_curves: u32 = 524288;
 
 /// Maximum number of simultaneously active scissors. Scissor nesting is
 /// caller-controlled and deliberately bounded so push/pop never allocate.
@@ -80,6 +90,8 @@ pub const Batcher = struct {
     vertices: std.ArrayList(Vertex) = .empty,
     indices: std.ArrayList(u16) = .empty,
     ops: std.ArrayList(DrawOp) = .empty,
+    glyphs: std.ArrayList(GlyphJob) = .empty,
+    curve_count: u32 = 0,
     scissor_stack: [max_scissor_depth]Rect = undefined,
     scissor_len: usize = 0,
 
@@ -105,6 +117,7 @@ pub const Batcher = struct {
         self.vertices.deinit(self.allocator);
         self.indices.deinit(self.allocator);
         self.ops.deinit(self.allocator);
+        self.glyphs.deinit(self.allocator);
     }
 
     /// Starts a fresh frame WITHOUT freeing anything: dynamic lists are
@@ -115,6 +128,8 @@ pub const Batcher = struct {
         self.vertices.clearRetainingCapacity();
         self.indices.clearRetainingCapacity();
         self.ops.clearRetainingCapacity();
+        self.glyphs.clearRetainingCapacity();
+        self.curve_count = 0;
         self.scissor_len = 0;
         self.op_open = false;
         self.op_pipeline = .solid;
@@ -128,10 +143,21 @@ pub const Batcher = struct {
         self.emit(.solid, r, .{ .u0 = 0, .v0 = 0, .u1 = 0, .v1 = 0 }, color);
     }
 
-    /// Textured quad; `uv` is a window in atlas texels, mapped corner-wise:
-    /// top-left of `r` gets (u0, v0), bottom-right gets (u1, v1).
-    pub fn glyph(self: *Batcher, r: Rect, uv: UvRect, color: [4]u8) void {
-        self.emit(.text, r, uv, color);
+    /// Exact outline instance. Compute transforms its curves once, shared by
+    /// all covered fragments. The one-pixel AA guard is added by text.vert.
+    pub fn glyph(self: *Batcher, r: Rect, first: u32, count: u32, color: [4]u8) void {
+        if (count == 0 or r.w <= 0 or r.h <= 0) return;
+        if (count > max_frame_curves - self.curve_count)
+            @panic("batcher: analytic curve capacity exceeded");
+        const job: f32 = @floatFromInt(self.glyphs.items.len);
+        self.glyphs.append(self.allocator, .{
+            .rect = .{ r.x, r.y, r.w, r.h },
+            .first = first,
+            .count = count,
+            .output = self.curve_count,
+        }) catch @panic("batcher: OOM growing glyph jobs");
+        self.curve_count += count;
+        self.emit(.text, r, .{ .u0 = job, .v0 = 0, .u1 = job, .v1 = 1 }, color);
     }
 
     /// Scissor stack push. The active scissor applies verbatim to all quads
@@ -165,12 +191,14 @@ pub const Batcher = struct {
             .ops = try self.ops.toOwnedSlice(self.allocator),
             .vertices = try self.vertices.toOwnedSlice(self.allocator),
             .indices = try self.indices.toOwnedSlice(self.allocator),
+            .glyphs = try self.glyphs.toOwnedSlice(self.allocator),
         };
         // Post-finish, emit starts a fresh batch: the drained lists are
         // empty, so op state must not carry stale first_index values.
         self.op_open = false;
         self.op_first = 0;
         self.op_index_count = 0;
+        self.curve_count = 0;
         return batch;
     }
 
@@ -301,13 +329,14 @@ test "pipeline change splits ops: quad then glyph" {
     var b = Batcher.init(testing.allocator);
     defer b.deinit();
     b.quad(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ 1, 1, 1, 255 });
-    b.glyph(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, .{ .u0 = 0, .v0 = 0, .u1 = 10, .v1 = 20 }, .{ 2, 2, 2, 255 });
+    b.glyph(.{ .x = 0, .y = 0, .w = 5, .h = 5 }, 0, 1, .{ 2, 2, 2, 255 });
 
     const batch = try b.finish();
     defer {
         testing.allocator.free(batch.ops);
         testing.allocator.free(batch.vertices);
         testing.allocator.free(batch.indices);
+        testing.allocator.free(batch.glyphs);
     }
 
     try testing.expectEqual(@as(usize, 2), batch.ops.len);
@@ -317,6 +346,39 @@ test "pipeline change splits ops: quad then glyph" {
     try testing.expectEqual(Pipeline.text, batch.ops[1].pipeline);
     try testing.expectEqual(@as(u32, 6), batch.ops[1].first_index);
     try testing.expectEqual(@as(u32, 6), batch.ops[1].index_count);
+}
+
+test "analytic glyph jobs pack exact source and destination curve ranges" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    b.glyph(.{ .x = 10.25, .y = 20.5, .w = 7.75, .h = 12.5 }, 40, 6, .{ 1, 2, 3, 4 });
+    b.glyph(.{ .x = 30, .y = 40, .w = 9, .h = 14 }, 100, 11, .{ 5, 6, 7, 8 });
+
+    const batch = try b.finish();
+    defer {
+        testing.allocator.free(batch.ops);
+        testing.allocator.free(batch.vertices);
+        testing.allocator.free(batch.indices);
+        testing.allocator.free(batch.glyphs);
+    }
+
+    try testing.expectEqual(@as(usize, 2), batch.glyphs.len);
+    try testing.expectEqual(GlyphJob{
+        .rect = .{ 10.25, 20.5, 7.75, 12.5 },
+        .first = 40,
+        .count = 6,
+        .output = 0,
+    }, batch.glyphs[0]);
+    try testing.expectEqual(GlyphJob{
+        .rect = .{ 30, 40, 9, 14 },
+        .first = 100,
+        .count = 11,
+        .output = 6,
+    }, batch.glyphs[1]);
+    // The float UV lane carries exact job indices to text.vert; all indices
+    // up to the batcher's 16,384-quad ceiling are exactly representable.
+    for (batch.vertices[0..4]) |vertex| try testing.expectEqual(@as(f32, 0), vertex.uv[0]);
+    for (batch.vertices[4..8]) |vertex| try testing.expectEqual(@as(f32, 1), vertex.uv[0]);
 }
 
 test "scissor change splits ops with correct index ranges" {
@@ -406,34 +468,6 @@ test "scissor push and pop use only bounded inline storage" {
         b.popScissor();
     }
     try testing.expectEqual(Batcher.base_scissor, b.activeScissor());
-}
-
-test "glyph uv corners land in the matching vertex corners" {
-    var b = Batcher.init(testing.allocator);
-    defer b.deinit();
-    b.glyph(
-        .{ .x = 100, .y = 200, .w = 8, .h = 16 },
-        .{ .u0 = 3, .v0 = 4, .u1 = 11, .v1 = 20 },
-        .{ 9, 8, 7, 6 },
-    );
-
-    const batch = try b.finish();
-    defer {
-        testing.allocator.free(batch.ops);
-        testing.allocator.free(batch.vertices);
-        testing.allocator.free(batch.indices);
-    }
-
-    const color: [4]u8 = .{ 9, 8, 7, 6 };
-    const expected = [_]Vertex{
-        .{ .pos = .{ 100, 200 }, .uv = .{ 3, 4 }, .color = color },
-        .{ .pos = .{ 108, 200 }, .uv = .{ 11, 4 }, .color = color },
-        .{ .pos = .{ 108, 216 }, .uv = .{ 11, 20 }, .color = color },
-        .{ .pos = .{ 100, 216 }, .uv = .{ 3, 20 }, .color = color },
-    };
-    try testing.expectEqualSlices(Vertex, &expected, batch.vertices);
-    try testing.expectEqual(@as(usize, 1), batch.ops.len);
-    try testing.expectEqual(Pipeline.text, batch.ops[0].pipeline);
 }
 
 test "finish twice: second finish yields empty slices until refill" {

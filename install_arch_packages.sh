@@ -10,8 +10,8 @@
 #   vulkan-icd-loader    build.zig linkSystemLibrary("vulkan") -> libvulkan.so
 #   pkgconf              zig's linkSystemLibrary resolves through pkg-config
 #   ttf-dejavu           src/editor/run.zig:74 default font_path is
-#                        /usr/share/fonts/TTF/DejaVuSans.ttf; the text/atlas and
-#                        text/shape tests skip without it
+#                        /usr/share/fonts/TTF/DejaVuSans.ttf; the text/outline
+#                        and text/shape tests skip without it
 #   <vendor ICD>         a Vulkan driver, or the editor finds no device at all
 #   glslang              AGENTS.md shader regen (glslangValidator -> pinned .spv)
 #   vulkan-validation-layers  the debug renderer picks the layer up automatically

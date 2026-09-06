@@ -39,7 +39,7 @@ from 20 years ago — built bottom-up in Zig + SDL3 + raw Vulkan, with every lay
 | 3 | Rendering | **Raw Vulkan 1.3**, Linux-only for now | presentation-timing control (`VK_GOOGLE_display_timing`) makes input-to-photon measurable; async compute queue enables Slug/GPU shaping; bindless; HDR (`VK_EXT_hdr_metadata`); no middleman. Behind a `Renderer` interface seam with a future SDL3_gpu fallback slot as the port shim |
 | 4 | 3D-readiness | Depth buffer = per-pass toggle; camera/projection math in core; pipelines pluggable | future 3D agent-workspace / codebase-graph views must be an added pipeline, not a rewrite |
 | 5 | Text buffer | **Xi-style persistent sum-tree rope** | O(1) snapshots power undo, multi-cursor, and — critically — AI speculative edits as staged buffer branches |
-| 6 | Fonts/shaping | stb_truetype atlas (v1) → HarfBuzz shaping → MSDF → **Slug analytic** (endgame) | ship crisp text fast; upgrade path to atlas-free GPU glyphs |
+| 6 | Fonts/shaping | stb_truetype outline extraction + shaped-run identity v1 → **Slug-style analytic** now; HarfBuzz shaping remains the next shaping upgrade; the temporary MSDF stage was skipped (REVISED 2026-09-06 — see PROGRESS.md) | landing the owned zoom-independent endgame directly removes raster cache/upload complexity; shaped runs still preserve the HarfBuzz/bidi upgrade seam |
 | 7 | Syntax | tree-sitter, C interop | incremental parsing, industry standard |
 | 8 | LSP | hand-rolled JSON-RPC over stdio | local, no TLS needed; every language support for free |
 | 9 | AI plumbing | separate **Zig sidecar** binary, JSON-lines over stdio; owns HTTPS/SSE/provider APIs (OpenAI, Anthropic, OpenRouter, local llama.cpp) | crash-isolated, provider churn never touches core, hot-swappable behind protocol |
@@ -59,7 +59,7 @@ src/
 ├── core/       # main loop, time, frame arena, SPSC rings, math (incl. camera for future 3D)
 ├── gpu/        # Vulkan backend: device/swapchain/pipelines/allocator; Renderer seam interface
 ├── buffer/     # persistent sum-tree rope, snapshots, marks/anchors
-├── text/       # glyph atlas, shaping, layout, MSDF/Slug (later)
+├── text/       # stb outline extraction, shaped runs and line layout
 ├── ui/         # quad batcher, springs, widgets (we own them), animation layer
 ├── editor/     # view model, input map, commands, staging layer for AI edits
 ├── lsp/        # JSON-RPC client
@@ -80,8 +80,9 @@ core decision or roadmap item; this section exists so no agent "optimizes away" 
 2. **Rope memory bloat** — persistent trees accumulate dead versions; a leak here is invisible until a
    4-hour session eats a gigabyte. Mitigation: decision #17 (refcounts + retention policy); debug build
    reports live/dead node counts; a leak check runs in the replay tests.
-3. **Animation blur/shimmer** — glyph atlas sampled at fractional positions. Mitigation: glyph cache
-   keyed `(font, size, subpixel-bucket)` from day 1; motion masks blur; rest positions land crisp.
+3. **Animation blur/shimmer** — raster glyphs sampled at fractional positions. Mitigation: Phase 5
+   removed the atlas entirely; exact analytic outline coverage follows fractional spring motion and
+   arbitrary zoom without bitmap resampling (revised implementation 2026-09-06).
 4. **Latency-measurement honesty on Wayland** — `VK_GOOGLE_display_timing` is not reliably supported by
    the Wayland WSI. Mitigation: overlay reports input→submit measured exactly + submit→photon estimated
    from vblank math; never present an estimated number as if it were measured. On X11 sessions, use the
@@ -193,7 +194,7 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
       flush-on-exit. See PROGRESS.md 2026-09-06.)
 
 ### Phase 5 — Frontier
-- [ ] MSDF atlas → Slug-style analytic glyph rendering (zoom-perfect text, compute queue overlap)
+- [x] MSDF atlas → Slug-style analytic glyph rendering (zoom-perfect text, compute queue overlap) (2026-09-06; final analytic path landed directly, temporary MSDF stage skipped — see revision above and PROGRESS.md)
 - [ ] HDR output on Wayland (`VK_EXT_hdr_metadata`)
 - [ ] Bindless descriptor path
 - [ ] 3D capability: depth-tested pipeline + camera; demo 3D codebase-graph view (proof of headroom)

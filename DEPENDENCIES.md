@@ -80,8 +80,8 @@ master at the last commit touching the file; sha256 recorded in
 
 ## Fonts — required at runtime
 
-`src/editor/run.zig:74` hard-codes the default `font_path`
-`/usr/share/fonts/TTF/DejaVuSans.ttf`, and the `src/text/atlas.zig` +
+`src/editor/run.zig` hard-codes the default `font_path`
+`/usr/share/fonts/TTF/DejaVuSans.ttf`, and the `src/text/outline.zig` +
 `src/text/shape.zig` fixtures read the same path (they `error.SkipZigTest`
 when it is missing, so a font-less machine silently loses glyph coverage from
 the suite instead of failing). On Arch that file belongs to **`ttf-dejavu`**
@@ -124,7 +124,7 @@ Package set and the reason each one is needed:
 | `pkgconf` | zig's `linkSystemLibrary` resolves through pkg-config |
 | `ttf-dejavu` | default `font_path` (see Fonts section) |
 | `nvidia-utils` / `vulkan-radeon` / `vulkan-intel` | the Vulkan ICD; without one, no device is found. `vulkan-swrast` is the software fallback |
-| `glslang` | shader regen → pinned `.spv` blobs (AGENTS.md) |
+| `glslang` | graphics/compute shader regen → pinned `.spv` blobs (AGENTS.md) |
 | `vulkan-validation-layers` | debug renderer enables the layer automatically |
 | `vulkan-tools` | `vulkaninfo`, driver-matrix checks (risk #5) |
 
@@ -254,4 +254,3 @@ $ readelf -d /tmp/hello2 | grep NEEDED
 $ /tmp/hello2
 6
 ```
-

@@ -25,7 +25,7 @@
 //! state is a pure function of the deltas the presentation layer feeds it.
 //!
 //! Dependency contract: `std` plus `spring.zig`, and nothing else. The layer
-//! knows no text, no atlas, no rope, no C library — its geometry is plain
+//! knows no text renderer, no rope, no C library — its geometry is plain
 //! codepoint indices, so the same machinery can later drive panels, gutters
 //! and any other span-like motion.
 
@@ -53,7 +53,7 @@ pub const max_spans: usize = 128;
 /// offsets. `count == 0` means the span covers nothing and is ignored.
 ///
 /// `scale.value` is the horizontal scale the layout engine applies to the
-/// covered glyphs (advance, bearing and sprite width). It is deliberately
+/// covered glyphs (advance, bearing and outline width). It is deliberately
 /// unclamped in [0,1] terms only by the spring's own no-overshoot property,
 /// and doubles as the opacity multiplier at the call site, so a collapsing
 /// span fades exactly as fast as it narrows.

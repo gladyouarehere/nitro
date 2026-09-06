@@ -1,13 +1,14 @@
-//! text — glyph atlas (stb_truetype), shaping, layout; MSDF/Slug later.
+//! text — text stack (Phase 5).
+//!
+//! Exposes outline font parsing & analytic curves (Slug) and layout shaping.
 
-const std = @import("std");
-
-pub const atlas = @import("atlas.zig");
+pub const outline = @import("outline.zig");
 pub const shape = @import("shape.zig");
 
 test {
-    _ = atlas;
+    const std = @import("std");
+    _ = outline;
     _ = shape;
-    std.testing.refAllDecls(atlas);
+    std.testing.refAllDecls(outline);
     std.testing.refAllDecls(shape);
 }
