@@ -217,6 +217,50 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - [ ] Multi-cursor on rope snapshots
 - [ ] Agent workspace view: "what the AI is looking at" live visualization, diff timeline scrubbing
 
+### Phase 6 — Editor depth (gaps found by using it; none are blocked)
+
+Each of these is something the editor visibly lacks or does at v1 quality, with
+the reason it was left. Ordered roughly by how often a user would hit it.
+
+- [ ] Search and replace (`/`, `?`, `n`, `N`, `:s`) — there is no way to find text at all
+- [ ] Non-modal selection: Shift+arrows, and mouse click/drag. `EditorState.selection_anchor`
+      already exists and is the only thing a selection needs; nothing reads it outside visual mode
+- [ ] Goal column across vertical movement — `moveCursorLine` takes the column from the cursor's
+      current position, so down-through-a-short-line-and-back does not restore the original column
+- [ ] Visual block mode (`Ctrl+V`) — needs a rectangular selection, a different shape from the
+      single byte range everything (including multi-cursor) is built on
+- [ ] Multiple open buffers: the picker replaces the document in place, so there is no way back to
+      the previous file except opening it again, and no tab/buffer list
+- [ ] Spawn a language server when a file is opened into a session that started without one
+      (opening a .c file from a .zig session gets no diagnostics until restart). Re-pointing a live
+      client already works
+- [ ] Background file scan for the picker — it is synchronous on first Ctrl+P and capped at
+      `picker.max_files` (20000). Instant on this repo, not on a home directory
+- [ ] Incremental `textDocument/didChange` — the client copies the whole document per change (v1)
+- [ ] Answer the server→client LSP requests that matter (`workspace/configuration`); every one is
+      currently MethodNotFound, which is protocol-correct but limits what a server will offer
+- [ ] Selection survives undo — it is cleared by every transaction today, which is what lets it be
+      a plain offset; a surviving selection needs the rope anchors decision #17 already provides
+- [ ] `Ctrl+R` as redo in normal mode (only Ctrl+Shift+Z / Ctrl+Y are bound)
+- [ ] Grid-fitting or hinting for small text — deliberately absent (exact outlines at fractional
+      positions is the point), with `--text-sharpen` as the measured lever. Revisit only if the
+      sharpening dial stops being enough
+
+### Verification debt (things claimed but not proven on this host)
+
+- [ ] RADV (AMD) half of the risk-#5 driver matrix: device loss, bindless addresses, the depth
+      pass and HDR negotiation have only ever run on NVIDIA proprietary
+- [ ] Display-side HDR: the swapchain, colour space and mastering metadata are proven, but both
+      reference monitors have stayed in SDR mode, so nothing has been seen in HDR
+- [ ] `VK_GOOGLE_display_timing` on X11 — submit→photon is an estimate on Wayland and is labelled
+      as one everywhere
+- [ ] Live IME daemon (fcitx5) composition — plumbing and event classes are verified, a running
+      daemon is not
+- [ ] Ctrl+E streamed AI edit against a real model backend — proven end to end against a local
+      fake-SSE provider only
+- [ ] Golden-frame visual regression in the test suite — `--capture` now makes this possible and
+      nothing uses it yet; every visual claim is checked by hand at the time it is made
+
 ## Non-goals (until further notice)
 
 - macOS/Windows ports (renderer seam + SDL3_gpu fallback slot exist for the day this changes)

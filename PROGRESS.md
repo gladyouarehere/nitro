@@ -128,18 +128,53 @@
 - **Persistence model:** unchanged: file-backed sessions write only on
   explicit Ctrl+S / --save-frame (plus documented scripted batch-driver exit
   flush); staged AI bytes never enter the journal before commit.
-- **Blockers:** none on the roadmap. Residuals (deferred, tracked): X11 real
-  presentation timing; live IME daemon check; server→client LSP requests are
-  answered MethodNotFound; full-document didChange sync copies the text once
-  per change (v1); the Ctrl+E live path was E2E-verified with a local
-  fake-SSE provider but not with a real model backend, and a live-provider
-  mid-stream sidecar kill is equally keyboard-blocked on this host (the
-  editor-side death handling is proven with a fake sidecar child); a
-  pre-existing DebugAllocator leak report at exit on `run --file` sessions
-  (LSP uri allocPrint in run.zig, predates this goal).
+- **Blockers:** none. Open work is enumerated in GOAL.md — "Phase 6 — Editor
+  depth" for the gaps a user would hit (no search/replace, no non-modal
+  selection, no goal column, no visual block, one buffer at a time, no
+  spawn-on-open for a language server, synchronous picker scan, full-document
+  didChange, MethodNotFound for server→client requests, selection cleared by
+  undo, no Ctrl+R) and "Verification debt" for the claims not yet proven on
+  this host (RADV half of the risk-#5 matrix, display-side HDR, X11
+  presentation timing, a live IME daemon, Ctrl+E against a real model backend,
+  and a golden-frame visual regression test now that `--capture` exists).
+  Closed since the last entry: the DebugAllocator leak on `run --file`, and
+  LSP diagnostics for relatively-named files, which a NUL in the document URI
+  had silently broken since Phase 3. One repo-hygiene wart survives:
+  `src/buffer/gap_oracle.zig` has no trailing newline, so `zig fmt --check
+  src/` flags it (pre-existing, commit 22fca23, deliberately left out of
+  unrelated diffs).
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-06 — Write down what is left
+- Phase: bookkeeping — Goal: enumerate open work so the next session starts from a list, not a read
+- Did: turned this session's scattered "not done, and here is why" notes into two checklists in
+  GOAL.md. **Phase 6 — Editor depth** is the work a user would actually hit, each line carrying the
+  reason it was left: no search/replace at all (the largest single gap — there is currently no way
+  to find text); no non-modal selection, though `EditorState.selection_anchor` already exists and
+  nothing outside visual mode reads it; no goal column across vertical movement; no visual block
+  mode (it needs a rectangular selection, a different shape from the single byte range multi-cursor
+  will also use); one buffer at a time, since the picker replaces the document in place; no
+  spawn-on-open for a language server when the session started without one (re-pointing a live one
+  works); a synchronous picker scan capped at 20000 files; full-document didChange; MethodNotFound
+  for server→client LSP requests; a selection cleared by every transaction; no Ctrl+R; and
+  grid-fitting, which stays deliberately absent behind the measured `--text-sharpen` lever.
+  **Verification debt** lists what is claimed but unproven on this host: the RADV half of the
+  risk-#5 driver matrix, display-side HDR, X11 presentation timing, a live IME daemon, Ctrl+E
+  against a real model backend, and — newly possible now that `--capture` exists — a golden-frame
+  visual regression in the test suite, which nothing uses yet.
+  Also rewrote the Current Status blockers bullet, which still listed the DebugAllocator leak and
+  said nothing about the two bugs closed with it.
+- Changed/deleted: modified GOAL.md, PROGRESS.md. No code.
+- Verified: `zig build test --summary all` 379/379, replay hashes unchanged. No code changed, so
+  this is a consistency check rather than evidence of anything new.
+- Notes/deviations:
+  1. The two Phase 5 roadmap items (multi-cursor on rope snapshots, the agent workspace view) are
+     untouched and still the top of the list; Phase 6 is deliberately BELOW them, because it is
+     depth on an editor whose frontier work is what the project is actually for.
+  2. Nothing in either list is blocked. Every item is a decision that was made for a stated reason,
+     not something waiting on an answer.
 
 ## 2026-09-06 — Closing the three deferrals: visual mode, LSP follow, measured sharpening
 - Phase: 5.5 — Goal: implement the three things the previous entries shipped as deliberate gaps
