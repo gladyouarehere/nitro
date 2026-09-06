@@ -69,6 +69,7 @@ zig build test                   # unit tests (use --summary all — silent on s
 ./zig-out/bin/nitro run --frames 1600 --edit "TEXT" [--edit-revise "TEXT"]  # offline stream into interactive per-hunk review
 ./zig-out/bin/nitro run --frames 1600 --file foo.c --edit "TEXT" --edit-all --edit-decisions ar  # whole-file deterministic review smoke; a=accept, r=reject after a rendered control frame
 ./zig-out/bin/nitro run --frames N --file foo.c --save-frame M --type "…"  # deterministic explicit-save smoke: the real .save event path fires at presented frame M; post-save edits stay in memory (requires --file)
+./zig-out/bin/nitro graph [--frames N] [--dir PATH] [--no-labels]  # 3D codebase-graph view: the scanned source tree as depth-tested geometry, 2D labels composed on top
 ./zig-out/bin/nitro morph                       # deterministic adversarial-stream demo (headless)
 ./zig-out/bin/nitro ghost                        # offline live ghost render/accept
 ./zig-out/bin/nitro stream                       # headless Phase 2 DoD: insert-expand + deletion-collapse invariant lines
@@ -139,7 +140,7 @@ Regenerate the committed SPIR-V blobs after editing `src/gpu/shaders/*.glsl`
 
 ```sh
 cd src/gpu/shaders
-for s in quad.vert text.vert glyph.comp quad_text.frag quad_solid.frag; do
+for s in quad.vert text.vert glyph.comp quad_text.frag quad_solid.frag mesh.vert mesh.frag; do
   glslangValidator -V --target-env vulkan1.3 -o $s.spv $s
 done
 ```
@@ -156,6 +157,19 @@ write, or per-frame bind to update. Buffers that need an address are allocated w
 hard device requirement — `chooseDevice` rejects a device without it, there is no descriptor
 fallback. `run` reports `bindless=bda descriptor_sets=0 push_bytes=56 resources=N/3`; a
 `resources` count below 3/3 means an address never reached the shaders.
+
+3D pass (2026-09-06): depth is a genuine **per-pass toggle** (decision #4). `Renderer.Options.depth`
+is off for the editor, which therefore allocates no depth image, builds no mesh pipeline and renders
+the single clearing pass it always did. With it on, `drawScene(scene, batch, clear)` renders pass 1
+(colour CLEAR + depth CLEAR, reverse-Z `GREATER`, back faces culled) and then the 2D pass with
+loadOp LOAD, so UI and labels compose over the geometry; `draw` is `drawScene(null, …)`. Conventions
+are decision #19: reverse-Z, infinite far plane, clear depth to 0, `D32_SFLOAT` preferred, and
+outward-facing geometry is wound counter-clockwise in the y-up world which reaches the rasterizer
+CLOCKWISE. Mesh vertices are pulled by device address (mesh.vert has no vertex input state); only
+indices are bound. The pass owns a second, smaller pipeline layout so neither push constant block
+constrains the other. `nitro graph` reports `depth_samples_passed=N/frame(precise,n=…)` from a real
+occlusion query — a depth pass that silently drew nothing would still validate clean and cost the
+same, so that number is the evidence it rendered.
 
 Color pipeline (2026-09-06): the fragment shaders always emit **linear light**;
 the attachment decides how it is encoded. SDR negotiates `B8G8R8A8_SRGB` +
@@ -186,12 +200,12 @@ nitro/
 ├── vendor/            # hash-pinned: Vulkan-Headers, stb_truetype, tree-sitter + tree-sitter-c (see vendor/VENDOR.md)
 ├── src/
 │   ├── main.zig       # dispatch: default=editor, run, stream, ghost, replay, version
-│   ├── core/          # headless harness: input queue → editor core → display list; shared SPSC primitive
+│   ├── core/          # headless harness: input queue → editor core → display list; SPSC primitive; math.zig (Vec3/Mat4/Camera)
 │   ├── gpu/           # raw Vulkan 1.3 renderer + shaders/ (GLSL sources + pinned .spv)
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
 │   ├── text/          # stb_truetype outline extraction, identity shaper, line layout
-│   ├── ui/            # solid + analytic-glyph batcher (frozen 20-byte Vertex, scissor ops), spring.zig
-│   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence
+│   ├── ui/            # solid + analytic-glyph batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
+│   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence, graph.zig (3D codebase view)
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI client)
 │   └── ai/            # sidecar protocol + editor-side sidecar client (Phase 4)
 └── sidecar/           # AI sidecar binary (Phase 4)

@@ -2,10 +2,10 @@
 
 ## Current Status
 
-- **Phase:** 5 — Frontier. Atlas-free analytic glyph rendering (2026-09-06),
-  HDR output on Wayland (2026-09-06) and the bindless resource path
-  (2026-09-06) are complete; the next roadmap item is 3D capability
-  (depth-tested pipeline + camera, codebase-graph demo).
+- **Phase:** 5 — Frontier. Atlas-free analytic glyph rendering, HDR output on
+  Wayland, the bindless resource path and 3D capability (all 2026-09-06) are
+  complete; the next roadmap items are multi-cursor on rope snapshots and the
+  agent workspace view.
 - **Working code:** `text/outline.zig` pre-extracts every font line,
   quadratic, and cubic segment once into a flat immutable curve table.
   Shaping returns exact fractional metrics at any scale. The editor emits a
@@ -35,6 +35,23 @@
   UPDATE_AFTER_BIND partially-bound array in set 0 and the address table stays
   as it is. `run` reports `bindless=bda descriptor_sets=0 push_bytes=56
   resources=3/3`.
+- **3D:** depth is a per-pass toggle, not a mode. `Renderer.Options.depth` is
+  off for the editor, which allocates no depth image, builds no mesh pipeline
+  and renders the single clearing pass it always did; replay hashes and the
+  2D frame numbers are unchanged. With it on, `drawScene` renders pass 1
+  (colour CLEAR + depth CLEAR, reverse-Z `GREATER`, back faces culled) then
+  the 2D pass with loadOp LOAD, so UI composes over the geometry. Conventions
+  are core decision #19: reverse-Z with an infinite far plane (near→1,
+  distance→0, clear 0), `D32_SFLOAT` preferred, and outward faces wound CCW in
+  the y-up world reach the rasterizer CLOCKWISE. Camera/projection math lives
+  in `core/math.zig` and is shared by the GPU and the CPU label projection.
+  Mesh vertices are pulled by device address (no vertex input state at all);
+  the pass owns a second 88-byte push block and its own layout. `nitro graph`
+  scans this repo (49 files, 123 import edges), lays it out with a
+  deterministic RNG-free force solve, and reports
+  `depth_samples_passed=N/frame` from a real occlusion query — a depth pass
+  that silently drew nothing would validate clean and cost the same, so that
+  number is the evidence.
 - **Colour/HDR:** one linear-light pipeline. The fragment shaders always emit
   linear light and the attachment encodes it: SDR uses `B8G8R8A8_SRGB` +
   SRGB_NONLINEAR (hardware OETF), HDR uses `R16G16B16A16_SFLOAT` +
@@ -90,6 +107,90 @@
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-06 — 3D capability: reverse-Z depth pass, camera math, codebase-graph view
+- Phase: 5 — Goal: 3D capability: depth-tested pipeline + camera; demo 3D codebase-graph view
+- Did: added a depth-tested pass as an ADDED pipeline, which is what decision #4 predicted it had to
+  be. Four parts. (1) `core/math.zig`: Vec3, column-major Mat4 laid out exactly like a GLSL mat4,
+  `lookAt`, `perspectiveReverseZ` (infinite far plane, Vulkan y-down clip), an orbit `Camera` and
+  `projectToScreen` — headless and unit-tested, and used by BOTH the GPU matrix and the CPU label
+  projection so a label cannot drift off its node. (2) `ui/mesh.zig`: the 3D counterpart of the quad
+  batcher, with its own frozen 20-byte vertex (pos f32x3, snorm8x4 normal, unorm8x4 sRGB colour) and
+  box/beam/quad builders. Scalar members, not a `vec3`, because a vec3 in a std430 struct pads to 16
+  and the strides would silently disagree — `spirv-dis` confirms ArrayStride 20 on both sides.
+  (3) The renderer: `Options.depth` (off for the editor), per-frame-slot depth attachments,
+  `pickDepthFormat`, a mesh pipeline (reverse-Z GREATER, depth write, back faces culled,
+  `VK_FRONT_FACE_CLOCKWISE`) with its own smaller pipeline layout, `uploadMesh`, and
+  `drawScene(scene, batch, clear)` — `draw` is now `drawScene(null, …)`. A scene renders pass 1 with
+  colour+depth CLEAR and pass 2 (the existing 2D pass) with loadOp LOAD; with no scene the frame is
+  byte-for-byte the single pass it always was. Mesh vertices are pulled by device address in
+  mesh.vert (no vertex input state); only indices are bound. (4) `editor/graph.zig` + `nitro graph`:
+  scans the source tree, links files by their own `@import`/`#include` graph, lays them out with a
+  fixed-iteration 3D force solve seeded from a Fibonacci sphere (no RNG anywhere — sorted paths,
+  fixed iterations, so the same tree always renders the same shape), builds a box per file sized by
+  log file size and a beam per import, and orbits a camera around it with file-name labels drawn
+  through the ordinary analytic text path on top. Also added an occlusion query around the depth
+  draw: `depth_samples_passed=N/frame(precise,n=…)` is fence-collected evidence that geometry
+  actually rasterized and passed the depth test.
+- Changed/deleted: created src/core/math.zig, src/ui/mesh.zig, src/editor/graph.zig,
+  src/gpu/shaders/mesh.vert(.spv), src/gpu/shaders/mesh.frag(.spv); modified src/gpu/vulkan.zig,
+  src/main.zig, src/core/root.zig, src/ui/root.zig, src/editor/root.zig, AGENTS.md, GOAL.md,
+  PROGRESS.md. No files deleted; the 2D shaders and their blobs are untouched.
+- Verified: `zig fmt --check` clean on every touched tree, `git diff --check` clean; all SEVEN
+  SPIR-V blobs regenerate byte-identically with `glslangValidator -V --target-env vulkan1.3` and
+  pass `spirv-val`. `zig build`, `zig build -Doptimize=ReleaseFast` and `zig build test --summary
+  all` green — 336/336, +19 over 317 (6 math, 5 mesh, 2 renderer, 6 graph). Two of those tests are
+  the load-bearing ones: the winding test runs real box geometry through the real projection and
+  asserts the Vulkan signed area is negative (clockwise), which is the entire culling convention;
+  the framing test projects every node at eight orbit angles and asserts each stays on screen, is
+  more than 8 pixels tall, and that the graph covers >35% of the frame at some angle.
+  On-device (NVIDIA RTX 5070, driver 610.57.04, Hyprland 0.56.2, Wayland), Debug build with
+  VK_LAYER_KHRONOS_validation: `nitro graph --frames 240` and a 25000-frame run with EIGHT live
+  window resizes issued through `hyprctl dispatch resizewindowpixel` were both completely silent —
+  no validation message, no device loss, no leak report at exit, and the depth attachments were
+  destroyed and rebuilt on every resize. Scene: 49 files, 123 import edges, 3144 mesh vertices,
+  4716 indices, depth_format=126 (`D32_SFLOAT`), 49/49 labels projected in front of the eye.
+  The occlusion query reports 175,276 and 175,360 samples per frame (precise) across two ReleaseFast
+  900-frame runs — the depth pass rasterizes and its fragments pass a GREATER test against a buffer
+  cleared to 0. ReleaseFast `graph --frames 900` twice: frame p50 0.12ms, p99 1.68/1.83ms,
+  gpu_graphics_avg 0.100ms. `--no-labels` drops gpu_graphics_avg 0.095→0.049ms while
+  depth_samples_passed is unchanged, i.e. the two passes are independent. Two injected submit-site
+  device losses during a 3D run (`NITRO_FAULT_DEVICE_LOST=20 REPEAT=2`) recovered with
+  device_lost_recoveries=2 and 130,656 samples/frame afterwards — both immutable uploads (outlines
+  AND mesh) were re-published with fresh addresses and the depth attachments rebuilt. `--dir
+  src/core` renders a 4-node subgraph. 2D regression: ReleaseFast `run --frames 900 --zoom 2.75`
+  gives frame p99 1.23ms, input-process→submit p99 1.26ms, gpu_graphics_avg 0.111ms, overlap
+  834/898, `bindless=bda descriptor_sets=0 resources=3/3` — unchanged from this morning's numbers;
+  the Debug editor smoke is validation-silent; headless stream/collapse/morph invariants pass and
+  replay hashes are UNCHANGED (`7 500` → 14787283938390550478 / 3303601275975989653 / 355,
+  `42 1000` → 16639508288403462086 / 7361550693311097886 / 667). Hyprland test rule installed before
+  each GUI batch and dropped with `hyprctl reload` after; `hyprctl configerrors` empty, 0 nitro
+  clients left.
+- Notes/deviations:
+  1. **The occlusion query caught a real bug that every other number hid.** The first working build
+     reported healthy frame times, 44/44 labels and a clean validation log — and 1020 depth samples
+     per frame, because the force solve settles at a radius that grows with node count, so the boxes
+     rendered as specks. `layout` now normalizes to a fixed extent (a uniform scale, so the shape
+     the solver found is preserved) and the count went to ~125k. This is exactly the failure mode a
+     3D pass has that a 2D one does not, and it is now pinned by the framing test.
+  2. Depth attachments are PER FRAME SLOT, not one shared image: two frames are in flight and a
+     single depth buffer would be a write-write race between them.
+  3. Attachment images get their own `vkAllocateMemory` rather than a bump-pool slot. The pool
+     allocator deliberately has no free, and a depth buffer is rebuilt on every resize — from a pool
+     that would leak a screenful of memory per resize.
+  4. The 3D pass owns a SEPARATE pipeline layout and push constant block (88 bytes). One combined
+     block would be 56 + 72 = 128 bytes, the entire portable guarantee; a test asserts that.
+  5. The scan, layout and mesh are deterministic; the camera orbit is wall-clock driven, so
+     per-frame occlusion counts vary under 1% between runs. The binary stays test-agnostic — there
+     is no fixed-delta smoke mode.
+  6. `sidecar/` is scanned (it is our second binary and forms its own cluster, since nothing imports
+     across the two); `vendor/` and `zig-out/` are skipped, and dot-directories by a leading-dot
+     rule.
+  7. No screenshot again, for the same reason as the bindless entry: smoke windows are routed
+     off-screen by the workspace-10 rule and this host has no nested/headless compositor to capture
+     from. The evidence is the occlusion count, the winding and framing tests, 25000 validation-clean
+     frames across eight resizes, and label projection counts. A human can see it with
+     `./zig-out/bin/nitro graph` or Super+0 while a smoke runs.
 
 ## 2026-09-06 — Bindless resource path: device addresses replace every descriptor
 - Phase: 5 — Goal: Bindless descriptor path

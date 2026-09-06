@@ -22,6 +22,10 @@
 //!   (no window, fixed frame deltas); prints one statistics line for each.
 //! - `nitro ghost`: deterministic offline ghost lifecycle smoke (multiline
 //!   preview, spring fade, replacement, staleness, cancellation, acceptance).
+//! - `nitro graph [--frames N] [--dir PATH] [--font PATH] [--no-labels]`: the
+//!   3D codebase-graph view — the scanned source tree as depth-tested
+//!   geometry with 2D labels composed over it. Deterministic scan and layout,
+//!   so the same tree always renders the same shape.
 //! - `nitro morph`: deterministic offline adversarial-streaming-edit demo
 //!   (model revising earlier text mid-stream → re-anchor tail only); prints
 //!   one statistics line.
@@ -45,6 +49,7 @@ fn printUsage() void {
             "                  [--edit TEXT] [--edit-revise TEXT] [--edit-all] [--edit-decisions ar...]\n" ++
             "                  [--ai-provider NAME] [--ai-model NAME] [--ai-base-url URL] [--sidecar PATH]\n" ++
             "             | stream [--frames N] [--cps F] [--at N] [--text TEXT]\n" ++
+            "             | graph [--frames N] [--dir PATH] [--font PATH] [--no-labels]\n" ++
             "             | ghost\n" ++
             "             | morph\n" ++
             "             | replay [seed] [events]\n" ++
@@ -440,6 +445,41 @@ pub fn main(init: std.process.Init) !void {
         const stats = try editor.streaming.runAdversarial(init.gpa);
         var buf: [256]u8 = undefined;
         std.debug.print("{s}\n", .{editor.streaming.formatDemoStats(&buf, stats)});
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "graph")) {
+        var options: editor.graph.Options = .{};
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--frames")) {
+                const n = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                options.max_frames = std.fmt.parseInt(u64, n, 10) catch {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--dir")) {
+                options.dir = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--font")) {
+                options.font_path = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--no-labels")) {
+                options.labels = false;
+            } else {
+                printUsage();
+                return;
+            }
+        }
+        const stats = try editor.graph.run(init.gpa, init.io, options);
+        var buf: [512]u8 = undefined;
+        std.debug.print("{s}\n", .{editor.graph.formatStatsLine(&buf, stats)});
         return;
     }
 

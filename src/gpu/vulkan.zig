@@ -33,6 +33,16 @@
 //! day one appears it gets a single UPDATE_AFTER_BIND partially-bound array
 //! in set 0, and the address table stays exactly as it is.)
 //!
+//! The 3D pass is a genuine per-pass toggle (decision #4): with `depth` off
+//! there is no depth image, no mesh pipeline and one rendering scope, exactly
+//! as before. With it on, a frame carrying a scene renders pass 1 (colour
+//! CLEAR + depth CLEAR, reverse-Z, GREATER, back faces culled) and then the
+//! 2D pass over it with loadOp LOAD, so UI and labels compose on top of the
+//! depth-tested geometry without ever sharing its state. Mesh vertices are
+//! pulled by device address like everything else; the pass owns a second,
+//! smaller pipeline layout so neither push constant block constrains the
+//! other.
+//!
 //! No texture atlas, subpixel cache, frame-time glyph baking, or per-frame GPU
 //! allocation. Exact box-filter integration of line/quadratic/cubic outlines
 //! is performed in quad_text.frag. Vertex layout remains frozen at 20 bytes.
@@ -40,6 +50,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const batcher = @import("../ui/batcher.zig");
+const mesh_mod = @import("../ui/mesh.zig");
+const math = @import("../core/math.zig");
 const outline = @import("../text/outline.zig");
 
 const c = @cImport({
@@ -494,6 +506,74 @@ const GpuAllocator = struct {
         return .{ .pool_idx = self.pools.items.len - 1, .offset = 0 };
     }
 
+    const ImageAlloc = struct {
+        image: c.VkImage,
+        view: c.VkImageView,
+        /// Attachments own their memory outright (see `allocImage`).
+        memory: c.VkDeviceMemory,
+    };
+
+    /// Attachment images get their OWN `vkAllocateMemory` instead of a slot in
+    /// a bump pool. The pool allocator deliberately has no free, and a depth
+    /// buffer is destroyed and rebuilt on every resize — from a pool that
+    /// would leak a screenful of memory per resize. One allocation per
+    /// attachment, released whole by `freeImage`.
+    fn allocImage(
+        self: *GpuAllocator,
+        width: u32,
+        height: u32,
+        format: c.VkFormat,
+        usage: c.VkImageUsageFlags,
+        aspect: c.VkImageAspectFlags,
+    ) !ImageAlloc {
+        var image: c.VkImage = null;
+        try check(c.vkCreateImage(self.device, &.{
+            .sType = u(c.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO),
+            .imageType = u(c.VK_IMAGE_TYPE_2D),
+            .format = format,
+            .extent = .{ .width = width, .height = height, .depth = 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = u(c.VK_SAMPLE_COUNT_1_BIT),
+            .tiling = u(c.VK_IMAGE_TILING_OPTIMAL),
+            .usage = usage,
+            .sharingMode = u(c.VK_SHARING_MODE_EXCLUSIVE),
+            .initialLayout = u(c.VK_IMAGE_LAYOUT_UNDEFINED),
+        }, null, &image));
+        errdefer c.vkDestroyImage(self.device, image, null);
+
+        var reqs: c.VkMemoryRequirements = undefined;
+        c.vkGetImageMemoryRequirements(self.device, image, &reqs);
+        const type_index = self.memoryTypeIndex(
+            reqs.memoryTypeBits,
+            u(c.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        ) orelse return error.NoVulkanMemoryType;
+        var memory: c.VkDeviceMemory = null;
+        try check(c.vkAllocateMemory(self.device, &.{
+            .sType = u(c.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO),
+            .allocationSize = reqs.size,
+            .memoryTypeIndex = type_index,
+        }, null, &memory));
+        errdefer c.vkFreeMemory(self.device, memory, null);
+        try check(c.vkBindImageMemory(self.device, image, memory, 0));
+
+        var view: c.VkImageView = null;
+        try check(c.vkCreateImageView(self.device, &.{
+            .sType = u(c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO),
+            .image = image,
+            .viewType = u(c.VK_IMAGE_VIEW_TYPE_2D),
+            .format = format,
+            .subresourceRange = .{ .aspectMask = aspect, .levelCount = 1, .layerCount = 1 },
+        }, null, &view));
+        return .{ .image = image, .view = view, .memory = memory };
+    }
+
+    fn freeImage(self: *GpuAllocator, img: ImageAlloc) void {
+        c.vkDestroyImageView(self.device, img.view, null);
+        c.vkDestroyImage(self.device, img.image, null);
+        c.vkFreeMemory(self.device, img.memory, null);
+    }
+
     fn allocBuffer(
         self: *GpuAllocator,
         size: u64,
@@ -555,7 +635,57 @@ pub const Options = struct {
     /// Display level for SDR white in an HDR container (cd/m²). Ignored in
     /// SDR, where the attachment already defines the range.
     sdr_white_nits: f32 = default_sdr_white_nits,
+    /// Allocate depth attachments and build the mesh pipeline. Off by default:
+    /// the 2D editor must not pay a screen-sized depth image, a second
+    /// pipeline, or a depth clear for a capability it never uses.
+    depth: bool = false,
 };
+
+/// What the depth-tested pass draws this frame. The mesh itself was uploaded
+/// once (`uploadMesh`); only the camera moves, so a scene is 80 bytes.
+pub const Scene = struct {
+    /// Camera matrix from core/math — reverse-Z, Vulkan y-down clip space.
+    view_projection: math.Mat4,
+    /// World-space direction toward the light.
+    light: [3]f32 = .{ 0.42, 0.80, 0.43 },
+};
+
+/// The mesh pass's own push constant block, matching `PC` in mesh.vert.
+/// A separate, smaller block than the 2D one: the passes share no state, and
+/// splitting them keeps both far below the 128-byte portable floor.
+pub const MeshPushConstants = extern struct {
+    view_projection: math.Mat4,
+    /// x = linear luminance scale; yzw = light direction.
+    params: [4]f32,
+    /// Device address of the mesh vertex table.
+    vertices: u64,
+};
+
+pub fn meshPushConstantsFor(scene: Scene, luminance_scale: f32, vertices: u64) MeshPushConstants {
+    return .{
+        .view_projection = scene.view_projection,
+        .params = .{ luminance_scale, scene.light[0], scene.light[1], scene.light[2] },
+        .vertices = vertices,
+    };
+}
+
+/// Depth formats in preference order. D32_SFLOAT first: reverse-Z buys its
+/// precision from a float exponent, so an integer format keeps the pipeline
+/// correct but throws the benefit away. D16_UNORM is universally supported and
+/// is the honest last resort.
+pub const depth_format_candidates = [_]c.VkFormat{
+    u(c.VK_FORMAT_D32_SFLOAT),
+    u(c.VK_FORMAT_X8_D24_UNORM_PACK32),
+    u(c.VK_FORMAT_D16_UNORM),
+};
+
+/// First supported candidate, or null when the device can attach none of them.
+pub fn pickDepthFormat(supported: [depth_format_candidates.len]bool) ?c.VkFormat {
+    for (depth_format_candidates, supported) |format, ok| {
+        if (ok) return format;
+    }
+    return null;
+}
 
 /// What the swapchain actually negotiated. Reported verbatim: a request for
 /// HDR that the surface did not offer must never read as HDR output.
@@ -571,6 +701,19 @@ pub const OutputStats = struct {
     /// VK_EXT_swapchain_colorspace / VK_EXT_hdr_metadata availability.
     colorspace_ext: bool,
     metadata_ext: bool,
+};
+
+/// Fence-completed occlusion evidence for the depth pass. A depth-tested
+/// draw that silently produced nothing — wrong winding, an inverted compare,
+/// a mesh address reading zeroes — still costs the same on the CPU and still
+/// validates clean. This is the number that would catch it.
+pub const SceneStats = struct {
+    /// Samples that passed the depth test across `frames` measured frames.
+    samples_passed: u64,
+    frames: u64,
+    /// True when the count is exact (`occlusionQueryPrecise`); otherwise the
+    /// spec only promises non-zero for "something passed".
+    precise: bool,
 };
 
 /// Falsifiable evidence for the bindless path: what the pipeline layout
@@ -725,6 +868,8 @@ const Frame = struct {
     compute_command: c.VkCommandBuffer = null,
     compute_done: c.VkSemaphore = null,
     queries: c.VkQueryPool = null,
+    /// One occlusion query bracketing the depth pass; null unless 3D is on.
+    occlusion: c.VkQueryPool = null,
     submitted: bool = false,
 };
 
@@ -747,6 +892,19 @@ const Dev = struct {
     pipe_layout: c.VkPipelineLayout = null,
     pipe_solid: c.VkPipeline = null,
     pipe_text: c.VkPipeline = null,
+    /// Depth-tested 3D pass (decision #4). All null/absent unless
+    /// `Options.depth` asked for it.
+    pipe_layout_mesh: c.VkPipelineLayout = null,
+    pipe_mesh: c.VkPipeline = null,
+    depth_format: c.VkFormat = 0,
+    /// One depth attachment per frame slot: two frames are in flight at once
+    /// and a shared depth image would be a write-write race between them.
+    /// Extent-scoped, so they live and die with the swapchain.
+    depth: [frames_in_flight]?GpuAllocator.ImageAlloc = .{ null, null },
+    /// Mesh geometry, uploaded once per device lifetime like the outlines.
+    mesh_vertices: ?GpuAllocator.BufferAlloc = null,
+    mesh_indices: ?GpuAllocator.BufferAlloc = null,
+    mesh_index_count: u32 = 0,
     swapchain: c.VkSwapchainKHR = null,
     format: c.VkFormat = 0,
     /// The negotiated output configuration behind `format` (color space,
@@ -826,6 +984,11 @@ pub const Renderer = struct {
     gpu_samples: u64 = 0,
     previous_graphics: [2]u64 = .{ 0, 0 },
 
+    /// Depth-pass occlusion evidence, collected at the same fence.
+    depth_samples_passed: u64 = 0,
+    depth_query_frames: u64 = 0,
+    occlusion_precise: bool = false,
+
     // Embedded SPIR-V (the orchestrator compiles shaders/*.glsl with
     // glslangValidator into these paths before any build).
     const quad_vert_spv align(4) = @embedFile("shaders/quad.vert.spv").*;
@@ -833,6 +996,8 @@ pub const Renderer = struct {
     const quad_text_frag_spv align(4) = @embedFile("shaders/quad_text.frag.spv").*;
     const text_vert_spv align(4) = @embedFile("shaders/text.vert.spv").*;
     const glyph_comp_spv align(4) = @embedFile("shaders/glyph.comp.spv").*;
+    const mesh_vert_spv align(4) = @embedFile("shaders/mesh.vert.spv").*;
+    const mesh_frag_spv align(4) = @embedFile("shaders/mesh.frag.spv").*;
 
     // ------------------------------------------------------------------ //
 
@@ -1047,6 +1212,55 @@ pub const Renderer = struct {
         // block. No descriptor write, and no per-frame-slot fan-out.
     }
 
+    /// Immutable scene geometry for the depth-tested pass, uploaded once per
+    /// device lifetime. Device loss asks the caller to upload it again, on the
+    /// same contract as the outline table. Vertices are pulled by address in
+    /// mesh.vert; only the indices are bound as a buffer.
+    pub fn uploadMesh(
+        self: *Renderer,
+        vertices: []const mesh_mod.Vertex,
+        indices: []const u32,
+    ) !void {
+        const dev = &self.dev;
+        if (!self.options.depth) return error.DepthPassDisabled;
+        if (dev.mesh_vertices != null) return error.MeshAlreadyUploaded;
+        const vertex_bytes = std.mem.sliceAsBytes(vertices);
+        const index_bytes = std.mem.sliceAsBytes(indices);
+        if (vertex_bytes.len == 0 or index_bytes.len == 0) return error.EmptyMesh;
+        for (indices) |index| {
+            if (index >= vertices.len) return error.MeshIndexOutOfRange;
+        }
+        const host_visible = u(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        // Published to `dev` as each allocation succeeds, so a failure part
+        // way through is still released by deinitDevice.
+        const vertex_buffer = try dev.allocator.allocBuffer(vertex_bytes.len, storage_usage, host_visible);
+        dev.mesh_vertices = vertex_buffer;
+        @memcpy(vertex_buffer.mapped.?[@intCast(vertex_buffer.offset)..][0..vertex_bytes.len], vertex_bytes);
+        const index_buffer = try dev.allocator.allocBuffer(
+            index_bytes.len,
+            u(c.VK_BUFFER_USAGE_INDEX_BUFFER_BIT),
+            host_visible,
+        );
+        dev.mesh_indices = index_buffer;
+        @memcpy(index_buffer.mapped.?[@intCast(index_buffer.offset)..][0..index_bytes.len], index_bytes);
+        dev.mesh_index_count = @intCast(indices.len);
+    }
+
+    /// Occlusion evidence for the depth pass; `frames == 0` when 3D is off.
+    pub fn sceneStats(self: *const Renderer) SceneStats {
+        return .{
+            .samples_passed = self.depth_samples_passed,
+            .frames = self.depth_query_frames,
+            .precise = self.occlusion_precise,
+        };
+    }
+
+    /// The negotiated depth format, or 0 when the 3D pass is off.
+    pub fn depthFormat(self: *const Renderer) u32 {
+        return @intCast(self.dev.depth_format);
+    }
+
     /// This frame slot's bindless address table. Every address was resolved
     /// once at allocation and is stable for the buffer's lifetime, so building
     /// the table is three loads per submission and no Vulkan call.
@@ -1061,8 +1275,17 @@ pub const Renderer = struct {
     /// Acquire, copy into fence-protected persistent buffers, submit useful
     /// compute independently, then graphics waiting at the fragment consumer.
     /// OUT_OF_DATE rebuilds; device loss recreates and drops this frame.
-    pub fn draw(
+    pub fn draw(self: *Renderer, batch: batcher.Batch, clear: [4]f32) !void {
+        return self.drawScene(null, batch, clear);
+    }
+
+    /// `draw` with a depth-tested 3D pass underneath the UI. Passing null is
+    /// identical to `draw`; passing a scene without `Options.depth` (or before
+    /// `uploadMesh`) simply renders the 2D frame — the pass is a capability,
+    /// not a mode switch that can strand a frame.
+    pub fn drawScene(
         self: *Renderer,
+        scene: ?Scene,
         batch: batcher.Batch,
         clear: [4]f32,
     ) !void {
@@ -1107,7 +1330,7 @@ pub const Renderer = struct {
         // ---- record + submit -------------------------------------------
         self.last_submit_end_ns = 0;
         const submit_start = monotonicNowNs();
-        self.recordAndSubmit(frame, batch, clear, image_index) catch |e|
+        self.recordAndSubmit(frame, scene, batch, clear, image_index) catch |e|
             return self.mapDeviceLost(e);
         self.last_submit_ns = self.last_submit_end_ns - submit_start;
 
@@ -1174,6 +1397,22 @@ pub const Renderer = struct {
                 self.gpu_samples += 1;
             }
         }
+        if (frame.submitted and frame.occlusion != null) {
+            var passed: u64 = 0;
+            if (c.vkGetQueryPoolResults(
+                self.dev.device,
+                frame.occlusion,
+                0,
+                1,
+                @sizeOf(u64),
+                &passed,
+                @sizeOf(u64),
+                u(c.VK_QUERY_RESULT_64_BIT),
+            ) == c.VK_SUCCESS) {
+                self.depth_samples_passed += passed;
+                self.depth_query_frames += 1;
+            }
+        }
         try check(c.vkResetFences(self.dev.device, 1, &frame.fence));
     }
 
@@ -1199,6 +1438,7 @@ pub const Renderer = struct {
     fn recordAndSubmit(
         self: *Renderer,
         frame: *Frame,
+        scene: ?Scene,
         batch: batcher.Batch,
         clear: [4]f32,
         image_index: u32,
@@ -1272,13 +1512,104 @@ pub const Renderer = struct {
             0,
             u(c.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT),
             u(c.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
+            u(c.VK_IMAGE_ASPECT_COLOR_BIT),
         );
+
+        // ---- pass 1: the depth-tested 3D scene, when there is one -------
+        // Skipped entirely on a 2D frame, which then renders exactly the one
+        // clearing pass it always did.
+        const depth_pass = scene != null and dev.pipe_mesh != null and dev.mesh_index_count != 0;
+        if (depth_pass) {
+            const depth = dev.depth[self.frame_index] orelse return error.DepthAttachmentMissing;
+            const vertices = dev.mesh_vertices orelse return error.MeshMissing;
+            const indices = dev.mesh_indices orelse return error.MeshMissing;
+            // Query pool resets must not happen inside a rendering scope.
+            if (frame.occlusion != null) c.vkCmdResetQueryPool(cmd, frame.occlusion, 0, 1);
+            imgBarrier(
+                cmd,
+                depth.image,
+                u(c.VK_IMAGE_LAYOUT_UNDEFINED),
+                u(c.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL),
+                u(c.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT),
+                0,
+                u(c.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT),
+                u(c.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
+                u(c.VK_IMAGE_ASPECT_DEPTH_BIT),
+            );
+            const color_attachment = c.VkRenderingAttachmentInfo{
+                .sType = u(c.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO),
+                .imageView = dev.views[image_index],
+                .imageLayout = u(c.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+                .loadOp = u(c.VK_ATTACHMENT_LOAD_OP_CLEAR),
+                .storeOp = u(c.VK_ATTACHMENT_STORE_OP_STORE),
+                .clearValue = .{ .color = .{ .float32 = clearColorFor(
+                    clear,
+                    dev.output.encoding,
+                    dev.luminance_scale,
+                ) } },
+            };
+            // Reverse-Z: the far plane IS zero, so that is the clear value.
+            const depth_attachment = c.VkRenderingAttachmentInfo{
+                .sType = u(c.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO),
+                .imageView = depth.view,
+                .imageLayout = u(c.VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL),
+                .loadOp = u(c.VK_ATTACHMENT_LOAD_OP_CLEAR),
+                // Nothing reads depth after the pass; discarding lets a tiler
+                // keep it on-chip.
+                .storeOp = u(c.VK_ATTACHMENT_STORE_OP_DONT_CARE),
+                .clearValue = .{ .depthStencil = .{ .depth = 0.0, .stencil = 0 } },
+            };
+            c.vkCmdBeginRendering(cmd, &.{
+                .sType = u(c.VK_STRUCTURE_TYPE_RENDERING_INFO),
+                .renderArea = .{ .extent = dev.extent },
+                .layerCount = 1,
+                .colorAttachmentCount = 1,
+                .pColorAttachments = one(c.VkRenderingAttachmentInfo, color_attachment),
+                .pDepthAttachment = &depth_attachment,
+            });
+            const full_viewport = [_]c.VkViewport{.{
+                .width = @floatFromInt(dev.extent.width),
+                .height = @floatFromInt(dev.extent.height),
+                .minDepth = 0,
+                .maxDepth = 1,
+            }};
+            const full_scissor = [_]c.VkRect2D{.{ .extent = dev.extent }};
+            c.vkCmdSetViewport(cmd, 0, 1, &full_viewport);
+            c.vkCmdSetScissor(cmd, 0, 1, &full_scissor);
+            c.vkCmdBindPipeline(cmd, u(c.VK_PIPELINE_BIND_POINT_GRAPHICS), dev.pipe_mesh);
+            const mesh_pc = meshPushConstantsFor(scene.?, dev.luminance_scale, vertices.address);
+            c.vkCmdPushConstants(
+                cmd,
+                dev.pipe_layout_mesh,
+                u(c.VK_SHADER_STAGE_VERTEX_BIT),
+                0,
+                @sizeOf(MeshPushConstants),
+                @ptrCast(&mesh_pc),
+            );
+            // Indices are still fetched by the fixed-function stage — only
+            // the vertex data is pulled by address.
+            c.vkCmdBindIndexBuffer(cmd, indices.buffer, 0, u(c.VK_INDEX_TYPE_UINT32));
+            if (frame.occlusion != null) c.vkCmdBeginQuery(
+                cmd,
+                frame.occlusion,
+                0,
+                if (self.occlusion_precise) u(c.VK_QUERY_CONTROL_PRECISE_BIT) else 0,
+            );
+            c.vkCmdDrawIndexed(cmd, dev.mesh_index_count, 1, 0, 0, 0);
+            if (frame.occlusion != null) c.vkCmdEndQuery(cmd, frame.occlusion, 0);
+            c.vkCmdEndRendering(cmd);
+        }
 
         const attachment = c.VkRenderingAttachmentInfo{
             .sType = u(c.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO),
             .imageView = dev.views[image_index],
             .imageLayout = u(c.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
-            .loadOp = u(c.VK_ATTACHMENT_LOAD_OP_CLEAR),
+            // The 3D pass, when it ran, already cleared and drew into this
+            // image; the UI composes on top of it.
+            .loadOp = if (depth_pass)
+                u(c.VK_ATTACHMENT_LOAD_OP_LOAD)
+            else
+                u(c.VK_ATTACHMENT_LOAD_OP_CLEAR),
             .storeOp = u(c.VK_ATTACHMENT_STORE_OP_STORE),
             // `clear` is authored in the same sRGB-encoded terms as every UI
             // color; the attachment decides what it actually needs.
@@ -1348,6 +1679,7 @@ pub const Renderer = struct {
             u(c.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
             u(c.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT),
             u(c.VK_ACCESS_MEMORY_READ_BIT),
+            u(c.VK_IMAGE_ASPECT_COLOR_BIT),
         );
         try check(c.vkEndCommandBuffer(cmd));
 
@@ -1641,6 +1973,16 @@ pub const Renderer = struct {
         dev.present_family = choice.present_family;
         dev.compute_family = choice.compute_family;
         dev.timestamp_bits = choice.timestamp_bits;
+        if (self.options.depth) {
+            var supported: [depth_format_candidates.len]bool = undefined;
+            for (depth_format_candidates, 0..) |format, i| {
+                var format_props: c.VkFormatProperties = undefined;
+                c.vkGetPhysicalDeviceFormatProperties(self.physical_device, format, &format_props);
+                supported[i] = (format_props.optimalTilingFeatures &
+                    u(c.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+            }
+            dev.depth_format = pickDepthFormat(supported) orelse return error.NoDepthFormat;
+        }
         var props: c.VkPhysicalDeviceProperties = undefined;
         c.vkGetPhysicalDeviceProperties(self.physical_device, &props);
         dev.timestamp_period = props.limits.timestampPeriod;
@@ -1694,6 +2036,16 @@ pub const Renderer = struct {
         vulkan13_features.sType = u(c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
         vulkan13_features.pNext = @ptrCast(&vulkan12_features);
         vulkan13_features.dynamicRendering = c.VK_TRUE;
+        // Precise occlusion counts turn the depth pass's evidence from
+        // "something drew" into an exact sample count. Optional: without it
+        // the query still answers the question that matters.
+        var base_features: c.VkPhysicalDeviceFeatures = undefined;
+        c.vkGetPhysicalDeviceFeatures(self.physical_device, &base_features);
+        var enabled_features = std.mem.zeroes(c.VkPhysicalDeviceFeatures);
+        if (self.options.depth and base_features.occlusionQueryPrecise == c.VK_TRUE) {
+            enabled_features.occlusionQueryPrecise = c.VK_TRUE;
+            self.occlusion_precise = true;
+        }
         try check(c.vkCreateDevice(self.physical_device, &.{
             .sType = u(c.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO),
             .pNext = @ptrCast(&vulkan13_features),
@@ -1701,7 +2053,7 @@ pub const Renderer = struct {
             .pQueueCreateInfos = &queue_infos,
             .enabledExtensionCount = device_ext_count,
             .ppEnabledExtensionNames = @ptrCast(&device_exts),
-            .pEnabledFeatures = null,
+            .pEnabledFeatures = &enabled_features,
         }, null, &dev.device));
         self.set_hdr_metadata = if (dev.hdr_metadata_ext)
             @ptrCast(c.vkGetDeviceProcAddr(dev.device, "vkSetHdrMetadataEXT"))
@@ -1752,6 +2104,24 @@ pub const Renderer = struct {
             },
         }, null, &dev.pipe_layout));
 
+        // The 3D pass owns a second layout. Its block is a camera matrix and
+        // one address read by the vertex stage only, so neither pass has to
+        // carry the other's bytes.
+        if (self.options.depth) try check(c.vkCreatePipelineLayout(dev.device, &.{
+            .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO),
+            .setLayoutCount = pipeline_set_count,
+            .pSetLayouts = null,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = blk: {
+                const mesh_ranges = [_]c.VkPushConstantRange{.{
+                    .stageFlags = u(c.VK_SHADER_STAGE_VERTEX_BIT),
+                    .offset = 0,
+                    .size = @sizeOf(MeshPushConstants),
+                }};
+                break :blk &mesh_ranges;
+            },
+        }, null, &dev.pipe_layout_mesh));
+
         // The real swapchain format must be committed before either dynamic-
         // rendering pipeline is created.
         try self.createSwapchain();
@@ -1786,6 +2156,11 @@ pub const Renderer = struct {
                 .commandBufferCount = 1,
             }, &frame.compute_command));
             try check(c.vkCreateSemaphore(dev.device, &.{ .sType = u(c.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO) }, null, &frame.compute_done));
+            if (self.options.depth) try check(c.vkCreateQueryPool(dev.device, &.{
+                .sType = u(c.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO),
+                .queryType = u(c.VK_QUERY_TYPE_OCCLUSION),
+                .queryCount = 1,
+            }, null, &frame.occlusion));
             if (dev.timestamp_bits != 0) try check(c.vkCreateQueryPool(dev.device, &.{
                 .sType = u(c.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO),
                 .queryType = u(c.VK_QUERY_TYPE_TIMESTAMP),
@@ -1814,12 +2189,17 @@ pub const Renderer = struct {
         self.destroySwapchainObjects();
 
         if (dev.outlines) |buffer| c.vkDestroyBuffer(dev.device, buffer.buffer, null);
+        if (dev.mesh_vertices) |buffer| c.vkDestroyBuffer(dev.device, buffer.buffer, null);
+        if (dev.mesh_indices) |buffer| c.vkDestroyBuffer(dev.device, buffer.buffer, null);
         if (dev.compute_pipeline != null) c.vkDestroyPipeline(dev.device, dev.compute_pipeline, null);
         if (dev.compute_pool != null) c.vkDestroyCommandPool(dev.device, dev.compute_pool, null);
 
         if (dev.pipe_solid != null) c.vkDestroyPipeline(dev.device, dev.pipe_solid, null);
         if (dev.pipe_text != null) c.vkDestroyPipeline(dev.device, dev.pipe_text, null);
+        if (dev.pipe_mesh != null) c.vkDestroyPipeline(dev.device, dev.pipe_mesh, null);
         if (dev.pipe_layout != null) c.vkDestroyPipelineLayout(dev.device, dev.pipe_layout, null);
+        if (dev.pipe_layout_mesh != null)
+            c.vkDestroyPipelineLayout(dev.device, dev.pipe_layout_mesh, null);
         if (dev.cmd_pool != null) c.vkDestroyCommandPool(dev.device, dev.cmd_pool, null);
 
         for (&dev.frames) |*frame| {
@@ -1829,6 +2209,7 @@ pub const Renderer = struct {
             if (frame.curves) |buffer| c.vkDestroyBuffer(dev.device, buffer.buffer, null);
             if (frame.compute_done != null) c.vkDestroySemaphore(dev.device, frame.compute_done, null);
             if (frame.queries != null) c.vkDestroyQueryPool(dev.device, frame.queries, null);
+            if (frame.occlusion != null) c.vkDestroyQueryPool(dev.device, frame.occlusion, null);
             if (frame.image_available != null) c.vkDestroySemaphore(dev.device, frame.image_available, null);
             if (frame.fence != null) c.vkDestroyFence(dev.device, frame.fence, null);
             frame.* = .{};
@@ -1844,6 +2225,8 @@ pub const Renderer = struct {
     const PipelineSet = struct {
         solid: c.VkPipeline,
         text: c.VkPipeline,
+        /// Null unless `Options.depth` built the 3D pass.
+        mesh: c.VkPipeline = null,
     };
 
     fn createPipelines(
@@ -1865,23 +2248,158 @@ pub const Renderer = struct {
         const solid = try self.createQuadPipeline(vert_mod, solid_mod, format, encoding);
         errdefer c.vkDestroyPipeline(dev.device, solid, null);
         const text = try self.createQuadPipeline(text_vert, text_mod, format, encoding);
-        return .{ .solid = solid, .text = text };
+        errdefer c.vkDestroyPipeline(dev.device, text, null);
+        if (!self.options.depth) return .{ .solid = solid, .text = text };
+
+        const mesh_vert = try createShaderModule(dev.device, &mesh_vert_spv);
+        defer c.vkDestroyShaderModule(dev.device, mesh_vert, null);
+        const mesh_frag = try createShaderModule(dev.device, &mesh_frag_spv);
+        defer c.vkDestroyShaderModule(dev.device, mesh_frag, null);
+        const mesh = try self.createMeshPipeline(mesh_vert, mesh_frag, format, encoding);
+        return .{ .solid = solid, .text = text, .mesh = mesh };
+    }
+
+    /// The depth-tested pass: no vertex input state at all (mesh.vert pulls
+    /// vertices by address), reverse-Z depth test, back faces culled with the
+    /// clockwise front-face convention that ui/mesh.zig's projection test
+    /// pins down. Opaque, so blending is off.
+    fn createMeshPipeline(
+        self: *Renderer,
+        vert_module: c.VkShaderModule,
+        frag_module: c.VkShaderModule,
+        format: c.VkFormat,
+        encoding: OutputEncoding,
+    ) !c.VkPipeline {
+        try validatePipelineFormat(format);
+        const dev = &self.dev;
+        const assembly = c.VkPipelineInputAssemblyStateCreateInfo{
+            .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO),
+            .topology = u(c.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST),
+        };
+        const dummy_viewport = [_]c.VkViewport{.{}};
+        const dummy_scissor = [_]c.VkRect2D{.{}};
+        const viewport_state = c.VkPipelineViewportStateCreateInfo{
+            .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO),
+            .viewportCount = 1,
+            .pViewports = &dummy_viewport,
+            .scissorCount = 1,
+            .pScissors = &dummy_scissor,
+        };
+        const raster_state = c.VkPipelineRasterizationStateCreateInfo{
+            .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO),
+            .polygonMode = u(c.VK_POLYGON_MODE_FILL),
+            .cullMode = u(c.VK_CULL_MODE_BACK_BIT),
+            .frontFace = u(c.VK_FRONT_FACE_CLOCKWISE),
+            .lineWidth = 1.0,
+        };
+        const multisample_state = c.VkPipelineMultisampleStateCreateInfo{
+            .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO),
+            .rasterizationSamples = u(c.VK_SAMPLE_COUNT_1_BIT),
+        };
+        // Reverse-Z: nearer means GREATER, and the attachment cleared to 0.
+        const depth_state = c.VkPipelineDepthStencilStateCreateInfo{
+            .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO),
+            .depthTestEnable = c.VK_TRUE,
+            .depthWriteEnable = c.VK_TRUE,
+            .depthCompareOp = u(c.VK_COMPARE_OP_GREATER),
+            .minDepthBounds = 0,
+            .maxDepthBounds = 1,
+        };
+        const blend_attachment = c.VkPipelineColorBlendAttachmentState{
+            .blendEnable = c.VK_FALSE,
+            .colorWriteMask = u(
+                c.VK_COLOR_COMPONENT_R_BIT | c.VK_COLOR_COMPONENT_G_BIT |
+                    c.VK_COLOR_COMPONENT_B_BIT | c.VK_COLOR_COMPONENT_A_BIT,
+            ),
+        };
+        const blend_state = c.VkPipelineColorBlendStateCreateInfo{
+            .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO),
+            .attachmentCount = 1,
+            .pAttachments = one(c.VkPipelineColorBlendAttachmentState, blend_attachment),
+        };
+        const dynamic_states = [_]c.VkDynamicState{
+            u(c.VK_DYNAMIC_STATE_VIEWPORT),
+            u(c.VK_DYNAMIC_STATE_SCISSOR),
+        };
+        const dynamic_state = c.VkPipelineDynamicStateCreateInfo{
+            .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO),
+            .dynamicStateCount = dynamic_states.len,
+            .pDynamicStates = &dynamic_states,
+        };
+        const rendering_info = c.VkPipelineRenderingCreateInfo{
+            .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO),
+            .colorAttachmentCount = 1,
+            .pColorAttachmentFormats = &format,
+            .depthAttachmentFormat = dev.depth_format,
+        };
+        const encode_value: u32 = @intFromEnum(encoding);
+        const spec_entries = [_]c.VkSpecializationMapEntry{.{
+            .constantID = 0,
+            .offset = 0,
+            .size = @sizeOf(u32),
+        }};
+        const spec_info = c.VkSpecializationInfo{
+            .mapEntryCount = spec_entries.len,
+            .pMapEntries = &spec_entries,
+            .dataSize = @sizeOf(u32),
+            .pData = @ptrCast(&encode_value),
+        };
+        const shader_stages = [_]c.VkPipelineShaderStageCreateInfo{
+            .{
+                .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO),
+                .stage = u(c.VK_SHADER_STAGE_VERTEX_BIT),
+                .module = vert_module,
+                .pName = "main",
+            },
+            .{
+                .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO),
+                .stage = u(c.VK_SHADER_STAGE_FRAGMENT_BIT),
+                .module = frag_module,
+                .pName = "main",
+                .pSpecializationInfo = &spec_info,
+            },
+        };
+        const vertex_input = c.VkPipelineVertexInputStateCreateInfo{
+            .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO),
+        };
+        const pipeline_infos = [_]c.VkGraphicsPipelineCreateInfo{.{
+            .sType = u(c.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO),
+            .pNext = @ptrCast(&rendering_info),
+            .stageCount = shader_stages.len,
+            .pStages = &shader_stages,
+            .pVertexInputState = &vertex_input,
+            .pInputAssemblyState = &assembly,
+            .pViewportState = &viewport_state,
+            .pRasterizationState = &raster_state,
+            .pMultisampleState = &multisample_state,
+            .pDepthStencilState = &depth_state,
+            .pColorBlendState = &blend_state,
+            .pDynamicState = &dynamic_state,
+            .layout = dev.pipe_layout_mesh,
+        }};
+        var pipeline: c.VkPipeline = null;
+        try check(c.vkCreateGraphicsPipelines(dev.device, null, 1, &pipeline_infos, null, &pipeline));
+        return pipeline;
     }
 
     fn destroyPipelines(self: *Renderer, pipelines: PipelineSet) void {
         const dev = &self.dev;
         c.vkDestroyPipeline(dev.device, pipelines.solid, null);
         c.vkDestroyPipeline(dev.device, pipelines.text, null);
+        if (pipelines.mesh != null) c.vkDestroyPipeline(dev.device, pipelines.mesh, null);
     }
 
     fn installPipelines(self: *Renderer, replacement: PipelineSet) void {
         const dev = &self.dev;
         const old_solid = dev.pipe_solid;
         const old_text = dev.pipe_text;
+        const old_mesh = dev.pipe_mesh;
         dev.pipe_solid = replacement.solid;
         dev.pipe_text = replacement.text;
+        dev.pipe_mesh = replacement.mesh;
         if (old_solid != null) c.vkDestroyPipeline(dev.device, old_solid, null);
         if (old_text != null) c.vkDestroyPipeline(dev.device, old_text, null);
+        if (old_mesh != null) c.vkDestroyPipeline(dev.device, old_mesh, null);
     }
 
     fn replacePipelines(self: *Renderer, format: c.VkFormat, encoding: OutputEncoding) !void {
@@ -2164,6 +2682,25 @@ pub const Renderer = struct {
             semaphores_created += 1;
         }
 
+        // Depth attachments are extent-scoped like the swapchain images, and
+        // per frame slot: two frames in flight must not write one depth image.
+        var depth_created: usize = 0;
+        errdefer for (dev.depth[0..depth_created]) |slot| {
+            if (slot) |image| dev.allocator.freeImage(image);
+        };
+        if (self.options.depth) {
+            for (&dev.depth) |*slot| {
+                slot.* = try dev.allocator.allocImage(
+                    extent.width,
+                    extent.height,
+                    dev.depth_format,
+                    u(c.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT),
+                    u(c.VK_IMAGE_ASPECT_DEPTH_BIT),
+                );
+                depth_created += 1;
+            }
+        }
+
         // Commit is non-fallible: after this point the device owns every new
         // handle and both pipelines, when replaced, target the new format.
         dev.swapchain = new_swapchain;
@@ -2216,6 +2753,10 @@ pub const Renderer = struct {
         for (dev.present_ready) |semaphore|
             c.vkDestroySemaphore(dev.device, semaphore, null);
         for (dev.views) |v| c.vkDestroyImageView(dev.device, v, null);
+        for (&dev.depth) |*slot| {
+            if (slot.*) |image| dev.allocator.freeImage(image);
+            slot.* = null;
+        }
         if (dev.swapchain != null) c.vkDestroySwapchainKHR(dev.device, dev.swapchain, null);
         if (dev.present_ready.len > 0) self.gpa.free(dev.present_ready);
         if (dev.views.len > 0) self.gpa.free(dev.views);
@@ -2247,6 +2788,7 @@ fn imgBarrier(
     src_access: c.VkAccessFlags,
     dst_stage: c.VkPipelineStageFlags,
     dst_access: c.VkAccessFlags,
+    aspect: c.VkImageAspectFlags,
 ) void {
     const image_barriers = [_]c.VkImageMemoryBarrier{.{
         .sType = u(c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER),
@@ -2258,7 +2800,7 @@ fn imgBarrier(
         .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED,
         .image = image,
         .subresourceRange = .{
-            .aspectMask = u(c.VK_IMAGE_ASPECT_COLOR_BIT),
+            .aspectMask = aspect,
             .levelCount = 1,
             .layerCount = 1,
         },
@@ -2613,6 +3155,41 @@ test "committed SPIR-V reads the address table at the offsets PushConstants writ
     // The solid path reads no resource at all — transform and scale only.
     try testing.expectEqualSlices(u32, &.{ screen, output }, spvPushConstantOffsets(&Renderer.quad_vert_spv).slice());
     try testing.expectEqual(@as(usize, 0), spvPushConstantOffsets(&Renderer.quad_solid_frag_spv).len);
+}
+
+test "mesh push constants match shaders/mesh.vert and stay a separate block" {
+    try testing.expectEqual(@as(usize, 88), @sizeOf(MeshPushConstants));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(MeshPushConstants, "view_projection"));
+    try testing.expectEqual(@as(usize, 64), @offsetOf(MeshPushConstants, "params"));
+    try testing.expectEqual(@as(usize, 80), @offsetOf(MeshPushConstants, "vertices"));
+    try testing.expect(@sizeOf(MeshPushConstants) <= 128);
+    // Splitting the passes is what keeps both blocks clear of the floor: one
+    // combined block would be 56 + 72 = 128 bytes, the entire guarantee.
+    try testing.expect(@sizeOf(PushConstants) + @sizeOf(MeshPushConstants) > 128);
+
+    const offsets = spvPushConstantOffsets(&Renderer.mesh_vert_spv);
+    try testing.expectEqualSlices(u32, &.{ 0, 64, 80 }, offsets.slice());
+    // mesh.frag reads no push constants: the shaded colour is interpolated.
+    try testing.expectEqual(@as(usize, 0), spvPushConstantOffsets(&Renderer.mesh_frag_spv).len);
+
+    const scene: Scene = .{ .view_projection = .identity, .light = .{ 1, 2, 3 } };
+    const pc = meshPushConstantsFor(scene, 2.5375, 0xdead_beef);
+    try testing.expectEqual(@as(f32, 2.5375), pc.params[0]);
+    try testing.expectEqual([3]f32{ 1, 2, 3 }, pc.params[1..4].*);
+    try testing.expectEqual(@as(u64, 0xdead_beef), pc.vertices);
+    try testing.expectEqual(@as(f32, 1), pc.view_projection.at(0, 0));
+}
+
+test "pickDepthFormat prefers float depth and degrades in a fixed order" {
+    const d32: c.VkFormat = u(c.VK_FORMAT_D32_SFLOAT);
+    const d24: c.VkFormat = u(c.VK_FORMAT_X8_D24_UNORM_PACK32);
+    const d16: c.VkFormat = u(c.VK_FORMAT_D16_UNORM);
+    try testing.expectEqual(d32, pickDepthFormat(.{ true, true, true }).?);
+    // Reverse-Z wants the float exponent; an integer format is the fallback,
+    // never the preference.
+    try testing.expectEqual(d24, pickDepthFormat(.{ false, true, true }).?);
+    try testing.expectEqual(d16, pickDepthFormat(.{ false, false, true }).?);
+    try testing.expectEqual(@as(?c.VkFormat, null), pickDepthFormat(.{ false, false, false }));
 }
 
 test "pickPresentMode prefers MAILBOX, falls back to mandatory FIFO" {
