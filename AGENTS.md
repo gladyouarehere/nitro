@@ -61,6 +61,9 @@ zig build -Doptimize=ReleaseFast # release
 zig build test                   # unit tests (use --summary all — silent on success)
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
+./zig-out/bin/nitro run --vim                    # start in modal (vim-style) editing
+./zig-out/bin/nitro run --frames N --script "C-p|type:ve.c|enter|wait:20"  # scripted keys, one action per presented frame
+./zig-out/bin/nitro run --frames N --capture out.png [--capture-frame M]   # write a presented frame as a PNG, read back from the swapchain
 ./zig-out/bin/nitro run --frames 900 --zoom 2.75 --type "…"  # fractional analytic-outline zoom smoke
 ./zig-out/bin/nitro run --frames 900 --hdr auto --type "…"   # scRGB HDR swapchain when the surface offers one (silently SDR otherwise)
 ./zig-out/bin/nitro run --frames 900 --hdr on --sdr-white 400 --type "…"  # HDR required (errors instead of presenting SDR); SDR white at 400 nits
@@ -81,12 +84,37 @@ Note: `--edit-decisions` only injects a decision after a presented frame actuall
 inline controls on screen — an off-screen selected hunk receives no decision until review
 scroll-follow brings it into view.
 
-Keybinds (interactive): Ctrl+Space requests a ghost completion, Tab accepts, Escape dismisses;
+Keybinds (interactive): arrows move the cursor (Up/Down keep the byte column);
+Ctrl+= / Ctrl+- / Ctrl+0 scale the font at runtime (exact outlines, no re-upload);
+Ctrl+P opens the fuzzy file picker and Alt+X (M-x) the command palette — inside
+either, Ctrl+P/Ctrl+N and the arrows move the selection, Enter accepts, Escape
+closes. Ctrl+Space requests a ghost completion, Tab accepts, Escape dismisses;
 Ctrl+S explicitly saves a file-backed session (Ctrl+E requests a streamed AI edit of the
 cursor's current line; live sidecar session required — `--ai-provider`/`--ai-model`/`--ai-base-url`
 as with completions). Once its post-stream hunk review
 appears, Alt+Up selects the previous hunk, Alt+Down selects the next hunk, Alt+Enter accepts the
 selected hunk, and Alt+Backspace rejects it.
+
+Modal editing (2026-09-06): `--vim`, or "toggle modal editing" in the palette.
+`src/editor/modal.zig` is a pure state machine — keys in, `Effect`s out — so
+every motion, operator and count is tested against a plain string, and the
+runner applies each effect through the command layer like any other mutation.
+Implemented: normal/insert/command-line modes; motions `h j k l w b e 0 ^ $ gg
+G` with counts; the `d`/`c`/`y` operators over those motions plus their doubled
+line forms (`dd`, `cc`, `yy`); `x D C Y`; `p`/`P` through one unnamed register
+that knows whether it holds whole lines; the insert entries `i a I A o O`; `u`;
+and `:w`, `:q`, `:wq`/`:x`, `:q!` — which reach the same save and close paths
+the keyboard shortcuts do, never a parallel one. **Visual mode is deliberately
+absent:** a selection is a view concept this editor does not have yet, and it
+belongs with multi-cursor rather than as a half-working `v`.
+
+Fonts (2026-09-06): `font_px` is the EM size, which is what every other program
+means by "font size". stb's `ScaleForPixelHeight` maps ascent−descent instead
+and rendered a quarter smaller than the number said — thin stems on fractional
+pixel positions, which is what "the text looks blurry" turned out to be. The
+default face is monospace, resolved from `run.font_candidates` (JetBrains Mono,
+then DejaVu Sans Mono, Liberation Mono, DejaVu Sans) rather than one hard-coded
+path.
 
 Persistence model (2026-09-06): file-backed sessions are explicit-save. Between saves nothing is
 written to disk — no debounced WAL, no auto-checkpoint. Ctrl+S runs the full durability protocol
@@ -205,7 +233,8 @@ nitro/
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
 │   ├── text/          # stb_truetype outline extraction, identity shaper, line layout
 │   ├── ui/            # solid + analytic-glyph batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
-│   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence, graph.zig (3D codebase view)
+│   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
+│   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (Ctrl+P / M-x), palette.zig
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI client)
 │   └── ai/            # sidecar protocol + editor-side sidecar client (Phase 4)
 └── sidecar/           # AI sidecar binary (Phase 4)

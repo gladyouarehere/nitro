@@ -196,6 +196,16 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
       conventional editor), while scripted `run` sessions keep batch-driver
       flush-on-exit. See PROGRESS.md 2026-09-06.)
 
+### Phase 5.5 — Editor essentials (not originally on the roadmap; requested 2026-09-06)
+- [x] Text rendering fixed: `font_px` is the em, monospace default face (2026-09-06 — see PROGRESS.md)
+- [x] Vertical cursor movement (arrow keys, byte-column preserving) (2026-09-06)
+- [x] Status bar: file, modified marker, cursor position, line count, font size, mode (2026-09-06)
+- [x] Runtime font scaling, Ctrl+= / Ctrl+- / Ctrl+0 (2026-09-06)
+- [x] Fuzzy file picker on Ctrl+P, over a cached recursive scan (2026-09-06)
+- [x] Command palette on M-x over a named-command table (2026-09-06)
+- [x] Vim-style modal editing: normal/insert/command-line, motions, operators, registers, `:w`/`:q` (2026-09-06; visual mode deferred to the multi-cursor work)
+- [x] Framebuffer capture (`--capture`) and scripted input (`--script`) so UI work is verifiable on-device (2026-09-06)
+
 ### Phase 5 — Frontier
 - [x] MSDF atlas → Slug-style analytic glyph rendering (zoom-perfect text, compute queue overlap) (2026-09-06; final analytic path landed directly, temporary MSDF stage skipped — see revision above and PROGRESS.md)
 - [x] HDR output on Wayland (`VK_EXT_hdr_metadata`) (2026-09-06; scRGB `EXTENDED_SRGB_LINEAR` swapchain + mastering metadata, negotiated and measured on-device — display-side HDR unconfirmed, the reference monitors stayed in SDR mode. HDR10/PQ deliberately not a direct output path — see PROGRESS.md)

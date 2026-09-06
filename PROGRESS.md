@@ -2,10 +2,12 @@
 
 ## Current Status
 
-- **Phase:** 5 — Frontier. Atlas-free analytic glyph rendering, HDR output on
-  Wayland, the bindless resource path and 3D capability (all 2026-09-06) are
-  complete; the next roadmap items are multi-cursor on rope snapshots and the
-  agent workspace view.
+- **Phase:** 5 — Frontier plus an unplanned Phase 5.5 of editor essentials
+  (2026-09-06), requested directly: the blurry-text fix, a status bar, runtime
+  font scaling, a fuzzy file picker, a command palette and vim-style modal
+  editing all landed. Remaining roadmap items are multi-cursor on rope
+  snapshots and the agent workspace view; visual mode is deliberately parked
+  with multi-cursor, because both need a selection model the editor lacks.
 - **Working code:** `text/outline.zig` pre-extracts every font line,
   quadratic, and cubic segment once into a flat immutable curve table.
   Shaping returns exact fractional metrics at any scale. The editor emits a
@@ -92,6 +94,28 @@
   validation was clean, and two consecutive injected submit-site device losses
   rebuilt the device, restored the immutable outline table and re-declared the
   HDR mastering metadata.
+- **Text rendering:** `font_px` is the EM size. It used to be handed to stb's
+  `ScaleForPixelHeight`, which maps ascent−descent, so "20" rendered JetBrains
+  Mono at em 15.2px — a quarter smaller than the number said, with thin stems
+  smeared over three partially covered pixels. That was the "blurry text" bug;
+  a stem now measures `18 144 163 103 18` against FreeType's `18 25 156 148 26`
+  for the same face and size. The default face is monospace, resolved from a
+  candidate list. Ctrl+= / Ctrl+- / Ctrl+0 rescale at runtime, which on the
+  analytic path is a scale change and nothing else.
+- **Editor surface:** arrows move the cursor (Up/Down keep the byte column and
+  scan in 4KB windows); a status bar reports file, `[modified]`, cursor
+  position, line count, font size and mode; Ctrl+P is a fuzzy file picker over
+  a cached recursive scan and Alt+X a command palette, both built on one
+  `picker.zig` widget and `fuzzy.zig` matcher (`ve.c` finds `vector.cpp`;
+  basename matches outrank directory ones); `--vim` enables `modal.zig`, a
+  pure key→`Effect` state machine covering normal/insert/command-line,
+  motions with counts, d/c/y operators, one register, and `:w`/`:q`/`:wq`/`:q!`
+  routed through the runner's existing save and close paths.
+- **Verification tooling:** `--capture PATH` writes a presented frame as a PNG
+  read back from the swapchain image (no visible window required), and
+  `--script "C-p|type:ve.c|enter|wait:20"` drives real key events through the
+  same `mapKey` table a keyboard uses, one action per presented frame. Every
+  UI claim in the entries below was checked with those two.
 - **Persistence model:** unchanged: file-backed sessions write only on
   explicit Ctrl+S / --save-frame (plus documented scripted batch-driver exit
   flush); staged AI bytes never enter the journal before commit.
@@ -107,6 +131,105 @@
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-06 — Vim-style modal editing
+- Phase: 5.5 — Goal: modal editing (user request)
+- Did: added `src/editor/modal.zig`, a pure state machine: keys in, `Effect`s out, no rope access.
+  Normal, insert and command-line modes; motions `h j k l w b e 0 ^ $ gg G` with counts; `d`/`c`/`y`
+  over those motions and their doubled line forms; `x D C Y`; `p`/`P` through one unnamed register
+  that records whether it holds whole lines; `i a I A o O`; `u`; and `:w`, `:q`, `:wq`/`:x`, `:q!`.
+  The runner applies each effect through the command layer (decision #15), so every modal edit is
+  one undoable transaction, and `:w`/`:q` reach the SAME save and close paths Ctrl+S and the window
+  close button do — `:q!` arms the existing close-confirm generation rather than adding a second
+  way to discard work. Enabled by `--vim` or the palette's "toggle modal editing"; the status bar
+  shows the mode, and a `:` line displaces the file name while it is being typed.
+  Also fixed: opening a file left the cursor at the END of the buffer (a seed `insertText` leaves it
+  past what it inserted, which is right for typing and wrong for opening). It starts at the top now.
+- Changed/deleted: created src/editor/modal.zig; modified src/editor/run.zig, src/editor/root.zig,
+  src/main.zig, AGENTS.md, GOAL.md, PROGRESS.md.
+- Verified: `zig build test --summary all` green, 371/371 (+14 modal tests, all written against
+  plain strings). On-device with the new scripted driver: `run --vim --file f --script
+  "type:j|type:w|type:dw|type:o|type:inserted!|escape"` on a four-line file produced exactly what
+  vim produces — `second line here` became `second here` and `inserted!` opened as a new line below
+  it. `type:yy|type:j|type:p` duplicated the first line after the second, and the captured frame
+  shows `:w` in the status bar with `COMMAND  Ln 4, Col 1  (6 lines)`. `type:dd|type::|type:w|enter`
+  reported `explicit_saves=1`, left the file holding the post-delete text, and left no WAL — the
+  full durability protocol, not a shortcut. Regressions: replay hashes UNCHANGED both seeds,
+  morph/ghost invariants pass, Debug editor smoke validation-silent, `nitro graph` renders (54 nodes
+  now), ReleaseFast 900-frame zoom-2.75 typing over a full 120-sample window measured
+  input-process→submit p99 1.34/1.52ms and frame p99 1.46/2.64ms — inside the contract.
+- Notes/deviations:
+  1. **Visual mode is not implemented.** A selection is a view concept this editor does not have,
+     and building a half-working `v` that cannot highlight what it covers would be worse than not
+     having it. It belongs with multi-cursor, which is the next roadmap item and brings the same
+     machinery.
+  2. Normal-mode keys arrive as `insert_text` events, so the document is re-read once per key byte
+     (a motion does not change it; an operator does, and the next key must see the result). One
+     allocation per normal-mode keypress, on the input path, never the frame path.
+  3. `Ctrl+R` is not bound to redo; the existing Ctrl+Shift+Z / Ctrl+Y bindings still are.
+
+## 2026-09-06 — Editor essentials: status bar, fuzzy picker, command palette, cursor up/down
+- Phase: 5.5 — Goal: basic editor features (user request)
+- Did: the editor had no vertical cursor movement, no indication of what was open or whether it was
+  saved, and no way to reach a file or a command by name. Added, in dependency order:
+  `EditorState.moveCursorLine` (arrow Up/Down, byte column preserved, 4KB window scans so a
+  keypress costs a line rather than a file); a bottom status bar (file, `[modified]` in a colour
+  that is hard to miss, cursor line/column, line count, font size, mode); `editor/fuzzy.zig`,
+  subsequence matching with fzf-style bonuses — boundary, camelCase, consecutive, exact case,
+  a basename preference, and a length penalty charged on the full path so a buried file cannot tie
+  with the same name at the root; `editor/picker.zig`, one overlay widget (query, ranking,
+  selection, scrolling window, no drawing) that both pickers use; Ctrl+P over a cached recursive
+  scan; and M-x over `editor/palette.zig`, a plain table of named commands with their bindings.
+  Accepting a file swaps the buffer in ONE transaction, rebinds the journal, and refuses while
+  there are unsaved changes rather than discarding them.
+- Changed/deleted: created src/editor/fuzzy.zig, src/editor/picker.zig, src/editor/palette.zig;
+  modified src/editor/run.zig, src/editor/state.zig, src/core/harness.zig, src/platform/sdl.zig,
+  src/editor/root.zig, src/main.zig.
+- Verified: 357/357 tests. Captured frames confirm each: `C-p|type:ve.c` shows 17/177 matches, all
+  `vendor/**/*.c`; `C-p|type:runzig` puts `src/editor/run.zig` first of 5/177; `M-x|type:font` shows
+  3/11 commands with `Ctrl+0`/`Ctrl+=`/`Ctrl+-` right-aligned; and `C-p|type:buildzigzon|enter`
+  opened build.zig.zon with the status bar reading `build.zig.zon  Ln 1, Col 1  (14 lines)  20px`.
+  Replay hashes unchanged; stream/collapse advance numbers moved (a different font at a different
+  em) while every invariant they assert — nonmonotonic=0, vshift=0, static_match, arena_growth=0 —
+  held.
+- Notes/deviations:
+  1. Opening a file tears the language server down rather than re-pointing it: its document URI is
+     fixed when the client is constructed, so keeping it would publish the old file's diagnostics
+     over the new file's text. Losing diagnostics on a switch is a visible gap; showing wrong ones
+     is a lie. Re-attaching belongs with real multi-file sessions.
+  2. The file scan is synchronous and cached for the session. 177 files here is instant; a large
+     tree would want it on a worker, and `picker.max_files` caps it at 20000 meanwhile.
+
+## 2026-09-06 — Blurry text: font size meant ascent−descent, not em
+- Phase: 5.5 — Goal: fix text rendering (user report: "the font was very blurry and not crisp")
+- Did: root-caused the report rather than guessing at it. `font_px` was passed to
+  `stbtt_ScaleForPixelHeight`, which maps the ascent−descent span to that many pixels; every other
+  program means the EM by "font size". Asking for 20 rendered JetBrains Mono at em 15.2px and
+  DejaVu Sans at 17.2px — about a quarter smaller than the number said. Small unhinted text has
+  thin stems that land on fractional pixel positions, so the strokes smeared over three partially
+  covered pixels. Switched to `ScaleForMappingEmToPixels`, moved line height 1.4→1.5 em and the
+  baseline 1.1→1.15 em so the taller face's ascender and descender fit the line box, and replaced
+  the single hard-coded DejaVu **Sans** path (a proportional UI face, in a code editor) with a
+  monospace candidate list. Added Ctrl+= / Ctrl+- / Ctrl+0.
+  To see the problem at all, added `--capture PATH [--capture-frame N]`: the presented frame read
+  back out of the swapchain image and written as a PNG (`src/gpu/capture.zig`, a stored-deflate
+  encoder with no dependency). Previously the only way to see a frame was a compositor screenshot
+  of a window someone could look at; this works for a window nobody can see, which is the only kind
+  an agent smoke produces.
+- Changed/deleted: created src/gpu/capture.zig; modified src/text/outline.zig, src/editor/run.zig,
+  src/gpu/vulkan.zig, src/gpu/root.zig, src/core/harness.zig, src/platform/sdl.zig, src/main.zig.
+- Verified: measured, not eyeballed. One stem across "render", captured at 20px:
+  before `18 49 163 95 18` (one solid pixel, one partial); after `18 144 163 103 18`; FreeType
+  rendering the same face at the same size for reference, `18 25 156 148 26`. 340/340 tests green
+  (the layout tests' expectations moved with the metrics and now also assert the line box contains
+  the face). Replay hashes unchanged.
+- Notes/deviations:
+  1. The compositor was ruled out first: Hyprland blur is disabled and both opacity settings are
+     1.0 on this host, so the softness was ours.
+  2. Not done, and worth knowing: there is still no grid-fitting or hinting, by design — the
+     analytic path's whole point is exact outlines at fractional positions. At small sizes that
+     costs some crispness against a hinted renderer. Stem darkening on coverage is the lever if it
+     ever matters, and it is a shader constant, not an architecture change.
 
 ## 2026-09-06 — 3D capability: reverse-Z depth pass, camera math, codebase-graph view
 - Phase: 5 — Goal: 3D capability: depth-tested pipeline + camera; demo 3D codebase-graph view

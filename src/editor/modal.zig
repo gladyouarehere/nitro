@@ -1,0 +1,741 @@
+//! editor/modal — vim-style modal editing.
+//!
+//! A pure state machine: keys in, `Effect`s out. It never touches the rope,
+//! so every motion, operator and count is tested against a plain string, and
+//! the runner stays the only thing that mutates a document (decision #15 —
+//! every effect it returns is applied through the command layer).
+//!
+//! Scope is normal, insert and command-line mode: motions (h j k l, w b e,
+//! 0 ^ $, gg G) with counts, the d/c/y operators over those motions and their
+//! doubled line forms, x/D/C/Y, p/P through one unnamed register, the insert
+//! entries (i a I A o O), u, and `:w`/`:q`/`:wq`/`:q!`. VISUAL MODE IS NOT
+//! IMPLEMENTED: a selection is a view concept this editor does not have yet,
+//! and it arrives with multi-cursor rather than as a half-working `v`.
+const std = @import("std");
+
+pub const Mode = enum { normal, insert, command_line };
+
+/// The document as the engine sees it: flat text and a byte cursor.
+pub const View = struct {
+    text: []const u8,
+    cursor: usize,
+};
+
+/// What the runner should do. Byte ranges are document offsets, already
+/// resolved from the motion and the count.
+pub const Effect = union(enum) {
+    /// The key was consumed and changed only engine state (a pending count,
+    /// an operator waiting for its motion).
+    none,
+    /// The key is not a modal command; the runner handles it normally.
+    passthrough,
+    move: usize,
+    /// Delete `[start, end)`; the cursor lands on `start`.
+    delete: Range,
+    /// Delete `[start, end)` and enter insert mode.
+    change: Range,
+    /// Insert `text` at `at`, leaving the cursor after it.
+    insert: Insert,
+    /// Insert `text` at `at` and enter insert mode (o, O).
+    open: Insert,
+    undo,
+    redo,
+    save,
+    quit,
+    save_and_quit,
+    /// `:q!` — leave without saving.
+    quit_discard,
+    /// A `:` line that is not a known command.
+    unknown_command,
+
+    pub const Range = struct { start: usize, end: usize };
+    pub const Insert = struct { at: usize, text: []const u8 };
+};
+
+const CharClass = enum { space, word, punct };
+
+fn classOf(ch: u8) CharClass {
+    if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r') return .space;
+    if (std.ascii.isAlphanumeric(ch) or ch == '_') return .word;
+    return .punct;
+}
+
+pub fn lineStart(text: []const u8, offset: usize) usize {
+    const at = @min(offset, text.len);
+    if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |nl| return nl + 1;
+    return 0;
+}
+
+/// End of the line containing `offset`, not counting the newline itself.
+pub fn lineEnd(text: []const u8, offset: usize) usize {
+    const at = @min(offset, text.len);
+    if (std.mem.indexOfScalarPos(u8, text, at, '\n')) |nl| return nl;
+    return text.len;
+}
+
+fn firstNonBlank(text: []const u8, offset: usize) usize {
+    var at = lineStart(text, offset);
+    const end = lineEnd(text, offset);
+    while (at < end and (text[at] == ' ' or text[at] == '\t')) at += 1;
+    return at;
+}
+
+/// Start of the next word, vim's `w`: skip the rest of the current run, then
+/// any whitespace. Crosses lines, and stops at the end of the document.
+pub fn nextWordStart(text: []const u8, offset: usize) usize {
+    var at = @min(offset, text.len);
+    if (at >= text.len) return text.len;
+    const start_class = classOf(text[at]);
+    if (start_class != .space) {
+        while (at < text.len and classOf(text[at]) == start_class) at += 1;
+    }
+    while (at < text.len and classOf(text[at]) == .space) at += 1;
+    return at;
+}
+
+/// Start of the previous word, vim's `b`.
+pub fn prevWordStart(text: []const u8, offset: usize) usize {
+    var at = @min(offset, text.len);
+    if (at == 0) return 0;
+    at -= 1;
+    while (at > 0 and classOf(text[at]) == .space) at -= 1;
+    if (classOf(text[at]) == .space) return at;
+    const run = classOf(text[at]);
+    while (at > 0 and classOf(text[at - 1]) == run) at -= 1;
+    return at;
+}
+
+/// End of the current or next word, vim's `e` (the offset AFTER the last
+/// character of the word, which is what a delete range wants).
+pub fn wordEnd(text: []const u8, offset: usize) usize {
+    var at = @min(offset, text.len);
+    if (at >= text.len) return text.len;
+    at += 1;
+    while (at < text.len and classOf(text[at]) == .space) at += 1;
+    if (at >= text.len) return text.len;
+    const run = classOf(text[at]);
+    while (at < text.len and classOf(text[at]) == run) at += 1;
+    return at;
+}
+
+/// Byte offset of the start of line `index` (clamped to the last line).
+fn startOfLine(text: []const u8, index: usize) usize {
+    var at: usize = 0;
+    var remaining = index;
+    while (remaining > 0) : (remaining -= 1) {
+        const nl = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse return lineStart(text, text.len);
+        at = nl + 1;
+    }
+    return at;
+}
+
+fn lineIndexOf(text: []const u8, offset: usize) usize {
+    return std.mem.countScalar(u8, text[0..@min(offset, text.len)], '\n');
+}
+
+fn lineCount(text: []const u8) usize {
+    return std.mem.countScalar(u8, text, '\n') + 1;
+}
+
+pub const Modal = struct {
+    allocator: std.mem.Allocator,
+    enabled: bool = false,
+    mode: Mode = .normal,
+    /// Digits typed before a command (`3`, `12`). 0 means "no count given",
+    /// which is not the same as 1 for `G`.
+    count: usize = 0,
+    /// A `d`, `c` or `y` waiting for its motion.
+    operator: ?u8 = null,
+    /// A `g` waiting for its second key.
+    pending_g: bool = false,
+    /// The unnamed register, and whether it holds whole lines.
+    register: std.ArrayList(u8) = .empty,
+    register_linewise: bool = false,
+    /// The `:` line being typed, without the colon.
+    command: std.ArrayList(u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) Modal {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *Modal) void {
+        self.register.deinit(self.allocator);
+        self.command.deinit(self.allocator);
+    }
+
+    /// Name for the status bar. Empty when modal editing is off, so the bar
+    /// shows nothing rather than a mode nobody is in.
+    pub fn modeName(self: *const Modal) []const u8 {
+        if (!self.enabled) return "";
+        return switch (self.mode) {
+            .normal => "NORMAL",
+            .insert => "INSERT",
+            .command_line => "COMMAND",
+        };
+    }
+
+    /// Escape: back to normal mode, dropping any pending state. From insert
+    /// mode the cursor steps left, the way vim leaves it.
+    pub fn escape(self: *Modal, view: View) Effect {
+        const was_insert = self.mode == .insert;
+        self.mode = .normal;
+        self.count = 0;
+        self.operator = null;
+        self.pending_g = false;
+        self.command.clearRetainingCapacity();
+        if (was_insert and view.cursor > lineStart(view.text, view.cursor)) {
+            return .{ .move = view.cursor - 1 };
+        }
+        return .none;
+    }
+
+    /// One key. In insert mode everything passes through to the document; in
+    /// normal mode nothing does.
+    pub fn key(self: *Modal, view: View, ch: u8) !Effect {
+        if (!self.enabled) return .passthrough;
+        return switch (self.mode) {
+            .insert => .passthrough,
+            .command_line => try self.commandKey(ch),
+            .normal => try self.normalKey(view, ch),
+        };
+    }
+
+    fn commandKey(self: *Modal, ch: u8) !Effect {
+        try self.command.append(self.allocator, ch);
+        return .none;
+    }
+
+    /// Backspace in the command line; true when it consumed the key.
+    pub fn commandBackspace(self: *Modal) bool {
+        if (self.mode != .command_line) return false;
+        if (self.command.items.len == 0) {
+            self.mode = .normal;
+            return true;
+        }
+        _ = self.command.pop();
+        return true;
+    }
+
+    /// Enter in the command line runs it.
+    pub fn commandSubmit(self: *Modal) Effect {
+        if (self.mode != .command_line) return .passthrough;
+        const line = self.command.items;
+        const effect: Effect = if (std.mem.eql(u8, line, "w"))
+            .save
+        else if (std.mem.eql(u8, line, "q"))
+            .quit
+        else if (std.mem.eql(u8, line, "q!"))
+            .quit_discard
+        else if (std.mem.eql(u8, line, "wq") or std.mem.eql(u8, line, "x"))
+            .save_and_quit
+        else
+            .unknown_command;
+        self.command.clearRetainingCapacity();
+        self.mode = .normal;
+        return effect;
+    }
+
+    /// The `:` line as typed, for the status bar.
+    pub fn commandText(self: *const Modal) []const u8 {
+        return self.command.items;
+    }
+
+    fn takeCount(self: *Modal, default: usize) usize {
+        const value = if (self.count == 0) default else self.count;
+        self.count = 0;
+        return value;
+    }
+
+    fn normalKey(self: *Modal, view: View, ch: u8) !Effect {
+        const text = view.text;
+        const cursor = @min(view.cursor, text.len);
+
+        if (self.pending_g) {
+            self.pending_g = false;
+            if (ch == 'g') {
+                const target = startOfLine(text, self.takeCount(1) - 1);
+                return self.applyMotion(view, target, true);
+            }
+            return .none;
+        }
+        // A leading zero is the "start of line" motion; later zeros are digits.
+        if (ch >= '1' and ch <= '9' or (ch == '0' and self.count != 0)) {
+            self.count = self.count * 10 + (ch - '0');
+            return .none;
+        }
+
+        switch (ch) {
+            'g' => {
+                self.pending_g = true;
+                return .none;
+            },
+            'h' => return self.applyMotion(view, backward(text, cursor, self.takeCount(1)), false),
+            'l' => return self.applyMotion(view, forward(text, cursor, self.takeCount(1)), false),
+            'j' => return self.verticalMotion(view, @intCast(self.takeCount(1))),
+            'k' => return self.verticalMotion(view, -@as(isize, @intCast(self.takeCount(1)))),
+            '0' => return self.applyMotion(view, lineStart(text, cursor), false),
+            '^' => return self.applyMotion(view, firstNonBlank(text, cursor), false),
+            '$' => return self.applyMotion(view, lineEnd(text, cursor), false),
+            'G' => {
+                const line = if (self.count == 0) lineCount(text) - 1 else self.takeCount(1) - 1;
+                self.count = 0;
+                return self.applyMotion(view, startOfLine(text, line), true);
+            },
+            'w' => {
+                var target = cursor;
+                var steps = self.takeCount(1);
+                while (steps > 0) : (steps -= 1) target = nextWordStart(text, target);
+                return self.applyMotion(view, target, false);
+            },
+            'b' => {
+                var target = cursor;
+                var steps = self.takeCount(1);
+                while (steps > 0) : (steps -= 1) target = prevWordStart(text, target);
+                return self.applyMotion(view, target, false);
+            },
+            'e' => {
+                var target = cursor;
+                var steps = self.takeCount(1);
+                while (steps > 0) : (steps -= 1) target = wordEnd(text, target);
+                return self.applyMotion(view, target, false);
+            },
+            'd', 'c', 'y' => {
+                if (self.operator) |pending| {
+                    // Doubled operator: whole lines (dd, cc, yy).
+                    self.operator = null;
+                    if (pending != ch) return .none;
+                    return try self.lineOperator(view, ch, self.takeCount(1));
+                }
+                self.operator = ch;
+                return .none;
+            },
+            'D' => return try self.rangeOperator(view, 'd', .{ .start = cursor, .end = lineEnd(text, cursor) }, false),
+            'C' => return try self.rangeOperator(view, 'c', .{ .start = cursor, .end = lineEnd(text, cursor) }, false),
+            'Y' => return try self.lineOperator(view, 'y', self.takeCount(1)),
+            'x' => {
+                const end = @min(forward(text, cursor, self.takeCount(1)), lineEnd(text, cursor));
+                if (end <= cursor) return .none;
+                return try self.rangeOperator(view, 'd', .{ .start = cursor, .end = end }, false);
+            },
+            'i' => {
+                self.mode = .insert;
+                return .none;
+            },
+            'a' => {
+                self.mode = .insert;
+                return .{ .move = forward(text, cursor, 1) };
+            },
+            'I' => {
+                self.mode = .insert;
+                return .{ .move = firstNonBlank(text, cursor) };
+            },
+            'A' => {
+                self.mode = .insert;
+                return .{ .move = lineEnd(text, cursor) };
+            },
+            'o' => {
+                self.mode = .insert;
+                return .{ .open = .{ .at = lineEnd(text, cursor), .text = "\n" } };
+            },
+            'O' => {
+                self.mode = .insert;
+                return .{ .open = .{ .at = lineStart(text, cursor), .text = "\n" } };
+            },
+            'p', 'P' => {
+                if (self.register.items.len == 0) return .none;
+                const at = if (self.register_linewise)
+                    (if (ch == 'p') @min(lineEnd(text, cursor) + 1, text.len) else lineStart(text, cursor))
+                else
+                    (if (ch == 'p') forward(text, cursor, 1) else cursor);
+                return .{ .insert = .{ .at = at, .text = self.register.items } };
+            },
+            'u' => return .undo,
+            ':' => {
+                self.mode = .command_line;
+                self.command.clearRetainingCapacity();
+                return .none;
+            },
+            else => return .none,
+        }
+    }
+
+    /// Applies a motion, or completes a pending operator over the span from
+    /// the cursor to the motion target.
+    fn applyMotion(self: *Modal, view: View, target: usize, linewise_motion: bool) !Effect {
+        const cursor = @min(view.cursor, view.text.len);
+        const operator = self.operator orelse return .{ .move = target };
+        self.operator = null;
+        const start = @min(cursor, target);
+        const end = @max(cursor, target);
+        if (linewise_motion) {
+            // gg/G with an operator take whole lines, inclusive of both ends.
+            const first = lineStart(view.text, start);
+            const last = @min(lineEnd(view.text, end) + 1, view.text.len);
+            return try self.rangeOperator(view, operator, .{ .start = first, .end = last }, true);
+        }
+        return try self.rangeOperator(view, operator, .{ .start = start, .end = end }, false);
+    }
+
+    fn verticalMotion(self: *Modal, view: View, delta: isize) !Effect {
+        const text = view.text;
+        const cursor = @min(view.cursor, text.len);
+        const current = lineIndexOf(text, cursor);
+        const column = cursor - lineStart(text, cursor);
+        const total = lineCount(text);
+        var target_line: usize = current;
+        if (delta < 0) {
+            const step: usize = @intCast(-delta);
+            target_line = if (current > step) current - step else 0;
+        } else {
+            target_line = @min(current + @as(usize, @intCast(delta)), total - 1);
+        }
+        if (self.operator != null) {
+            // dj/dk take whole lines, the way vim does.
+            const from = @min(current, target_line);
+            const to = @max(current, target_line);
+            const operator = self.operator.?;
+            self.operator = null;
+            const start = startOfLine(text, from);
+            const end = @min(lineEnd(text, startOfLine(text, to)) + 1, text.len);
+            return try self.rangeOperator(view, operator, .{ .start = start, .end = end }, true);
+        }
+        const start = startOfLine(text, target_line);
+        const target = @min(start + column, lineEnd(text, start));
+        return .{ .move = target };
+    }
+
+    fn lineOperator(self: *Modal, view: View, operator: u8, lines: usize) !Effect {
+        const text = view.text;
+        const cursor = @min(view.cursor, text.len);
+        const start = lineStart(text, cursor);
+        var end = start;
+        var remaining = lines;
+        while (remaining > 0) : (remaining -= 1) {
+            end = @min(lineEnd(text, end) + 1, text.len);
+            if (end >= text.len) break;
+        }
+        return try self.rangeOperator(view, operator, .{ .start = start, .end = end }, true);
+    }
+
+    /// Fills the register and produces the operator's effect.
+    fn rangeOperator(
+        self: *Modal,
+        view: View,
+        operator: u8,
+        range: Effect.Range,
+        linewise: bool,
+    ) !Effect {
+        const clamped: Effect.Range = .{
+            .start = @min(range.start, view.text.len),
+            .end = @min(range.end, view.text.len),
+        };
+        if (clamped.end <= clamped.start) {
+            if (operator == 'c') self.mode = .insert;
+            return .none;
+        }
+        self.register.clearRetainingCapacity();
+        try self.register.appendSlice(self.allocator, view.text[clamped.start..clamped.end]);
+        self.register_linewise = linewise;
+        return switch (operator) {
+            'd' => .{ .delete = clamped },
+            'c' => blk: {
+                self.mode = .insert;
+                // `cc` keeps the line itself: vim leaves you on an empty line
+                // rather than joining with the next one.
+                if (linewise and clamped.end > clamped.start and
+                    view.text[clamped.end - 1] == '\n')
+                {
+                    break :blk .{ .change = .{ .start = clamped.start, .end = clamped.end - 1 } };
+                }
+                break :blk .{ .change = clamped };
+            },
+            'y' => .{ .move = clamped.start },
+            else => .none,
+        };
+    }
+};
+
+/// Cursor movement within the line, in bytes, stopping at the line's edges.
+fn forward(text: []const u8, offset: usize, count: usize) usize {
+    const end = lineEnd(text, offset);
+    var at = offset;
+    var steps = count;
+    while (steps > 0 and at < end) : (steps -= 1) {
+        at += 1;
+        while (at < end and (text[at] & 0xC0) == 0x80) at += 1;
+    }
+    return at;
+}
+
+fn backward(text: []const u8, offset: usize, count: usize) usize {
+    const start = lineStart(text, offset);
+    var at = offset;
+    var steps = count;
+    while (steps > 0 and at > start) : (steps -= 1) {
+        at -= 1;
+        while (at > start and (text[at] & 0xC0) == 0x80) at -= 1;
+    }
+    return at;
+}
+
+const testing = std.testing;
+
+fn press(modal: *Modal, text: []const u8, cursor: usize, keys: []const u8) !Effect {
+    var last: Effect = .none;
+    var at = cursor;
+    for (keys) |ch| {
+        last = try modal.key(.{ .text = text, .cursor = at }, ch);
+        if (last == .move) at = last.move;
+    }
+    return last;
+}
+
+test "modal editing is inert until it is enabled" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    try testing.expectEqual(Effect.passthrough, try modal.key(.{ .text = "abc", .cursor = 0 }, 'i'));
+    try testing.expectEqualStrings("", modal.modeName());
+}
+
+test "hjkl move by character and line, clamped at the edges" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "hello\nworld\n";
+
+    try testing.expectEqual(@as(usize, 1), (try press(&modal, text, 0, "l")).move);
+    try testing.expectEqual(@as(usize, 3), (try press(&modal, text, 0, "lll")).move);
+    // Clamped to the end of the line, never onto the newline.
+    try testing.expectEqual(@as(usize, 5), (try press(&modal, text, 0, "llllllll")).move);
+    try testing.expectEqual(@as(usize, 0), (try press(&modal, text, 3, "hhh")).move);
+    // j keeps the column; k comes back.
+    try testing.expectEqual(@as(usize, 8), (try press(&modal, text, 2, "j")).move);
+    try testing.expectEqual(@as(usize, 2), (try press(&modal, text, 8, "k")).move);
+    // Past the last line is a clamp, not a wrap.
+    try testing.expectEqual(@as(usize, 12), (try press(&modal, text, 8, "j")).move);
+}
+
+test "counts multiply motions, and 0 is a motion only when it leads" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha beta gamma delta\n";
+
+    try testing.expectEqual(@as(usize, 3), (try press(&modal, text, 0, "3l")).move);
+    try testing.expectEqual(@as(usize, 11), (try press(&modal, text, 0, "2w")).move);
+    // "10l" is ten, not one then zero-as-motion.
+    try testing.expectEqual(@as(usize, 10), (try press(&modal, text, 0, "10l")).move);
+    // A leading 0 is the start-of-line motion.
+    try testing.expectEqual(@as(usize, 0), (try press(&modal, text, 7, "0")).move);
+}
+
+test "word motions cross runs and lines the way vim does" {
+    const text = "foo bar(baz)\nqux\n";
+    try testing.expectEqual(@as(usize, 4), nextWordStart(text, 0)); // foo -> bar
+    try testing.expectEqual(@as(usize, 7), nextWordStart(text, 4)); // bar -> (
+    try testing.expectEqual(@as(usize, 8), nextWordStart(text, 7)); // ( -> baz
+    try testing.expectEqual(@as(usize, 13), nextWordStart(text, 11)); // ) -> next line
+    try testing.expectEqual(@as(usize, 0), prevWordStart(text, 4));
+    try testing.expectEqual(@as(usize, 3), wordEnd(text, 0)); // end of foo
+    // At the very end, motions stop rather than run off.
+    try testing.expectEqual(text.len, nextWordStart(text, text.len));
+    try testing.expectEqual(@as(usize, 0), prevWordStart(text, 0));
+}
+
+test "dw deletes a word, dd a line, and both fill the register" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha beta\ngamma\n";
+
+    const dw = try press(&modal, text, 0, "dw");
+    try testing.expectEqual(@as(usize, 0), dw.delete.start);
+    try testing.expectEqual(@as(usize, 6), dw.delete.end);
+    try testing.expectEqualStrings("alpha ", modal.register.items);
+    try testing.expect(!modal.register_linewise);
+
+    const dd = try press(&modal, text, 2, "dd");
+    try testing.expectEqual(@as(usize, 0), dd.delete.start);
+    try testing.expectEqual(@as(usize, 11), dd.delete.end);
+    try testing.expectEqualStrings("alpha beta\n", modal.register.items);
+    try testing.expect(modal.register_linewise);
+
+    // A count applies to the doubled form too.
+    const two = try press(&modal, text, 0, "2dd");
+    try testing.expectEqual(@as(usize, 17), two.delete.end);
+}
+
+test "d$ and x delete to the line end and one character" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "hello world\nnext\n";
+
+    const to_end = try press(&modal, text, 5, "d$");
+    try testing.expectEqual(@as(usize, 5), to_end.delete.start);
+    try testing.expectEqual(@as(usize, 11), to_end.delete.end);
+
+    const one = try press(&modal, text, 0, "x");
+    try testing.expectEqual(@as(usize, 1), one.delete.end);
+    // x never eats the newline, so a line cannot silently join the next.
+    const at_end = try press(&modal, text, 11, "x");
+    try testing.expectEqual(Effect.none, at_end);
+}
+
+test "c enters insert mode and cc keeps the line" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha beta\ngamma\n";
+
+    const cw = try press(&modal, text, 0, "cw");
+    try testing.expectEqual(Mode.insert, modal.mode);
+    try testing.expectEqual(@as(usize, 6), cw.change.end);
+
+    modal.mode = .normal;
+    const cc = try press(&modal, text, 2, "cc");
+    try testing.expectEqual(Mode.insert, modal.mode);
+    // The newline survives: vim leaves an empty line, it does not join.
+    try testing.expectEqual(@as(usize, 10), cc.change.end);
+}
+
+test "yank fills the register without changing the document, then p pastes" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha\nbeta\n";
+
+    const yy = try press(&modal, text, 0, "yy");
+    try testing.expectEqual(@as(usize, 0), yy.move); // cursor only
+    try testing.expectEqualStrings("alpha\n", modal.register.items);
+
+    // Linewise paste goes after the current line.
+    const p = try press(&modal, text, 2, "p");
+    try testing.expectEqual(@as(usize, 6), p.insert.at);
+    try testing.expectEqualStrings("alpha\n", p.insert.text);
+    // P goes before it.
+    const before = try press(&modal, text, 2, "P");
+    try testing.expectEqual(@as(usize, 0), before.insert.at);
+    // An empty register pastes nothing rather than an empty edit.
+    modal.register.clearRetainingCapacity();
+    try testing.expectEqual(Effect.none, try press(&modal, text, 0, "p"));
+}
+
+test "insert entries put the cursor where vim puts it" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "    indented\n";
+
+    _ = try press(&modal, text, 6, "i");
+    try testing.expectEqual(Mode.insert, modal.mode);
+    modal.mode = .normal;
+
+    try testing.expectEqual(@as(usize, 7), (try press(&modal, text, 6, "a")).move);
+    modal.mode = .normal;
+    try testing.expectEqual(@as(usize, 4), (try press(&modal, text, 6, "I")).move);
+    modal.mode = .normal;
+    try testing.expectEqual(@as(usize, 12), (try press(&modal, text, 6, "A")).move);
+    modal.mode = .normal;
+
+    const o = try press(&modal, text, 6, "o");
+    try testing.expectEqual(@as(usize, 12), o.open.at);
+    modal.mode = .normal;
+    const big_o = try press(&modal, text, 6, "O");
+    try testing.expectEqual(@as(usize, 0), big_o.open.at);
+}
+
+test "gg and G jump to the first and last line, and take operators" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "one\ntwo\nthree\n";
+
+    try testing.expectEqual(@as(usize, 0), (try press(&modal, text, 9, "gg")).move);
+    try testing.expectEqual(@as(usize, 14), (try press(&modal, text, 0, "G")).move);
+    try testing.expectEqual(@as(usize, 4), (try press(&modal, text, 0, "2G")).move);
+    // dG deletes from the cursor's line to the end, whole lines.
+    const dG = try press(&modal, text, 5, "dG");
+    try testing.expectEqual(@as(usize, 4), dG.delete.start);
+    try testing.expectEqual(@as(usize, 14), dG.delete.end);
+}
+
+test "escape leaves insert mode and steps the cursor back" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    modal.mode = .insert;
+    const text = "abc\n";
+
+    const effect = modal.escape(.{ .text = text, .cursor = 2 });
+    try testing.expectEqual(Mode.normal, modal.mode);
+    try testing.expectEqual(@as(usize, 1), effect.move);
+    // At the start of a line there is nowhere to step back to.
+    modal.mode = .insert;
+    try testing.expectEqual(Effect.none, modal.escape(.{ .text = text, .cursor = 0 }));
+    // Escape also drops a half-typed operator and count.
+    modal.enabled = true;
+    _ = try press(&modal, text, 0, "2d");
+    _ = modal.escape(.{ .text = text, .cursor = 0 });
+    try testing.expectEqual(@as(?u8, null), modal.operator);
+    try testing.expectEqual(@as(usize, 0), modal.count);
+}
+
+test "the colon line runs w, q, wq and reports anything else" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const view: View = .{ .text = "x\n", .cursor = 0 };
+
+    _ = try modal.key(view, ':');
+    try testing.expectEqual(Mode.command_line, modal.mode);
+    _ = try modal.key(view, 'w');
+    try testing.expectEqualStrings("w", modal.commandText());
+    try testing.expectEqual(Effect.save, modal.commandSubmit());
+    try testing.expectEqual(Mode.normal, modal.mode);
+
+    _ = try modal.key(view, ':');
+    _ = try modal.key(view, 'w');
+    _ = try modal.key(view, 'q');
+    try testing.expectEqual(Effect.save_and_quit, modal.commandSubmit());
+
+    _ = try modal.key(view, ':');
+    _ = try modal.key(view, 'q');
+    _ = try modal.key(view, '!');
+    try testing.expectEqual(Effect.quit_discard, modal.commandSubmit());
+
+    _ = try modal.key(view, ':');
+    _ = try modal.key(view, 'z');
+    try testing.expectEqual(Effect.unknown_command, modal.commandSubmit());
+
+    // Backspacing past the start of the line leaves command mode.
+    _ = try modal.key(view, ':');
+    try testing.expect(modal.commandBackspace());
+    try testing.expectEqual(Mode.normal, modal.mode);
+}
+
+test "insert mode passes every key through to the document" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    modal.mode = .insert;
+    const view: View = .{ .text = "", .cursor = 0 };
+    for ("dwiG:0") |ch| {
+        try testing.expectEqual(Effect.passthrough, try modal.key(view, ch));
+    }
+}
+
+test "operators and motions survive an empty document" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const empty = "";
+    for ("hjkl0$wbexdDpu") |ch| {
+        const effect = try modal.key(.{ .text = empty, .cursor = 0 }, ch);
+        switch (effect) {
+            .move => |target| try testing.expectEqual(@as(usize, 0), target),
+            else => {},
+        }
+    }
+    try testing.expectEqual(Mode.normal, modal.mode);
+}

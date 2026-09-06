@@ -87,6 +87,8 @@ pub fn main(init: std.process.Init) !void {
                     printUsage();
                     return;
                 };
+            } else if (std.mem.eql(u8, arg, "--vim")) {
+                options.modal = true;
             } else if (std.mem.eql(u8, arg, "--script")) {
                 options.script = args.next() orelse {
                     printUsage();

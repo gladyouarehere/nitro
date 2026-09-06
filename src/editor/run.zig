@@ -112,6 +112,7 @@ const batcher_mod = @import("../ui/batcher.zig");
 const capture_mod = @import("../gpu/capture.zig");
 const picker_mod = @import("picker.zig");
 const commands_mod = @import("commands.zig");
+const modal_mod = @import("modal.zig");
 const palette_mod = @import("palette.zig");
 const spring_mod = @import("../ui/root.zig").spring;
 const outline_mod = @import("../text/outline.zig");
@@ -191,6 +192,8 @@ pub const RunOptions = struct {
     /// Process environment handed to the spawned sidecar child (the Io spawn
     /// layer gives a child an empty environment unless one is provided).
     child_environ: ?*const std.process.Environ.Map = null,
+    /// Start in vim-style modal editing (also toggled from the palette).
+    modal: bool = false,
     /// Deterministic scripted input, one action per presented frame. Drives
     /// the real key-binding table, so a smoke exercises what a keyboard does.
     script: ?[]const u8 = null,
@@ -881,6 +884,67 @@ fn drawText(
     return shape.runWidth(font, codepoints, &.{}) catch 0;
 }
 
+/// Session flags a modal effect can set. Passed as pointers because the
+/// runner owns them and `:w` / `:q` have to reach the same close and save
+/// paths a keyboard shortcut does — a second, parallel quit path is exactly
+/// how an editor learns to lose work.
+pub const ModalRequests = struct {
+    save: *bool,
+    quit: *bool,
+    confirm_discard: *?u64,
+    status_message: *[]const u8,
+};
+
+/// Applies one modal effect through the command layer (decision #15).
+pub fn applyModalEffect(
+    h: *harness_mod.Harness,
+    effect: modal_mod.Effect,
+    requests: ModalRequests,
+) !void {
+    const editor = h.editor();
+    switch (effect) {
+        .none, .passthrough => return,
+        .move => |target| try editor.cursorTo(target),
+        .delete, .change => |range| {
+            if (range.end > range.start) {
+                try editor.applyTransaction(
+                    .{ .ops = &.{.{ .delete = .{ .start = range.start, .end = range.end } }} },
+                    .{ .undo_cursor = range.end, .redo_cursor = range.start },
+                );
+            }
+            try editor.cursorTo(range.start);
+        },
+        .insert, .open => |ins| {
+            if (ins.text.len != 0) {
+                try editor.applyTransaction(
+                    .{ .ops = &.{.{ .insert = .{ .at = ins.at, .text = ins.text } }} },
+                    .{ .undo_cursor = ins.at, .redo_cursor = ins.at + ins.text.len },
+                );
+            }
+            try editor.cursorTo(ins.at + ins.text.len);
+        },
+        .undo => _ = try editor.undo(),
+        .redo => _ = try editor.redo(),
+        .save => requests.save.* = true,
+        .quit => requests.quit.* = true,
+        .save_and_quit => {
+            requests.save.* = true;
+            requests.quit.* = true;
+        },
+        .quit_discard => {
+            // Reuses the existing close decision: arming the confirmation at
+            // the current generation makes the very next close discard.
+            requests.confirm_discard.* = editor.history.generation();
+            requests.quit.* = true;
+        },
+        .unknown_command => {
+            requests.status_message.* = "not an editor command";
+            return;
+        },
+    }
+    try h.refreshDisplay();
+}
+
 /// Result of switching the session to another file.
 pub const OpenOutcome = enum {
     opened,
@@ -1490,6 +1554,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     var palette_runs: u64 = 0;
     var files_opened: u64 = 0;
     var quit_command = false;
+    var modal = modal_mod.Modal.init(allocator);
+    defer modal.deinit();
+    modal.enabled = options.modal;
     const script_actions: ?[]const ScriptAction = if (options.script) |spec|
         try parseScript(allocator, spec)
     else
@@ -1561,6 +1628,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         // recovered WAL content (decision #15). Until ownership transfers to
         // the highlighter below, every failing path releases the loaded bytes.
         h.editor().insertText(loaded.bytes) catch |err| {
+            allocator.free(loaded.bytes);
+            return err;
+        };
+        // A freshly opened file starts at the top, not after the bytes the
+        // seed insert just added. (`insertText` leaves the cursor past what it
+        // inserted, which is right for typing and wrong for opening.)
+        h.editor().cursorTo(0) catch |err| {
             allocator.free(loaded.bytes);
             return err;
         };
@@ -1904,7 +1978,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                                         .font_decrease => try events.append(allocator, .font_decrease),
                                         .font_reset => try events.append(allocator, .font_reset),
                                         .open_file => try events.append(allocator, .picker_files),
-                                        .toggle_modal => status_message = "modal editing is not wired up yet",
+                                        .toggle_modal => {
+                                            modal.enabled = !modal.enabled;
+                                            modal.mode = .normal;
+                                            status_message = if (modal.enabled)
+                                                "modal editing on — Escape for normal mode"
+                                            else
+                                                "modal editing off";
+                                        },
                                     }
                                 },
                             }
@@ -1913,6 +1994,57 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                     else => {},
                 }
                 continue;
+            }
+            // Modal editing owns the keyboard in every mode but insert,
+            // where only Escape is special. The picker above wins over both:
+            // an open overlay is the innermost thing focused.
+            if (modal.enabled and (modal.mode != .insert or event == .completion_dismiss)) {
+                const requests: ModalRequests = .{
+                    .save = &save_requested,
+                    .quit = &quit_command,
+                    .confirm_discard = &close_confirm_gen,
+                    .status_message = &status_message,
+                };
+                var consumed = true;
+                switch (event) {
+                    .insert_text => |bytes| {
+                        // Re-read the document per key: a motion does not
+                        // change it, but an operator does, and the next key
+                        // must see the result.
+                        for (bytes) |ch| {
+                            const text = try h.editor().buffer.bytes(allocator);
+                            defer allocator.free(text);
+                            const effect = try modal.key(
+                                .{ .text = text, .cursor = h.editor().cursor },
+                                ch,
+                            );
+                            try applyModalEffect(&h, effect, requests);
+                        }
+                    },
+                    .completion_dismiss => {
+                        const text = try h.editor().buffer.bytes(allocator);
+                        defer allocator.free(text);
+                        const effect = modal.escape(
+                            .{ .text = text, .cursor = h.editor().cursor },
+                        );
+                        try applyModalEffect(&h, effect, requests);
+                    },
+                    .backspace => {
+                        if (!modal.commandBackspace()) {
+                            // Normal-mode backspace is `h`, as in vim.
+                            try h.push(.cursor_left);
+                        }
+                    },
+                    .newline => {
+                        if (modal.mode == .command_line) {
+                            try applyModalEffect(&h, modal.commandSubmit(), requests);
+                        } else {
+                            try h.push(.cursor_down);
+                        }
+                    },
+                    else => consumed = false,
+                }
+                if (consumed) continue;
             }
             switch (event) {
                 .palette => {
@@ -2930,16 +3062,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 .column = display.cursor_col + 1,
                 .lines = display.lines.len,
                 .font_px = layout_font_px,
-                .mode = "",
+                .mode = modal.modeName(),
             };
             var left_buf: [512]u8 = undefined;
             var right_buf: [128]u8 = undefined;
             const left = formatStatusLeft(&left_buf, status);
             const right = formatStatusRight(&right_buf, status);
             const baseline = bar_top + 2 + baselineOffset(layout_font_px);
-            // A transient message displaces the file name: it is always more
-            // urgent than a path the user just typed.
-            const left_text = if (status_message.len != 0) status_message else left;
+            // Precedence on the left: a `:` line being typed, then a
+            // transient message, then the file name. Each is more urgent than
+            // the one after it.
+            var command_buf: [256]u8 = undefined;
+            const command_line: []const u8 = if (modal.mode == .command_line)
+                std.fmt.bufPrint(&command_buf, ":{s}", .{modal.commandText()}) catch ":"
+            else
+                "";
+            const left_text = if (command_line.len != 0)
+                command_line
+            else if (status_message.len != 0)
+                status_message
+            else
+                left;
             _ = try drawText(
                 arena,
                 &batcher,
@@ -2947,7 +3090,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 left_text,
                 content_left_px,
                 baseline,
-                if (status_message.len != 0 or status.modified)
+                if (command_line.len != 0)
+                    cursor_color
+                else if (status_message.len != 0 or status.modified)
                     status_modified_color
                 else
                     status_text_color,

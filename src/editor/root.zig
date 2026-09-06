@@ -11,6 +11,7 @@ pub const ghost = @import("ghost.zig");
 pub const diff = @import("diff.zig");
 pub const graph = @import("graph.zig");
 pub const highlight = @import("highlight.zig");
+pub const modal = @import("modal.zig");
 pub const palette = @import("palette.zig");
 pub const persistence = @import("persistence.zig");
 pub const picker = @import("picker.zig");
@@ -27,6 +28,7 @@ test {
     _ = diff;
     _ = graph;
     _ = highlight;
+    _ = modal;
     _ = palette;
     _ = persistence;
     _ = picker;
