@@ -99,14 +99,34 @@ Modal editing (2026-09-06): `--vim`, or "toggle modal editing" in the palette.
 `src/editor/modal.zig` is a pure state machine — keys in, `Effect`s out — so
 every motion, operator and count is tested against a plain string, and the
 runner applies each effect through the command layer like any other mutation.
-Implemented: normal/insert/command-line modes; motions `h j k l w b e 0 ^ $ gg
-G` with counts; the `d`/`c`/`y` operators over those motions plus their doubled
-line forms (`dd`, `cc`, `yy`); `x D C Y`; `p`/`P` through one unnamed register
-that knows whether it holds whole lines; the insert entries `i a I A o O`; `u`;
-and `:w`, `:q`, `:wq`/`:x`, `:q!` — which reach the same save and close paths
-the keyboard shortcuts do, never a parallel one. **Visual mode is deliberately
-absent:** a selection is a view concept this editor does not have yet, and it
-belongs with multi-cursor rather than as a half-working `v`.
+Implemented: normal/insert/visual/visual-line/command-line modes; motions
+`h j k l w b e 0 ^ $ gg G` with counts; the `d`/`c`/`y` operators over those
+motions plus their doubled line forms (`dd`, `cc`, `yy`); `x D C Y`; `p`/`P`
+through one unnamed register that knows whether it holds whole lines; the
+insert entries `i a I A o O`; `u`; and `:w`, `:q`, `:wq`/`:x`, `:q!` — which
+reach the same save and close paths the keyboard shortcuts do, never a parallel
+one. `v`/`V` select, motions extend, and `d`/`c`/`y`/`x` act on the selection.
+
+The selection lives in `EditorState.selection_anchor` — one offset that any
+mutation clears — not in the modal engine, so the view has one place to read
+and a future non-modal selection uses the same field. The engine only says when
+to set and drop it. What the view HIGHLIGHTS is `Modal.highlightRange`, the
+same range the operators consume: vim's visual range includes the character
+under the cursor, and drawing the raw anchor↔cursor span would show one
+character less than `d` removes.
+
+Text crispness (2026-09-06): exact analytic coverage is geometrically right and
+visually soft — without grid-fitting, a 1.5px stem at a fractional position
+spreads its ink over three partly covered pixels. `--text-sharpen K` (0..1,
+default 0.4) bends the coverage curve through `a² / (a² + (1-a)²)`, an S fixed
+at 0, ½ and 1, so total ink is preserved and only its concentration changes.
+The default was measured, not chosen: sweeping K against FreeType rendering the
+same face at the same em size and comparing what share of a line's ink lands in
+half-covered "fringe" pixels gives FreeType 0.409, K=0 0.470, K=0.3 0.417,
+K=0.5 0.399, K=1.0 0.293 — so 0.4 interpolates onto a hinted renderer's
+balance, and anything higher is HARDER than hinted text, which is a different
+lie. K=0 restores exact area. The dial rides in the unused `output.y` push
+constant slot, so it costs no bytes and no pipeline rebuild.
 
 Fonts (2026-09-06): `font_px` is the EM size, which is what every other program
 means by "font size". stb's `ScaleForPixelHeight` maps ascent−descent instead
@@ -235,7 +255,8 @@ nitro/
 │   ├── ui/            # solid + analytic-glyph batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
 │   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (Ctrl+P / M-x), palette.zig
-│   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI client)
+│   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI client). `setDocument`
+│   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
 │   └── ai/            # sidecar protocol + editor-side sidecar client (Phase 4)
 └── sidecar/           # AI sidecar binary (Phase 4)
 ```

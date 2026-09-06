@@ -67,8 +67,15 @@ pub const InputEvent = union(enum) {
 /// arena-owned copies valid until the next display rebuild.
 pub const DisplayList = struct {
     lines: []const []const u8,
+    /// Document byte offset of each line's first byte, parallel to `lines`.
+    /// The view needs it to map a selection (which is a byte range) onto the
+    /// rows it draws, and multi-cursor will want the same mapping.
+    line_offsets: []const usize,
     cursor_line: usize, // 0-based
     cursor_col: usize, // bytes from line start (v1)
+    /// Selected byte range, or null. Not folded into the replay hash: it is
+    /// view state, and folding it would change every recorded hash.
+    selection: ?EditorState.Range,
     generation: u64, // history generation at rebuild time
 };
 
@@ -94,7 +101,14 @@ pub const Harness = struct {
             .queue = .empty,
             .queue_head = 0,
             // An empty document renders as exactly one empty line.
-            .display_list = .{ .lines = &.{""}, .cursor_line = 0, .cursor_col = 0, .generation = 0 },
+            .display_list = .{
+                .lines = &.{""},
+                .line_offsets = &.{0},
+                .cursor_line = 0,
+                .cursor_col = 0,
+                .selection = null,
+                .generation = 0,
+            },
             .display_hasher = std.hash.Wyhash.init(0),
         };
     }
@@ -224,14 +238,22 @@ pub const Harness = struct {
         const cur = @min(ed.cursor, content.len);
         const line_start = if (std.mem.lastIndexOfScalar(u8, content[0..cur], '\n')) |nl| nl + 1 else 0;
         const lines = try arena.alloc([]const u8, ed.buffer.lineCount());
+        const offsets = try arena.alloc(usize, lines.len);
         var it = std.mem.splitScalar(u8, content, '\n');
         var i: usize = 0;
-        while (it.next()) |line| : (i += 1) lines[i] = line;
+        var offset: usize = 0;
+        while (it.next()) |line| : (i += 1) {
+            lines[i] = line;
+            offsets[i] = offset;
+            offset += line.len + 1; // the newline that split it
+        }
         std.debug.assert(i == lines.len);
         self.display_list = .{
             .lines = lines,
+            .line_offsets = offsets,
             .cursor_line = std.mem.countScalar(u8, content[0..cur], '\n'),
             .cursor_col = cur - line_start,
+            .selection = ed.selectionRange(),
             .generation = ed.history.generation(),
         };
     }

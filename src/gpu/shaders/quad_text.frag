@@ -22,7 +22,12 @@ struct Prepared { vec4 x; vec4 y; vec4 bounds; uvec4 meta; };
 layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer PreparedIn { Prepared items[]; };
 // The prepared-curve table arrives as a device address in the shared push-
 // constant block (offset 48); this pipeline binds no descriptor set.
-layout(push_constant) uniform PC { layout(offset=48) PreparedIn prepared; } pc;
+// u_output.y is the coverage sharpening dial (see `sharpen`); .x is the
+// luminance scale the vertex stage already applied to the colour.
+layout(push_constant) uniform PC {
+    layout(offset=16) vec4 u_output;
+    layout(offset=48) PreparedIn prepared;
+} pc;
 layout(location=0) out vec4 o_color;
 float value(vec4 p,float t) { return ((p.w*t+p.z)*t+p.y)*t+p.x; }
 float cubeRoot(float x) { return sign(x)*pow(abs(x),1.0/3.0); }
@@ -84,8 +89,26 @@ vec3 linearToSrgb(vec3 l) {
     return mix(l*12.92,1.055*pow(l,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),l));
 }
 vec3 encodeOutput(vec3 l) { return ENCODE==1?linearToSrgb(l):l; }
+// Coverage sharpening. Exact area is geometrically right and, without
+// grid-fitting, visually soft: a 1.5px stem at a fractional position spreads
+// its ink over three partially covered pixels, and the eye reads the gradient
+// rather than the edge. A hinting engine fixes this by moving the outline
+// onto the pixel grid; that is exactly what this renderer refuses to do, so
+// instead the coverage curve is bent.
+//
+// The curve is a = a^2 / (a^2 + (1-a)^2): an S fixed at 0, 0.5 and 1, so total
+// ink is preserved for a symmetric distribution and only its CONCENTRATION
+// changes. `k` (u_output.y) blends between exact area (0) and that S (1), so
+// the geometric truth is always one push constant away.
+float sharpen(float a, float k) {
+    if (k <= 0.0) return a;
+    float b = 1.0 - a;
+    float s = (a * a) / max(a * a + b * b, 1e-6);
+    return mix(a, s, k);
+}
 void main() {
     float coverage=0;vec2 origin=v_position-vec2(0.5);
     for(uint i=0;i<v_range.y;i++)coverage+=area(pc.prepared.items[v_range.x+i],origin);
-    o_color=vec4(encodeOutput(v_color.rgb),v_color.a*clamp(abs(coverage),0,1));
+    float alpha = sharpen(clamp(abs(coverage), 0.0, 1.0), pc.u_output.y);
+    o_color=vec4(encodeOutput(v_color.rgb),v_color.a*alpha);
 }

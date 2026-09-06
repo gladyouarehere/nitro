@@ -5,20 +5,27 @@
 //! the runner stays the only thing that mutates a document (decision #15 —
 //! every effect it returns is applied through the command layer).
 //!
-//! Scope is normal, insert and command-line mode: motions (h j k l, w b e,
-//! 0 ^ $, gg G) with counts, the d/c/y operators over those motions and their
-//! doubled line forms, x/D/C/Y, p/P through one unnamed register, the insert
-//! entries (i a I A o O), u, and `:w`/`:q`/`:wq`/`:q!`. VISUAL MODE IS NOT
-//! IMPLEMENTED: a selection is a view concept this editor does not have yet,
-//! and it arrives with multi-cursor rather than as a half-working `v`.
+//! Scope is normal, insert, visual (charwise and linewise) and command-line
+//! mode: motions (h j k l, w b e, 0 ^ $, gg G) with counts, the d/c/y
+//! operators over those motions and their doubled line forms, x/D/C/Y, p/P
+//! through one unnamed register, the insert entries (i a I A o O), u, and
+//! `:w`/`:q`/`:wq`/`:q!`. `v` and `V` select; motions extend the selection and
+//! d/c/y/x act on it.
+//!
+//! The selection itself lives in `EditorState` (a single anchor offset that
+//! any mutation clears), not here — the engine only says when to set and drop
+//! it, so the view has one place to read from and a future non-modal
+//! selection uses the same field.
 const std = @import("std");
 
-pub const Mode = enum { normal, insert, command_line };
+pub const Mode = enum { normal, insert, visual, visual_line, command_line };
 
-/// The document as the engine sees it: flat text and a byte cursor.
+/// The document as the engine sees it: flat text, a byte cursor, and the
+/// selection anchor the editor is holding (null outside visual mode).
 pub const View = struct {
     text: []const u8,
     cursor: usize,
+    anchor: ?usize = null,
 };
 
 /// What the runner should do. Byte ranges are document offsets, already
@@ -47,6 +54,10 @@ pub const Effect = union(enum) {
     quit_discard,
     /// A `:` line that is not a known command.
     unknown_command,
+    /// Start selecting at the cursor.
+    select_anchor,
+    /// Drop the selection.
+    select_clear,
 
     pub const Range = struct { start: usize, end: usize };
     pub const Insert = struct { at: usize, text: []const u8 };
@@ -170,19 +181,27 @@ pub const Modal = struct {
         return switch (self.mode) {
             .normal => "NORMAL",
             .insert => "INSERT",
+            .visual => "VISUAL",
+            .visual_line => "VISUAL LINE",
             .command_line => "COMMAND",
         };
+    }
+
+    pub fn selecting(self: *const Modal) bool {
+        return self.mode == .visual or self.mode == .visual_line;
     }
 
     /// Escape: back to normal mode, dropping any pending state. From insert
     /// mode the cursor steps left, the way vim leaves it.
     pub fn escape(self: *Modal, view: View) Effect {
         const was_insert = self.mode == .insert;
+        const was_visual = self.selecting();
         self.mode = .normal;
         self.count = 0;
         self.operator = null;
         self.pending_g = false;
         self.command.clearRetainingCapacity();
+        if (was_visual) return .select_clear;
         if (was_insert and view.cursor > lineStart(view.text, view.cursor)) {
             return .{ .move = view.cursor - 1 };
         }
@@ -196,7 +215,7 @@ pub const Modal = struct {
         return switch (self.mode) {
             .insert => .passthrough,
             .command_line => try self.commandKey(ch),
-            .normal => try self.normalKey(view, ch),
+            .normal, .visual, .visual_line => try self.normalKey(view, ch),
         };
     }
 
@@ -238,6 +257,14 @@ pub const Modal = struct {
     /// The `:` line as typed, for the status bar.
     pub fn commandText(self: *const Modal) []const u8 {
         return self.command.items;
+    }
+
+    /// The selected byte range, for the view. It must be the SAME range the
+    /// operators below consume: highlighting one span and deleting another
+    /// tells the user a lie about what the next key will do.
+    pub fn highlightRange(self: *const Modal, view: View) ?Effect.Range {
+        if (!self.selecting()) return null;
+        return selectionSpan(view, self.mode == .visual_line);
     }
 
     fn takeCount(self: *Modal, default: usize) usize {
@@ -299,7 +326,28 @@ pub const Modal = struct {
                 while (steps > 0) : (steps -= 1) target = wordEnd(text, target);
                 return self.applyMotion(view, target, false);
             },
+            'v', 'V' => {
+                const wanted: Mode = if (ch == 'v') .visual else .visual_line;
+                if (self.mode == wanted) {
+                    // Pressing the same key again leaves visual mode.
+                    self.mode = .normal;
+                    return .select_clear;
+                }
+                const already = self.selecting();
+                self.mode = wanted;
+                // Switching between charwise and linewise keeps the anchor.
+                return if (already) .none else .select_anchor;
+            },
             'd', 'c', 'y' => {
+                if (self.selecting()) {
+                    const linewise = self.mode == .visual_line;
+                    const range = selectionSpan(view, linewise) orelse {
+                        self.mode = .normal;
+                        return .select_clear;
+                    };
+                    self.mode = .normal;
+                    return try self.rangeOperator(view, ch, range, linewise);
+                }
                 if (self.operator) |pending| {
                     // Doubled operator: whole lines (dd, cc, yy).
                     self.operator = null;
@@ -313,6 +361,15 @@ pub const Modal = struct {
             'C' => return try self.rangeOperator(view, 'c', .{ .start = cursor, .end = lineEnd(text, cursor) }, false),
             'Y' => return try self.lineOperator(view, 'y', self.takeCount(1)),
             'x' => {
+                if (self.selecting()) {
+                    const linewise = self.mode == .visual_line;
+                    const range = selectionSpan(view, linewise) orelse {
+                        self.mode = .normal;
+                        return .select_clear;
+                    };
+                    self.mode = .normal;
+                    return try self.rangeOperator(view, 'd', range, linewise);
+                }
                 const end = @min(forward(text, cursor, self.takeCount(1)), lineEnd(text, cursor));
                 if (end <= cursor) return .none;
                 return try self.rangeOperator(view, 'd', .{ .start = cursor, .end = end }, false);
@@ -438,6 +495,7 @@ pub const Modal = struct {
         self.register_linewise = linewise;
         return switch (operator) {
             'd' => .{ .delete = clamped },
+            'y' => .{ .move = clamped.start },
             'c' => blk: {
                 self.mode = .insert;
                 // `cc` keeps the line itself: vim leaves you on an empty line
@@ -449,11 +507,34 @@ pub const Modal = struct {
                 }
                 break :blk .{ .change = clamped };
             },
-            'y' => .{ .move = clamped.start },
             else => .none,
         };
     }
 };
+
+/// Visual selection as a byte range: inclusive of the character under the
+/// cursor, because that is what vim shows selected and what its operators
+/// consume. Linewise selections round out to whole lines.
+fn selectionSpan(view: View, linewise: bool) ?Effect.Range {
+    const anchor = view.anchor orelse return null;
+    const text = view.text;
+    const a = @min(anchor, text.len);
+    const b = @min(view.cursor, text.len);
+    var start = @min(a, b);
+    var end = @max(a, b);
+    if (linewise) {
+        start = lineStart(text, start);
+        end = @min(lineEnd(text, end) + 1, text.len);
+    } else {
+        // One codepoint past the far end, so the character the cursor sits on
+        // is included; `forward` stops at the line end, so a selection ending
+        // on the last character of a line does not swallow the newline.
+        const extended = forward(text, end, 1);
+        end = if (extended > end) extended else @min(end + 1, text.len);
+    }
+    if (end <= start) return null;
+    return .{ .start = start, .end = end };
+}
 
 /// Cursor movement within the line, in bytes, stopping at the line's edges.
 fn forward(text: []const u8, offset: usize, count: usize) usize {
@@ -658,6 +739,120 @@ test "gg and G jump to the first and last line, and take operators" {
     const dG = try press(&modal, text, 5, "dG");
     try testing.expectEqual(@as(usize, 4), dG.delete.start);
     try testing.expectEqual(@as(usize, 14), dG.delete.end);
+}
+
+/// Drives keys the way the runner does: it holds the anchor, applies moves,
+/// and hands both back to the engine on every key.
+fn pressSelecting(modal: *Modal, text: []const u8, cursor: usize, keys: []const u8) !Effect {
+    var last: Effect = .none;
+    var at = cursor;
+    var anchor: ?usize = null;
+    for (keys) |ch| {
+        last = try modal.key(.{ .text = text, .cursor = at, .anchor = anchor }, ch);
+        switch (last) {
+            .move => |target| at = target,
+            .select_anchor => anchor = at,
+            .select_clear => anchor = null,
+            else => {},
+        }
+    }
+    return last;
+}
+
+test "v starts a selection, motions extend it, and v again drops it" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha beta\ngamma\n";
+
+    try testing.expectEqual(Effect.select_anchor, try pressSelecting(&modal, text, 0, "v"));
+    try testing.expectEqual(Mode.visual, modal.mode);
+    try testing.expectEqualStrings("VISUAL", modal.modeName());
+    try testing.expect(modal.selecting());
+
+    // A motion inside visual mode moves the cursor; it does not operate.
+    // (Each `pressSelecting` starts a fresh sequence, so reset the mode the
+    // previous one left behind.)
+    modal.mode = .normal;
+    const moved = try pressSelecting(&modal, text, 0, "vll");
+    try testing.expectEqual(@as(usize, 2), moved.move);
+    try testing.expectEqual(Mode.visual, modal.mode);
+
+    // Pressing v again leaves visual mode and drops the selection.
+    modal.mode = .normal;
+    try testing.expectEqual(Effect.select_clear, try pressSelecting(&modal, text, 0, "vv"));
+    try testing.expectEqual(Mode.normal, modal.mode);
+}
+
+test "d in visual mode deletes the selection, inclusive of the cursor" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha beta\ngamma\n";
+
+    // v then two l's selects "alp"; d removes exactly that.
+    const effect = try pressSelecting(&modal, text, 0, "vlld");
+    try testing.expectEqual(@as(usize, 0), effect.delete.start);
+    try testing.expectEqual(@as(usize, 3), effect.delete.end);
+    try testing.expectEqualStrings("alp", modal.register.items);
+    try testing.expect(!modal.register_linewise);
+    try testing.expectEqual(Mode.normal, modal.mode);
+
+    // A selection of one character still deletes that character.
+    const single = try pressSelecting(&modal, text, 4, "vd");
+    try testing.expectEqual(@as(usize, 4), single.delete.start);
+    try testing.expectEqual(@as(usize, 5), single.delete.end);
+}
+
+test "V selects whole lines and yanks them linewise" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha\nbeta\ngamma\n";
+
+    const effect = try pressSelecting(&modal, text, 7, "Vy");
+    try testing.expectEqual(@as(usize, 6), effect.move); // cursor to range start
+    try testing.expectEqualStrings("beta\n", modal.register.items);
+    try testing.expect(modal.register_linewise);
+    try testing.expectEqual(Mode.normal, modal.mode);
+
+    // Extending down the document takes both lines whole.
+    const two = try pressSelecting(&modal, text, 0, "Vjd");
+    try testing.expectEqual(@as(usize, 0), two.delete.start);
+    try testing.expectEqual(@as(usize, 11), two.delete.end);
+    try testing.expectEqualStrings("alpha\nbeta\n", modal.register.items);
+}
+
+test "c from visual mode enters insert, x deletes, escape just clears" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha beta\n";
+
+    const change = try pressSelecting(&modal, text, 0, "vlc");
+    try testing.expectEqual(Mode.insert, modal.mode);
+    try testing.expectEqual(@as(usize, 2), change.change.end);
+
+    modal.mode = .normal;
+    const cut = try pressSelecting(&modal, text, 6, "vlx");
+    try testing.expectEqual(@as(usize, 6), cut.delete.start);
+    try testing.expectEqual(@as(usize, 8), cut.delete.end);
+
+    // Escape from visual mode drops the selection and changes nothing else.
+    modal.mode = .visual;
+    const effect = modal.escape(.{ .text = text, .cursor = 3, .anchor = 0 });
+    try testing.expectEqual(Effect.select_clear, effect);
+    try testing.expectEqual(Mode.normal, modal.mode);
+}
+
+test "visual mode without an anchor cannot produce an edit" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    modal.mode = .visual; // forced, as if the anchor were lost to an edit
+    const effect = try modal.key(.{ .text = "abc\n", .cursor = 1, .anchor = null }, 'd');
+    try testing.expectEqual(Effect.select_clear, effect);
+    try testing.expectEqual(Mode.normal, modal.mode);
 }
 
 test "escape leaves insert mode and steps the cursor back" {

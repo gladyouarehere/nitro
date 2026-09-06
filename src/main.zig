@@ -87,6 +87,15 @@ pub fn main(init: std.process.Init) !void {
                     printUsage();
                     return;
                 };
+            } else if (std.mem.eql(u8, arg, "--text-sharpen")) {
+                const v = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                options.text_sharpen = std.fmt.parseFloat(f32, v) catch {
+                    printUsage();
+                    return;
+                };
             } else if (std.mem.eql(u8, arg, "--vim")) {
                 options.modal = true;
             } else if (std.mem.eql(u8, arg, "--script")) {

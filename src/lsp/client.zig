@@ -188,6 +188,10 @@ pub const Outbound = union(enum) {
     /// Handshake step 3, sent automatically after the initialize response.
     initialized,
     did_open: struct { uri: []u8, language_id: []u8, version: i64, text: []u8 },
+    /// `textDocument/didClose` for the document the server currently holds.
+    /// Sent before re-pointing this client at another file, so the server
+    /// stops reporting on a document the editor no longer shows.
+    did_close,
     did_change: struct { version: i64, text: []u8 },
     request: struct { id: i64, kind: Kind, doc_version: i64, line: u32, character: u32 },
     cancel: struct { id: i64 },
@@ -374,6 +378,15 @@ pub const Worker = struct {
                         },
                     });
                     try self.send(body);
+                },
+                .did_close => {
+                    const uri = self.server_uri orelse continue;
+                    const body = try protocol.encodeNotification(self.gpa, "textDocument/didClose", .{
+                        .textDocument = .{ .uri = uri },
+                    });
+                    try self.send(body);
+                    self.gpa.free(uri);
+                    self.server_uri = null;
                 },
                 .did_change => |p| {
                     defer self.gpa.free(p.text);
@@ -758,6 +771,41 @@ pub const Client = struct {
         self.index = index;
     }
 
+    /// Tells the server to forget the current document. Safe before any
+    /// `openDocument` — the worker drops a close for a document it never
+    /// opened.
+    pub fn closeDocument(self: *Client) !void {
+        try self.pushSend(.did_close);
+    }
+
+    /// Re-points this client at another file. The caller closes the previous
+    /// document first and calls `openDocument` after; splitting it this way
+    /// keeps every wire message in the order the protocol requires.
+    ///
+    /// Held diagnostics are dropped here rather than left to expire: they
+    /// describe a file this client is no longer about, and the version guard
+    /// in `poll` only helps for servers that stamp a version.
+    pub fn setDocument(self: *Client, uri: []const u8, language_id: []const u8) !void {
+        const uri_copy = try self.gpa.dupe(u8, uri);
+        errdefer self.gpa.free(uri_copy);
+        const lang_copy = try self.gpa.dupe(u8, language_id);
+        errdefer self.gpa.free(lang_copy);
+        // Nothing fallible past here.
+        self.gpa.free(self.uri);
+        self.uri = uri_copy;
+        self.gpa.free(self.language_id);
+        self.language_id = lang_copy;
+        if (self.diagnostics) |*d| {
+            d.deinit(self.gpa);
+            self.diagnostics = null;
+        }
+    }
+
+    /// The file this client currently reports on.
+    pub fn documentUri(self: *const Client) []const u8 {
+        return self.uri;
+    }
+
     /// Full-document `textDocument/didChange` sync: replaces the mirror,
     /// rebuilds the line index, bumps the version. `text` is copied. (v1
     /// sync granularity; incremental sync is a later optimization.)
@@ -1007,6 +1055,9 @@ const FakeServer = struct {
     last_hover: ?Position = null,
     last_change_version: ?i64 = null,
     last_open_text: ?[]u8 = null,
+    last_open_uri: ?[]u8 = null,
+    last_open_language: ?[]u8 = null,
+    closed_uris: std.ArrayList([]u8) = .empty,
     cancelled: std.ArrayList(i64) = .empty,
     saw_initialized: bool = false,
     last_error_response_id: ?i64 = null,
@@ -1019,6 +1070,10 @@ const FakeServer = struct {
     fn deinit(self: *FakeServer) void {
         self.reader.deinit();
         if (self.last_open_text) |t| self.gpa.free(t);
+        if (self.last_open_uri) |u| self.gpa.free(u);
+        if (self.last_open_language) |l| self.gpa.free(l);
+        for (self.closed_uris.items) |u| self.gpa.free(u);
+        self.closed_uris.deinit(self.gpa);
         self.cancelled.deinit(self.gpa);
         self.* = undefined;
     }
@@ -1117,9 +1172,16 @@ const FakeServer = struct {
             const td = params.object.get("textDocument").?.object;
             if (self.last_open_text) |old| self.gpa.free(old);
             self.last_open_text = try self.gpa.dupe(u8, td.get("text").?.string);
+            if (self.last_open_uri) |old| self.gpa.free(old);
+            self.last_open_uri = try self.gpa.dupe(u8, td.get("uri").?.string);
+            if (self.last_open_language) |old| self.gpa.free(old);
+            self.last_open_language = try self.gpa.dupe(u8, td.get("languageId").?.string);
             if (self.diagnostics_on_change) |diags| {
                 try self.notifyDiagnosticsParams(params, diags);
             }
+        } else if (std.mem.eql(u8, method.string, "textDocument/didClose")) {
+            const td = obj.get("params").?.object.get("textDocument").?.object;
+            try self.closed_uris.append(self.gpa, try self.gpa.dupe(u8, td.get("uri").?.string));
         } else if (std.mem.eql(u8, method.string, "textDocument/didChange")) {
             const params = obj.get("params").?;
             self.last_change_version = params.object.get("textDocument").?.object.get("version").?.integer;
@@ -1368,6 +1430,72 @@ test "cancel request reaches the server as $/cancelRequest" {
     try server.serve();
     try testing.expectEqual(@as(usize, 1), server.cancelled.items.len);
     try testing.expectEqual(id, server.cancelled.items[0]);
+}
+
+test "a client re-points at another document: didClose, then didOpen the new uri" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    var client = try Client.init(testing.allocator, "file:///old.c", "c");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+
+    try client.openDocument("int old(void);\n");
+    _ = try client.worker.?.pump();
+    try server.serve();
+    try testing.expectEqualStrings("file:///old.c", server.last_open_uri.?);
+
+    // Switching files: close the old document, re-point, open the new one.
+    try client.closeDocument();
+    try client.setDocument("file:///new.cpp", "cpp");
+    try client.openDocument("int fresh();\n");
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    try testing.expectEqual(@as(usize, 1), server.closed_uris.items.len);
+    try testing.expectEqualStrings("file:///old.c", server.closed_uris.items[0]);
+    try testing.expectEqualStrings("file:///new.cpp", server.last_open_uri.?);
+    try testing.expectEqualStrings("cpp", server.last_open_language.?);
+    try testing.expectEqualStrings("int fresh();\n", server.last_open_text.?);
+    try testing.expectEqualStrings("file:///new.cpp", client.documentUri());
+}
+
+test "re-pointing drops the previous document's diagnostics" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.diagnostics_on_change = "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"message\":\"stale\",\"severity\":1}]";
+    var client = try Client.init(testing.allocator, "file:///old.c", "c");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+
+    try client.openDocument("int old(void);\n");
+    _ = try client.worker.?.pump();
+    try server.serve();
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try testing.expect(client.diagnostics != null);
+
+    // The held diagnostics describe a file this client is no longer about.
+    try client.setDocument("file:///new.cpp", "cpp");
+    try testing.expectEqual(@as(?Diagnostics, null), client.diagnostics);
+}
+
+test "closing a document that was never opened is a no-op, not a crash" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    var client = try Client.init(testing.allocator, "file:///none.c", "c");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+
+    try client.closeDocument();
+    _ = try client.worker.?.pump();
+    try server.serve();
+    try testing.expectEqual(@as(usize, 0), server.closed_uris.items.len);
 }
 
 test "server error object becomes a failure with the cancelled reason" {

@@ -322,8 +322,9 @@ pub const Resources = extern struct {
 pub const PushConstants = extern struct {
     /// (2/w, 2/h, -1, -1) — the pixel→NDC transform below.
     screen: [4]f32,
-    /// x = linear luminance scale (1.0 in SDR). y/z/w are unused padding that
-    /// keeps the GLSL side a plain vec4.
+    /// x = linear luminance scale (1.0 in SDR); y = the text coverage
+    /// sharpening dial read by quad_text.frag (0 = exact area). z/w are
+    /// padding that keeps the GLSL side a plain vec4.
     output: [4]f32,
     /// Device addresses; see `Resources`.
     resources: Resources = .{},
@@ -343,14 +344,39 @@ pub fn pushConstantsFor(
     width: u32,
     height: u32,
     luminance_scale: f32,
+    text_sharpen: f32,
     resources: Resources,
 ) PushConstants {
     return .{
         .screen = screenPushConstant(width, height),
-        .output = .{ luminance_scale, 0, 0, 0 },
+        .output = .{ luminance_scale, clampSharpen(text_sharpen), 0, 0 },
         .resources = resources,
     };
 }
+
+/// Keeps a bad value out of the shader: the dial is a blend factor, and
+/// anything outside [0,1] (or a NaN) would make coverage meaningless.
+pub fn clampSharpen(value: f32) f32 {
+    if (!std.math.isFinite(value)) return 0;
+    return std.math.clamp(value, 0.0, 1.0);
+}
+
+/// Default coverage sharpening, chosen by measurement rather than taste.
+/// Sweeping it against FreeType rendering the same face at the same em size,
+/// and measuring what share of a line's ink lands in half-covered "fringe"
+/// pixels rather than solid ones:
+///
+///     FreeType (hinted)   fringe 0.409   solid 0.579
+///     0.0 (exact area)    fringe 0.470   solid 0.523
+///     0.3                 fringe 0.417   solid 0.575
+///     0.5                 fringe 0.399   solid 0.590
+///     1.0                 fringe 0.293   solid 0.691
+///
+/// Exact area puts noticeably more ink in the fringe than a hinting engine
+/// does, which is what "soft" looks like; 0.4 interpolates onto FreeType's
+/// balance. Higher is available and deliberately not the default — past this
+/// the text is HARDER than a hinted renderer, which is a different lie.
+pub const default_text_sharpen: f32 = 0.4;
 
 /// The one push constant range. Declared over every stage that reads the
 /// block: `vkCmdPushConstants` must name all stages of every range it covers,
@@ -636,6 +662,8 @@ pub const Options = struct {
     /// Display level for SDR white in an HDR container (cd/m²). Ignored in
     /// SDR, where the attachment already defines the range.
     sdr_white_nits: f32 = default_sdr_white_nits,
+    /// Coverage sharpening for analytic text, in [0,1]. 0 is exact area.
+    text_sharpen: f32 = default_text_sharpen,
     /// Allocate depth attachments and build the mesh pipeline. Off by default:
     /// the 2D editor must not pay a screen-sized depth image, a second
     /// pipeline, or a depth clear for a capability it never uses.
@@ -1569,6 +1597,7 @@ pub const Renderer = struct {
             dev.extent.width,
             dev.extent.height,
             dev.luminance_scale,
+            self.options.text_sharpen,
             self.resourcesFor(frame),
         );
         const compute = frame.compute_command;
@@ -3159,13 +3188,24 @@ test "push constants keep the screen transform and carry the luminance scale" {
     try testing.expect(@sizeOf(PushConstants) <= 128);
 
     const table: Resources = .{ .outlines = 0x1000, .jobs = 0x2000, .prepared = 0x3000 };
-    const pc = pushConstantsFor(800, 600, 2.5375, table);
+    const pc = pushConstantsFor(800, 600, 2.5375, 0.5, table);
     try testing.expectEqual(screenPushConstant(800, 600), pc.screen);
     try testing.expectEqual(@as(f32, 2.5375), pc.output[0]);
+    try testing.expectEqual(@as(f32, 0.5), pc.output[1]);
     try testing.expectEqual(table, pc.resources);
-    try testing.expectEqual(@as(f32, 1.0), pushConstantsFor(800, 600, 1.0, .{}).output[0]);
+    try testing.expectEqual(@as(f32, 1.0), pushConstantsFor(800, 600, 1.0, 0, .{}).output[0]);
     // An unpopulated table is all-zero, never a stale address.
-    try testing.expectEqual(Resources{}, pushConstantsFor(800, 600, 1.0, .{}).resources);
+    try testing.expectEqual(Resources{}, pushConstantsFor(800, 600, 1.0, 0, .{}).resources);
+
+    // The dial is clamped at the boundary, so a bad option cannot reach the
+    // shader as a negative blend or a NaN.
+    try testing.expectEqual(@as(f32, 0), pushConstantsFor(800, 600, 1, -3, .{}).output[1]);
+    try testing.expectEqual(@as(f32, 1), pushConstantsFor(800, 600, 1, 9, .{}).output[1]);
+    try testing.expectEqual(@as(f32, 0), clampSharpen(std.math.nan(f32)));
+    // The default is a correction toward a hinted renderer's fringe balance,
+    // not an override of the geometry: exact area must still be recognisable
+    // in what ships.
+    try testing.expect(default_text_sharpen > 0 and default_text_sharpen <= 0.5);
 }
 
 test "the bindless address table is three 8-byte pointers at 32/40/48" {
@@ -3267,7 +3307,9 @@ test "committed SPIR-V reads the address table at the offsets PushConstants writ
     // members it dereferences, at their explicit offsets in the same block.
     try testing.expectEqualSlices(u32, &.{ outlines, jobs, prepared }, spvPushConstantOffsets(&Renderer.glyph_comp_spv).slice());
     try testing.expectEqualSlices(u32, &.{ screen, output, jobs }, spvPushConstantOffsets(&Renderer.text_vert_spv).slice());
-    try testing.expectEqualSlices(u32, &.{prepared}, spvPushConstantOffsets(&Renderer.quad_text_frag_spv).slice());
+    // The fragment stage reads the output vec4 (for the sharpening dial) and
+    // the prepared-curve pointer.
+    try testing.expectEqualSlices(u32, &.{ output, prepared }, spvPushConstantOffsets(&Renderer.quad_text_frag_spv).slice());
     // The solid path reads no resource at all — transform and scale only.
     try testing.expectEqualSlices(u32, &.{ screen, output }, spvPushConstantOffsets(&Renderer.quad_vert_spv).slice());
     try testing.expectEqual(@as(usize, 0), spvPushConstantOffsets(&Renderer.quad_solid_frag_spv).len);

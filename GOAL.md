@@ -203,7 +203,10 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - [x] Runtime font scaling, Ctrl+= / Ctrl+- / Ctrl+0 (2026-09-06)
 - [x] Fuzzy file picker on Ctrl+P, over a cached recursive scan (2026-09-06)
 - [x] Command palette on M-x over a named-command table (2026-09-06)
-- [x] Vim-style modal editing: normal/insert/command-line, motions, operators, registers, `:w`/`:q` (2026-09-06; visual mode deferred to the multi-cursor work)
+- [x] Vim-style modal editing: normal/insert/visual/command-line, motions, operators, registers, `:w`/`:q` (2026-09-06)
+- [x] Selection model (`EditorState.selection_anchor`) + visual/visual-line mode with a rendered highlight (2026-09-06)
+- [x] Language server follows an opened file (`didClose` → re-point → `didOpen`) instead of being torn down (2026-09-06)
+- [x] Measured coverage sharpening for analytic text (`--text-sharpen`, default from a FreeType comparison) (2026-09-06)
 - [x] Framebuffer capture (`--capture`) and scripted input (`--script`) so UI work is verifiable on-device (2026-09-06)
 
 ### Phase 5 — Frontier

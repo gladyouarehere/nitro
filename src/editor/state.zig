@@ -39,6 +39,12 @@ pub const EditorState = struct {
     /// seam rule (below) all land on boundaries; mutating ops only clamp
     /// it back into range as defense in depth.
     cursor: usize = 0,
+    /// Selection anchor: the span between this and the cursor is selected,
+    /// null means nothing is. Any mutation clears it — a visual selection
+    /// does not survive the edit it describes, and a stale byte offset into
+    /// text that has since changed is worse than no selection at all. That
+    /// rule is what lets this be a plain offset instead of a rope anchor.
+    selection_anchor: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator) EditorState {
         var self: EditorState = .{
@@ -75,8 +81,31 @@ pub const EditorState = struct {
     /// `seam.undo_cursor` MUST be a codepoint boundary in the frame `undo`
     /// restores and `seam.redo_cursor` a boundary in the frame `redo`
     /// restores.
+    /// Byte range covered by the selection, normalized, or null when there
+    /// is none (or when it is empty).
+    pub fn selectionRange(self: *const EditorState) ?Range {
+        const anchor = self.selection_anchor orelse return null;
+        const length = self.buffer.length();
+        const a = @min(anchor, length);
+        const b = @min(self.cursor, length);
+        if (a == b) return null;
+        return .{ .start = @min(a, b), .end = @max(a, b) };
+    }
+
+    pub const Range = struct { start: usize, end: usize };
+
+    pub fn setSelectionAnchor(self: *EditorState, offset: usize) void {
+        self.selection_anchor = @min(offset, self.buffer.length());
+    }
+
+    pub fn clearSelection(self: *EditorState) void {
+        self.selection_anchor = null;
+    }
+
     pub fn applyTransaction(self: *EditorState, tx: commands.Transaction, seam: Seam) !void {
         self.rebind();
+        // See `selection_anchor`: the selection dies with the text it spanned.
+        self.selection_anchor = null;
         try self.undo_seams.ensureUnusedCapacity(self.allocator, 1);
         try self.history.apply(tx);
         self.undo_seams.appendAssumeCapacity(seam);

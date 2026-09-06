@@ -192,6 +192,8 @@ pub const RunOptions = struct {
     /// Process environment handed to the spawned sidecar child (the Io spawn
     /// layer gives a child an empty environment unless one is provided).
     child_environ: ?*const std.process.Environ.Map = null,
+    /// Coverage sharpening for analytic text, in [0,1]; 0 is exact area.
+    text_sharpen: f32 = renderer_mod.default_text_sharpen,
     /// Start in vim-style modal editing (also toggled from the palette).
     modal: bool = false,
     /// Deterministic scripted input, one action per presented frame. Drives
@@ -238,6 +240,23 @@ pub fn languageIdForPath(path: []const u8) ?[]const u8 {
         if (std.ascii.eqlIgnoreCase(ext, e)) return "cpp";
     }
     return null;
+}
+
+/// `file://` URI for a path, absolute against the process cwd (the server was
+/// spawned with the same cwd, so relative references resolve identically).
+/// Caller owns the result.
+pub fn fileUriFor(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var cwd_buf: [4096]u8 = undefined;
+    // The raw syscall returns the length INCLUDING the NUL terminator, so the
+    // slice has to stop one byte short. It did not, and the NUL went into the
+    // URI: clangd reported "Failed to find compilation database for
+    // /path\x00/file.c" and never built a compiler invocation, which is why
+    // diagnostics never appeared for a relatively-named file.
+    const raw_len = std.os.linux.getcwd(&cwd_buf, cwd_buf.len);
+    const cwd_len = if (raw_len > 0) raw_len - 1 else 0;
+    const absolute = path.len > 0 and path[0] == '/';
+    if (absolute or cwd_len == 0) return std.fmt.allocPrint(allocator, "file://{s}", .{path});
+    return std.fmt.allocPrint(allocator, "file://{s}/{s}", .{ cwd_buf[0..cwd_len], path });
 }
 
 /// Underline color for an LSP severity (1=Error 2=Warning 3=Information 4=Hint).
@@ -424,6 +443,9 @@ pub const hunk_rejected_color: [4]u8 = .{ 0x70, 0x3B, 0x42, 245 };
 pub const hunk_selected_color: [4]u8 = .{ 0xD6, 0xB4, 0x62, 255 };
 /// Status bar: a panel a shade above the background, muted text, and a
 /// deliberately loud modified marker.
+/// Visual-mode selection. Opaque and drawn UNDER the glyphs, so selected text
+/// keeps its syntax colours instead of being washed out by an overlay.
+pub const selection_color: [4]u8 = .{ 0x2D, 0x40, 0x5C, 255 };
 pub const status_bar_color: [4]u8 = .{ 0x18, 0x1B, 0x22, 255 };
 pub const status_text_color: [4]u8 = .{ 0x9A, 0xA6, 0xB8, 255 };
 pub const status_modified_color: [4]u8 = .{ 0xE5, 0xC0, 0x7B, 255 };
@@ -858,6 +880,17 @@ pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8) ![]ScriptActi
     return actions.toOwnedSlice(allocator);
 }
 
+/// Codepoints before `byte_offset` in `line`: continuation bytes do not start
+/// a codepoint, so this is the index a byte offset maps to in a shaped run.
+pub fn codepointIndexOf(line: []const u8, byte_offset: usize) usize {
+    const limit = @min(byte_offset, line.len);
+    var index: usize = 0;
+    for (line[0..limit]) |byte| {
+        if ((byte & 0xC0) != 0x80) index += 1;
+    }
+    return index;
+}
+
 /// Lays out and emits one run of text, returning its advance width. The
 /// glyph-emission loop was written out five times across this file before the
 /// status bar and picker needed it twice more.
@@ -941,6 +974,16 @@ pub fn applyModalEffect(
             requests.status_message.* = "not an editor command";
             return;
         },
+        // The selection lives in EditorState, so the engine only says when
+        // to start and stop one.
+        .select_anchor => {
+            editor.setSelectionAnchor(editor.cursor);
+            return;
+        },
+        .select_clear => {
+            editor.clearSelection();
+            return;
+        },
     }
     try h.refreshDisplay();
 }
@@ -967,17 +1010,19 @@ pub const OpenRequest = struct {
     journal: *?*persistence_mod.Journal,
     unsaved: *bool,
     lsp: *?*lsp_mod.client.Client,
+    lsp_language: *?[]const u8,
     open_path: *?[]const u8,
     open_path_owned: *?[]u8,
 };
 
-/// Replaces the buffer with `path` and rebinds persistence to it.
+/// Replaces the buffer with `path`, rebinds persistence, and re-points the
+/// language server at the new document.
 ///
-/// The language server is torn down rather than re-pointed: its document URI
-/// is fixed when the client is constructed, so keeping it would publish the
-/// old file's diagnostics over the new file's text. Losing diagnostics on a
-/// switch is a visible gap; showing wrong ones is a lie. Re-attaching belongs
-/// with real multi-file sessions.
+/// The server follows the file: `didClose` for the old document, a new URI and
+/// language id, then `didOpen` with the new text. Switching to a file the
+/// running server does not handle (a .zig file under clangd) closes the
+/// document and leaves the client idle rather than feeding it text it will
+/// only be confused by; switching back to a C-family file re-opens it.
 pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     if (request.unsaved.*) return .refused_modified;
     const loaded = persistence_mod.load(
@@ -1026,8 +1071,25 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     request.unsaved.* = loaded.recovered;
 
     if (request.lsp.*) |client| {
-        deinitClient(client, request.allocator);
-        request.lsp.* = null;
+        // Order matters: the server must be told to forget the old document
+        // before it is told about the new one.
+        client.closeDocument() catch {};
+        if (languageIdForPath(request.path)) |language| {
+            if (fileUriFor(request.allocator, request.path)) |new_uri| {
+                defer request.allocator.free(new_uri);
+                client.setDocument(new_uri, language) catch {};
+                const text = request.harness.editor().buffer.bytes(request.allocator) catch null;
+                if (text) |bytes| {
+                    defer request.allocator.free(bytes);
+                    client.openDocument(bytes) catch {};
+                }
+                request.lsp_language.* = language;
+            } else |_| {}
+        } else {
+            // Nothing this server can say about the new file is worth
+            // hearing; the client stays alive for the next C-family switch.
+            request.lsp_language.* = null;
+        }
     }
 
     const owned = try request.allocator.dupe(u8, request.path);
@@ -1494,6 +1556,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     var renderer = try renderer_mod.Renderer.init(allocator, platform.window(), .{
         .hdr = options.hdr,
         .sdr_white_nits = options.sdr_white_nits,
+        .text_sharpen = options.text_sharpen,
     });
     defer renderer.deinit();
 
@@ -1557,6 +1620,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     var modal = modal_mod.Modal.init(allocator);
     defer modal.deinit();
     modal.enabled = options.modal;
+    // What the view highlights. Recomputed after every modal key from the
+    // same text the engine saw, so the highlight is byte-for-byte the range
+    // an operator would consume — a selection that draws one span and deletes
+    // another is worse than none.
+    var visual_span: ?modal_mod.Effect.Range = null;
     const script_actions: ?[]const ScriptAction = if (options.script) |spec|
         try parseScript(allocator, spec)
     else
@@ -1702,25 +1770,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             break :lsp_setup;
         lsp_language = lang;
         const c = allocator.create(lsp_mod.client.Client) catch break :lsp_setup;
-        // The uri wants an absolute file:// path; getcwd via the raw syscall
-        // (the server resolves relative references against its own cwd, which
-        // this process spawned it with).
-        var cwd_buf: [4096]u8 = undefined;
-        const cwd_len = std.os.linux.getcwd(&cwd_buf, cwd_buf.len);
-        const raw = options.file_path.?;
-        const abs = if (raw.len > 0 and raw[0] == '/')
-            raw
-        else if (cwd_len > 1)
-            std.fmt.allocPrint(allocator, "{s}/{s}", .{ cwd_buf[0..cwd_len], raw }) catch break :lsp_setup
-        else
-            raw;
-        const uri = std.fmt.allocPrint(allocator, "file://{s}", .{abs}) catch {
-            if (abs.ptr != raw.ptr) allocator.free(abs);
+        errdefer allocator.destroy(c);
+        const uri = fileUriFor(allocator, options.file_path.?) catch {
+            allocator.destroy(c);
             break :lsp_setup;
         };
-        if (abs.ptr != raw.ptr) allocator.free(abs);
+        // `Client.init` DUPLICATES the uri, so this one is ours to release on
+        // every path out of here. It was not released on the success path,
+        // which is the DebugAllocator leak that has been reported at exit on
+        // every `run --file` session since the LSP client landed.
+        defer allocator.free(uri);
         c.* = lsp_mod.client.Client.init(allocator, uri, lang) catch {
-            allocator.free(uri);
+            allocator.destroy(c);
             break :lsp_setup;
         };
         // Same spawn candidates as before the lsp-module fixes; the client's
@@ -1950,6 +2011,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                                         .journal = &journal,
                                         .unsaved = &unsaved,
                                         .lsp = &lsp_client,
+                                        .lsp_language = &lsp_language,
                                         .open_path = &open_path,
                                         .open_path_owned = &open_path_owned,
                                     });
@@ -1959,6 +2021,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                                             scroll_top = 0;
                                             scroll_spring.snap(0);
                                             journal_noted_gen = h.editor().history.generation();
+                                            // The server was just handed the
+                                            // new text, so this generation is
+                                            // synced; the debounce starts
+                                            // clean rather than re-sending it.
+                                            lsp_synced_gen = journal_noted_gen;
+                                            lsp_dirty_gen = journal_noted_gen;
+                                            diag_gen = 0;
                                         },
                                         .refused_modified => status_message = "unsaved changes — save first (Ctrl+S)",
                                         .failed => status_message = "could not open that file",
@@ -2015,19 +2084,31 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                             const text = try h.editor().buffer.bytes(allocator);
                             defer allocator.free(text);
                             const effect = try modal.key(
-                                .{ .text = text, .cursor = h.editor().cursor },
+                                .{
+                                    .text = text,
+                                    .cursor = h.editor().cursor,
+                                    .anchor = h.editor().selection_anchor,
+                                },
                                 ch,
                             );
                             try applyModalEffect(&h, effect, requests);
+                            visual_span = modal.highlightRange(.{
+                                .text = text,
+                                .cursor = h.editor().cursor,
+                                .anchor = h.editor().selection_anchor,
+                            });
                         }
                     },
                     .completion_dismiss => {
                         const text = try h.editor().buffer.bytes(allocator);
                         defer allocator.free(text);
-                        const effect = modal.escape(
-                            .{ .text = text, .cursor = h.editor().cursor },
-                        );
+                        const effect = modal.escape(.{
+                            .text = text,
+                            .cursor = h.editor().cursor,
+                            .anchor = h.editor().selection_anchor,
+                        });
                         try applyModalEffect(&h, effect, requests);
+                        visual_span = null;
                     },
                     .backspace => {
                         if (!modal.commandBackspace()) {
@@ -2773,6 +2854,46 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 content_left_px,
                 baseline,
             );
+            // Selection highlight, drawn before this line's glyphs so the
+            // text keeps its own colours on top of it. The selection is a
+            // byte range over the whole document; this is its intersection
+            // with the line, in pen coordinates.
+            // The modal engine's range when one is live, otherwise the raw
+            // anchor↔cursor span the editor holds.
+            const active_selection: ?modal_mod.Effect.Range = visual_span orelse
+                (if (display.selection) |raw|
+                    modal_mod.Effect.Range{ .start = raw.start, .end = raw.end }
+                else
+                    null);
+            if (active_selection) |selection| {
+                const line_end_byte = line_start + line.len;
+                const from = @max(selection.start, line_start);
+                // A selection reaching past the last byte covers the newline;
+                // showing that as a sliver past the text is how the user sees
+                // that the line break is included.
+                const to = @min(selection.end, line_end_byte + 1);
+                if (to > from) {
+                    const first_cp = codepointIndexOf(line, from - line_start);
+                    const last_cp = codepointIndexOf(line, to - line_start);
+                    const x0 = content_left_px + (shape.runWidth(&font, cps[0..first_cp], &.{}) catch 0);
+                    var x1 = content_left_px + (shape.runWidth(&font, cps[0..last_cp], &.{}) catch 0);
+                    if (selection.end > line_end_byte) {
+                        if (font.glyph(' ')) |space| {
+                            x1 += space.advance;
+                        } else |_| {}
+                    }
+                    if (x1 > x0) batcher.quad(
+                        .{
+                            .x = x0,
+                            .y = lineTopY(line_index, scroll_spring.value, layout_font_px),
+                            .w = x1 - x0,
+                            .h = line_h_px,
+                        },
+                        selection_color,
+                    );
+                }
+            }
+
             // Revealed-but-uncommitted glyphs are the staged window of this
             // line, mapped from shadow bytes to codepoint indices.
             const staged_cps: CpRange = if (staged_window) |window|

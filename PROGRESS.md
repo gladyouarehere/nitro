@@ -5,9 +5,11 @@
 - **Phase:** 5 — Frontier plus an unplanned Phase 5.5 of editor essentials
   (2026-09-06), requested directly: the blurry-text fix, a status bar, runtime
   font scaling, a fuzzy file picker, a command palette and vim-style modal
-  editing all landed. Remaining roadmap items are multi-cursor on rope
-  snapshots and the agent workspace view; visual mode is deliberately parked
-  with multi-cursor, because both need a selection model the editor lacks.
+  editing all landed, and the three things that shipped deferred were then
+  closed on request: visual mode (with a real selection model), a language
+  server that follows an opened file, and measured coverage sharpening.
+  Remaining roadmap items are multi-cursor on rope snapshots and the agent
+  workspace view.
 - **Working code:** `text/outline.zig` pre-extracts every font line,
   quadratic, and cubic segment once into a flat immutable curve table.
   Shaping returns exact fractional metrics at any scale. The editor emits a
@@ -102,6 +104,13 @@
   for the same face and size. The default face is monospace, resolved from a
   candidate list. Ctrl+= / Ctrl+- / Ctrl+0 rescale at runtime, which on the
   analytic path is a scale change and nothing else.
+- **Selection:** `EditorState.selection_anchor` is one byte offset that any
+  mutation clears; `selectionRange()` normalizes it and the display list
+  carries it (plus `line_offsets`, so a byte range maps onto drawn rows).
+  Visual mode drives it through two effects and nothing else touches it, so
+  multi-cursor extends this field rather than replacing it. The view
+  highlights `Modal.highlightRange` — the SAME range the operators consume,
+  inclusive of the character under the cursor.
 - **Editor surface:** arrows move the cursor (Up/Down keep the byte column and
   scan in 4KB windows); a status bar reports file, `[modified]`, cursor
   position, line count, font size and mode; Ctrl+P is a fuzzy file picker over
@@ -131,6 +140,78 @@
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-06 — Closing the three deferrals: visual mode, LSP follow, measured sharpening
+- Phase: 5.5 — Goal: implement the three things the previous entries shipped as deliberate gaps
+- Did: the previous three entries each ended with a documented deferral. All three were then asked
+  for directly, so all three are now implemented.
+  1. **Visual mode, on a real selection model.** `EditorState.selection_anchor` is a single byte
+     offset; `applyTransaction` clears it, which is what lets it be a plain offset rather than a
+     rope anchor — a visual selection does not survive the edit it describes. `DisplayList` carries
+     the normalized range and, new alongside it, `line_offsets`, so the view can map a byte range
+     onto the rows it draws (multi-cursor will want the same mapping). `modal.zig` gains `visual`
+     and `visual_line` modes: `v`/`V` enter (and toggle off), motions extend, `d`/`c`/`y`/`x`
+     consume the selection, Escape drops it. The engine owns no selection state — it emits
+     `select_anchor`/`select_clear` and the runner applies them, so there is exactly one place the
+     selection lives. The view highlights `Modal.highlightRange`, which is the same function the
+     operators use: vim's visual range includes the character under the cursor, and an earlier
+     version drew the raw anchor↔cursor span, which showed one character less than `d` removed.
+  2. **The language server follows the file.** `Client.closeDocument` (a new `did_close` outbound
+     and `textDocument/didClose` on the wire) and `Client.setDocument` re-point a live client:
+     close the old document, swap uri and language id, `openDocument` the new text. Held
+     diagnostics are dropped at the swap rather than left to expire, since the version guard in
+     `poll` only helps for servers that stamp a version. Switching to a file the running server
+     does not handle closes the document and leaves the client idle instead of feeding clangd a
+     .zig file; switching back re-opens.
+  3. **Measured coverage sharpening.** `quad_text.frag` bends coverage through
+     `a² / (a² + (1-a)²)`, an S fixed at 0, ½ and 1, blended by `--text-sharpen K`. The dial rides
+     in the previously unused `output.y` push constant slot: no new bytes, no specialization
+     constant, no pipeline rebuild.
+  Two bugs fell out of doing (2) properly, both older than this session:
+  - `fileUriFor` sliced the raw `getcwd` result at its returned length, which INCLUDES the NUL
+    terminator. Every relative `--file` produced `file:///path\x00/name.c`; clangd logged "Failed
+    to find compilation database" and "Could not build CompilerInvocation" and never produced a
+    single diagnostic. Diagnostics for relatively-named files have never worked until now.
+  - `Client.init` duplicates the uri it is given, and the setup path never freed its own copy.
+    That is the "pre-existing DebugAllocator leak on `run --file`" this log has carried since
+    Phase 3. Now zero leak reports.
+- Changed/deleted: modified src/editor/modal.zig, src/editor/state.zig, src/core/harness.zig,
+  src/editor/run.zig, src/lsp/client.zig, src/gpu/vulkan.zig, src/gpu/shaders/quad_text.frag(.spv),
+  src/main.zig, AGENTS.md, GOAL.md, PROGRESS.md. No files created or deleted.
+- Verified: `zig build test --summary all` green, 379/379 (+8: five visual-mode tests written
+  against plain strings, three LSP re-point tests against the fake server — didClose then didOpen
+  with the new uri, diagnostics dropped on re-point, and closing a never-opened document being a
+  no-op rather than a crash).
+  Sharpening was chosen by measurement, not taste. Rendering "the quick brown fox jumps over" at
+  em 20 and measuring what share of the line's ink lands in half-covered fringe pixels rather than
+  solid ones:
+      FreeType (hinted)  fringe 0.409  solid 0.579
+      K=0 (exact area)   fringe 0.470  solid 0.523
+      K=0.3              fringe 0.417  solid 0.575
+      K=0.5              fringe 0.399  solid 0.590
+      K=1.0              fringe 0.293  solid 0.691
+  0.4 interpolates onto FreeType's balance and is the default; higher is harder than hinted text,
+  which is a different lie, and K=0 restores exact area.
+  On-device: `--vim --script "type:V|type:j|type:d"` on a four-line file left exactly lines 3-4;
+  `type:v|type:l|type:l|type:c|type:XY` turned "alpha" into "XYha"; a captured frame shows the
+  highlight covering "second" — six characters, inclusive of the one under the cursor, which is
+  exactly what `d` would take. With a real clangd, `--file broken.c` then Ctrl+P to clean.c logged
+  `didOpen(broken.c) → didClose → didOpen(clean.c) version 2`, clangd actually built both files
+  (it could not before the NUL fix), and `lsp_diag_spans` went 1 → 0 with 118 frames of
+  diagnostics rendered before the switch. Zero DebugAllocator leak reports.
+  Regressions: replay hashes UNCHANGED both seeds, stream/collapse/morph invariants pass, Debug
+  editor smoke emitted no validation diagnostics, `nitro graph` renders, and ReleaseFast
+  900-frame zoom-2.75 typing over a full 120-sample window measured frame p99 0.46ms and
+  input-process→submit p99 0.48ms.
+- Notes/deviations:
+  1. Visual block mode (`Ctrl+V`) is not implemented — it needs a rectangular selection, which is a
+     different shape from the single range everything here (and multi-cursor) is built on.
+  2. The selection is cleared by ANY transaction, including undo. That is deliberate and is what
+     keeps a plain offset honest; a selection that survives edits needs rope anchors, which
+     decision #17 already provides for when something needs them.
+  3. Re-pointing does not spawn a server when the session started without one (opening a .c file
+     from a .zig session gets no diagnostics until restart). Spawning mid-session is a bigger
+     change than re-pointing and belongs with multi-file sessions.
 
 ## 2026-09-06 — Vim-style modal editing
 - Phase: 5.5 — Goal: modal editing (user request)
