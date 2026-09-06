@@ -50,6 +50,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const batcher = @import("../ui/batcher.zig");
+const capture_mod = @import("capture.zig");
 const mesh_mod = @import("../ui/mesh.zig");
 const math = @import("../core/math.zig");
 const outline = @import("../text/outline.zig");
@@ -960,6 +961,12 @@ pub const Renderer = struct {
 
     /// Next frame slot to use (round-robin over frames_in_flight).
     frame_index: u32 = 0,
+    /// Swapchain image the last successful draw rendered into; what
+    /// `captureFrame` reads back.
+    last_image_index: u32 = 0,
+    /// Set once a draw has completed, so a capture cannot read an image that
+    /// was never rendered.
+    has_presented_image: bool = false,
     /// Set when present reported OUT_OF_DATE/SUBOPTIMAL; rebuilt next draw.
     swapchain_dirty: bool = false,
 
@@ -1247,6 +1254,113 @@ pub const Renderer = struct {
         dev.mesh_index_count = @intCast(indices.len);
     }
 
+    /// The pixels the GPU actually produced for the last presented frame,
+    /// as packed RGBA8, top row first. Answers visual questions that frame
+    /// times and validation logs cannot, without needing the window to be
+    /// visible to anybody.
+    ///
+    /// A one-shot debug path: it waits for the device to go idle and takes a
+    /// staging slot the bump pool never reclaims, so it belongs in a capture
+    /// run, not in a frame loop. HDR output is refused rather than guessed at
+    /// — a float scRGB frame needs a tone map to become an 8-bit image, and
+    /// inventing one here would make the capture a lie.
+    pub fn captureFrame(self: *Renderer, allocator: std.mem.Allocator) ![]u8 {
+        const dev = &self.dev;
+        if (!self.has_presented_image) return error.NothingPresented;
+        const swizzle = switch (dev.format) {
+            u(c.VK_FORMAT_B8G8R8A8_SRGB), u(c.VK_FORMAT_B8G8R8A8_UNORM) => true,
+            u(c.VK_FORMAT_R8G8B8A8_SRGB), u(c.VK_FORMAT_R8G8B8A8_UNORM) => false,
+            else => return error.CaptureFormatUnsupported,
+        };
+        try check(c.vkDeviceWaitIdle(dev.device));
+
+        const width = dev.extent.width;
+        const height = dev.extent.height;
+        const bytes: u64 = @as(u64, width) * height * 4;
+        const staging = try dev.allocator.allocBuffer(
+            bytes,
+            u(c.VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+            u(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        );
+        defer c.vkDestroyBuffer(dev.device, staging.buffer, null);
+
+        var cmd: c.VkCommandBuffer = null;
+        try check(c.vkAllocateCommandBuffers(dev.device, &.{
+            .sType = u(c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO),
+            .commandPool = dev.cmd_pool,
+            .level = u(c.VK_COMMAND_BUFFER_LEVEL_PRIMARY),
+            .commandBufferCount = 1,
+        }, &cmd));
+        defer c.vkFreeCommandBuffers(dev.device, dev.cmd_pool, 1, &cmd);
+        try check(c.vkBeginCommandBuffer(cmd, &.{
+            .sType = u(c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO),
+            .flags = u(c.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+        }));
+        const image = dev.images[self.last_image_index];
+        imgBarrier(
+            cmd,
+            image,
+            u(c.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
+            u(c.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            u(c.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
+            0,
+            u(c.VK_PIPELINE_STAGE_TRANSFER_BIT),
+            u(c.VK_ACCESS_TRANSFER_READ_BIT),
+            u(c.VK_IMAGE_ASPECT_COLOR_BIT),
+        );
+        c.vkCmdCopyImageToBuffer(cmd, image, u(c.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), staging.buffer, 1, &.{
+            .imageSubresource = .{
+                .aspectMask = u(c.VK_IMAGE_ASPECT_COLOR_BIT),
+                .layerCount = 1,
+            },
+            .imageExtent = .{ .width = width, .height = height, .depth = 1 },
+        });
+        // Handed back exactly as the presentation engine expects to find it.
+        imgBarrier(
+            cmd,
+            image,
+            u(c.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            u(c.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
+            u(c.VK_PIPELINE_STAGE_TRANSFER_BIT),
+            u(c.VK_ACCESS_TRANSFER_READ_BIT),
+            u(c.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT),
+            u(c.VK_ACCESS_MEMORY_READ_BIT),
+            u(c.VK_IMAGE_ASPECT_COLOR_BIT),
+        );
+        try check(c.vkEndCommandBuffer(cmd));
+
+        var fence: c.VkFence = null;
+        try check(c.vkCreateFence(dev.device, &.{
+            .sType = u(c.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO),
+        }, null, &fence));
+        defer c.vkDestroyFence(dev.device, fence, null);
+        try check(c.vkQueueSubmit(dev.graphics_queue, 1, &.{
+            .sType = u(c.VK_STRUCTURE_TYPE_SUBMIT_INFO),
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cmd,
+        }, fence));
+        try check(c.vkWaitForFences(dev.device, 1, &fence, c.VK_TRUE, ~@as(u64, 0)));
+
+        const pixels = try allocator.alloc(u8, @intCast(bytes));
+        errdefer allocator.free(pixels);
+        const mapped = staging.mapped orelse return error.FrameBufferNotMapped;
+        @memcpy(pixels, mapped[@intCast(staging.offset)..][0..pixels.len]);
+        if (swizzle) capture_mod.bgraToRgba(pixels) else forceOpaque(pixels);
+        return pixels;
+    }
+
+    /// Swapchain alpha is undefined under an OPAQUE composite; a viewer would
+    /// otherwise render the capture as see-through.
+    fn forceOpaque(pixels: []u8) void {
+        var i: usize = 3;
+        while (i < pixels.len) : (i += 4) pixels[i] = 0xff;
+    }
+
+    /// Extent of what `captureFrame` returns.
+    pub fn captureExtent(self: *const Renderer) [2]u32 {
+        return .{ self.dev.extent.width, self.dev.extent.height };
+    }
+
     /// Occlusion evidence for the depth pass; `frames == 0` when 3D is off.
     pub fn sceneStats(self: *const Renderer) SceneStats {
         return .{
@@ -1353,6 +1467,8 @@ pub const Renderer = struct {
             return self.mapDeviceLost(mapResult(pres));
         }
 
+        self.last_image_index = image_index;
+        self.has_presented_image = true;
         self.frames_presented += 1;
         self.frame_index = (self.frame_index + 1) % frames_in_flight;
     }

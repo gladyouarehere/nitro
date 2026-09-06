@@ -74,7 +74,7 @@ pub const Font = struct {
         const num_glyphs: u32 = if (info.numGlyphs > 0) @intCast(info.numGlyphs) else 0;
         if (num_glyphs == 0) return error.InvalidFont;
 
-        const scale = stb.stbtt_ScaleForPixelHeight(&info, @floatFromInt(pixel_height));
+        const scale = stb.stbtt_ScaleForMappingEmToPixels(&info, @floatFromInt(pixel_height));
 
         var curves_list = std.ArrayList(Curve).empty;
         errdefer curves_list.deinit(allocator);
@@ -219,9 +219,17 @@ pub const Font = struct {
     }
 
     /// Recalculates scale only. Zero allocations, safe on frame path / zoom.
+    ///
+    /// `pixel_height` is the EM size, which is what every editor's "font
+    /// size" means. stb's `ScaleForPixelHeight` maps ascent−descent instead:
+    /// asking it for 20 renders JetBrains Mono at em 15.2px and DejaVu Sans
+    /// at 17.2px — a quarter smaller than the number says, with proportionally
+    /// thinner stems spread across more partially covered pixels. That was
+    /// most of "the text looks blurry"; the renderer was faithfully drawing
+    /// text nobody asked for the size of.
     pub fn setPixelHeight(self: *Font, pixel_height: f32) void {
         if (!std.math.isFinite(pixel_height) or pixel_height <= 0.0) return;
-        self.scale = stb.stbtt_ScaleForPixelHeight(&self.info, pixel_height);
+        self.scale = stb.stbtt_ScaleForMappingEmToPixels(&self.info, pixel_height);
     }
 
     /// Resolves codepoint to an exact scaled Glyph without floor/ceil rounding. Zero allocations.

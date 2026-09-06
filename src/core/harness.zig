@@ -46,6 +46,11 @@ pub const InputEvent = union(enum) {
     /// Ctrl+S: explicit save of a file-backed session. Non-mutating here;
     /// the real editor runner intercepts it.
     save,
+    /// Ctrl+= / Ctrl+- / Ctrl+0: view-level font scaling. Non-mutating — the
+    /// document is unchanged and only the runner's layout size moves.
+    font_increase,
+    font_decrease,
+    font_reset,
 };
 
 /// Render-ready snapshot of the editor content (v1):
@@ -153,6 +158,9 @@ pub const Harness = struct {
             .completion_dismiss,
             .edit_request,
             .save,
+            .font_increase,
+            .font_decrease,
+            .font_reset,
             .hunk_previous,
             .hunk_next,
             .hunk_accept,

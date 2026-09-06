@@ -79,6 +79,21 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             if (!ctrl or repeat or composition_len > 0) return null;
             return .save;
         },
+        // Ctrl+= and Ctrl+- resize the view. Both the main row and the
+        // keypad are accepted, and SDLK_PLUS is what a US layout reports for
+        // Ctrl+Shift+=, which is what most people actually press.
+        c.SDLK_EQUALS, c.SDLK_PLUS, c.SDLK_KP_PLUS => {
+            if (!ctrl or composition_len > 0) return null;
+            return .font_increase;
+        },
+        c.SDLK_MINUS, c.SDLK_KP_MINUS => {
+            if (!ctrl or composition_len > 0) return null;
+            return .font_decrease;
+        },
+        c.SDLK_0, c.SDLK_KP_0 => {
+            if (!ctrl or repeat or composition_len > 0) return null;
+            return .font_reset;
+        },
         c.SDLK_Z => {
             if (!ctrl or repeat) return null;
             return if (shift) .redo else .undo;

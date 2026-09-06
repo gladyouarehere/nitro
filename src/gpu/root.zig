@@ -3,9 +3,12 @@
 
 const std = @import("std");
 
+pub const capture = @import("capture.zig");
 pub const vulkan = @import("vulkan.zig");
 
 test {
+    _ = capture;
     _ = vulkan;
+    std.testing.refAllDecls(capture);
     std.testing.refAllDecls(vulkan);
 }

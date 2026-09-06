@@ -87,6 +87,20 @@ pub fn main(init: std.process.Init) !void {
                     printUsage();
                     return;
                 };
+            } else if (std.mem.eql(u8, arg, "--capture")) {
+                options.capture_path = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--capture-frame")) {
+                const n = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                options.capture_frame = std.fmt.parseInt(u64, n, 10) catch {
+                    printUsage();
+                    return;
+                };
             } else if (std.mem.eql(u8, arg, "--type")) {
                 type_demo = args.next() orelse {
                     printUsage();
@@ -400,7 +414,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
         // Single-source the font path with the interactive runner.
-        const font_path = (editor.run.RunOptions{}).font_path;
+        const font_path = editor.run.resolveFontPath(init.io);
         const stats = try editor.stream.runWithFont(
             init.gpa,
             init.io,

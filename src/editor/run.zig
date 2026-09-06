@@ -109,6 +109,7 @@ const std = @import("std");
 const platform_mod = @import("../platform/sdl.zig");
 const renderer_mod = @import("../gpu/vulkan.zig");
 const batcher_mod = @import("../ui/batcher.zig");
+const capture_mod = @import("../gpu/capture.zig");
 const spring_mod = @import("../ui/root.zig").spring;
 const outline_mod = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
@@ -187,7 +188,14 @@ pub const RunOptions = struct {
     /// Process environment handed to the spawned sidecar child (the Io spawn
     /// layer gives a child an empty environment unless one is provided).
     child_environ: ?*const std.process.Environ.Map = null,
-    font_path: []const u8 = "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    /// Write the presented frame to this path as a PNG (see `capture_frame`).
+    capture_path: ?[]const u8 = null,
+    /// Which presented frame to capture; defaults to the run's last frame.
+    capture_frame: ?u64 = null,
+    /// Explicit font. Null means "walk `font_candidates`", which is how a
+    /// default install gets a monospace face without hard-coding one path
+    /// that may not exist on the machine.
+    font_path: ?[]const u8 = null,
     font_px: u32 = 20,
     /// Static outline zoom. Geometry remains fractional; no raster atlas is
     /// regenerated because the GPU evaluates the same immutable curves.
@@ -350,6 +358,8 @@ pub const RunStats = struct {
     bindless_push_bytes: u32 = 0,
     bindless_resources_resolved: u32 = 0,
     bindless_resources_total: u32 = 0,
+    /// Presented frame written to `capture_path`, or -1 when none was.
+    captured_frame: i64 = -1,
     /// Negotiated swapchain output. Always what the surface actually gave us,
     /// never what was requested: `output_hdr=false` after `--hdr auto` means
     /// the run presented SDR, and the line says so.
@@ -370,8 +380,15 @@ pub const RunStats = struct {
 
 /// Line height = font_px * 1.4 (rounded); baseline sits font_px * 1.1 from
 /// the line top. Correct per-font metrics come with proper line metrics.
-pub const line_height_scale: f32 = 1.4;
-pub const baseline_scale: f32 = 1.1;
+/// Line height as a multiple of the EM size. `font_px` is the em (see
+/// `outline.Font.setPixelHeight`), and the tallest face we ship a default for
+/// spans 1.32 em from ascender to descender, so 1.5 leaves real leading
+/// instead of letting descenders touch the next line's ascenders.
+pub const line_height_scale: f32 = 1.5;
+/// Baseline distance from the line top, as a multiple of the EM size. Must
+/// clear the ascender (1.02 em for JetBrains Mono) and leave the descender
+/// (0.30 em) inside the line box.
+pub const baseline_scale: f32 = 1.15;
 
 pub const top_pad_px: f32 = 8;
 pub const content_left_px: f32 = 8;
@@ -416,6 +433,38 @@ pub fn tokenColor(kind: highlight_mod.TokenKind) [4]u8 {
 }
 
 pub const font_read_limit: std.Io.Limit = .limited(64 * 1024 * 1024);
+
+/// Default font search, in order. A code editor wants a MONOSPACE face: every
+/// column lines up, and the stems of a face drawn for code are heavier than a
+/// UI sans at the same size, which is most of what "crisp" means at 20px.
+/// DejaVuSans is last only so a machine with none of the others still opens.
+pub const font_candidates = [_][]const u8{
+    "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+    "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+};
+
+/// First candidate that exists, so every entry point (editor, headless
+/// demos) picks the same face. Falls back to the last candidate so the error
+/// a caller sees is the honest "that font is not installed".
+pub fn resolveFontPath(io: std.Io) []const u8 {
+    for (font_candidates) |path| {
+        std.Io.Dir.cwd().access(io, path, .{}) catch continue;
+        return path;
+    }
+    return font_candidates[font_candidates.len - 1];
+}
+
+/// Reads the configured font, or the resolved default.
+fn readFont(allocator: std.mem.Allocator, io: std.Io, configured: ?[]const u8) ![]u8 {
+    const path = configured orelse resolveFontPath(io);
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, font_read_limit) catch |err| switch (err) {
+        error.FileNotFound => error.FontNotFound,
+        else => err,
+    };
+}
 /// Read limit for `--file` seeding.
 pub const source_read_limit: std.Io.Limit = .limited(16 * 1024 * 1024);
 /// After a frame's events are applied, recycle text_buf: keep capacity under
@@ -680,6 +729,22 @@ pub fn zoomedLayoutFontPx(base_px: u32, zoom: f32) u32 {
     if (scaled >= @as(f32, @floatFromInt(std.math.maxInt(u32))))
         return std.math.maxInt(u32);
     return @max(1, @as(u32, @intFromFloat(@round(scaled))));
+}
+
+/// Legible bounds for interactive font scaling (Ctrl+= / Ctrl+-).
+pub const min_font_px: f32 = 8;
+pub const max_font_px: f32 = 96;
+
+/// One font-size step. Geometric, so a step feels the same at 10px and at
+/// 40px, and forced to move by at least one pixel so a keypress is never a
+/// no-op that rounds back onto itself. Clamped to a range that stays legible
+/// and keeps the layout arithmetic sane.
+pub fn steppedFontPx(current: f32, direction: i32) f32 {
+    if (direction == 0 or !std.math.isFinite(current)) return current;
+    const factor: f32 = if (direction > 0) 1.125 else 1.0 / 1.125;
+    var next = @round(current * factor);
+    if (next == @round(current)) next = @round(current) + (if (direction > 0) @as(f32, 1) else -1);
+    return std.math.clamp(next, min_font_px, max_font_px);
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,24 +1191,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     });
     defer renderer.deinit();
 
-    const font_bytes = std.Io.Dir.cwd().readFileAlloc(
-        io,
-        options.font_path,
-        allocator,
-        font_read_limit,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return error.FontNotFound,
-        else => return err,
-    };
+    const font_bytes = try readFont(allocator, io, options.font_path);
     defer allocator.free(font_bytes);
 
     if (!std.math.isFinite(options.zoom) or options.zoom < 0.1 or options.zoom > 32.0)
         return error.InvalidZoom;
-    const layout_font_px = zoomedLayoutFontPx(options.font_px, options.zoom);
+    var layout_font_px = zoomedLayoutFontPx(options.font_px, options.zoom);
     if (layout_font_px == 0) return error.InvalidFont;
     var font = try outline_mod.Font.init(allocator, font_bytes, options.font_px);
     defer font.deinit();
-    font.setPixelHeight(@as(f32, @floatFromInt(options.font_px)) * options.zoom);
+    // The exact (possibly fractional) size the outlines are scaled to;
+    // `layout_font_px` is its rounded twin, which the line-height and caret
+    // arithmetic uses so rows stay on whole pixels. Ctrl+= / Ctrl+- move both.
+    const initial_font_px = @as(f32, @floatFromInt(options.font_px)) * options.zoom;
+    var view_font_px = initial_font_px;
+    font.setPixelHeight(view_font_px);
     try renderer.uploadOutlines(font.curves);
 
     var h = harness_mod.Harness.init(allocator);
@@ -1162,6 +1224,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     defer frame_arena.deinit();
     var batcher = batcher_mod.Batcher.init(frame_arena.allocator());
     defer batcher.deinit();
+    var captured_frame: i64 = -1;
 
     // -- per-session state -------------------------------------------------
     const vsync_hz = displayRefreshHz(&platform);
@@ -1524,6 +1587,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 },
                 .edit_request => edit_requested = true,
                 .save => save_requested = true,
+                // View-level zoom. The analytic path scales exact outlines on
+                // the GPU, so this is a scale change and nothing else: no
+                // atlas rebake, no re-upload, no glyph cache to invalidate.
+                .font_increase, .font_decrease, .font_reset => {
+                    view_font_px = switch (event) {
+                        .font_increase => steppedFontPx(view_font_px, 1),
+                        .font_decrease => steppedFontPx(view_font_px, -1),
+                        else => initial_font_px,
+                    };
+                    font.setPixelHeight(view_font_px);
+                    layout_font_px = @max(1, @as(u32, @intFromFloat(@round(view_font_px))));
+                },
                 .hunk_previous => edit_controller.navigate(-1),
                 .hunk_next => edit_controller.navigate(1),
                 .hunk_accept, .hunk_reject => {
@@ -2484,6 +2559,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         }
         if (drew_hunk_control) hunk_control_draw_frames += 1;
 
+        // Framebuffer capture: the pixels the GPU produced, not a compositor
+        // screenshot, so it works for a window nobody is looking at.
+        if (options.capture_path) |path| {
+            const target = options.capture_frame orelse
+                (if (options.max_frames) |max| max - 1 else 0);
+            if (frames == target) {
+                const pixels = try renderer.captureFrame(allocator);
+                defer allocator.free(pixels);
+                const extent = renderer.captureExtent();
+                const png = try capture_mod.encodePng(allocator, pixels, extent[0], extent[1]);
+                defer allocator.free(png);
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
+                captured_frame = @intCast(frames);
+            }
+        }
+
         // -- 11. measure ----------------------------------------------------
         const submit_end_ns = renderer.stats().submit_end_ns;
         const frame_end = nowNs(io);
@@ -2522,6 +2613,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         .input_sample_count = @intCast(input_ring.len),
         .vsync_hz = vsync_hz,
         .device_lost_recoveries = renderer.device_lost_recoveries,
+        .captured_frame = captured_frame,
         .stream_revealed_bytes = stream_revealed,
         .stream_committed = stream_committed,
         .lsp_diag_spans = diag_spans.len,
@@ -2591,13 +2683,42 @@ test "fractional outline zoom keeps a pixel-crisp layout cadence" {
     try testing.expectEqual(@as(u32, 0), zoomedLayoutFontPx(20, std.math.nan(f32)));
 }
 
+test "font size steps geometrically, always moves, and stays legible" {
+    // A step must change the size: at 8px, 8 * 1.125 rounds back to 9, but at
+    // small sizes a rounding that lands back on the same integer would make
+    // the keypress do nothing at all.
+    try testing.expect(steppedFontPx(20, 1) > 20);
+    try testing.expect(steppedFontPx(20, -1) < 20);
+    try testing.expectEqual(@as(f32, 20), steppedFontPx(20, 0));
+    var px: f32 = 10;
+    for (0..6) |_| {
+        const next = steppedFontPx(px, 1);
+        try testing.expect(next > px);
+        px = next;
+    }
+    // Geometric: the same keypress moves more at a larger size.
+    try testing.expect(steppedFontPx(60, 1) - 60 > steppedFontPx(12, 1) - 12);
+    // Clamped at both ends, and a step at the clamp is a no-op rather than a
+    // slow drift out of the legible range.
+    try testing.expectEqual(min_font_px, steppedFontPx(min_font_px, -1));
+    try testing.expectEqual(max_font_px, steppedFontPx(max_font_px, 1));
+    try testing.expectEqual(max_font_px, steppedFontPx(1000, 1));
+    // Non-finite input cannot poison the layout.
+    try testing.expect(std.math.isNan(steppedFontPx(std.math.nan(f32), 1)));
+}
+
 test "content geometry reserves the overlay and floors row capacity" {
-    try testing.expectEqual(@as(f32, 28.0), lineHeight(20));
-    try testing.expectEqual(@as(f32, 22.0), baselineOffset(20));
-    try testing.expectEqual(@as(f32, 100.0), contentTopPx(20));
-    try testing.expectEqual(@as(f32, 700.0), contentHeightPx(800, 20));
+    try testing.expectEqual(@as(f32, 30.0), lineHeight(20));
+    try testing.expectEqual(@as(f32, 23.0), baselineOffset(20));
+    // The line box has to contain the face: ascender above the baseline and
+    // descender below it, for the default monospace face (1.02 / 0.30 em).
+    try testing.expect(baselineOffset(20) >= 20 * 1.02);
+    try testing.expect(lineHeight(20) - baselineOffset(20) >= 20 * 0.30);
+    // 2 * top_pad + overlay_row_count * lineHeight(20) = 16 + 3 * 30.
+    try testing.expectEqual(@as(f32, 106.0), contentTopPx(20));
+    try testing.expectEqual(@as(f32, 694.0), contentHeightPx(800, 20));
     try testing.expectEqual(@as(f32, 0.0), contentHeightPx(99, 20));
-    try testing.expectEqual(@as(usize, 25), linesOnScreen(800, 20));
+    try testing.expectEqual(@as(usize, 23), linesOnScreen(800, 20));
     try testing.expectEqual(@as(usize, 1), linesOnScreen(127, 20));
     try testing.expectEqual(@as(usize, 1), linesOnScreen(0, 20));
 }
@@ -2636,8 +2757,9 @@ test "visibleLineRange intersects animated scroll with the content viewport" {
 }
 
 test "lineTopY transforms document lines through fractional scroll" {
-    try testing.expectEqual(@as(f32, 100), lineTopY(0, 0, 20));
-    try testing.expectEqual(@as(f32, 142), lineTopY(2, 14, 20));
+    try testing.expectEqual(@as(f32, 106), lineTopY(0, 0, 20));
+    // Two lines down (2 * 30) minus 14px of animated scroll.
+    try testing.expectEqual(@as(f32, 152), lineTopY(2, 14, 20));
 }
 
 test "animationDeltaSeconds rejects reversed time and caps stalls" {
@@ -2656,7 +2778,7 @@ test "animationDeltaSeconds rejects reversed time and caps stalls" {
 
 test "renderedCaret adds content origin and subtracts animated scroll" {
     try testing.expectEqual(
-        CaretPoint{ .x = 20.5, .y = 169.5 },
+        CaretPoint{ .x = 20.5, .y = 175.5 },
         renderedCaret(12.5, 84, 14.5, 20),
     );
 }
