@@ -192,6 +192,11 @@ pub const RunOptions = struct {
     /// Static outline zoom. Geometry remains fractional; no raster atlas is
     /// regenerated because the GPU evaluates the same immutable curves.
     zoom: f32 = 1.0,
+    /// HDR swapchain request. `on` fails loudly when the surface cannot
+    /// provide it, so a verification run cannot pass while presenting SDR.
+    hdr: renderer_mod.HdrRequest = .off,
+    /// Display level for SDR white inside an HDR container (cd/m²).
+    sdr_white_nits: f32 = renderer_mod.default_sdr_white_nits,
 };
 
 // ---------------------------------------------------------------------------
@@ -339,6 +344,18 @@ pub const RunStats = struct {
     analytic_gpu_overlap_frames: u64 = 0,
     analytic_gpu_samples: u64 = 0,
     analytic_independent_queue: bool = false,
+    /// Negotiated swapchain output. Always what the surface actually gave us,
+    /// never what was requested: `output_hdr=false` after `--hdr auto` means
+    /// the run presented SDR, and the line says so.
+    output_hdr: bool = false,
+    output_format: u32 = 0,
+    output_color_space: u32 = 0,
+    output_encoding: renderer_mod.OutputEncoding = .passthrough,
+    output_luminance_scale: f32 = 1.0,
+    output_sdr_white_nits: f32 = 0,
+    output_metadata_set: bool = false,
+    output_colorspace_ext: bool = false,
+    output_metadata_ext: bool = false,
 };
 
 // ---------------------------------------------------------------------------
@@ -822,6 +839,30 @@ pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
         ) catch return buf[0..end];
         end += tail.len;
     }
+    if (stats.output_format != 0) {
+        const tail = std.fmt.bufPrint(
+            buf[end..],
+            " output={s} format={d} colorspace={d} encode={s} sdr_white={d:.0}nits lum_scale={d:.4} hdr_metadata={s}",
+            .{
+                if (stats.output_hdr) "hdr-scrgb" else "sdr",
+                stats.output_format,
+                stats.output_color_space,
+                @tagName(stats.output_encoding),
+                stats.output_sdr_white_nits,
+                stats.output_luminance_scale,
+                // Three different facts: SDR has no mastering volume to
+                // declare at all, an HDR swapchain either declared one or
+                // could not because the device lacks the extension.
+                if (!stats.output_hdr)
+                    "n/a"
+                else if (stats.output_metadata_set)
+                    "set"
+                else
+                    "unavailable",
+            },
+        ) catch return buf[0..end];
+        end += tail.len;
+    }
     if (stats.stream_revealed_bytes != 0 or stats.stream_committed) {
         const tail = std.fmt.bufPrint(buf[end..], " stream_revealed={d}B stream_committed={}", .{
             stats.stream_revealed_bytes,
@@ -1060,7 +1101,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
 
     // Renderer init failure (headless/no display) surfaces as-is: this
     // binary IS the interactive product; CI exercises the headless replay.
-    var renderer = try renderer_mod.Renderer.init(allocator, platform.window());
+    var renderer = try renderer_mod.Renderer.init(allocator, platform.window(), .{
+        .hdr = options.hdr,
+        .sdr_white_nits = options.sdr_white_nits,
+    });
     defer renderer.deinit();
 
     const font_bytes = std.Io.Dir.cwd().readFileAlloc(
@@ -2448,6 +2492,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     const frame_p = ringPercentiles(&frame_ring, &scratch);
     const input_p = ringPercentiles(&input_ring, &scratch);
     const analytic = renderer.analyticStats();
+    const output = renderer.outputStats();
     const stats: RunStats = .{
         .frames = frames,
         .frame_p50_ns = frame_p.p50_ns,
@@ -2492,8 +2537,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         .analytic_gpu_overlap_frames = analytic.overlap_frames,
         .analytic_gpu_samples = analytic.samples,
         .analytic_independent_queue = analytic.independent_queue,
+        .output_hdr = output.hdr,
+        .output_format = output.format,
+        .output_color_space = output.color_space,
+        .output_encoding = output.encoding,
+        .output_luminance_scale = output.luminance_scale,
+        .output_sdr_white_nits = output.sdr_white_nits,
+        .output_metadata_set = output.metadata_set,
+        .output_colorspace_ext = output.colorspace_ext,
+        .output_metadata_ext = output.metadata_ext,
     };
-    var stats_buf: [1024]u8 = undefined;
+    var stats_buf: [1536]u8 = undefined;
     std.debug.print("{s}\n", .{formatRunStatsLine(&stats_buf, stats)});
     return stats;
 }

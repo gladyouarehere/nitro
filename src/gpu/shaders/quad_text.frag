@@ -1,6 +1,18 @@
 #version 450
 // Exact signed box-filter area of Bezier outlines. No texture, distance field,
 // flattening tolerance, or fixed-resolution representation is involved.
+//
+// v_color arrives as LINEAR light (text.vert applied the sRGB EOTF), and the
+// analytic coverage is a true geometric area, so the alpha blend the hardware
+// performs is a physically correct linear-light composite. ENCODE says how
+// linear light reaches the attachment:
+//   0 (passthrough) — the attachment encodes for us: an `_SRGB` format applies
+//       the sRGB OETF in hardware, and an scRGB float attachment stores linear
+//       light directly. Hardware blending happens in linear light either way.
+//   1 (srgb_encode) — legacy UNORM + SRGB_NONLINEAR attachment with no
+//       hardware transfer function. The OETF is applied here, so blending
+//       happens in encoded space exactly as it did before HDR support landed.
+layout(constant_id=0) const int ENCODE = 0;
 layout(location=0) in vec2 v_position;
 layout(location=1) in vec4 v_color;
 layout(location=2) flat in uvec2 v_range;
@@ -62,8 +74,13 @@ float area(Prepared c,vec2 origin) {
     }
     return sum;
 }
+vec3 linearToSrgb(vec3 l) {
+    l=clamp(l,0.0,1.0);
+    return mix(l*12.92,1.055*pow(l,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),l));
+}
+vec3 encodeOutput(vec3 l) { return ENCODE==1?linearToSrgb(l):l; }
 void main() {
     float coverage=0;vec2 origin=v_position-vec2(0.5);
     for(uint i=0;i<v_range.y;i++)coverage+=area(curves[v_range.x+i],origin);
-    o_color=v_color*vec4(1,1,1,clamp(abs(coverage),0,1));
+    o_color=vec4(encodeOutput(v_color.rgb),v_color.a*clamp(abs(coverage),0,1));
 }

@@ -50,6 +50,11 @@ const debug_build = builtin.mode == .Debug;
 const validation_layer = "VK_LAYER_KHRONOS_validation";
 const debug_utils_ext = "VK_EXT_debug_utils";
 const swapchain_ext = "VK_KHR_swapchain";
+/// Instance extension. Without it the WSI enumerates ONLY SRGB_NONLINEAR
+/// pairs, so every HDR color space is invisible to surface-format queries.
+const swapchain_colorspace_ext = "VK_EXT_swapchain_colorspace";
+/// Device extension carrying the mastering-display volume to the compositor.
+const hdr_metadata_ext = "VK_EXT_hdr_metadata";
 
 /// C enum/flag constants translate as `c_int`; the translated enum typedefs
 /// are `c_uint` (or `c_int` for VkResult). Adapt at the boundary once, here.
@@ -106,27 +111,139 @@ fn validatePipelineFormat(format: c.VkFormat) !void {
         return error.PipelineFormatUndefined;
 }
 
+/// The pipelines are specialized on the attachment format AND on who applies
+/// the transfer function, so either changing invalidates them.
 fn pipelineReplacementRequired(
     has_pipelines: bool,
     current_format: c.VkFormat,
+    current_encoding: OutputEncoding,
     selected_format: c.VkFormat,
+    selected_encoding: OutputEncoding,
 ) bool {
-    return has_pipelines and current_format != selected_format;
+    return has_pipelines and
+        (current_format != selected_format or current_encoding != selected_encoding);
 }
 
-/// Surface-format pick: prefer B8G8R8A8/R8G8B8A8 UNORM with the default
-/// (non-SRGB, see module docs) color space; any matching UNORM format next;
-/// otherwise the driver's first entry. Returns null for an empty list.
-pub fn pickSurfaceFormat(formats: []const c.VkSurfaceFormatKHR) ?c.VkSurfaceFormatKHR {
+/// How linear light reaches the attachment. The fragment shaders always emit
+/// linear light; this picks who applies the transfer function, and is passed
+/// to both fragment stages as specialization constant 0.
+pub const OutputEncoding = enum(u32) {
+    /// The attachment encodes for us: an `_SRGB` format applies the sRGB OETF
+    /// in hardware, and an scRGB float attachment stores linear light as-is.
+    /// Hardware blending therefore happens in linear light — the physically
+    /// correct composite for coverage-weighted text and alpha fades.
+    passthrough = 0,
+    /// Legacy `_UNORM` + SRGB_NONLINEAR attachment: no hardware transfer
+    /// function exists, so the fragment shader applies the OETF and blending
+    /// happens in encoded space, exactly as it did before HDR support landed.
+    srgb_encode = 1,
+};
+
+/// What the caller asked for. `on` is a hard requirement so a verification run
+/// cannot silently pass in SDR; `auto` takes HDR when the surface offers it.
+pub const HdrRequest = enum { off, auto, on };
+
+/// A negotiated swapchain output configuration.
+pub const Output = struct {
+    format: c.VkFormat,
+    color_space: c.VkColorSpaceKHR,
+    encoding: OutputEncoding,
+    /// True only for a color space this renderer knows how to drive with
+    /// correct blending — currently scRGB (EXTENDED_SRGB_LINEAR) alone.
+    hdr: bool,
+};
+
+/// scRGB defines 1.0 as the 80 cd/m² SDR reference white, so an SDR-authored
+/// UI reaches `nits` by scaling linear light by nits/80. Values above 1.0 are
+/// legal scRGB signal above that reference — this is the HDR headroom.
+pub const scrgb_reference_nits: f32 = 80.0;
+
+/// BT.2408 reference level for graphics/UI white in an HDR container.
+pub const default_sdr_white_nits: f32 = 203.0;
+
+fn isSrgbFormat(format: c.VkFormat) bool {
+    return switch (format) {
+        u(c.VK_FORMAT_R8G8B8A8_SRGB), u(c.VK_FORMAT_B8G8R8A8_SRGB) => true,
+        else => false,
+    };
+}
+
+/// Surface-format pick. HDR first when requested: scRGB
+/// (R16G16B16A16_SFLOAT + EXTENDED_SRGB_LINEAR) is the one HDR color space
+/// this renderer drives, because it is the only one whose stored values are
+/// linear — hardware blending is then correct in a single pass. An HDR10/PQ
+/// attachment would blend in PQ-encoded space, which mangles antialiased
+/// edges and alpha fades, and needs an offscreen linear pass we do not have.
+///
+/// SDR then prefers an `_SRGB` format (hardware OETF, linear blending) over
+/// the legacy `_UNORM` + SRGB_NONLINEAR pair, which still works but blends in
+/// encoded space. Returns null only for an empty list; a caller that demanded
+/// HDR checks `hdr` on the result.
+pub fn pickOutputFormat(
+    formats: []const c.VkSurfaceFormatKHR,
+    request: HdrRequest,
+) ?Output {
     if (formats.len == 0) return null;
+    const srgb_nonlinear: c.VkColorSpaceKHR = u(c.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+    const scrgb: c.VkColorSpaceKHR = u(c.VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
+    const rgba16f: c.VkFormat = u(c.VK_FORMAT_R16G16B16A16_SFLOAT);
+    const bgra_srgb: c.VkFormat = u(c.VK_FORMAT_B8G8R8A8_SRGB);
+    const rgba_srgb: c.VkFormat = u(c.VK_FORMAT_R8G8B8A8_SRGB);
     const bgra_unorm: c.VkFormat = u(c.VK_FORMAT_B8G8R8A8_UNORM);
     const rgba_unorm: c.VkFormat = u(c.VK_FORMAT_R8G8B8A8_UNORM);
-    const srgb_nonlinear: c.VkColorSpaceKHR = u(c.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
-    for (formats) |f| if (f.format == bgra_unorm and f.colorSpace == srgb_nonlinear) return f;
-    for (formats) |f| if (f.format == rgba_unorm and f.colorSpace == srgb_nonlinear) return f;
-    for (formats) |f| if (f.format == bgra_unorm) return f;
-    for (formats) |f| if (f.format == rgba_unorm) return f;
-    return formats[0];
+
+    if (request != .off) {
+        for (formats) |f| if (f.format == rgba16f and f.colorSpace == scrgb)
+            return .{ .format = f.format, .color_space = f.colorSpace, .encoding = .passthrough, .hdr = true };
+    }
+    for (formats) |f| if (f.format == bgra_srgb and f.colorSpace == srgb_nonlinear)
+        return .{ .format = f.format, .color_space = f.colorSpace, .encoding = .passthrough, .hdr = false };
+    for (formats) |f| if (f.format == rgba_srgb and f.colorSpace == srgb_nonlinear)
+        return .{ .format = f.format, .color_space = f.colorSpace, .encoding = .passthrough, .hdr = false };
+    for (formats) |f| if (f.format == bgra_unorm and f.colorSpace == srgb_nonlinear)
+        return .{ .format = f.format, .color_space = f.colorSpace, .encoding = .srgb_encode, .hdr = false };
+    for (formats) |f| if (f.format == rgba_unorm and f.colorSpace == srgb_nonlinear)
+        return .{ .format = f.format, .color_space = f.colorSpace, .encoding = .srgb_encode, .hdr = false };
+    for (formats) |f| if (isSrgbFormat(f.format))
+        return .{ .format = f.format, .color_space = f.colorSpace, .encoding = .passthrough, .hdr = false };
+    for (formats) |f| if (f.format == bgra_unorm or f.format == rgba_unorm)
+        return .{ .format = f.format, .color_space = f.colorSpace, .encoding = .srgb_encode, .hdr = false };
+    const first = formats[0];
+    return .{
+        .format = first.format,
+        .color_space = first.colorSpace,
+        .encoding = if (isSrgbFormat(first.format)) .passthrough else .srgb_encode,
+        .hdr = false,
+    };
+}
+
+/// The linear scale that places SDR white at `sdr_white_nits` on an scRGB
+/// swapchain. SDR output never rescales — its attachment IS the SDR range.
+pub fn outputLuminanceScale(hdr: bool, sdr_white_nits: f32) f32 {
+    if (!hdr) return 1.0;
+    if (!std.math.isFinite(sdr_white_nits) or sdr_white_nits <= 0) return 1.0;
+    return sdr_white_nits / scrgb_reference_nits;
+}
+
+/// sRGB EOTF (IEC 61966-2-1). Kept in lockstep with the GLSL in quad.vert.
+pub fn srgbToLinear(value: f32) f32 {
+    if (!std.math.isFinite(value)) return 0;
+    const s = std.math.clamp(value, 0.0, 1.0);
+    return if (s <= 0.04045) s / 12.92 else std.math.pow(f32, (s + 0.055) / 1.055, 2.4);
+}
+
+/// The clear value the attachment needs, given a UI color authored in
+/// sRGB-encoded terms. A passthrough attachment wants linear light (the
+/// hardware, or the display, applies the transfer function); a manual-encode
+/// attachment is written raw, so it wants the encoded value unchanged.
+pub fn clearColorFor(srgb: [4]f32, encoding: OutputEncoding, scale: f32) [4]f32 {
+    if (encoding == .srgb_encode) return srgb;
+    return .{
+        srgbToLinear(srgb[0]) * scale,
+        srgbToLinear(srgb[1]) * scale,
+        srgbToLinear(srgb[2]) * scale,
+        srgb[3],
+    };
 }
 
 /// Present-mode pick: MAILBOX (triple-buffer, no tearing, lowest latency)
@@ -161,6 +278,17 @@ pub fn pickSwapExtent(
     };
 }
 
+/// Vertex-stage push constants, matching the `PC` block in quad.vert and
+/// text.vert. Both pipelines share one layout, so the block is pushed once
+/// per frame and stays valid across pipeline binds.
+pub const PushConstants = extern struct {
+    /// (2/w, 2/h, -1, -1) — the pixel→NDC transform below.
+    screen: [4]f32,
+    /// x = linear luminance scale (1.0 in SDR). y/z/w are unused padding that
+    /// keeps the GLSL side a plain vec4.
+    output: [4]f32,
+};
+
 /// Pixel→NDC push constant for quad.vert. With Vulkan's standard positive
 /// viewport height, NDC y=-1 is the framebuffer top and y=+1 is the bottom:
 /// u_screen = (2/w, 2/h, -1, -1) maps y-down pixel coordinates directly.
@@ -169,6 +297,13 @@ pub fn screenPushConstant(width: u32, height: u32) [4]f32 {
     const w: f32 = @floatFromInt(width);
     const h: f32 = @floatFromInt(height);
     return .{ 2.0 / w, 2.0 / h, -1.0, -1.0 };
+}
+
+pub fn pushConstantsFor(width: u32, height: u32, luminance_scale: f32) PushConstants {
+    return .{
+        .screen = screenPushConstant(width, height),
+        .output = .{ luminance_scale, 0, 0, 0 },
+    };
 }
 
 /// The exact vertex-shader transform, as a pure function (kept in lockstep
@@ -350,6 +485,30 @@ pub const FrameStats = struct {
     submit_end_ns: u64,
 };
 
+/// Renderer configuration chosen by the caller before the device exists.
+pub const Options = struct {
+    hdr: HdrRequest = .off,
+    /// Display level for SDR white in an HDR container (cd/m²). Ignored in
+    /// SDR, where the attachment already defines the range.
+    sdr_white_nits: f32 = default_sdr_white_nits,
+};
+
+/// What the swapchain actually negotiated. Reported verbatim: a request for
+/// HDR that the surface did not offer must never read as HDR output.
+pub const OutputStats = struct {
+    format: u32,
+    color_space: u32,
+    hdr: bool,
+    encoding: OutputEncoding,
+    luminance_scale: f32,
+    sdr_white_nits: f32,
+    /// The mastering volume actually reached the compositor.
+    metadata_set: bool,
+    /// VK_EXT_swapchain_colorspace / VK_EXT_hdr_metadata availability.
+    colorspace_ext: bool,
+    metadata_ext: bool,
+};
+
 /// Fence-completed GPU timestamp evidence for analytic text preparation and
 /// rendering. Totals deliberately stay raw: callers can report averages
 /// without losing the measured sample count or observed overlap duration.
@@ -509,6 +668,21 @@ const Dev = struct {
     pipe_text: c.VkPipeline = null,
     swapchain: c.VkSwapchainKHR = null,
     format: c.VkFormat = 0,
+    /// The negotiated output configuration behind `format` (color space,
+    /// who applies the transfer function, and whether it is an HDR space).
+    output: Output = .{
+        .format = 0,
+        .color_space = 0,
+        .encoding = .passthrough,
+        .hdr = false,
+    },
+    /// Linear scale placing SDR white at the requested display level.
+    luminance_scale: f32 = 1.0,
+    /// True once vkSetHdrMetadataEXT accepted this swapchain's mastering
+    /// volume. False whenever the extension is absent or output is SDR.
+    hdr_metadata_set: bool = false,
+    /// VK_EXT_hdr_metadata was enabled on the device.
+    hdr_metadata_ext: bool = false,
     present_mode: c.VkPresentModeKHR = 0,
     extent: c.VkExtent2D = .{},
     images: []c.VkImage = &.{},
@@ -533,6 +707,15 @@ pub const Renderer = struct {
     dbg_create: c.PFN_vkCreateDebugUtilsMessengerEXT = null,
     dbg_destroy: c.PFN_vkDestroyDebugUtilsMessengerEXT = null,
     dbg_set_name: c.PFN_vkSetDebugUtilsObjectNameEXT = null,
+    /// VK_EXT_hdr_metadata dispatch (device-level; loaded after the device).
+    set_hdr_metadata: c.PFN_vkSetHdrMetadataEXT = null,
+    /// VK_EXT_swapchain_colorspace was enabled on the instance. Without it
+    /// the WSI never reports an HDR color space, so HDR cannot be negotiated.
+    colorspace_ext: bool = false,
+
+    /// Output configuration, fixed at init and reapplied on every swapchain
+    /// rebuild and device-loss recovery.
+    options: Options = .{},
 
     dev: Dev = .{},
 
@@ -572,7 +755,11 @@ pub const Renderer = struct {
 
     // ------------------------------------------------------------------ //
 
-    pub fn init(allocator: std.mem.Allocator, sdl_window: *anyopaque) !Renderer {
+    pub fn init(
+        allocator: std.mem.Allocator,
+        sdl_window: *anyopaque,
+        options: Options,
+    ) !Renderer {
         // The renderer's ONLY environment lookup: the frame path compares
         // integers that already live in this struct (perf contract rule 2/3).
         const fault = FaultInjector.fromEnv();
@@ -580,20 +767,40 @@ pub const Renderer = struct {
             "nitro/vulkan: device-loss fault injection armed — site={s} frame={d} repeat={d}\n",
             .{ @tagName(fault.site), fault.armed_frame, fault.remaining },
         );
-        var r: Renderer = .{ .gpa = allocator, .sdl_window = sdl_window, .fault = fault };
+        var r: Renderer = .{
+            .gpa = allocator,
+            .sdl_window = sdl_window,
+            .fault = fault,
+            .options = options,
+        };
         errdefer r.deinit();
 
         // -- instance -------------------------------------------------
         var ext_count: u32 = 0;
         const sdl_exts = sdl.SDL_Vulkan_GetInstanceExtensions(&ext_count) orelse
             return error.InstanceExtensionsUnavailable;
-        // SDL's list + VK_EXT_debug_utils in debug builds (naming/messenger).
+        // SDL's list + VK_EXT_debug_utils in debug builds (naming/messenger)
+        // + VK_EXT_swapchain_colorspace, without which the WSI reports only
+        // SRGB_NONLINEAR pairs and no HDR color space can ever be selected.
+        r.colorspace_ext = options.hdr != .off and
+            instanceExtensionAvailable(swapchain_colorspace_ext);
+        if (options.hdr == .on and !r.colorspace_ext)
+            return error.HdrColorSpaceUnsupported;
         var ext_names: [16][*:0]const u8 = undefined;
-        if (ext_count + @intFromBool(debug_build) > ext_names.len)
+        const extra: u32 = @as(u32, @intFromBool(debug_build)) +
+            @as(u32, @intFromBool(r.colorspace_ext));
+        if (ext_count + extra > ext_names.len)
             return error.TooManyInstanceExtensions;
         for (0..ext_count) |i| ext_names[i] = @ptrCast(sdl_exts[i]);
-        if (debug_build) ext_names[ext_count] = debug_utils_ext;
-        const enabled_ext_count: u32 = ext_count + @intFromBool(debug_build);
+        var enabled_ext_count: u32 = ext_count;
+        if (debug_build) {
+            ext_names[enabled_ext_count] = debug_utils_ext;
+            enabled_ext_count += 1;
+        }
+        if (r.colorspace_ext) {
+            ext_names[enabled_ext_count] = swapchain_colorspace_ext;
+            enabled_ext_count += 1;
+        }
 
         // Validation layer only if present on the host (it is not, here).
         var layer_names: [1][*:0]const u8 = .{validation_layer};
@@ -685,6 +892,24 @@ pub const Renderer = struct {
             .acquire_wait_ns = self.last_acquire_wait_ns,
             .submit_ns = self.last_submit_ns,
             .submit_end_ns = self.last_submit_end_ns,
+        };
+    }
+
+    /// What the swapchain actually negotiated — never what was requested.
+    pub fn outputStats(self: *const Renderer) OutputStats {
+        return .{
+            .format = @intCast(self.dev.output.format),
+            .color_space = @intCast(self.dev.output.color_space),
+            .hdr = self.dev.output.hdr,
+            .encoding = self.dev.output.encoding,
+            .luminance_scale = self.dev.luminance_scale,
+            .sdr_white_nits = if (self.dev.output.hdr)
+                self.options.sdr_white_nits
+            else
+                scrgb_reference_nits,
+            .metadata_set = self.dev.hdr_metadata_set,
+            .colorspace_ext = self.colorspace_ext,
+            .metadata_ext = self.dev.hdr_metadata_ext,
         };
     }
 
@@ -934,7 +1159,13 @@ pub const Renderer = struct {
             .imageLayout = u(c.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
             .loadOp = u(c.VK_ATTACHMENT_LOAD_OP_CLEAR),
             .storeOp = u(c.VK_ATTACHMENT_STORE_OP_STORE),
-            .clearValue = .{ .color = .{ .float32 = clear } },
+            // `clear` is authored in the same sRGB-encoded terms as every UI
+            // color; the attachment decides what it actually needs.
+            .clearValue = .{ .color = .{ .float32 = clearColorFor(
+                clear,
+                dev.output.encoding,
+                dev.luminance_scale,
+            ) } },
         };
         // No depth attachment in v1 (decision #4: per-pass toggle when 3D
         // lands — add a pDepthAttachment here, not a new architecture).
@@ -958,13 +1189,13 @@ pub const Renderer = struct {
 
         // Same transform for every op this frame (set once; both pipelines
         // share the layout, so the push constant stays valid across binds).
-        const pc = screenPushConstant(dev.extent.width, dev.extent.height);
+        const pc = pushConstantsFor(dev.extent.width, dev.extent.height, dev.luminance_scale);
         c.vkCmdPushConstants(
             cmd,
             dev.pipe_layout,
             u(c.VK_SHADER_STAGE_VERTEX_BIT),
             0,
-            @sizeOf([4]f32),
+            @sizeOf(PushConstants),
             @ptrCast(&pc),
         );
         const vtx = frame.vertices orelse return error.FrameBuffersMissing;
@@ -1054,6 +1285,20 @@ pub const Renderer = struct {
     // Instance-level helpers
     // ------------------------------------------------------------------ //
 
+    /// VK_INCOMPLETE (>=0, so not an error) is fine: a truncated list only
+    /// risks a false negative, which degrades to SDR rather than misreporting.
+    fn instanceExtensionAvailable(name: []const u8) bool {
+        var count: u32 = 0;
+        if (c.vkEnumerateInstanceExtensionProperties(null, &count, null) < 0) return false;
+        var buf: [64]c.VkExtensionProperties = undefined;
+        if (count > buf.len) count = buf.len;
+        if (c.vkEnumerateInstanceExtensionProperties(null, &count, &buf) < 0) return false;
+        for (buf[0..count]) |e| {
+            if (std.mem.eql(u8, std.mem.sliceTo(&e.extensionName, 0), name)) return true;
+        }
+        return false;
+    }
+
     fn instanceLayerAvailable(name: []const u8) bool {
         var count: u32 = 0;
         if (c.vkEnumerateInstanceLayerProperties(&count, null) != c.VK_SUCCESS) return false;
@@ -1131,7 +1376,7 @@ pub const Renderer = struct {
                 );
                 continue;
             }
-            if (!deviceHasSwapchainExt(pd)) {
+            if (!deviceHasSwapchainExt(self.gpa, pd)) {
                 std.debug.print("nitro/vulkan: device {} rejected: no swapchain ext\n", .{i});
                 continue;
             }
@@ -1155,19 +1400,36 @@ pub const Renderer = struct {
         return best orelse error.NoVulkanDevice;
     }
 
-    fn deviceHasSwapchainExt(pd: c.VkPhysicalDevice) bool {
+    /// Reports which of `names` the device exposes, in order. The full list is
+    /// heap-queried rather than scanned in a fixed buffer: NVIDIA exposes well
+    /// over 200 device extensions, and a truncated scan silently loses the
+    /// ones sorted late — VK_EXT_hdr_metadata among them.
+    fn queryDeviceExtensions(
+        gpa: std.mem.Allocator,
+        pd: c.VkPhysicalDevice,
+        names: []const []const u8,
+        present: []bool,
+    ) void {
+        @memset(present, false);
         var count: u32 = 0;
-        if (c.vkEnumerateDeviceExtensionProperties(pd, null, &count, null) != c.VK_SUCCESS) return false;
-        var buf: [128]c.VkExtensionProperties = undefined;
-        var n: u32 = @min(count, buf.len);
-        const status = c.vkEnumerateDeviceExtensionProperties(pd, null, &n, &buf);
-        // VK_INCOMPLETE means the driver has more than `n` entries; the
-        // first `n` are still valid. NVIDIA exposes >64 — do not reject.
-        if (status != c.VK_SUCCESS and status != c.VK_INCOMPLETE) return false;
-        for (buf[0..n]) |ext| {
-            if (std.mem.eql(u8, std.mem.sliceTo(&ext.extensionName, 0), swapchain_ext)) return true;
+        if (c.vkEnumerateDeviceExtensionProperties(pd, null, &count, null) < 0) return;
+        if (count == 0) return;
+        const buf = gpa.alloc(c.VkExtensionProperties, count) catch return;
+        defer gpa.free(buf);
+        var n: u32 = count;
+        if (c.vkEnumerateDeviceExtensionProperties(pd, null, &n, buf.ptr) < 0) return;
+        for (buf[0..@min(n, count)]) |ext| {
+            const have = std.mem.sliceTo(&ext.extensionName, 0);
+            for (names, 0..) |name, i| {
+                if (std.mem.eql(u8, have, name)) present[i] = true;
+            }
         }
-        return false;
+    }
+
+    fn deviceHasSwapchainExt(gpa: std.mem.Allocator, pd: c.VkPhysicalDevice) bool {
+        var present: [1]bool = undefined;
+        queryDeviceExtensions(gpa, pd, &.{swapchain_ext}, &present);
+        return present[0];
     }
 
     const QueueFamilies = struct { graphics: u32, present: u32, compute: u32, compute_index: u32, timestamp_bits: u32 };
@@ -1285,7 +1547,14 @@ pub const Renderer = struct {
             };
             queue_info_count += 1;
         }
-        const device_exts = [_][*:0]const u8{swapchain_ext};
+        // VK_EXT_hdr_metadata is requested only alongside a usable HDR color
+        // space: the mastering volume it carries is meaningless on an SDR
+        // swapchain, and enabling unused extensions buys nothing.
+        var ext_present: [1]bool = undefined;
+        queryDeviceExtensions(self.gpa, self.physical_device, &.{hdr_metadata_ext}, &ext_present);
+        dev.hdr_metadata_ext = self.colorspace_ext and ext_present[0];
+        var device_exts: [2][*:0]const u8 = .{ swapchain_ext, hdr_metadata_ext };
+        const device_ext_count: u32 = if (dev.hdr_metadata_ext) 2 else 1;
         var vulkan13_features = std.mem.zeroes(c.VkPhysicalDeviceVulkan13Features);
         vulkan13_features.sType = u(c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
         vulkan13_features.dynamicRendering = c.VK_TRUE;
@@ -1294,10 +1563,14 @@ pub const Renderer = struct {
             .pNext = @ptrCast(&vulkan13_features),
             .queueCreateInfoCount = queue_info_count,
             .pQueueCreateInfos = &queue_infos,
-            .enabledExtensionCount = 1,
+            .enabledExtensionCount = device_ext_count,
             .ppEnabledExtensionNames = @ptrCast(&device_exts),
             .pEnabledFeatures = null,
         }, null, &dev.device));
+        self.set_hdr_metadata = if (dev.hdr_metadata_ext)
+            @ptrCast(c.vkGetDeviceProcAddr(dev.device, "vkSetHdrMetadataEXT"))
+        else
+            null;
         c.vkGetDeviceQueue(dev.device, dev.graphics_family, 0, &dev.graphics_queue);
         c.vkGetDeviceQueue(dev.device, dev.present_family, 0, &dev.present_queue);
         c.vkGetDeviceQueue(dev.device, dev.compute_family, choice.compute_index, &dev.compute_queue);
@@ -1359,7 +1632,7 @@ pub const Renderer = struct {
                 const push_ranges = [_]c.VkPushConstantRange{.{
                     .stageFlags = u(c.VK_SHADER_STAGE_VERTEX_BIT),
                     .offset = 0,
-                    .size = @sizeOf([4]f32),
+                    .size = @sizeOf(PushConstants),
                 }};
                 break :blk &push_ranges;
             },
@@ -1368,7 +1641,7 @@ pub const Renderer = struct {
         // The real swapchain format must be committed before either dynamic-
         // rendering pipeline is created.
         try self.createSwapchain();
-        try self.replacePipelines(dev.format);
+        try self.replacePipelines(dev.format, dev.output.encoding);
         const compute_module = try createShaderModule(dev.device, &glyph_comp_spv);
         defer c.vkDestroyShaderModule(dev.device, compute_module, null);
         try check(c.vkCreateComputePipelines(dev.device, null, 1, &.{
@@ -1458,6 +1731,8 @@ pub const Renderer = struct {
         dev.allocator.deinit();
         c.vkDestroyDevice(dev.device, null);
         dev.* = .{ .allocator = .{ .gpa = self.gpa } };
+        // Device-scoped dispatch dies with the device; initDevice reloads it.
+        self.set_hdr_metadata = null;
         self.physical_device = null;
     }
     const PipelineSet = struct {
@@ -1465,7 +1740,11 @@ pub const Renderer = struct {
         text: c.VkPipeline,
     };
 
-    fn createPipelines(self: *Renderer, format: c.VkFormat) !PipelineSet {
+    fn createPipelines(
+        self: *Renderer,
+        format: c.VkFormat,
+        encoding: OutputEncoding,
+    ) !PipelineSet {
         try validatePipelineFormat(format);
         const dev = &self.dev;
         const vert_mod = try createShaderModule(dev.device, &quad_vert_spv);
@@ -1477,9 +1756,9 @@ pub const Renderer = struct {
         const text_vert = try createShaderModule(dev.device, &text_vert_spv);
         defer c.vkDestroyShaderModule(dev.device, text_vert, null);
 
-        const solid = try self.createQuadPipeline(vert_mod, solid_mod, format);
+        const solid = try self.createQuadPipeline(vert_mod, solid_mod, format, encoding);
         errdefer c.vkDestroyPipeline(dev.device, solid, null);
-        const text = try self.createQuadPipeline(text_vert, text_mod, format);
+        const text = try self.createQuadPipeline(text_vert, text_mod, format, encoding);
         return .{ .solid = solid, .text = text };
     }
 
@@ -1499,8 +1778,8 @@ pub const Renderer = struct {
         if (old_text != null) c.vkDestroyPipeline(dev.device, old_text, null);
     }
 
-    fn replacePipelines(self: *Renderer, format: c.VkFormat) !void {
-        const replacement = try self.createPipelines(format);
+    fn replacePipelines(self: *Renderer, format: c.VkFormat, encoding: OutputEncoding) !void {
+        const replacement = try self.createPipelines(format, encoding);
         self.installPipelines(replacement);
     }
 
@@ -1509,6 +1788,7 @@ pub const Renderer = struct {
         vert_module: c.VkShaderModule,
         frag_module: c.VkShaderModule,
         format: c.VkFormat,
+        encoding: OutputEncoding,
     ) !c.VkPipeline {
         try validatePipelineFormat(format);
         const dev = &self.dev;
@@ -1585,6 +1865,21 @@ pub const Renderer = struct {
             .colorAttachmentCount = 1,
             .pColorAttachmentFormats = &format,
         };
+        // constant_id 0 in both fragment shaders: 0 = passthrough (the
+        // attachment encodes), 1 = apply the sRGB OETF here. Specializing
+        // rather than branching keeps the encode out of the inner loop.
+        const encode_value: u32 = @intFromEnum(encoding);
+        const spec_entries = [_]c.VkSpecializationMapEntry{.{
+            .constantID = 0,
+            .offset = 0,
+            .size = @sizeOf(u32),
+        }};
+        const spec_info = c.VkSpecializationInfo{
+            .mapEntryCount = spec_entries.len,
+            .pMapEntries = &spec_entries,
+            .dataSize = @sizeOf(u32),
+            .pData = @ptrCast(&encode_value),
+        };
         const shader_stages = [_]c.VkPipelineShaderStageCreateInfo{
             .{
                 .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO),
@@ -1597,6 +1892,7 @@ pub const Renderer = struct {
                 .stage = u(c.VK_SHADER_STAGE_FRAGMENT_BIT),
                 .module = frag_module,
                 .pName = "main",
+                .pSpecializationInfo = &spec_info,
             },
         };
         const vertex_input = c.VkPipelineVertexInputStateCreateInfo{
@@ -1655,9 +1951,13 @@ pub const Renderer = struct {
         var formats: [64]c.VkSurfaceFormatKHR = undefined;
         if (format_count > formats.len) format_count = formats.len;
         try check(c.vkGetPhysicalDeviceSurfaceFormatsKHR(self.physical_device, self.surface, &format_count, &formats));
-        const surface_format = pickSurfaceFormat(formats[0..format_count]) orelse
+        const output = pickOutputFormat(formats[0..format_count], self.options.hdr) orelse
             return error.SurfaceFormatUnsupported;
-        try validatePipelineFormat(surface_format.format);
+        // `--hdr on` is a hard requirement: a verification run must never
+        // report success while quietly presenting SDR.
+        if (self.options.hdr == .on and !output.hdr) return error.HdrColorSpaceUnsupported;
+        try validatePipelineFormat(output.format);
+        const luminance_scale = outputLuminanceScale(output.hdr, self.options.sdr_white_nits);
 
         var mode_count: u32 = 0;
         try check(c.vkGetPhysicalDeviceSurfacePresentModesKHR(self.physical_device, self.surface, &mode_count, null));
@@ -1683,8 +1983,13 @@ pub const Renderer = struct {
         // by the device for a subsequent retry.
         const has_pipelines = dev.pipe_solid != null or dev.pipe_text != null;
         var replacement: ?PipelineSet = null;
-        if (pipelineReplacementRequired(has_pipelines, dev.format, surface_format.format))
-            replacement = try self.createPipelines(surface_format.format);
+        if (pipelineReplacementRequired(
+            has_pipelines,
+            dev.format,
+            dev.output.encoding,
+            output.format,
+            output.encoding,
+        )) replacement = try self.createPipelines(output.format, output.encoding);
         errdefer if (replacement) |pipelines| self.destroyPipelines(pipelines);
 
         // Keep the existing destroy-then-create policy: a surface cannot have
@@ -1695,8 +2000,8 @@ pub const Renderer = struct {
             .sType = u(c.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR),
             .surface = self.surface,
             .minImageCount = image_count,
-            .imageFormat = surface_format.format,
-            .imageColorSpace = surface_format.colorSpace,
+            .imageFormat = output.format,
+            .imageColorSpace = output.color_space,
             .imageExtent = extent,
             .imageArrayLayers = 1,
             .imageUsage = u(c.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
@@ -1730,7 +2035,7 @@ pub const Renderer = struct {
                 .sType = u(c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO),
                 .image = image,
                 .viewType = u(c.VK_IMAGE_VIEW_TYPE_2D),
-                .format = surface_format.format,
+                .format = output.format,
                 .subresourceRange = .{
                     .aspectMask = u(c.VK_IMAGE_ASPECT_COLOR_BIT),
                     .levelCount = 1,
@@ -1756,13 +2061,47 @@ pub const Renderer = struct {
         // Commit is non-fallible: after this point the device owns every new
         // handle and both pipelines, when replaced, target the new format.
         dev.swapchain = new_swapchain;
-        dev.format = surface_format.format;
+        dev.format = output.format;
+        dev.output = output;
+        dev.luminance_scale = luminance_scale;
         dev.present_mode = present_mode;
         dev.extent = extent;
         dev.images = images;
         dev.views = views;
         dev.present_ready = present_ready;
         if (replacement) |pipelines| self.installPipelines(pipelines);
+        // Metadata is per-swapchain: every rebuild (resize, device loss)
+        // re-declares the mastering volume.
+        self.applyHdrMetadata();
+    }
+
+    /// Declare the mastering-display volume for an HDR swapchain. The UI is
+    /// authored with sRGB/BT.709 primaries at D65, and the brightest signal it
+    /// can emit is SDR white at the configured level — reporting a peak we
+    /// cannot actually produce would invite the display to tone-map against a
+    /// volume that does not exist.
+    fn applyHdrMetadata(self: *Renderer) void {
+        const dev = &self.dev;
+        dev.hdr_metadata_set = false;
+        if (!dev.output.hdr) return;
+        const f = self.set_hdr_metadata orelse return;
+        const peak = self.options.sdr_white_nits;
+        const metadata = c.VkHdrMetadataEXT{
+            .sType = u(c.VK_STRUCTURE_TYPE_HDR_METADATA_EXT),
+            .displayPrimaryRed = .{ .x = 0.640, .y = 0.330 },
+            .displayPrimaryGreen = .{ .x = 0.300, .y = 0.600 },
+            .displayPrimaryBlue = .{ .x = 0.150, .y = 0.060 },
+            .whitePoint = .{ .x = 0.3127, .y = 0.3290 },
+            .maxLuminance = peak,
+            .minLuminance = 0.0001,
+            .maxContentLightLevel = peak,
+            // Flat UI, mostly dark ground: the frame average sits far below
+            // the peak. Half of SDR white is a deliberately conservative,
+            // non-fabricated stand-in for a measured histogram.
+            .maxFrameAverageLightLevel = peak * 0.5,
+        };
+        f(dev.device, 1, one(c.VkSwapchainKHR, dev.swapchain), one(c.VkHdrMetadataEXT, metadata));
+        dev.hdr_metadata_set = true;
     }
 
     fn destroySwapchainObjects(self: *Renderer) void {
@@ -1875,9 +2214,13 @@ test "pipeline format guard and replacement decision" {
 
     try testing.expectError(error.PipelineFormatUndefined, validatePipelineFormat(undefined_format));
     try validatePipelineFormat(bgra);
-    try testing.expect(!pipelineReplacementRequired(false, undefined_format, bgra));
-    try testing.expect(!pipelineReplacementRequired(true, bgra, bgra));
-    try testing.expect(pipelineReplacementRequired(true, bgra, rgba));
+    try testing.expect(!pipelineReplacementRequired(false, undefined_format, .passthrough, bgra, .passthrough));
+    try testing.expect(!pipelineReplacementRequired(true, bgra, .passthrough, bgra, .passthrough));
+    try testing.expect(pipelineReplacementRequired(true, bgra, .passthrough, rgba, .passthrough));
+    // The fragment stages are specialized on the encoding too, so switching
+    // who applies the transfer function invalidates them at the same format.
+    try testing.expect(pipelineReplacementRequired(true, bgra, .passthrough, bgra, .srgb_encode));
+    try testing.expect(pipelineReplacementRequired(true, bgra, .srgb_encode, bgra, .passthrough));
 }
 
 test "frozen Vertex layout: 20 bytes, pos/uv/color at 0/8/16" {
@@ -1895,9 +2238,11 @@ test "embedded SPIR-V blobs start with the SPIR-V magic and are word-aligned" {
     }
 }
 
-test "pickSurfaceFormat preference order" {
-    const bgra: c.VkFormat = u(c.VK_FORMAT_B8G8R8A8_UNORM);
-    const rgba: c.VkFormat = u(c.VK_FORMAT_R8G8B8A8_UNORM);
+test "pickOutputFormat prefers hardware-encoding SDR attachments" {
+    const bgra_unorm: c.VkFormat = u(c.VK_FORMAT_B8G8R8A8_UNORM);
+    const rgba_unorm: c.VkFormat = u(c.VK_FORMAT_R8G8B8A8_UNORM);
+    const bgra_srgb: c.VkFormat = u(c.VK_FORMAT_B8G8R8A8_SRGB);
+    const rgba_srgb: c.VkFormat = u(c.VK_FORMAT_R8G8B8A8_SRGB);
     const srgb: c.VkColorSpaceKHR = u(c.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
     const other_fmt: c.VkFormat = u(c.VK_FORMAT_A2R10G10B10_UNORM_PACK32);
     const mk = struct {
@@ -1906,35 +2251,148 @@ test "pickSurfaceFormat preference order" {
         }
     }.f;
 
-    try testing.expectEqual(@as(?c.VkSurfaceFormatKHR, null), pickSurfaceFormat(&.{}));
+    try testing.expectEqual(@as(?Output, null), pickOutputFormat(&.{}, .off));
 
+    // An _SRGB attachment wins: the hardware applies the OETF, which is what
+    // makes the alpha blend a linear-light composite.
     const list = [_]c.VkSurfaceFormatKHR{
         mk(other_fmt, srgb),
-        mk(rgba, srgb),
-        mk(bgra, u(c.VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)),
-        mk(bgra, srgb), // preferred
+        mk(rgba_unorm, srgb),
+        mk(bgra_unorm, srgb),
+        mk(bgra_srgb, srgb), // preferred
     };
-    const picked = pickSurfaceFormat(&list).?;
-    try testing.expectEqual(bgra, picked.format);
-    try testing.expectEqual(srgb, picked.colorSpace);
+    const picked = pickOutputFormat(&list, .off).?;
+    try testing.expectEqual(bgra_srgb, picked.format);
+    try testing.expectEqual(srgb, picked.color_space);
+    try testing.expectEqual(OutputEncoding.passthrough, picked.encoding);
+    try testing.expect(!picked.hdr);
 
-    // Without the BGRA/SRGB_NONLINEAR pair, the RGBA/SRGB_NONLINEAR wins.
-    const list2 = [_]c.VkSurfaceFormatKHR{
-        mk(bgra, u(c.VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)),
-        mk(rgba, srgb),
-    };
-    try testing.expectEqual(rgba, pickSurfaceFormat(&list2).?.format);
+    // BGRA before RGBA at equal capability.
+    const list2 = [_]c.VkSurfaceFormatKHR{ mk(rgba_srgb, srgb), mk(bgra_srgb, srgb) };
+    try testing.expectEqual(bgra_srgb, pickOutputFormat(&list2, .off).?.format);
 
-    // Any-UNORM fallback beats "first entry".
-    const list3 = [_]c.VkSurfaceFormatKHR{
-        mk(other_fmt, srgb),
-        mk(rgba, u(c.VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)),
-    };
-    try testing.expectEqual(rgba, pickSurfaceFormat(&list3).?.format);
+    // Without any _SRGB format, the legacy UNORM pair still works — but the
+    // shader must encode, which is exactly the pre-HDR behaviour.
+    const list3 = [_]c.VkSurfaceFormatKHR{ mk(other_fmt, srgb), mk(rgba_unorm, srgb) };
+    const legacy = pickOutputFormat(&list3, .off).?;
+    try testing.expectEqual(rgba_unorm, legacy.format);
+    try testing.expectEqual(OutputEncoding.srgb_encode, legacy.encoding);
 
-    // Last resort: the driver's first entry.
+    // Last resort: the driver's first entry, with the encoding inferred from
+    // whether that format carries a transfer function of its own.
     const list4 = [_]c.VkSurfaceFormatKHR{mk(other_fmt, srgb)};
-    try testing.expectEqual(other_fmt, pickSurfaceFormat(&list4).?.format);
+    const fallback = pickOutputFormat(&list4, .off).?;
+    try testing.expectEqual(other_fmt, fallback.format);
+    try testing.expectEqual(OutputEncoding.srgb_encode, fallback.encoding);
+    try testing.expect(!fallback.hdr);
+}
+
+test "pickOutputFormat takes scRGB only when HDR is requested and offered" {
+    const bgra_srgb: c.VkFormat = u(c.VK_FORMAT_B8G8R8A8_SRGB);
+    const rgba16f: c.VkFormat = u(c.VK_FORMAT_R16G16B16A16_SFLOAT);
+    const a2b10: c.VkFormat = u(c.VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    const srgb: c.VkColorSpaceKHR = u(c.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+    const scrgb: c.VkColorSpaceKHR = u(c.VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
+    const pq: c.VkColorSpaceKHR = u(c.VK_COLOR_SPACE_HDR10_ST2084_EXT);
+    const mk = struct {
+        fn f(format: c_uint, color: c_uint) c.VkSurfaceFormatKHR {
+            return .{ .format = format, .colorSpace = color };
+        }
+    }.f;
+
+    const hdr_surface = [_]c.VkSurfaceFormatKHR{
+        mk(bgra_srgb, srgb),
+        mk(a2b10, pq),
+        mk(rgba16f, scrgb),
+    };
+
+    // Not requested: HDR is never taken by accident.
+    const sdr = pickOutputFormat(&hdr_surface, .off).?;
+    try testing.expectEqual(bgra_srgb, sdr.format);
+    try testing.expect(!sdr.hdr);
+
+    for ([_]HdrRequest{ .auto, .on }) |request| {
+        const hdr = pickOutputFormat(&hdr_surface, request).?;
+        try testing.expectEqual(rgba16f, hdr.format);
+        try testing.expectEqual(scrgb, hdr.color_space);
+        // scRGB stores linear light, so nothing re-encodes it.
+        try testing.expectEqual(OutputEncoding.passthrough, hdr.encoding);
+        try testing.expect(hdr.hdr);
+    }
+
+    // HDR10/PQ alone is NOT accepted as HDR: hardware blending would run in
+    // PQ-encoded space. Requesting HDR on such a surface yields SDR, and the
+    // caller turns that into a hard error for `--hdr on`.
+    const pq_only = [_]c.VkSurfaceFormatKHR{ mk(bgra_srgb, srgb), mk(a2b10, pq) };
+    const degraded = pickOutputFormat(&pq_only, .on).?;
+    try testing.expect(!degraded.hdr);
+    try testing.expectEqual(bgra_srgb, degraded.format);
+}
+
+test "luminance scale places SDR white at the requested display level" {
+    // SDR never rescales: its attachment already defines the range.
+    try testing.expectEqual(@as(f32, 1.0), outputLuminanceScale(false, 203));
+    try testing.expectEqual(@as(f32, 1.0), outputLuminanceScale(false, 1000));
+    // scRGB unity is 80 nits, so 203-nit UI white is signal 2.5375.
+    try testing.expectEqual(@as(f32, 2.5375), outputLuminanceScale(true, 203));
+    try testing.expectEqual(@as(f32, 1.0), outputLuminanceScale(true, 80));
+    // Above scRGB unity is the point: this is signal beyond the SDR reference.
+    try testing.expect(outputLuminanceScale(true, 400) > 1.0);
+    // Nonsense never silently darkens the UI to nothing.
+    try testing.expectEqual(@as(f32, 1.0), outputLuminanceScale(true, 0));
+    try testing.expectEqual(@as(f32, 1.0), outputLuminanceScale(true, -5));
+    try testing.expectEqual(@as(f32, 1.0), outputLuminanceScale(true, std.math.nan(f32)));
+}
+
+test "sRGB EOTF matches the GLSL in quad.vert at the segment boundary" {
+    try testing.expectEqual(@as(f32, 0.0), srgbToLinear(0.0));
+    try testing.expectEqual(@as(f32, 1.0), srgbToLinear(1.0));
+    // Linear segment below the 0.04045 knee.
+    try testing.expectApproxEqAbs(@as(f32, 0.04045 / 12.92), srgbToLinear(0.04045), 1e-7);
+    // The two segments meet: no step at the knee.
+    try testing.expectApproxEqAbs(srgbToLinear(0.04045), srgbToLinear(0.0404501), 1e-6);
+    // Mid grey is the familiar ~0.2140 (sRGB 0.5), not 0.5.
+    try testing.expectApproxEqAbs(@as(f32, 0.21404), srgbToLinear(0.5), 1e-5);
+    // The editor ground: 0.07 encoded is far darker in linear light.
+    try testing.expectApproxEqAbs(@as(f32, 0.005981), srgbToLinear(0.07), 1e-5);
+    // Out-of-range and non-finite inputs clamp rather than produce NaN.
+    try testing.expectEqual(@as(f32, 0.0), srgbToLinear(-1.0));
+    try testing.expectEqual(@as(f32, 1.0), srgbToLinear(2.0));
+    try testing.expectEqual(@as(f32, 0.0), srgbToLinear(std.math.nan(f32)));
+}
+
+test "clear colour follows the attachment, not the authored encoding" {
+    const authored = [4]f32{ 0.07, 0.07, 0.09, 1.0 };
+
+    // Manual-encode attachment is written raw: the authored value passes
+    // through untouched, preserving the pre-HDR appearance exactly.
+    try testing.expectEqual(authored, clearColorFor(authored, .srgb_encode, 1.0));
+
+    // A passthrough SDR attachment applies the OETF itself, so it must be
+    // handed linear light — otherwise the ground washes out badly.
+    const sdr = clearColorFor(authored, .passthrough, 1.0);
+    try testing.expectApproxEqAbs(srgbToLinear(0.07), sdr[0], 1e-7);
+    try testing.expectApproxEqAbs(srgbToLinear(0.09), sdr[2], 1e-7);
+    try testing.expectEqual(@as(f32, 1.0), sdr[3]);
+    try testing.expect(sdr[0] < authored[0]);
+
+    // HDR scales linear light; alpha is never a colour and never scales.
+    const hdr = clearColorFor(authored, .passthrough, 2.5375);
+    try testing.expectApproxEqAbs(sdr[0] * 2.5375, hdr[0], 1e-7);
+    try testing.expectEqual(@as(f32, 1.0), hdr[3]);
+}
+
+test "push constants keep the screen transform and carry the luminance scale" {
+    // The vertex block is one vec4 pair; the range the pipeline layout
+    // declares must cover both or the scale never reaches the shader.
+    try testing.expectEqual(@as(usize, 32), @sizeOf(PushConstants));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(PushConstants, "screen"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(PushConstants, "output"));
+
+    const pc = pushConstantsFor(800, 600, 2.5375);
+    try testing.expectEqual(screenPushConstant(800, 600), pc.screen);
+    try testing.expectEqual(@as(f32, 2.5375), pc.output[0]);
+    try testing.expectEqual(@as(f32, 1.0), pushConstantsFor(800, 600, 1.0).output[0]);
 }
 
 test "pickPresentMode prefers MAILBOX, falls back to mandatory FIFO" {

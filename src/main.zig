@@ -14,6 +14,9 @@
 //!   `--ai-model`, `--ai-base-url`, and `--sidecar`: Ctrl+Space requests a
 //!   ghost, Ctrl+E requests a streamed line edit, Tab accepts a ghost, Escape
 //!   dismisses, and Alt+Up/Down/Enter/Backspace operate hunk review.
+//!   `--hdr auto|on` requests an scRGB HDR swapchain (`on` fails rather than
+//!   silently presenting SDR) and `--sdr-white NITS` sets where SDR white
+//!   lands inside that HDR container.
 //! - `nitro stream [--frames N] [--cps F] [--at N] [--text TEXT]`: the
 //!   headless deterministic Phase 2 insert-expand plus deletion-collapse demo
 //!   (no window, fixed frame deltas); prints one statistics line for each.
@@ -37,7 +40,8 @@ pub const version = "0.0.0";
 fn printUsage() void {
     std.debug.print(
         "usage: nitro [run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT] [--cps F] [--chunk N] [--chunk-frames N]\n" ++
-            "                  [--zoom FLOAT] [--ghost TEXT] [--ghost-accept-frame N] [--save-frame N]\n" ++
+            "                  [--zoom FLOAT] [--hdr off|auto|on] [--sdr-white NITS]\n" ++
+            "                  [--ghost TEXT] [--ghost-accept-frame N] [--save-frame N]\n" ++
             "                  [--edit TEXT] [--edit-revise TEXT] [--edit-all] [--edit-decisions ar...]\n" ++
             "                  [--ai-provider NAME] [--ai-model NAME] [--ai-base-url URL] [--sidecar PATH]\n" ++
             "             | stream [--frames N] [--cps F] [--at N] [--text TEXT]\n" ++
@@ -98,6 +102,37 @@ pub fn main(init: std.process.Init) !void {
                     return;
                 }
                 options.zoom = z;
+            } else if (std.mem.eql(u8, arg, "--hdr")) {
+                const v = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                options.hdr = if (std.mem.eql(u8, v, "off"))
+                    .off
+                else if (std.mem.eql(u8, v, "auto"))
+                    .auto
+                else if (std.mem.eql(u8, v, "on"))
+                    .on
+                else {
+                    std.debug.print("--hdr must be off, auto or on\n", .{});
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--sdr-white")) {
+                const v = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                const nits = std.fmt.parseFloat(f32, v) catch {
+                    printUsage();
+                    return;
+                };
+                if (!std.math.isFinite(nits) or nits < 1.0 or nits > 10000.0) {
+                    std.debug.print("--sdr-white NITS must be between 1 and 10000\n", .{});
+                    printUsage();
+                    return;
+                }
+                options.sdr_white_nits = nits;
             } else if (std.mem.eql(u8, arg, "--stream")) {
                 stream_demo = args.next() orelse {
                     printUsage();

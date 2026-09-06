@@ -2,8 +2,9 @@
 
 ## Current Status
 
-- **Phase:** 5 — Frontier. Atlas-free analytic glyph rendering is complete
-  (2026-09-06); the next roadmap item is HDR output on Wayland.
+- **Phase:** 5 — Frontier. Atlas-free analytic glyph rendering (2026-09-06) and
+  HDR output on Wayland (2026-09-06) are complete; the next roadmap item is the
+  bindless descriptor path.
 - **Working code:** `text/outline.zig` pre-extracts every font line,
   quadratic, and cubic segment once into a flat immutable curve table.
   Shaping returns exact fractional metrics at any scale. The editor emits a
@@ -16,20 +17,39 @@
   work can overlap compute; per-slot fences cover job/prepared-buffer reuse.
   Fence-completed timestamps expose compute, graphics, and actually observed
   cross-frame overlap rather than inferring it from queue topology.
+- **Colour/HDR:** one linear-light pipeline. The fragment shaders always emit
+  linear light and the attachment encodes it: SDR uses `B8G8R8A8_SRGB` +
+  SRGB_NONLINEAR (hardware OETF), HDR uses `R16G16B16A16_SFLOAT` +
+  `EXTENDED_SRGB_LINEAR` (scRGB, stored linear, >1.0 is signal above the
+  80-nit reference). Both blend in linear light; a driver offering neither
+  falls back to `_UNORM` where fragment specialization constant 0 makes the
+  shader encode, reproducing the pre-HDR look. `--hdr off|auto|on` selects the
+  request (`on` errors rather than silently presenting SDR) and `--sdr-white
+  NITS` (default 203) places UI white in the HDR container.
+  `vkSetHdrMetadataEXT` declares BT.709/D65 primaries with a peak equal to the
+  signal actually emitted, and is re-declared on every swapchain rebuild.
+  HDR10/PQ is deliberately not a direct path — hardware blending would run in
+  PQ-encoded space. **Caveat:** the HDR swapchain, colour space and metadata
+  are proven on-device, but display-side HDR is unconfirmed — both reference
+  monitors stayed in SDR mode, where `--hdr` correctly looks over-bright.
 - **Zoom/performance proof:** `run --zoom FLOAT` changes exact outline scale
   without regenerating or uploading glyph data, and line/caret/overlay
   geometry follows a pixel-crisp rounded cadence. On the reference host
-  (NVIDIA RTX 5070, proprietary driver 610.57.04 — the log entry below calls
-  it "RADV" in error; the RADV half of the risk-#5 matrix is still pending a
-  second GPU),
+  (NVIDIA RTX 5070, proprietary driver 610.57.04 — the 2026-09-06 analytic log
+  entry below calls it "RADV" in error; the RADV half of the risk-#5 matrix is
+  still pending a second GPU),
   a ReleaseFast 900-frame 2.75× run with a full 120-sample typing window
   measured frame p99 2.79ms and input-process→submit p99 2.45ms; compute
   averaged 0.009ms, graphics 0.123ms, with 6.063ms of timestamp-observed
   overlap across 772/898 completed samples on an independent compute queue.
   A 1.333× streamed edit resolved 8/8 inline hunks and committed through the
   unchanged transaction path at frame p99 3.64ms; review-arena growth was 0.
-  Debug Vulkan validation was clean, and two consecutive injected submit-site
-  device losses rebuilt the device and restored the immutable outline table.
+  The HDR fp16 attachment costs about +0.008ms/frame (~7%) of GPU graphics
+  time versus SDR; CPU frame p99 (1.45–4.00ms) is scheduling noise in both
+  modes, and input-process→submit p99 stayed 1.54–2.50ms. Debug Vulkan
+  validation was clean, and two consecutive injected submit-site device losses
+  rebuilt the device, restored the immutable outline table and re-declared the
+  HDR mastering metadata.
 - **Persistence model:** unchanged: file-backed sessions write only on
   explicit Ctrl+S / --save-frame (plus documented scripted batch-driver exit
   flush); staged AI bytes never enter the journal before commit.
@@ -45,6 +65,89 @@
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-06 — HDR output on Wayland: one linear-light pipeline, scRGB swapchain, mastering metadata
+- Phase: 5 — Goal: HDR output on Wayland (`VK_EXT_hdr_metadata`)
+- Did: unified the colour pipeline on linear light so HDR and SDR share one compositing model, then
+  added the HDR swapchain on top. The fragment shaders now always emit LINEAR light and the
+  attachment decides the encoding: SDR negotiates `B8G8R8A8_SRGB` + SRGB_NONLINEAR (hardware OETF),
+  HDR negotiates `R16G16B16A16_SFLOAT` + `EXTENDED_SRGB_LINEAR` (scRGB — stored linear, values above
+  1.0 are legal signal above the 80-nit scRGB reference). Both blend in linear light, which is the
+  physically correct composite for the analytic coverage Phase 5 already computes as a true geometric
+  area. A driver offering neither still works: fragment specialization constant 0 switches the shader
+  to apply the sRGB OETF itself, reproducing the pre-HDR encoded-space blend exactly. quad.vert and
+  text.vert apply the sRGB EOTF once per vertex (four evaluations per quad, not one per covered
+  fragment) and scale by a push-constant luminance factor; `clearColorFor` converts the clear value
+  the same way, so UI colours stay authored in the sRGB-encoded terms the editor already uses.
+  `VK_EXT_swapchain_colorspace` is enabled on the instance (without it the WSI enumerates only
+  SRGB_NONLINEAR pairs and HDR is invisible), `VK_EXT_hdr_metadata` on the device, and
+  `vkSetHdrMetadataEXT` declares BT.709 primaries at D65 with a peak equal to the configured SDR
+  white — the brightest signal the UI can actually emit. Metadata is per-swapchain, so it is
+  re-declared on every rebuild including device-loss recovery. Added `--hdr off|auto|on` (`on` is a
+  hard requirement that errors rather than silently presenting SDR) and `--sdr-white NITS`
+  (default 203, BT.2408 graphics white), and RunStats now reports the negotiated output verbatim.
+  Also replaced the fixed-buffer device-extension scan with a heap-queried one: NVIDIA exposes well
+  over 200 device extensions and the old 128-entry scan silently truncated, which would have hidden
+  VK_EXT_hdr_metadata.
+- Changed/deleted: modified src/gpu/vulkan.zig, src/gpu/shaders/quad.vert, src/gpu/shaders/quad.vert.spv,
+  src/gpu/shaders/text.vert, src/gpu/shaders/text.vert.spv, src/gpu/shaders/quad_solid.frag,
+  src/gpu/shaders/quad_solid.frag.spv, src/gpu/shaders/quad_text.frag,
+  src/gpu/shaders/quad_text.frag.spv, src/editor/run.zig, src/main.zig, AGENTS.md, GOAL.md,
+  PROGRESS.md; no files created or deleted.
+- Verified: `zig fmt --check` and `git diff --check` clean; all five SPIR-V blobs regenerate
+  byte-identically with `glslangValidator -V --target-env vulkan1.3` (glslang 1:1.4.357.0-1) and pass
+  `spirv-val --target-env vulkan1.3`; `zig build`, `zig build -Doptimize=ReleaseFast` and
+  `zig build test --summary all` green (314/314, +8 over the previous 309 — output negotiation,
+  scRGB selection, luminance scale, sRGB EOTF, clear-colour conversion and push-constant layout).
+  On-device (NVIDIA RTX 5070, driver 610.57.04, Hyprland 0.56.2, Wayland): `--hdr auto` and
+  `--hdr on` both negotiated format=97 (`R16G16B16A16_SFLOAT`) colorspace=1000104002
+  (`EXTENDED_SRGB_LINEAR_EXT`) encode=passthrough with `hdr_metadata=set`, i.e. vkSetHdrMetadataEXT
+  accepted the mastering volume; `--sdr-white 400` produced lum_scale=5.0000, signal five times the
+  scRGB SDR reference. Default SDR negotiated format=50 (`B8G8R8A8_SRGB`) encode=passthrough
+  lum_scale=1.0000. Debug Vulkan validation (VK_LAYER_KHRONOS_validation, present on this host) was
+  silent in both SDR and HDR. Two consecutive injected submit-site device losses
+  (NITRO_FAULT_DEVICE_LOST=15 REPEAT=2, `--hdr on`) rebuilt the device and came back still
+  hdr-scrgb with hdr_metadata=set. ReleaseFast 900-frame runs with a full 120-sample typing window:
+  CPU frame p99 ranged 1.45–4.00ms in BOTH modes across repeats (scheduling noise, not mode
+  dependent) and input-process→submit p99 stayed 1.54–2.50ms, inside the <5ms contract; the stable
+  GPU-side signal is gpu_graphics_avg 0.121–0.124ms SDR vs 0.130–0.132ms HDR, so the fp16 attachment
+  costs about +0.008ms/frame (~7%) for doubled swapchain bandwidth. Compute stayed 0.008–0.009ms and
+  independent_compute=true throughout. HDR streamed-edit smoke at zoom 1.333: 8/8 hunks accepted,
+  edit_committed=true, control_draw_frames=8, arena_growths=0, frame p99 1.40ms. Headless
+  stream/collapse/morph/ghost invariants pass and replay hashes are UNCHANGED (`7 500` →
+  14787283938390550478 / 3303601275975989653 / 355, `42 1000` → 16639508288403462086 /
+  7361550693311097886 / 667), confirming the colour work never touched the display list.
+  Visual before/after (grim capture of the real window, cropped to the client area, pre-HDR commit
+  vs this change, SDR both): window RMSE 1.6%, mean luma 0.0785 → 0.0788 — background and syntax
+  colours identical, the difference confined to antialiased edge weight, as the linear-light blend
+  predicts. Hyprland test rule installed immediately before each smoke batch and dropped with
+  `hyprctl reload` after; `hyprctl configerrors` empty and no nitro clients left behind.
+- Notes/deviations:
+  1. HDR10/PQ is deliberately NOT a direct output path. Hardware blending happens in whatever the
+     attachment stores, and PQ is steeply non-linear, so alpha-blending antialiased glyph edges and
+     ghost/hunk fades in PQ space is visibly wrong. Correct PQ output needs an offscreen linear
+     target plus a composite pass; scRGB reaches the same displays correctly in a single pass and is
+     the standard UI HDR path. The surface here does advertise HDR10_ST2084, and `pickOutputFormat`
+     explicitly refuses it — a PQ-only surface degrades to SDR and `--hdr on` errors.
+  2. SDR blending changed from gamma-space to linear-light. This is a deliberate behaviour change on
+     the DEFAULT path, taken so HDR and SDR share one compositing model rather than diverging. It is
+     measured above as 1.6% window RMSE with unchanged mean luma; text is a touch crisper/thinner at
+     antialiased edges. If a future session wants the old weight back, the lever is stem darkening on
+     coverage, not a return to encoded-space blending.
+  3. **Display-side HDR is unconfirmed.** Both reference monitors stayed in SDR mode
+     (`colorManagementPreset: srgb`) — flipping one to HDR is a very visible change to the user's
+     desktop and was explicitly declined this session. What IS proven on-device: the HDR colour space
+     is negotiated, the swapchain is created with it, the driver accepts the mastering metadata, and
+     the pipeline emits signal above the scRGB SDR reference. What is NOT proven: how the panel
+     renders it. Captured evidence of the gap — the HDR window on an SDR-mode display measures mean
+     luma 0.1232 vs 0.0785 for SDR, i.e. visibly over-bright and desaturated, exactly as expected
+     when 203-nit-referred signal is shown where scRGB 1.0 means 80 nits. Do not run `--hdr` for
+     appearance on an SDR-mode display; it is correct signal on the wrong display state.
+  4. Smoke windows are NOT vsync-throttled (MAILBOX present mode): 1200 frames complete in 0.89s,
+     ~1350fps. A screenshot-based check needs a frame budget in the hundreds of thousands, not
+     hundreds — the first capture attempts silently photographed an already-closed window.
+  5. `vsync=60Hz` in the stats line is the reported display refresh, not evidence the run was paced
+     by it; see 4.
 
 ## 2026-09-06 — REVISION — direct atlas-free analytic text with measured compute overlap
 - Phase: 5 — Goal: MSDF atlas → Slug-style analytic glyph rendering (zoom-perfect text,

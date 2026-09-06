@@ -61,6 +61,7 @@ src/
 ├── buffer/     # persistent sum-tree rope, snapshots, marks/anchors
 ├── text/       # stb outline extraction, shaped runs and line layout
 ├── ui/         # quad batcher, springs, widgets (we own them), animation layer
+│              # (shaders emit linear light; the attachment encodes — SDR sRGB or scRGB HDR)
 ├── editor/     # view model, input map, commands, staging layer for AI edits
 ├── lsp/        # JSON-RPC client
 └── ai/         # sidecar protocol (comptime-shared structs), staged edit machinery
@@ -195,7 +196,7 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 
 ### Phase 5 — Frontier
 - [x] MSDF atlas → Slug-style analytic glyph rendering (zoom-perfect text, compute queue overlap) (2026-09-06; final analytic path landed directly, temporary MSDF stage skipped — see revision above and PROGRESS.md)
-- [ ] HDR output on Wayland (`VK_EXT_hdr_metadata`)
+- [x] HDR output on Wayland (`VK_EXT_hdr_metadata`) (2026-09-06; scRGB `EXTENDED_SRGB_LINEAR` swapchain + mastering metadata, negotiated and measured on-device — display-side HDR unconfirmed, the reference monitors stayed in SDR mode. HDR10/PQ deliberately not a direct output path — see PROGRESS.md)
 - [ ] Bindless descriptor path
 - [ ] 3D capability: depth-tested pipeline + camera; demo 3D codebase-graph view (proof of headroom)
 - [ ] Multi-cursor on rope snapshots

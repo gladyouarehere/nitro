@@ -62,6 +62,8 @@ zig build test                   # unit tests (use --summary all — silent on s
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
 ./zig-out/bin/nitro run --frames 900 --zoom 2.75 --type "…"  # fractional analytic-outline zoom smoke
+./zig-out/bin/nitro run --frames 900 --hdr auto --type "…"   # scRGB HDR swapchain when the surface offers one (silently SDR otherwise)
+./zig-out/bin/nitro run --frames 900 --hdr on --sdr-white 400 --type "…"  # HDR required (errors instead of presenting SDR); SDR white at 400 nits
 ./zig-out/bin/nitro run --frames 900 --file foo.c     # file-backed session, explicit-save persistence (Ctrl+S/--save-frame writes; nothing autosaves); C-family highlighting + live clangd diagnostics
 ./zig-out/bin/nitro run --frames 40000 --stream "…" --cps 45  # live streamed AI-edit demo to commit
 ./zig-out/bin/nitro run --frames 1600 --edit "TEXT" [--edit-revise "TEXT"]  # offline stream into interactive per-hunk review
@@ -141,6 +143,20 @@ for s in quad.vert text.vert glyph.comp quad_text.frag quad_solid.frag; do
   glslangValidator -V --target-env vulkan1.3 -o $s.spv $s
 done
 ```
+
+Color pipeline (2026-09-06): the fragment shaders always emit **linear light**;
+the attachment decides how it is encoded. SDR negotiates `B8G8R8A8_SRGB` +
+SRGB_NONLINEAR (hardware OETF), HDR negotiates `R16G16B16A16_SFLOAT` +
+EXTENDED_SRGB_LINEAR (scRGB, stored linear, values above 1.0 are signal above
+the 80-nit scRGB reference). Both blend in linear light. A driver offering
+neither falls back to `_UNORM` + SRGB_NONLINEAR, where fragment specialization
+constant 0 switches the shader to apply the sRGB OETF itself and blending
+happens in encoded space, exactly as it did before HDR landed. UI colors and
+clear colors stay authored in sRGB-encoded terms; quad.vert/text.vert apply
+the EOTF once per vertex and `clearColorFor` converts the clear value.
+HDR10/PQ is deliberately NOT a direct output path: hardware blending would run
+in PQ-encoded space, which mangles antialiased edges and alpha fades, and
+correcting that needs an offscreen linear pass this renderer does not have.
 
 ## Repo layout
 
