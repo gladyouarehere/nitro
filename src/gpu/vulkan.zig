@@ -24,6 +24,15 @@
 //! drops the frame, and asks the caller to upload immutable outlines again.
 //! NITRO_FAULT_DEVICE_LOST[_SITE/_REPEAT] exercises the same recovery path.
 //!
+//! Resources are bindless: there is no descriptor set layout, pool, or set.
+//! Every buffer a shader reads is reached through its 64-bit device address,
+//! pushed once per submission in the `Resources` table that shares the push
+//! constant block with the screen transform. Adding a GPU resource is a field
+//! here plus a member in the shader's block — no layout, pool size, write
+//! loop, or per-frame bind. (Sampled images cannot be addressed this way; the
+//! day one appears it gets a single UPDATE_AFTER_BIND partially-bound array
+//! in set 0, and the address table stays exactly as it is.)
+//!
 //! No texture atlas, subpixel cache, frame-time glyph baking, or per-frame GPU
 //! allocation. Exact box-filter integration of line/quadratic/cubic outlines
 //! is performed in quad_text.frag. Vertex layout remains frozen at 20 bytes.
@@ -278,15 +287,33 @@ pub fn pickSwapExtent(
     };
 }
 
-/// Vertex-stage push constants, matching the `PC` block in quad.vert and
-/// text.vert. Both pipelines share one layout, so the block is pushed once
-/// per frame and stays valid across pipeline binds.
+/// The bindless resource table: the 64-bit device address of every buffer the
+/// shaders read this submission. Shaders declare the matching members with
+/// explicit push-constant offsets, so a stage takes only the pointers it uses
+/// (compute takes all three; text.vert takes `jobs`; quad_text.frag takes
+/// `prepared`; the solid pipeline takes none).
+pub const Resources = extern struct {
+    /// Immutable font curve table (`outlines` — compute reads).
+    outlines: u64 = 0,
+    /// This frame slot's glyph jobs (compute + text.vert read).
+    jobs: u64 = 0,
+    /// This frame slot's prepared coefficients (compute writes, fragment reads).
+    prepared: u64 = 0,
+};
+
+/// Push constants, matching the `PC` blocks in quad.vert, text.vert,
+/// quad_text.frag and glyph.comp. One range spanning vertex, fragment and
+/// compute: every pipeline shares this layout, so the block is pushed once per
+/// command buffer and stays valid across pipeline binds. Offsets are contract
+/// with the shaders (screen 0, output 16, outlines 32, jobs 40, prepared 48).
 pub const PushConstants = extern struct {
     /// (2/w, 2/h, -1, -1) — the pixel→NDC transform below.
     screen: [4]f32,
     /// x = linear luminance scale (1.0 in SDR). y/z/w are unused padding that
     /// keeps the GLSL side a plain vec4.
     output: [4]f32,
+    /// Device addresses; see `Resources`.
+    resources: Resources = .{},
 };
 
 /// Pixel→NDC push constant for quad.vert. With Vulkan's standard positive
@@ -299,12 +326,29 @@ pub fn screenPushConstant(width: u32, height: u32) [4]f32 {
     return .{ 2.0 / w, 2.0 / h, -1.0, -1.0 };
 }
 
-pub fn pushConstantsFor(width: u32, height: u32, luminance_scale: f32) PushConstants {
+pub fn pushConstantsFor(
+    width: u32,
+    height: u32,
+    luminance_scale: f32,
+    resources: Resources,
+) PushConstants {
     return .{
         .screen = screenPushConstant(width, height),
         .output = .{ luminance_scale, 0, 0, 0 },
+        .resources = resources,
     };
 }
+
+/// The one push constant range. Declared over every stage that reads the
+/// block: `vkCmdPushConstants` must name all stages of every range it covers,
+/// so both the graphics and the compute command buffer push this exact mask.
+const push_constant_stages: c.VkShaderStageFlags =
+    u(c.VK_SHADER_STAGE_VERTEX_BIT | c.VK_SHADER_STAGE_FRAGMENT_BIT | c.VK_SHADER_STAGE_COMPUTE_BIT);
+
+/// Descriptor sets in the shared pipeline layout. Zero is the bindless claim
+/// itself, so it configures the layout and is reported by `bindlessStats`
+/// from this one place rather than asserted twice.
+const pipeline_set_count: u32 = 0;
 
 /// The exact vertex-shader transform, as a pure function (kept in lockstep
 /// with shaders/quad.vert and screenPushConstant).
@@ -369,6 +413,11 @@ const GpuAllocator = struct {
         /// Pool base pointer when the pool's memory type is host-visible
         /// (persistent mapping; add `offset`).
         mapped: ?[*]u8,
+        /// GPU-visible address of byte 0 of `buffer`, for buffers created
+        /// with SHADER_DEVICE_ADDRESS usage; 0 for the rest (vertex and index
+        /// buffers are still bound by the fixed-function stages). This is what
+        /// the shaders dereference instead of a descriptor.
+        address: u64 = 0,
     };
 
     fn deinit(self: *GpuAllocator) void {
@@ -411,8 +460,16 @@ const GpuAllocator = struct {
             }
         }
         const pool_size = @max(min_pool_size, std.mem.alignForward(u64, size, alloc_align));
+        // Every pool is address-capable: pools are bump-shared between
+        // buffers, so a pool that later hands a slot to a SHADER_DEVICE_ADDRESS
+        // buffer must already have been allocated with this flag.
+        const flags_info = c.VkMemoryAllocateFlagsInfo{
+            .sType = u(c.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO),
+            .flags = u(c.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT),
+        };
         const alloc_info = c.VkMemoryAllocateInfo{
             .sType = u(c.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO),
+            .pNext = &flags_info,
             .allocationSize = pool_size,
             .memoryTypeIndex = type_index,
         };
@@ -461,12 +518,19 @@ const GpuAllocator = struct {
         const s = try self.slot(type_index, reqs.size, @max(reqs.alignment, alloc_align));
         const pool = &self.pools.items[s.pool_idx];
         try check(c.vkBindBufferMemory(self.device, buffer, pool.memory, s.offset));
+        // The address is stable for the buffer's lifetime, so it is resolved
+        // once here rather than per frame.
+        const addressable = (usage & u(c.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) != 0;
         return .{
             .buffer = buffer,
             .offset = s.offset,
             .pool_idx = s.pool_idx,
             .size = size,
             .mapped = pool.mapped,
+            .address = if (addressable) c.vkGetBufferDeviceAddress(self.device, &.{
+                .sType = u(c.VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO),
+                .buffer = buffer,
+            }) else 0,
         };
     }
 };
@@ -507,6 +571,19 @@ pub const OutputStats = struct {
     /// VK_EXT_swapchain_colorspace / VK_EXT_hdr_metadata availability.
     colorspace_ext: bool,
     metadata_ext: bool,
+};
+
+/// Falsifiable evidence for the bindless path: what the pipeline layout
+/// declares, and how much of the address table the shaders actually received.
+pub const BindlessStats = struct {
+    /// Descriptor sets in the layout — and therefore bound per frame.
+    descriptor_sets: u32,
+    /// Push constant bytes pushed per command buffer (the whole block).
+    push_constant_bytes: u32,
+    /// Non-zero addresses in a frame slot's table, out of its field count.
+    /// 3/3 once the immutable outline table is uploaded.
+    resources_resolved: u32,
+    resources_total: u32,
 };
 
 /// Fence-completed GPU timestamp evidence for analytic text preparation and
@@ -626,6 +703,13 @@ const frames_in_flight = 2;
 const frame_vertex_bytes: u64 = 4 << 20;
 const frame_index_bytes: u64 = 2 << 20;
 
+/// Usage for every shader-visible buffer: a storage buffer that also hands out
+/// its device address, which is how the shaders reach it (there is no
+/// descriptor). SHADER_DEVICE_ADDRESS also pins the address for the buffer's
+/// lifetime, so `Resources` can be built from cached values.
+const storage_usage: c.VkBufferUsageFlags =
+    u(c.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | c.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+
 const Frame = struct {
     command_buffer: c.VkCommandBuffer = null,
     /// Signals "swapchain image acquired" for this frame slot.
@@ -638,7 +722,6 @@ const Frame = struct {
     indices: ?GpuAllocator.BufferAlloc = null,
     jobs: ?GpuAllocator.BufferAlloc = null,
     curves: ?GpuAllocator.BufferAlloc = null,
-    set: c.VkDescriptorSet = null,
     compute_command: c.VkCommandBuffer = null,
     compute_done: c.VkSemaphore = null,
     queries: c.VkQueryPool = null,
@@ -661,8 +744,6 @@ const Dev = struct {
     timestamp_bits: u32 = 0,
     allocator: GpuAllocator = undefined,
     cmd_pool: c.VkCommandPool = null,
-    desc_layout: c.VkDescriptorSetLayout = null,
-    desc_pool: c.VkDescriptorPool = null,
     pipe_layout: c.VkPipelineLayout = null,
     pipe_solid: c.VkPipeline = null,
     pipe_text: c.VkPipeline = null,
@@ -913,6 +994,23 @@ pub const Renderer = struct {
         };
     }
 
+    /// The bindless resource table as the shaders received it, read from the
+    /// first frame slot (both slots share the immutable outline address and
+    /// differ only in which per-slot buffers they point at).
+    pub fn bindlessStats(self: *const Renderer) BindlessStats {
+        const table = self.resourcesFor(&self.dev.frames[0]);
+        var resolved: u32 = 0;
+        inline for (std.meta.fields(Resources)) |field| {
+            if (@field(table, field.name) != 0) resolved += 1;
+        }
+        return .{
+            .descriptor_sets = pipeline_set_count,
+            .push_constant_bytes = @sizeOf(PushConstants),
+            .resources_resolved = resolved,
+            .resources_total = std.meta.fields(Resources).len,
+        };
+    }
+
     pub fn analyticStats(self: *const Renderer) AnalyticStats {
         return .{
             .compute_ns = self.gpu_compute_ns,
@@ -941,19 +1039,23 @@ pub const Renderer = struct {
         if (dev.outlines != null) return error.OutlinesAlreadyUploaded;
         const bytes = std.mem.sliceAsBytes(curves);
         if (bytes.len == 0) return error.EmptyOutlines;
-        const buffer = try dev.allocator.allocBuffer(bytes.len, u(c.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), u(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+        const buffer = try dev.allocator.allocBuffer(bytes.len, storage_usage, u(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
         dev.outlines = buffer;
         @memcpy(buffer.mapped.?[@intCast(buffer.offset)..][0..bytes.len], bytes);
-        for (&dev.frames) |*frame| {
-            const buffers = [_]GpuAllocator.BufferAlloc{ buffer, frame.jobs.?, frame.curves.? };
-            var infos: [3]c.VkDescriptorBufferInfo = undefined;
-            var writes: [3]c.VkWriteDescriptorSet = undefined;
-            for (buffers, 0..) |b, i| {
-                infos[i] = .{ .buffer = b.buffer, .offset = 0, .range = b.size };
-                writes[i] = .{ .sType = u(c.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET), .dstSet = frame.set, .dstBinding = @intCast(i), .descriptorCount = 1, .descriptorType = u(c.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), .pBufferInfo = &infos[i] };
-            }
-            c.vkUpdateDescriptorSets(dev.device, writes.len, &writes, 0, null);
-        }
+        // Nothing else to publish: the curve table's address is resolved by
+        // the allocation and reaches every stage through the push constant
+        // block. No descriptor write, and no per-frame-slot fan-out.
+    }
+
+    /// This frame slot's bindless address table. Every address was resolved
+    /// once at allocation and is stable for the buffer's lifetime, so building
+    /// the table is three loads per submission and no Vulkan call.
+    fn resourcesFor(self: *const Renderer, frame: *const Frame) Resources {
+        return .{
+            .outlines = if (self.dev.outlines) |b| b.address else 0,
+            .jobs = if (frame.jobs) |b| b.address else 0,
+            .prepared = if (frame.curves) |b| b.address else 0,
+        };
     }
 
     /// Acquire, copy into fence-protected persistent buffers, submit useful
@@ -1104,6 +1206,15 @@ pub const Renderer = struct {
         const dev = &self.dev;
         const cmd = frame.command_buffer;
         if (dev.outlines == null) return error.OutlinesMissing;
+        // One push constant value for both submissions: the pixel→NDC
+        // transform, the output luminance scale, and the bindless address
+        // table for this frame slot.
+        const pc = pushConstantsFor(
+            dev.extent.width,
+            dev.extent.height,
+            dev.luminance_scale,
+            self.resourcesFor(frame),
+        );
         const compute = frame.compute_command;
         try check(c.vkResetCommandBuffer(compute, 0));
         try check(c.vkBeginCommandBuffer(compute, &.{
@@ -1115,7 +1226,17 @@ pub const Renderer = struct {
             c.vkCmdWriteTimestamp(compute, u(c.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT), frame.queries, 0);
         }
         c.vkCmdBindPipeline(compute, u(c.VK_PIPELINE_BIND_POINT_COMPUTE), dev.compute_pipeline);
-        c.vkCmdBindDescriptorSets(compute, u(c.VK_PIPELINE_BIND_POINT_COMPUTE), dev.pipe_layout, 0, 1, &frame.set, 0, null);
+        // The whole block is pushed, not just the compute half: a push must
+        // name every stage of the range it covers, and one value keeps the
+        // two command buffers reading identical bytes.
+        c.vkCmdPushConstants(
+            compute,
+            dev.pipe_layout,
+            push_constant_stages,
+            0,
+            @sizeOf(PushConstants),
+            @ptrCast(&pc),
+        );
         if (batch.glyphs.len != 0) c.vkCmdDispatch(compute, @intCast(batch.glyphs.len), 1, 1);
         if (dev.timestamp_bits != 0)
             c.vkCmdWriteTimestamp(compute, u(c.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT), frame.queries, 1);
@@ -1187,13 +1308,13 @@ pub const Renderer = struct {
         }};
         c.vkCmdSetViewport(cmd, 0, 1, &viewport);
 
-        // Same transform for every op this frame (set once; both pipelines
-        // share the layout, so the push constant stays valid across binds).
-        const pc = pushConstantsFor(dev.extent.width, dev.extent.height, dev.luminance_scale);
+        // Same transform and address table for every op this frame (set once;
+        // all pipelines share the layout, so the push constant stays valid
+        // across binds).
         c.vkCmdPushConstants(
             cmd,
             dev.pipe_layout,
-            u(c.VK_SHADER_STAGE_VERTEX_BIT),
+            push_constant_stages,
             0,
             @sizeOf(PushConstants),
             @ptrCast(&pc),
@@ -1202,8 +1323,6 @@ pub const Renderer = struct {
         const idx = frame.indices orelse return error.FrameBuffersMissing;
         c.vkCmdBindVertexBuffers(cmd, 0, 1, one(c.VkBuffer, vtx.buffer), one(c.VkDeviceSize, 0));
         c.vkCmdBindIndexBuffer(cmd, idx.buffer, 0, u(c.VK_INDEX_TYPE_UINT16));
-
-        c.vkCmdBindDescriptorSets(cmd, u(c.VK_PIPELINE_BIND_POINT_GRAPHICS), dev.pipe_layout, 0, 1, &frame.set, 0, null);
 
         for (batch.ops) |op| {
             c.vkCmdBindPipeline(cmd, u(c.VK_PIPELINE_BIND_POINT_GRAPHICS), switch (op.pipeline) {
@@ -1355,8 +1474,11 @@ pub const Renderer = struct {
             var props: c.VkPhysicalDeviceProperties = undefined;
             c.vkGetPhysicalDeviceProperties(pd, &props);
 
+            var vulkan12_features = std.mem.zeroes(c.VkPhysicalDeviceVulkan12Features);
+            vulkan12_features.sType = u(c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
             var vulkan13_features = std.mem.zeroes(c.VkPhysicalDeviceVulkan13Features);
             vulkan13_features.sType = u(c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+            vulkan13_features.pNext = @ptrCast(&vulkan12_features);
             var features2 = std.mem.zeroes(c.VkPhysicalDeviceFeatures2);
             features2.sType = u(c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
             features2.pNext = @ptrCast(&vulkan13_features);
@@ -1372,6 +1494,13 @@ pub const Renderer = struct {
             if (!supportsCoreDynamicRendering(props.apiVersion, vulkan13_features.dynamicRendering)) {
                 std.debug.print(
                     "nitro/vulkan: device {} rejected: Vulkan 1.3 dynamicRendering is unavailable\n",
+                    .{i},
+                );
+                continue;
+            }
+            if (vulkan12_features.bufferDeviceAddress != c.VK_TRUE) {
+                std.debug.print(
+                    "nitro/vulkan: device {} rejected: bufferDeviceAddress is unavailable (the bindless resource path has no descriptor fallback)\n",
                     .{i},
                 );
                 continue;
@@ -1555,8 +1684,15 @@ pub const Renderer = struct {
         dev.hdr_metadata_ext = self.colorspace_ext and ext_present[0];
         var device_exts: [2][*:0]const u8 = .{ swapchain_ext, hdr_metadata_ext };
         const device_ext_count: u32 = if (dev.hdr_metadata_ext) 2 else 1;
+        // Bindless: shaders dereference 64-bit addresses instead of reading
+        // through descriptors, so this feature is as load-bearing as dynamic
+        // rendering. chooseDevice already rejected devices without it.
+        var vulkan12_features = std.mem.zeroes(c.VkPhysicalDeviceVulkan12Features);
+        vulkan12_features.sType = u(c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+        vulkan12_features.bufferDeviceAddress = c.VK_TRUE;
         var vulkan13_features = std.mem.zeroes(c.VkPhysicalDeviceVulkan13Features);
         vulkan13_features.sType = u(c.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+        vulkan13_features.pNext = @ptrCast(&vulkan12_features);
         vulkan13_features.dynamicRendering = c.VK_TRUE;
         try check(c.vkCreateDevice(self.physical_device, &.{
             .sType = u(c.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO),
@@ -1598,39 +1734,17 @@ pub const Renderer = struct {
             .queueFamilyIndex = dev.compute_family,
         }, null, &dev.compute_pool));
 
-        try check(c.vkCreateDescriptorSetLayout(dev.device, &.{
-            .sType = u(c.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO),
-            .bindingCount = 3,
-            .pBindings = &[_]c.VkDescriptorSetLayoutBinding{
-                .{ .binding = 0, .descriptorCount = 1, .descriptorType = u(c.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), .stageFlags = u(c.VK_SHADER_STAGE_COMPUTE_BIT) },
-                .{ .binding = 1, .descriptorCount = 1, .descriptorType = u(c.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), .stageFlags = u(c.VK_SHADER_STAGE_COMPUTE_BIT | c.VK_SHADER_STAGE_VERTEX_BIT) },
-                .{ .binding = 2, .descriptorCount = 1, .descriptorType = u(c.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), .stageFlags = u(c.VK_SHADER_STAGE_COMPUTE_BIT | c.VK_SHADER_STAGE_FRAGMENT_BIT) },
-            },
-        }, null, &dev.desc_layout));
-        try check(c.vkCreateDescriptorPool(dev.device, &.{
-            .sType = u(c.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO),
-            .maxSets = frames_in_flight,
-            .poolSizeCount = 1,
-            .pPoolSizes = blk: {
-                const pool_sizes = [_]c.VkDescriptorPoolSize{.{
-                    .type = u(c.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-                    .descriptorCount = frames_in_flight * 3,
-                }};
-                break :blk &pool_sizes;
-            },
-        }, null, &dev.desc_pool));
-
-        // One shared pipeline layout (set 0 declared for both pipelines;
-        // the solid pipeline simply never samples it — this keeps push
-        // constants/layout compatibility uniform across pipeline binds).
+        // One shared, set-less pipeline layout: both graphics pipelines and
+        // the compute pipeline carry nothing but the push constant block, so
+        // every resource a shader reads travels as an address inside it.
         try check(c.vkCreatePipelineLayout(dev.device, &.{
             .sType = u(c.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO),
-            .setLayoutCount = 1,
-            .pSetLayouts = one(c.VkDescriptorSetLayout, dev.desc_layout),
+            .setLayoutCount = pipeline_set_count,
+            .pSetLayouts = null,
             .pushConstantRangeCount = 1,
             .pPushConstantRanges = blk: {
                 const push_ranges = [_]c.VkPushConstantRange{.{
-                    .stageFlags = u(c.VK_SHADER_STAGE_VERTEX_BIT),
+                    .stageFlags = push_constant_stages,
                     .offset = 0,
                     .size = @sizeOf(PushConstants),
                 }};
@@ -1663,14 +1777,8 @@ pub const Renderer = struct {
                 u(c.VK_BUFFER_USAGE_INDEX_BUFFER_BIT),
                 @intCast(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
             );
-            frame.jobs = try dev.allocator.allocBuffer(16384 * @sizeOf(batcher.GlyphJob), u(c.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), u(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
-            frame.curves = try dev.allocator.allocBuffer(batcher.max_frame_curves * 64, u(c.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), u(c.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
-            try check(c.vkAllocateDescriptorSets(dev.device, &.{
-                .sType = u(c.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO),
-                .descriptorPool = dev.desc_pool,
-                .descriptorSetCount = 1,
-                .pSetLayouts = &dev.desc_layout,
-            }, &frame.set));
+            frame.jobs = try dev.allocator.allocBuffer(16384 * @sizeOf(batcher.GlyphJob), storage_usage, u(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+            frame.curves = try dev.allocator.allocBuffer(batcher.max_frame_curves * 64, storage_usage, u(c.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
             try check(c.vkAllocateCommandBuffers(dev.device, &.{
                 .sType = u(c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO),
                 .commandPool = dev.compute_pool,
@@ -1712,8 +1820,6 @@ pub const Renderer = struct {
         if (dev.pipe_solid != null) c.vkDestroyPipeline(dev.device, dev.pipe_solid, null);
         if (dev.pipe_text != null) c.vkDestroyPipeline(dev.device, dev.pipe_text, null);
         if (dev.pipe_layout != null) c.vkDestroyPipelineLayout(dev.device, dev.pipe_layout, null);
-        if (dev.desc_pool != null) c.vkDestroyDescriptorPool(dev.device, dev.desc_pool, null);
-        if (dev.desc_layout != null) c.vkDestroyDescriptorSetLayout(dev.device, dev.desc_layout, null);
         if (dev.cmd_pool != null) c.vkDestroyCommandPool(dev.device, dev.cmd_pool, null);
 
         for (&dev.frames) |*frame| {
@@ -2383,16 +2489,130 @@ test "clear colour follows the attachment, not the authored encoding" {
 }
 
 test "push constants keep the screen transform and carry the luminance scale" {
-    // The vertex block is one vec4 pair; the range the pipeline layout
-    // declares must cover both or the scale never reaches the shader.
-    try testing.expectEqual(@as(usize, 32), @sizeOf(PushConstants));
+    // Screen transform, output scale, then the bindless address table. The
+    // range the pipeline layout declares must cover all of it or neither the
+    // scale nor a resource pointer reaches the shader.
+    try testing.expectEqual(@as(usize, 56), @sizeOf(PushConstants));
     try testing.expectEqual(@as(usize, 0), @offsetOf(PushConstants, "screen"));
     try testing.expectEqual(@as(usize, 16), @offsetOf(PushConstants, "output"));
+    try testing.expectEqual(@as(usize, 32), @offsetOf(PushConstants, "resources"));
+    // Vulkan guarantees only 128 bytes of push constant space; the whole
+    // resource table has to keep fitting inside that floor.
+    try testing.expect(@sizeOf(PushConstants) <= 128);
 
-    const pc = pushConstantsFor(800, 600, 2.5375);
+    const table: Resources = .{ .outlines = 0x1000, .jobs = 0x2000, .prepared = 0x3000 };
+    const pc = pushConstantsFor(800, 600, 2.5375, table);
     try testing.expectEqual(screenPushConstant(800, 600), pc.screen);
     try testing.expectEqual(@as(f32, 2.5375), pc.output[0]);
-    try testing.expectEqual(@as(f32, 1.0), pushConstantsFor(800, 600, 1.0).output[0]);
+    try testing.expectEqual(table, pc.resources);
+    try testing.expectEqual(@as(f32, 1.0), pushConstantsFor(800, 600, 1.0, .{}).output[0]);
+    // An unpopulated table is all-zero, never a stale address.
+    try testing.expectEqual(Resources{}, pushConstantsFor(800, 600, 1.0, .{}).resources);
+}
+
+test "the bindless address table is three 8-byte pointers at 32/40/48" {
+    try testing.expectEqual(@as(usize, 24), @sizeOf(Resources));
+    try testing.expectEqual(@as(usize, 8), @alignOf(Resources));
+    const base = @offsetOf(PushConstants, "resources");
+    try testing.expectEqual(@as(usize, 32), base + @offsetOf(Resources, "outlines"));
+    try testing.expectEqual(@as(usize, 40), base + @offsetOf(Resources, "jobs"));
+    try testing.expectEqual(@as(usize, 48), base + @offsetOf(Resources, "prepared"));
+}
+
+/// Push-constant member offsets read straight out of a SPIR-V module, in
+/// member order. Small fixed capacity: the block is a handful of members and
+/// a shader that outgrows it should fail this test loudly.
+const SpvPush = struct {
+    offsets: [8]u32 = .{0} ** 8,
+    len: usize = 0,
+
+    fn slice(self: *const SpvPush) []const u32 {
+        return self.offsets[0..self.len];
+    }
+};
+
+fn spvWord(spv: []const u8, index: usize) u32 {
+    return std.mem.readInt(u32, spv[index * 4 ..][0..4], .little);
+}
+
+/// Walks a SPIR-V module for the block behind its PushConstant variable and
+/// reports that block's member offsets. This is the entire CPU↔shader
+/// contract of the bindless path: an address written at the wrong offset is
+/// read as a wild pointer, which no compiler on either side would catch.
+fn spvPushConstantOffsets(spv: []const u8) SpvPush {
+    const op_member_decorate = 72;
+    const op_type_pointer = 32;
+    const op_variable = 59;
+    const decoration_offset = 35;
+    const storage_push_constant = 9;
+
+    var found: SpvPush = .{};
+    const words = spv.len / 4;
+    if (words < 5) return found;
+    const bound = spvWord(spv, 3);
+    if (bound == 0 or bound > 1024) return found;
+
+    // Pass 1: the PushConstant variable's pointee struct id.
+    var pointee = [_]u32{0} ** 1024;
+    var block_id: u32 = 0;
+    var i: usize = 5;
+    while (i < words) {
+        const count = spvWord(spv, i) >> 16;
+        const opcode = spvWord(spv, i) & 0xffff;
+        if (count == 0 or i + count > words) break;
+        if (opcode == op_type_pointer and count >= 4 and
+            spvWord(spv, i + 2) == storage_push_constant and
+            spvWord(spv, i + 1) < pointee.len)
+        {
+            pointee[spvWord(spv, i + 1)] = spvWord(spv, i + 3);
+        }
+        if (opcode == op_variable and count >= 4 and
+            spvWord(spv, i + 3) == storage_push_constant and
+            spvWord(spv, i + 1) < pointee.len)
+        {
+            block_id = pointee[spvWord(spv, i + 1)];
+        }
+        i += count;
+    }
+    if (block_id == 0) return found;
+
+    // Pass 2: that struct's Offset decorations, indexed by member.
+    i = 5;
+    while (i < words) {
+        const count = spvWord(spv, i) >> 16;
+        const opcode = spvWord(spv, i) & 0xffff;
+        if (count == 0 or i + count > words) break;
+        if (opcode == op_member_decorate and count >= 5 and
+            spvWord(spv, i + 1) == block_id and
+            spvWord(spv, i + 3) == decoration_offset)
+        {
+            const member = spvWord(spv, i + 2);
+            if (member < found.offsets.len) {
+                found.offsets[member] = spvWord(spv, i + 4);
+                if (member + 1 > found.len) found.len = member + 1;
+            }
+        }
+        i += count;
+    }
+    return found;
+}
+
+test "committed SPIR-V reads the address table at the offsets PushConstants writes" {
+    const base = @offsetOf(PushConstants, "resources");
+    const screen: u32 = @offsetOf(PushConstants, "screen");
+    const output: u32 = @offsetOf(PushConstants, "output");
+    const outlines: u32 = @intCast(base + @offsetOf(Resources, "outlines"));
+    const jobs: u32 = @intCast(base + @offsetOf(Resources, "jobs"));
+    const prepared: u32 = @intCast(base + @offsetOf(Resources, "prepared"));
+
+    // Compute takes the whole table; each graphics stage declares only the
+    // members it dereferences, at their explicit offsets in the same block.
+    try testing.expectEqualSlices(u32, &.{ outlines, jobs, prepared }, spvPushConstantOffsets(&Renderer.glyph_comp_spv).slice());
+    try testing.expectEqualSlices(u32, &.{ screen, output, jobs }, spvPushConstantOffsets(&Renderer.text_vert_spv).slice());
+    try testing.expectEqualSlices(u32, &.{prepared}, spvPushConstantOffsets(&Renderer.quad_text_frag_spv).slice());
+    // The solid path reads no resource at all — transform and scale only.
+    try testing.expectEqualSlices(u32, &.{ screen, output }, spvPushConstantOffsets(&Renderer.quad_vert_spv).slice());
+    try testing.expectEqual(@as(usize, 0), spvPushConstantOffsets(&Renderer.quad_solid_frag_spv).len);
 }
 
 test "pickPresentMode prefers MAILBOX, falls back to mandatory FIFO" {

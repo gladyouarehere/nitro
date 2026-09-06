@@ -144,6 +144,19 @@ for s in quad.vert text.vert glyph.comp quad_text.frag quad_solid.frag; do
 done
 ```
 
+Resource model (2026-09-06): **bindless via buffer device address**. The pipeline layout declares
+zero descriptor sets; every buffer a shader reads arrives as a 64-bit address in the shared push
+constant block (56 bytes: screen transform 0, output scale 16, then `outlines` 32, `jobs` 40,
+`prepared` 48 — the same offsets the GLSL `PC` blocks declare, guarded by a test that reads the
+member offsets out of the committed SPIR-V). Adding a GPU buffer means a field in
+`vulkan.Resources` plus a member in the shader block; there is no set layout, pool size, descriptor
+write, or per-frame bind to update. Buffers that need an address are allocated with
+`storage_usage` (STORAGE_BUFFER | SHADER_DEVICE_ADDRESS), and every memory pool carries
+`VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT` because pools are bump-shared. `bufferDeviceAddress` is a
+hard device requirement — `chooseDevice` rejects a device without it, there is no descriptor
+fallback. `run` reports `bindless=bda descriptor_sets=0 push_bytes=56 resources=N/3`; a
+`resources` count below 3/3 means an address never reached the shaders.
+
 Color pipeline (2026-09-06): the fragment shaders always emit **linear light**;
 the attachment decides how it is encoded. SDR negotiates `B8G8R8A8_SRGB` +
 SRGB_NONLINEAR (hardware OETF), HDR negotiates `R16G16B16A16_SFLOAT` +

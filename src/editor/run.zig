@@ -344,6 +344,12 @@ pub const RunStats = struct {
     analytic_gpu_overlap_frames: u64 = 0,
     analytic_gpu_samples: u64 = 0,
     analytic_independent_queue: bool = false,
+    /// Bindless-path evidence. `bindless_push_bytes != 0` enables the segment;
+    /// a descriptor set count above zero would mean the frame path bound one.
+    bindless_descriptor_sets: u32 = 0,
+    bindless_push_bytes: u32 = 0,
+    bindless_resources_resolved: u32 = 0,
+    bindless_resources_total: u32 = 0,
     /// Negotiated swapchain output. Always what the surface actually gave us,
     /// never what was requested: `output_hdr=false` after `--hdr auto` means
     /// the run presented SDR, and the line says so.
@@ -835,6 +841,19 @@ pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
                 stats.analytic_gpu_overlap_frames,
                 stats.analytic_gpu_samples,
                 stats.analytic_independent_queue,
+            },
+        ) catch return buf[0..end];
+        end += tail.len;
+    }
+    if (stats.bindless_push_bytes != 0) {
+        const tail = std.fmt.bufPrint(
+            buf[end..],
+            " bindless=bda descriptor_sets={d} push_bytes={d} resources={d}/{d}",
+            .{
+                stats.bindless_descriptor_sets,
+                stats.bindless_push_bytes,
+                stats.bindless_resources_resolved,
+                stats.bindless_resources_total,
             },
         ) catch return buf[0..end];
         end += tail.len;
@@ -2492,6 +2511,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     const frame_p = ringPercentiles(&frame_ring, &scratch);
     const input_p = ringPercentiles(&input_ring, &scratch);
     const analytic = renderer.analyticStats();
+    const bindless = renderer.bindlessStats();
     const output = renderer.outputStats();
     const stats: RunStats = .{
         .frames = frames,
@@ -2537,6 +2557,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         .analytic_gpu_overlap_frames = analytic.overlap_frames,
         .analytic_gpu_samples = analytic.samples,
         .analytic_independent_queue = analytic.independent_queue,
+        .bindless_descriptor_sets = bindless.descriptor_sets,
+        .bindless_push_bytes = bindless.push_constant_bytes,
+        .bindless_resources_resolved = bindless.resources_resolved,
+        .bindless_resources_total = bindless.resources_total,
         .output_hdr = output.hdr,
         .output_format = output.format,
         .output_color_space = output.color_space,
@@ -2829,6 +2853,35 @@ test "the stats line exposes analytic GPU samples and observed queue overlap" {
         line,
         "gpu_overlap=0.450ms overlap_frames=2/3 independent_compute=true",
     ));
+}
+
+test "the stats line reports the bindless layout and resolved address table" {
+    const stats: RunStats = .{
+        .frames = 360,
+        .frame_p50_ns = 500_000,
+        .frame_p99_ns = 1_190_000,
+        .frame_max_ns = 2_000_000,
+        .input_process_to_submit_p99_ns = 650_000,
+        .input_sample_count = 120,
+        .vsync_hz = 200.0,
+        .bindless_descriptor_sets = 0,
+        .bindless_push_bytes = 56,
+        .bindless_resources_resolved = 3,
+        .bindless_resources_total = 3,
+    };
+    var buf: [512]u8 = undefined;
+    const line = formatRunStatsLine(&buf, stats);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        line,
+        "bindless=bda descriptor_sets=0 push_bytes=56 resources=3/3",
+    ));
+    // A run without a renderer (headless paths) prints no bindless segment
+    // rather than a row of zeroes that would read as "no resources resolved".
+    var headless = stats;
+    headless.bindless_push_bytes = 0;
+    var buf2: [512]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, formatRunStatsLine(&buf2, headless), "bindless=") == null);
 }
 
 test "stderr stats expose the input ring sample count and render empty as n/a" {

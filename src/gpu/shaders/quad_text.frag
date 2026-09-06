@@ -12,12 +12,17 @@
 //   1 (srgb_encode) — legacy UNORM + SRGB_NONLINEAR attachment with no
 //       hardware transfer function. The OETF is applied here, so blending
 //       happens in encoded space exactly as it did before HDR support landed.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
 layout(constant_id=0) const int ENCODE = 0;
 layout(location=0) in vec2 v_position;
 layout(location=1) in vec4 v_color;
 layout(location=2) flat in uvec2 v_range;
 struct Prepared { vec4 x; vec4 y; vec4 bounds; uvec4 meta; };
-layout(std430,set=0,binding=2) readonly buffer Curves { Prepared curves[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer PreparedIn { Prepared items[]; };
+// The prepared-curve table arrives as a device address in the shared push-
+// constant block (offset 48); this pipeline binds no descriptor set.
+layout(push_constant) uniform PC { layout(offset=48) PreparedIn prepared; } pc;
 layout(location=0) out vec4 o_color;
 float value(vec4 p,float t) { return ((p.w*t+p.z)*t+p.y)*t+p.x; }
 float cubeRoot(float x) { return sign(x)*pow(abs(x),1.0/3.0); }
@@ -81,6 +86,6 @@ vec3 linearToSrgb(vec3 l) {
 vec3 encodeOutput(vec3 l) { return ENCODE==1?linearToSrgb(l):l; }
 void main() {
     float coverage=0;vec2 origin=v_position-vec2(0.5);
-    for(uint i=0;i<v_range.y;i++)coverage+=area(curves[v_range.x+i],origin);
+    for(uint i=0;i<v_range.y;i++)coverage+=area(pc.prepared.items[v_range.x+i],origin);
     o_color=vec4(encodeOutput(v_color.rgb),v_color.a*clamp(abs(coverage),0,1));
 }

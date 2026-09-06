@@ -2,9 +2,10 @@
 
 ## Current Status
 
-- **Phase:** 5 — Frontier. Atlas-free analytic glyph rendering (2026-09-06) and
-  HDR output on Wayland (2026-09-06) are complete; the next roadmap item is the
-  bindless descriptor path.
+- **Phase:** 5 — Frontier. Atlas-free analytic glyph rendering (2026-09-06),
+  HDR output on Wayland (2026-09-06) and the bindless resource path
+  (2026-09-06) are complete; the next roadmap item is 3D capability
+  (depth-tested pipeline + camera, codebase-graph demo).
 - **Working code:** `text/outline.zig` pre-extracts every font line,
   quadratic, and cubic segment once into a flat immutable curve table.
   Shaping returns exact fractional metrics at any scale. The editor emits a
@@ -17,6 +18,23 @@
   work can overlap compute; per-slot fences cover job/prepared-buffer reuse.
   Fence-completed timestamps expose compute, graphics, and actually observed
   cross-frame overlap rather than inferring it from queue topology.
+- **Resource binding:** bindless by buffer device address. The pipeline
+  layout declares ZERO descriptor sets — there is no set layout, no pool, no
+  per-frame set, and no `vkCmdBindDescriptorSets` anywhere. Every
+  shader-visible buffer is allocated with SHADER_DEVICE_ADDRESS, its address
+  resolved once at allocation, and reaches the shaders in a 56-byte push
+  constant block shared by all three stages (screen transform 0, output scale
+  16, `outlines` 32, `jobs` 40, `prepared` 48). Each stage declares only the
+  pointers it dereferences, at those explicit offsets; a unit test reads the
+  member offsets back out of the committed SPIR-V and matches them against the
+  Zig struct. `bufferDeviceAddress` is a hard device requirement (no
+  descriptor fallback path exists) and every memory pool is allocated
+  address-capable because pools are bump-shared. Adding a GPU buffer is a
+  field in `vulkan.Resources` plus a member in the shader block. Sampled
+  images cannot be addressed this way; the first one gets a single
+  UPDATE_AFTER_BIND partially-bound array in set 0 and the address table stays
+  as it is. `run` reports `bindless=bda descriptor_sets=0 push_bytes=56
+  resources=3/3`.
 - **Colour/HDR:** one linear-light pipeline. The fragment shaders always emit
   linear light and the attachment encodes it: SDR uses `B8G8R8A8_SRGB` +
   SRGB_NONLINEAR (hardware OETF), HDR uses `R16G16B16A16_SFLOAT` +
@@ -44,6 +62,13 @@
   overlap across 772/898 completed samples on an independent compute queue.
   A 1.333× streamed edit resolved 8/8 inline hunks and committed through the
   unchanged transaction path at frame p99 3.64ms; review-arena growth was 0.
+  The bindless change was measured as an interleaved A/B against the previous
+  commit on one identical workload (ReleaseFast, 900 frames, zoom 2.75, same
+  141-char typing string, runs alternating): frame p99 2.16/2.39/2.29ms with
+  descriptors vs 2.04/2.08/2.25ms bindless, p50 0.13ms in all six runs,
+  gpu_graphics_avg 0.109–0.111ms both ways. Removing two descriptor binds per
+  frame is below measurement resolution — the change is structural, not a
+  speed-up, and it regresses nothing.
   The HDR fp16 attachment costs about +0.008ms/frame (~7%) of GPU graphics
   time versus SDR; CPU frame p99 (1.45–4.00ms) is scheduling noise in both
   modes, and input-process→submit p99 stayed 1.54–2.50ms. Debug Vulkan
@@ -65,6 +90,98 @@
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-06 — Bindless resource path: device addresses replace every descriptor
+- Phase: 5 — Goal: Bindless descriptor path
+- Did: deleted the descriptor subsystem and replaced it with buffer device addresses. The pipeline
+  layout now declares `setLayoutCount = 0` and one push constant range spanning VERTEX | FRAGMENT |
+  COMPUTE, 56 bytes: the pixel→NDC transform (offset 0), the output luminance scale (16), and a
+  `Resources` table of three 64-bit GPU addresses — `outlines` (32), `jobs` (40), `prepared` (48).
+  The GLSL side uses `GL_EXT_buffer_reference`/`buffer_reference2`: each stage declares a reference
+  type per table it touches and takes ONLY the pointers it dereferences, at explicit push-constant
+  offsets (compute takes all three, text.vert takes `jobs`, quad_text.frag takes `prepared`, the
+  solid pipeline takes none — quad.vert and quad_solid.frag are untouched and their .spv blobs are
+  byte-identical to before). Gone: `VkDescriptorSetLayout`, `VkDescriptorPool`, the per-frame
+  `VkDescriptorSet`, the `vkUpdateDescriptorSets` fan-out that `uploadOutlines` ran over both frame
+  slots, and both per-frame `vkCmdBindDescriptorSets` calls. Added: `bufferDeviceAddress` queried in
+  `chooseDevice` (a device without it is rejected with a message — there is deliberately no
+  descriptor fallback) and enabled through `VkPhysicalDeviceVulkan12Features` at device creation;
+  a shared `storage_usage` (STORAGE_BUFFER | SHADER_DEVICE_ADDRESS) for every shader-visible
+  buffer; `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT` on every pool, because pools are bump-shared and
+  a pool that later hands a slot to an addressable buffer must already be address-capable; and
+  `BufferAlloc.address`, resolved once by `vkGetBufferDeviceAddress` at allocation, so building the
+  per-submission table is three loads and no Vulkan call. `uploadOutlines` now publishes nothing —
+  allocating the curve table IS publishing it. Renderer exposes `bindlessStats`, and the stats line
+  gained ` bindless=bda descriptor_sets=0 push_bytes=56 resources=3/3` (a count below 3/3 would mean
+  an address never reached the shaders).
+- Changed/deleted: modified src/gpu/vulkan.zig, src/gpu/shaders/glyph.comp, src/gpu/shaders/glyph.comp.spv,
+  src/gpu/shaders/text.vert, src/gpu/shaders/text.vert.spv, src/gpu/shaders/quad_text.frag,
+  src/gpu/shaders/quad_text.frag.spv, src/editor/run.zig, AGENTS.md, GOAL.md, PROGRESS.md; no files
+  created or deleted. quad.vert/quad_solid.frag and their blobs deliberately unchanged.
+- Verified: `zig fmt --check` clean on every file this change touches and `git diff --check` clean
+  (repo-wide, `zig fmt --check src/` also flags src/buffer/gap_oracle.zig for a missing trailing
+  newline — pre-existing since commit 22fca23, untouched here); the three edited shaders recompile with
+  `glslangValidator -V --target-env vulkan1.3` and pass `spirv-val --target-env vulkan1.3`, and the
+  two untouched blobs still regenerate byte-identically (this host's glslang now reports
+  `Glslang Version: 11:16.4.0`, was `1:1.4.357.0-1` — the version string changed, the codegen did
+  not). `spirv-dis` confirms `OpMemoryModel PhysicalStorageBuffer64` and push-constant member
+  offsets 32/40/48 (glyph.comp), 0/16/40 (text.vert), 48 (quad_text.frag). `zig build`,
+  `zig build -Doptimize=ReleaseFast` and `zig build test --summary all` green — 317/317, +3 over 314
+  (resource-table layout, the 128-byte push-constant floor, and a SPIR-V walker that reads the
+  push-constant member offsets out of the committed blobs and matches them against `PushConstants`;
+  that test is the only thing standing between a mis-declared offset and a wild pointer, since
+  neither compiler can see the other side).
+  On-device (NVIDIA RTX 5070, driver 610.57.04, Hyprland 0.56.2, Wayland): Debug 300-frame typing
+  smoke — VK_LAYER_KHRONOS_validation completely silent, including the dedicated compute-only queue
+  (family 2) accepting a `vkCmdPushConstants` that names VERTEX | FRAGMENT | COMPUTE, which is what
+  the single shared range requires. Interleaved A/B against HEAD built in a scratch worktree, same
+  141-char typing string, ReleaseFast, 900 frames, zoom 2.75, runs alternating base/bindless: frame
+  p50 0.13ms in all six; frame p99 2.16/2.39/2.29ms (descriptors) vs 2.04/2.08/2.25ms (bindless);
+  input-process→submit p99 0.44/1.72/0.38ms vs 0.57/1.93/0.32ms; gpu_compute_avg 0.011–0.012ms and
+  gpu_graphics_avg 0.109–0.111ms on both sides; observed overlap 738–836/898 vs 828–838/898 frames.
+  Two descriptor binds per frame are below measurement resolution — no regression, no speed-up
+  claimed. `--hdr auto` still negotiates format=97 colorspace=1000104002 encode=passthrough
+  lum_scale=2.5375 hdr_metadata=set, `--hdr on --sdr-white 400` gives lum_scale=5.0000: the same push
+  constant now carries the luminance scale AND the address table. Two consecutive injected
+  submit-site device losses (`NITRO_FAULT_DEVICE_LOST=15 REPEAT=2`, `--hdr on`) rebuilt the device
+  and came back `device_lost_recoveries=2 resources=3/3 hdr_metadata=set` — every address in the
+  table is a fresh one from the recreated device (the 5.63ms input→submit p99 in that run is the
+  device-recreate stall inside a 78-sample window, not steady state). Streamed-edit review at zoom
+  1.333 over 1600 frames: hunks=8 accepted=8 rejected=0 control_draw_frames=8 arena_growths=0
+  edit_committed=true, frame p99 2.48ms, and the file on disk carried all eight edits. Headless
+  stream/collapse/morph/ghost invariants pass and replay hashes are UNCHANGED (`7 500` →
+  14787283938390550478 / 3303601275975989653 / 355, `42 1000` → 16639508288403462086 /
+  7361550693311097886 / 667).
+  No screenshot this session: the workspace-10 rule keeps smoke windows off-screen by design and
+  this host has no nested/headless compositor (no sway/cage/weston) to capture from, so instead the
+  compiled shader bodies were compared instruction-by-instruction against HEAD with the memory-access
+  opcodes (OpLoad/OpStore/OpAccessChain/OpBitcast/…) filtered out: glyph.comp 85/85, text.vert 52/52,
+  quad_text.frag 504/504 — arithmetic and control flow identical. Identical shader math plus
+  identical display-list hashes means the rendered image is unchanged by construction. Hyprland test
+  rule installed immediately before the GUI batch and dropped with `hyprctl reload` after;
+  `hyprctl configerrors` empty, 0 nitro clients left behind.
+- Notes/deviations:
+  1. **"Bindless" here is buffer device address, not a descriptor-indexing heap.** Recorded as core
+     decision #18. After the atlas removal this renderer owns no images at all, so the only
+     bindless-able resources are three storage buffers; a descriptor heap around them would be
+     ceremony. Sampled images genuinely cannot be reached by address — the first one gets ONE
+     UPDATE_AFTER_BIND partially-bound array in set 0, and the address table is unaffected. That
+     seam is documented in the vulkan.zig header rather than built now, because an unused image
+     array is untestable code.
+  2. `bufferDeviceAddress` is now a hard requirement. It is core in Vulkan 1.2 and present on this
+     host's driver; the RADV half of the risk-#5 driver matrix still has not been run, and this is
+     one more thing it should confirm.
+  3. Push constants are pushed from BOTH command buffers with the full VERTEX|FRAGMENT|COMPUTE mask.
+     `vkCmdPushConstants` must name every stage of every range it covers, so a subset push would be
+     invalid; the dedicated compute-only queue accepts the graphics stage bits and validation is
+     silent on it.
+  4. The zero-allocation frame path is unchanged: buffers are still fixed-size and allocated once.
+     Bindless makes growable per-frame buffers cheap (a new address is a struct field, where before
+     it was a descriptor rewrite), but that was deliberately NOT taken this session — it would put a
+     GPU allocation on the frame path, which the renderer's contract forbids.
+  5. Untouched residuals: the pre-existing DebugAllocator leak report at exit on `run --file`
+     sessions, X11 real presentation timing, the live IME daemon check, and the live-provider Ctrl+E
+     path.
 
 ## 2026-09-06 — HDR output on Wayland: one linear-light pipeline, scRGB swapchain, mastering metadata
 - Phase: 5 — Goal: HDR output on Wayland (`VK_EXT_hdr_metadata`)
