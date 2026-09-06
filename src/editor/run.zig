@@ -110,6 +110,9 @@ const platform_mod = @import("../platform/sdl.zig");
 const renderer_mod = @import("../gpu/vulkan.zig");
 const batcher_mod = @import("../ui/batcher.zig");
 const capture_mod = @import("../gpu/capture.zig");
+const picker_mod = @import("picker.zig");
+const commands_mod = @import("commands.zig");
+const palette_mod = @import("palette.zig");
 const spring_mod = @import("../ui/root.zig").spring;
 const outline_mod = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
@@ -188,6 +191,9 @@ pub const RunOptions = struct {
     /// Process environment handed to the spawned sidecar child (the Io spawn
     /// layer gives a child an empty environment unless one is provided).
     child_environ: ?*const std.process.Environ.Map = null,
+    /// Deterministic scripted input, one action per presented frame. Drives
+    /// the real key-binding table, so a smoke exercises what a keyboard does.
+    script: ?[]const u8 = null,
     /// Write the presented frame to this path as a PNG (see `capture_frame`).
     capture_path: ?[]const u8 = null,
     /// Which presented frame to capture; defaults to the run's last frame.
@@ -413,6 +419,17 @@ pub const hunk_unresolved_color: [4]u8 = .{ 0x45, 0x57, 0x6A, 245 };
 pub const hunk_accepted_color: [4]u8 = .{ 0x2F, 0x68, 0x45, 245 };
 pub const hunk_rejected_color: [4]u8 = .{ 0x70, 0x3B, 0x42, 245 };
 pub const hunk_selected_color: [4]u8 = .{ 0xD6, 0xB4, 0x62, 255 };
+/// Status bar: a panel a shade above the background, muted text, and a
+/// deliberately loud modified marker.
+pub const status_bar_color: [4]u8 = .{ 0x18, 0x1B, 0x22, 255 };
+pub const status_text_color: [4]u8 = .{ 0x9A, 0xA6, 0xB8, 255 };
+pub const status_modified_color: [4]u8 = .{ 0xE5, 0xC0, 0x7B, 255 };
+/// Overlay picker (Ctrl+P, M-x): a panel floating over the document.
+pub const picker_panel_color: [4]u8 = .{ 0x1B, 0x1F, 0x27, 252 };
+pub const picker_border_color: [4]u8 = .{ 0x3A, 0x44, 0x55, 255 };
+pub const picker_selected_color: [4]u8 = .{ 0x2B, 0x3A, 0x52, 255 };
+pub const picker_prompt_color: [4]u8 = .{ 0x7A, 0xB8, 0xF0, 255 };
+pub const picker_detail_color: [4]u8 = .{ 0x6A, 0x73, 0x7D, 255 };
 
 /// Fixed syntax palette (Phase 3), indexed by `highlight.TokenKind`. `none`
 /// is the default text color; the rest are a small dark-theme set.
@@ -485,9 +502,67 @@ pub fn contentTopPx(font_px: u32) f32 {
     return 2 * top_pad_px + @as(f32, @floatFromInt(overlay_row_count)) * lineHeight(font_px);
 }
 
-/// Drawable height available below the static overlay.
+/// Height of the bottom status bar. One text line plus a little padding.
+pub fn statusBarHeightPx(font_px: u32) f32 {
+    return lineHeight(font_px) + 4;
+}
+
+/// Drawable height available between the static overlay and the status bar.
 pub fn contentHeightPx(viewport_h: u32, font_px: u32) f32 {
-    return @max(0.0, @as(f32, @floatFromInt(viewport_h)) - contentTopPx(font_px));
+    const available = @as(f32, @floatFromInt(viewport_h)) -
+        contentTopPx(font_px) - statusBarHeightPx(font_px);
+    return @max(0.0, available);
+}
+
+/// Top edge of the status bar in window pixels.
+pub fn statusBarTopPx(viewport_h: u32, font_px: u32) f32 {
+    return @max(0.0, @as(f32, @floatFromInt(viewport_h)) - statusBarHeightPx(font_px));
+}
+
+/// What the status bar reports. Everything here is a fact about the session,
+/// so the bar can be formatted (and tested) without a window.
+pub const StatusInfo = struct {
+    /// Backing file, or null for a scratch buffer.
+    path: ?[]const u8 = null,
+    /// Unsaved changes exist. Explicit-save persistence means this is the
+    /// only thing standing between the user and losing work, so it gets a
+    /// colour of its own rather than a quiet glyph.
+    modified: bool = false,
+    /// 1-based, the way every editor and compiler counts.
+    line: usize = 1,
+    column: usize = 1,
+    lines: usize = 1,
+    font_px: u32 = 20,
+    /// Editing mode, e.g. "NORMAL"; empty when modal editing is off.
+    mode: []const u8 = "",
+};
+
+/// Left half of the status bar: what is being edited, and whether it is safe.
+pub fn formatStatusLeft(buf: []u8, info: StatusInfo) []const u8 {
+    const name = info.path orelse "[scratch]";
+    return std.fmt.bufPrint(buf, "{s}{s}", .{
+        name,
+        if (info.modified) "  [modified]" else "",
+    }) catch buf[0..0];
+}
+
+/// Right half: where the cursor is and how the view is configured.
+pub fn formatStatusRight(buf: []u8, info: StatusInfo) []const u8 {
+    if (info.mode.len == 0) {
+        return std.fmt.bufPrint(buf, "Ln {d}, Col {d}  ({d} lines)  {d}px", .{
+            info.line,
+            info.column,
+            info.lines,
+            info.font_px,
+        }) catch buf[0..0];
+    }
+    return std.fmt.bufPrint(buf, "{s}  Ln {d}, Col {d}  ({d} lines)  {d}px", .{
+        info.mode,
+        info.line,
+        info.column,
+        info.lines,
+        info.font_px,
+    }) catch buf[0..0];
 }
 
 /// Whole logical rows that fit in the content viewport. The logical
@@ -729,6 +804,173 @@ pub fn zoomedLayoutFontPx(base_px: u32, zoom: f32) u32 {
     if (scaled >= @as(f32, @floatFromInt(std.math.maxInt(u32))))
         return std.math.maxInt(u32);
     return @max(1, @as(u32, @intFromFloat(@round(scaled))));
+}
+
+/// One scripted frame's worth of input (`--script`). Exactly one action is
+/// delivered per presented frame, which is what makes a scripted run
+/// reproducible: the same key lands on the same frame every time.
+pub const ScriptAction = union(enum) {
+    /// A key, already translated through the real `mapKey` binding table.
+    key: harness_mod.InputEvent,
+    /// One codepoint of typed text, borrowed from the script string.
+    text: []const u8,
+    /// An idle frame — lets animations settle between actions.
+    wait,
+};
+
+/// Parses a `--script` specification: `|`-separated tokens, where `type:TEXT`
+/// types TEXT one codepoint per frame, `wait` idles a frame, `wait:N` idles N,
+/// and anything else is a key name (`enter`, `C-s`, `M-x`). Returns actions in
+/// order, one per frame. The returned slice borrows `spec`.
+pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8) ![]ScriptAction {
+    var actions: std.ArrayList(ScriptAction) = .empty;
+    errdefer actions.deinit(allocator);
+    var tokens = std.mem.splitScalar(u8, spec, '|');
+    while (tokens.next()) |token| {
+        if (token.len == 0) continue;
+        if (std.mem.startsWith(u8, token, "type:")) {
+            const text = token["type:".len..];
+            var i: usize = 0;
+            while (i < text.len) {
+                var len: usize = 1;
+                while (i + len < text.len and (text[i + len] & 0xC0) == 0x80) len += 1;
+                try actions.append(allocator, .{ .text = text[i .. i + len] });
+                i += len;
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, token, "wait:")) {
+            const count = std.fmt.parseInt(u32, token["wait:".len..], 10) catch
+                return error.InvalidScript;
+            for (0..count) |_| try actions.append(allocator, .wait);
+            continue;
+        }
+        if (std.mem.eql(u8, token, "wait")) {
+            try actions.append(allocator, .wait);
+            continue;
+        }
+        const event = platform_mod.scriptKey(token) orelse return error.InvalidScript;
+        try actions.append(allocator, .{ .key = event });
+    }
+    return actions.toOwnedSlice(allocator);
+}
+
+/// Lays out and emits one run of text, returning its advance width. The
+/// glyph-emission loop was written out five times across this file before the
+/// status bar and picker needed it twice more.
+fn drawText(
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    text: []const u8,
+    x: f32,
+    baseline: f32,
+    color: [4]u8,
+) !f32 {
+    const codepoints = try shape.decode(arena, text);
+    const placed = try shape.layoutLine(arena, font, codepoints, x, baseline);
+    for (placed) |p| {
+        if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
+        batcher.glyph(
+            .{ .x = p.x, .y = p.y, .w = p.glyph.width, .h = p.glyph.height },
+            p.glyph.curve_first,
+            p.glyph.curve_count,
+            color,
+        );
+    }
+    return shape.runWidth(font, codepoints, &.{}) catch 0;
+}
+
+/// Result of switching the session to another file.
+pub const OpenOutcome = enum {
+    opened,
+    /// Unsaved work would have been discarded. Explicit-save persistence
+    /// means silently dropping it is the one thing an editor must never do,
+    /// so the switch is refused and the user is told.
+    refused_modified,
+    /// Unreadable, not a regular file, or too large.
+    failed,
+};
+
+/// Everything switching files touches. Passed as a struct because it is the
+/// honest list: a buffer swap is not a small operation.
+pub const OpenRequest = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    harness: *harness_mod.Harness,
+    highlight: *highlight_mod.Highlighter,
+    journal: *?*persistence_mod.Journal,
+    unsaved: *bool,
+    lsp: *?*lsp_mod.client.Client,
+    open_path: *?[]const u8,
+    open_path_owned: *?[]u8,
+};
+
+/// Replaces the buffer with `path` and rebinds persistence to it.
+///
+/// The language server is torn down rather than re-pointed: its document URI
+/// is fixed when the client is constructed, so keeping it would publish the
+/// old file's diagnostics over the new file's text. Losing diagnostics on a
+/// switch is a visible gap; showing wrong ones is a lie. Re-attaching belongs
+/// with real multi-file sessions.
+pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
+    if (request.unsaved.*) return .refused_modified;
+    const loaded = persistence_mod.load(
+        request.allocator,
+        request.io,
+        request.path,
+        source_read_limit,
+    ) catch return .failed;
+    errdefer request.allocator.free(loaded.bytes);
+
+    const editor = request.harness.editor();
+    // One transaction through the command layer, like every other mutation
+    // (decision #15): the swap is undoable and the generation moves once.
+    const length = editor.buffer.length();
+    var ops: [2]commands_mod.EditOp = undefined;
+    var op_count: usize = 0;
+    if (length != 0) {
+        ops[op_count] = .{ .delete = .{ .start = 0, .end = length } };
+        op_count += 1;
+    }
+    if (loaded.bytes.len != 0) {
+        ops[op_count] = .{ .insert = .{ .at = 0, .text = loaded.bytes } };
+        op_count += 1;
+    }
+    if (op_count != 0) {
+        try editor.applyTransaction(
+            .{ .ops = ops[0..op_count], .label = "open file" },
+            .{ .undo_cursor = 0, .redo_cursor = 0 },
+        );
+    }
+    try editor.cursorTo(0);
+    try request.harness.refreshDisplay();
+    request.highlight.provideFullSource(loaded.bytes); // takes ownership
+
+    if (request.journal.*) |old| {
+        old.destroy();
+        request.journal.* = null;
+    }
+    request.journal.* = persistence_mod.Journal.create(
+        request.allocator,
+        request.io,
+        request.path,
+        loaded.base_hash,
+        true,
+    ) catch null;
+    request.unsaved.* = loaded.recovered;
+
+    if (request.lsp.*) |client| {
+        deinitClient(client, request.allocator);
+        request.lsp.* = null;
+    }
+
+    const owned = try request.allocator.dupe(u8, request.path);
+    if (request.open_path_owned.*) |previous| request.allocator.free(previous);
+    request.open_path_owned.* = owned;
+    request.open_path.* = owned;
+    return .opened;
 }
 
 /// Legible bounds for interactive font scaling (Ctrl+= / Ctrl+-).
@@ -1225,6 +1467,35 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     var batcher = batcher_mod.Batcher.init(frame_arena.allocator());
     defer batcher.deinit();
     var captured_frame: i64 = -1;
+    // Overlay picker (Ctrl+P files, M-x commands) and its file list. The scan
+    // is cached for the session: walking the tree on every keystroke would be
+    // the one slow thing in an otherwise instant interaction.
+    var picker = picker_mod.Picker.init(allocator);
+    defer picker.deinit();
+    var file_entries: ?[][]const u8 = null;
+    defer if (file_entries) |paths| {
+        for (paths) |path| allocator.free(path);
+        allocator.free(paths);
+    };
+    // Transient one-line message shown in the status bar (a refused switch, a
+    // command that did something invisible). Cleared by the next keystroke.
+    var status_message: []const u8 = "";
+    // Path of the document actually in the buffer. Starts as the session's
+    // --file and follows a picker-opened file, so the status bar never names
+    // a file the buffer no longer holds. Owned when it differs from options.
+    var open_path: ?[]const u8 = options.file_path;
+    var open_path_owned: ?[]u8 = null;
+    defer if (open_path_owned) |owned| allocator.free(owned);
+    var picker_accepts: u64 = 0;
+    var palette_runs: u64 = 0;
+    var files_opened: u64 = 0;
+    var quit_command = false;
+    const script_actions: ?[]const ScriptAction = if (options.script) |spec|
+        try parseScript(allocator, spec)
+    else
+        null;
+    defer if (script_actions) |actions| allocator.free(actions);
+    var script_cursor: usize = 0;
 
     // -- per-session state -------------------------------------------------
     const vsync_hz = displayRefreshHz(&platform);
@@ -1540,6 +1811,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         if (options.save_frame) |frame| {
             if (frames == frame) try events.append(allocator, .save);
         }
+        if (script_actions) |actions| {
+            if (script_cursor < actions.len) {
+                switch (actions[script_cursor]) {
+                    .key => |event| try events.append(allocator, event),
+                    .text => |text| try events.append(
+                        allocator,
+                        try platform_mod.insertTextEvent(allocator, &text_buf, text),
+                    ),
+                    .wait => {},
+                }
+                script_cursor += 1;
+            }
+        }
         if (options.type_demo) |demo| {
             if (demo_frames < demo.len) {
                 // Advance one UTF-8 codepoint per frame (byte-slicing would
@@ -1552,7 +1836,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
         const pumped = platform.pump(&events, &text_buf);
-        const quit_requested = pumped.quit;
+        const quit_requested = pumped.quit or quit_command;
         const appended = events.items.len - pre;
         if (appended > 0) {
             // Start the latency window immediately after the completed SDL
@@ -1565,7 +1849,97 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         }
         var manual_completion = false;
         for (events.items[pre..]) |event| {
+            // An open picker owns the keyboard: text edits the query, the
+            // document is untouched, and nothing reaches the harness.
+            if (picker.open) {
+                status_message = "";
+                switch (event) {
+                    .insert_text => |text| try picker.insertText(text),
+                    .backspace => try picker.backspace(),
+                    .cursor_up, .picker_files => picker.move(-1),
+                    .cursor_down, .picker_next => picker.move(1),
+                    .completion_dismiss, .palette => picker.hide(),
+                    .newline => {
+                        const chosen = picker.selectedEntry();
+                        const kind = picker.kind;
+                        picker.hide();
+                        if (chosen) |entry| {
+                            picker_accepts += 1;
+                            switch (kind) {
+                                .files => {
+                                    const outcome = try openFileInSession(.{
+                                        .allocator = allocator,
+                                        .io = io,
+                                        .path = entry.text,
+                                        .harness = &h,
+                                        .highlight = highlight,
+                                        .journal = &journal,
+                                        .unsaved = &unsaved,
+                                        .lsp = &lsp_client,
+                                        .open_path = &open_path,
+                                        .open_path_owned = &open_path_owned,
+                                    });
+                                    switch (outcome) {
+                                        .opened => {
+                                            files_opened += 1;
+                                            scroll_top = 0;
+                                            scroll_spring.snap(0);
+                                            journal_noted_gen = h.editor().history.generation();
+                                        },
+                                        .refused_modified => status_message = "unsaved changes — save first (Ctrl+S)",
+                                        .failed => status_message = "could not open that file",
+                                    }
+                                },
+                                .commands => {
+                                    palette_runs += 1;
+                                    const action: palette_mod.Action = @enumFromInt(entry.id);
+                                    switch (action) {
+                                        .save => save_requested = true,
+                                        .quit => quit_command = true,
+                                        .undo => try h.push(.undo),
+                                        .redo => try h.push(.redo),
+                                        .completion_request => manual_completion = true,
+                                        .ai_edit => edit_requested = true,
+                                        .font_increase => try events.append(allocator, .font_increase),
+                                        .font_decrease => try events.append(allocator, .font_decrease),
+                                        .font_reset => try events.append(allocator, .font_reset),
+                                        .open_file => try events.append(allocator, .picker_files),
+                                        .toggle_modal => status_message = "modal editing is not wired up yet",
+                                    }
+                                },
+                            }
+                        }
+                    },
+                    else => {},
+                }
+                continue;
+            }
             switch (event) {
+                .palette => {
+                    var entries: [palette_mod.commands.len]picker_mod.Entry = undefined;
+                    for (palette_mod.commands, 0..) |command, i| {
+                        entries[i] = .{
+                            .text = command.name,
+                            .detail = command.binding,
+                            .id = @intFromEnum(command.action),
+                        };
+                    }
+                    try picker.show(.commands, &entries);
+                },
+                .picker_files => {
+                    if (file_entries == null)
+                        file_entries = picker_mod.scanFiles(allocator, io, ".") catch null;
+                    if (file_entries) |paths| {
+                        // Temporary: `show` copies what it keeps.
+                        const entries = try allocator.alloc(picker_mod.Entry, paths.len);
+                        defer allocator.free(entries);
+                        for (paths, 0..) |path, i| entries[i] = .{ .text = path };
+                        try picker.show(.files, entries);
+                    } else {
+                        status_message = "could not scan this directory";
+                    }
+                },
+                .picker_next => {},
                 .completion_request => manual_completion = true,
                 .completion_accept => {
                     const request = ghost.activeRequest();
@@ -2531,6 +2905,168 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
 
+        // -- 9b. status bar --------------------------------------------------
+        // Drawn last of the 2D content so it always wins the bottom strip,
+        // and outside the content scissor so a scrolled document cannot clip
+        // it. The modified marker is the one thing here that is not
+        // decoration: explicit-save persistence means it is the only warning
+        // that unsaved work exists.
+        {
+            const bar_top = statusBarTopPx(px_size[1], layout_font_px);
+            const bar_height = statusBarHeightPx(layout_font_px);
+            batcher.quad(
+                .{
+                    .x = 0,
+                    .y = bar_top,
+                    .w = @floatFromInt(px_size[0]),
+                    .h = bar_height,
+                },
+                status_bar_color,
+            );
+            const status: StatusInfo = .{
+                .path = open_path,
+                .modified = journal != null and unsaved,
+                .line = display.cursor_line + 1,
+                .column = display.cursor_col + 1,
+                .lines = display.lines.len,
+                .font_px = layout_font_px,
+                .mode = "",
+            };
+            var left_buf: [512]u8 = undefined;
+            var right_buf: [128]u8 = undefined;
+            const left = formatStatusLeft(&left_buf, status);
+            const right = formatStatusRight(&right_buf, status);
+            const baseline = bar_top + 2 + baselineOffset(layout_font_px);
+            // A transient message displaces the file name: it is always more
+            // urgent than a path the user just typed.
+            const left_text = if (status_message.len != 0) status_message else left;
+            _ = try drawText(
+                arena,
+                &batcher,
+                &font,
+                left_text,
+                content_left_px,
+                baseline,
+                if (status_message.len != 0 or status.modified)
+                    status_modified_color
+                else
+                    status_text_color,
+            );
+            const right_cps = try shape.decode(arena, right);
+            const right_width = try shape.runWidth(&font, right_cps, &.{});
+            const right_x = @max(
+                content_left_px,
+                @as(f32, @floatFromInt(px_size[0])) - content_left_px - right_width,
+            );
+            _ = try drawText(arena, &batcher, &font, right, right_x, baseline, status_text_color);
+        }
+
+        // -- 9c. overlay picker (Ctrl+P files, M-x commands) -----------------
+        if (picker.open) {
+            const viewport_w: f32 = @floatFromInt(px_size[0]);
+            const viewport_h: f32 = @floatFromInt(px_size[1]);
+            const panel_w = @min(viewport_w - 2 * content_left_px, @max(520.0, viewport_w * 0.62));
+            const panel_x = @round((viewport_w - panel_w) * 0.5);
+            const panel_y = @round(viewport_h * 0.10);
+            const pad: f32 = 10;
+            const view = picker.window();
+            const rows: f32 = @floatFromInt(view.count);
+            const panel_h = 2 * pad + line_h_px * (1 + rows);
+
+            batcher.quad(
+                .{ .x = panel_x - 1, .y = panel_y - 1, .w = panel_w + 2, .h = panel_h + 2 },
+                picker_border_color,
+            );
+            batcher.quad(
+                .{ .x = panel_x, .y = panel_y, .w = panel_w, .h = panel_h },
+                picker_panel_color,
+            );
+
+            const text_x = panel_x + pad;
+            const query_baseline = panel_y + pad + baselineOffset(layout_font_px);
+            const prompt: []const u8 = if (picker.kind == .commands) "M-x " else "> ";
+            const prompt_w = try drawText(
+                arena,
+                &batcher,
+                &font,
+                prompt,
+                text_x,
+                query_baseline,
+                picker_prompt_color,
+            );
+            const query_w = try drawText(
+                arena,
+                &batcher,
+                &font,
+                picker.query.items,
+                text_x + prompt_w,
+                query_baseline,
+                text_color,
+            );
+            // A caret in the query, so an empty picker still looks alive.
+            batcher.quad(
+                .{
+                    .x = text_x + prompt_w + query_w + 1,
+                    .y = panel_y + pad + 3,
+                    .w = cursor_width_px,
+                    .h = line_h_px - 6,
+                },
+                cursor_color,
+            );
+            var count_buf: [48]u8 = undefined;
+            const counts = std.fmt.bufPrint(&count_buf, "{d}/{d}", .{
+                picker.matchCount(),
+                picker.entries.items.len,
+            }) catch "";
+            const count_cps = try shape.decode(arena, counts);
+            const count_w = try shape.runWidth(&font, count_cps, &.{});
+            _ = try drawText(
+                arena,
+                &batcher,
+                &font,
+                counts,
+                panel_x + panel_w - pad - count_w,
+                query_baseline,
+                picker_detail_color,
+            );
+
+            for (0..view.count) |row| {
+                const ranked = picker.ranked.items[view.first + row];
+                const entry = picker.entries.items[ranked.index];
+                const row_y = panel_y + pad + line_h_px * (1 + @as(f32, @floatFromInt(row)));
+                const selected = view.first + row == picker.selected;
+                if (selected) {
+                    batcher.quad(
+                        .{ .x = panel_x + 2, .y = row_y, .w = panel_w - 4, .h = line_h_px },
+                        picker_selected_color,
+                    );
+                }
+                const row_baseline = row_y + baselineOffset(layout_font_px);
+                _ = try drawText(
+                    arena,
+                    &batcher,
+                    &font,
+                    entry.text,
+                    text_x,
+                    row_baseline,
+                    if (selected) cursor_color else text_color,
+                );
+                if (entry.detail.len != 0) {
+                    const detail_cps = try shape.decode(arena, entry.detail);
+                    const detail_w = try shape.runWidth(&font, detail_cps, &.{});
+                    _ = try drawText(
+                        arena,
+                        &batcher,
+                        &font,
+                        entry.detail,
+                        panel_x + panel_w - pad - detail_w,
+                        row_baseline,
+                        picker_detail_color,
+                    );
+                }
+            }
+        }
+
         // -- 10. analytic compute + submit ----------------------------------
 
         const batch = try batcher.finish();
@@ -2716,9 +3252,12 @@ test "content geometry reserves the overlay and floors row capacity" {
     try testing.expect(lineHeight(20) - baselineOffset(20) >= 20 * 0.30);
     // 2 * top_pad + overlay_row_count * lineHeight(20) = 16 + 3 * 30.
     try testing.expectEqual(@as(f32, 106.0), contentTopPx(20));
-    try testing.expectEqual(@as(f32, 694.0), contentHeightPx(800, 20));
+    // 800 - contentTopPx(106) - statusBarHeightPx(34).
+    try testing.expectEqual(@as(f32, 34.0), statusBarHeightPx(20));
+    try testing.expectEqual(@as(f32, 660.0), contentHeightPx(800, 20));
+    try testing.expectEqual(@as(f32, 766.0), statusBarTopPx(800, 20));
     try testing.expectEqual(@as(f32, 0.0), contentHeightPx(99, 20));
-    try testing.expectEqual(@as(usize, 23), linesOnScreen(800, 20));
+    try testing.expectEqual(@as(usize, 22), linesOnScreen(800, 20));
     try testing.expectEqual(@as(usize, 1), linesOnScreen(127, 20));
     try testing.expectEqual(@as(usize, 1), linesOnScreen(0, 20));
 }

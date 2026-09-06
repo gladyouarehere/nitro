@@ -87,6 +87,11 @@ pub fn main(init: std.process.Init) !void {
                     printUsage();
                     return;
                 };
+            } else if (std.mem.eql(u8, arg, "--script")) {
+                options.script = args.next() orelse {
+                    printUsage();
+                    return;
+                };
             } else if (std.mem.eql(u8, arg, "--capture")) {
                 options.capture_path = args.next() orelse {
                     printUsage();

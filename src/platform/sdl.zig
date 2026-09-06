@@ -39,12 +39,12 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
         c.SDLK_LEFT => return .cursor_left,
         c.SDLK_RIGHT => return .cursor_right,
         c.SDLK_UP => {
-            if (!alt or repeat or composition_len > 0) return null;
-            return .hunk_previous;
+            if (alt) return if (!repeat and composition_len == 0) .hunk_previous else null;
+            return .cursor_up;
         },
         c.SDLK_DOWN => {
-            if (!alt or repeat or composition_len > 0) return null;
-            return .hunk_next;
+            if (alt) return if (!repeat and composition_len == 0) .hunk_next else null;
+            return .cursor_down;
         },
         // Everything below ignores repeats.
         c.SDLK_HOME => return if (!repeat) .cursor_home else null,
@@ -94,6 +94,22 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             if (!ctrl or repeat or composition_len > 0) return null;
             return .font_reset;
         },
+        c.SDLK_X => {
+            // M-x, the command palette. Alt rather than Ctrl: Ctrl+X is cut
+            // everywhere else and will be, here, too.
+            if (!alt or repeat or composition_len > 0) return null;
+            return .palette;
+        },
+        c.SDLK_P => {
+            // Ctrl+P opens the file picker, and moves the selection UP while
+            // one is open. The runner decides which, because only it knows.
+            if (!ctrl or composition_len > 0) return null;
+            return .picker_files;
+        },
+        c.SDLK_N => {
+            if (!ctrl or composition_len > 0) return null;
+            return .picker_next;
+        },
         c.SDLK_Z => {
             if (!ctrl or repeat) return null;
             return if (shift) .redo else .undo;
@@ -104,6 +120,54 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
         },
         else => return null,
     }
+}
+
+/// Keycode for a scripted key name. Letters and digits are their own ASCII
+/// keycodes in SDL3; the rest are named.
+fn keycodeFor(name: []const u8) ?c.SDL_Keycode {
+    if (name.len == 1) {
+        const ch = name[0];
+        if ((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9')) return ch;
+    }
+    const named = [_]struct { []const u8, c.SDL_Keycode }{
+        .{ "enter", c.SDLK_RETURN },
+        .{ "escape", c.SDLK_ESCAPE },
+        .{ "tab", c.SDLK_TAB },
+        .{ "backspace", c.SDLK_BACKSPACE },
+        .{ "delete", c.SDLK_DELETE },
+        .{ "space", c.SDLK_SPACE },
+        .{ "up", c.SDLK_UP },
+        .{ "down", c.SDLK_DOWN },
+        .{ "left", c.SDLK_LEFT },
+        .{ "right", c.SDLK_RIGHT },
+        .{ "home", c.SDLK_HOME },
+        .{ "end", c.SDLK_END },
+        .{ "plus", c.SDLK_EQUALS },
+        .{ "minus", c.SDLK_MINUS },
+    };
+    for (named) |entry| {
+        if (std.mem.eql(u8, entry[0], name)) return entry[1];
+    }
+    return null;
+}
+
+/// A scripted key token ("enter", "C-s", "M-x", "C-S-p") resolved through the
+/// SAME `mapKey` table a real keypress uses, so a scripted run exercises the
+/// real binding instead of a parallel one that can drift from it.
+pub fn scriptKey(token: []const u8) ?harness.InputEvent {
+    var rest = token;
+    var mod: c.SDL_Keymod = 0;
+    while (rest.len >= 2 and rest[1] == '-') {
+        switch (rest[0]) {
+            'C' => mod |= c.SDL_KMOD_LCTRL,
+            'M', 'A' => mod |= c.SDL_KMOD_LALT,
+            'S' => mod |= c.SDL_KMOD_LSHIFT,
+            else => return null,
+        }
+        rest = rest[2..];
+    }
+    const key = keycodeFor(rest) orelse return null;
+    return mapKey(key, mod, false, 0);
 }
 
 /// Pure text-copy helper used by pump's SDL_EVENT_TEXT_INPUT path: appends

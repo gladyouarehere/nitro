@@ -27,6 +27,8 @@ pub const InputEvent = union(enum) {
     newline,
     cursor_left, // one codepoint left
     cursor_right, // one codepoint right
+    cursor_up, // one line up, keeping the byte column
+    cursor_down, // one line down, keeping the byte column
     cursor_home, // start of the cursor's line
     cursor_end, // end of the cursor's line
     undo,
@@ -51,6 +53,13 @@ pub const InputEvent = union(enum) {
     font_increase,
     font_decrease,
     font_reset,
+    /// M-x: the command palette. Non-mutating; the runner owns the overlay.
+    palette,
+    /// Ctrl+P: the file picker — and, while a picker is open, "previous
+    /// entry", which is why one event covers both.
+    picker_files,
+    /// Ctrl+N: next entry in an open picker.
+    picker_next,
 };
 
 /// Render-ready snapshot of the editor content (v1):
@@ -123,6 +132,8 @@ pub const Harness = struct {
             .newline => try ed.newline(),
             .cursor_left => try ed.moveCursor(-1),
             .cursor_right => try ed.moveCursor(1),
+            .cursor_up => try ed.moveCursorLine(-1),
+            .cursor_down => try ed.moveCursorLine(1),
             .cursor_home, .cursor_end => {
                 const len = ed.buffer.length();
                 const cur = @min(ed.cursor, len);
@@ -161,6 +172,9 @@ pub const Harness = struct {
             .font_increase,
             .font_decrease,
             .font_reset,
+            .palette,
+            .picker_files,
+            .picker_next,
             .hunk_previous,
             .hunk_next,
             .hunk_accept,

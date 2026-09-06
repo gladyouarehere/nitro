@@ -195,6 +195,66 @@ pub const EditorState = struct {
         self.cursor = cur;
     }
 
+    /// Window size for the line scans below. Scanning in windows keeps
+    /// vertical movement O(line length) instead of O(file): an arrow key in a
+    /// 50 MB file must not slice the whole rope.
+    const line_scan_window: usize = 4096;
+
+    /// Offset of the start of the line containing `offset`.
+    fn lineStartBefore(self: *EditorState, offset: usize) !usize {
+        var end = @min(offset, self.buffer.length());
+        while (end > 0) {
+            const start = if (end >= line_scan_window) end - line_scan_window else 0;
+            const chunk = try self.buffer.slice(self.allocator, .{ .start = start, .end = end });
+            defer self.allocator.free(chunk);
+            if (std.mem.lastIndexOfScalar(u8, chunk, '\n')) |nl| return start + nl + 1;
+            end = start;
+        }
+        return 0;
+    }
+
+    /// Offset of the newline ending the line containing `offset` (or the
+    /// buffer length for the last line).
+    fn lineEndAfter(self: *EditorState, offset: usize) !usize {
+        const len = self.buffer.length();
+        var start = @min(offset, len);
+        while (start < len) {
+            const end = @min(len, start + line_scan_window);
+            const chunk = try self.buffer.slice(self.allocator, .{ .start = start, .end = end });
+            defer self.allocator.free(chunk);
+            if (std.mem.indexOfScalar(u8, chunk, '\n')) |nl| return start + nl;
+            start = end;
+        }
+        return len;
+    }
+
+    /// Moves the cursor `delta` lines, keeping the byte column and clamping
+    /// to the end of a shorter target line. The column is taken from the
+    /// cursor's CURRENT position each time rather than remembered across
+    /// presses, so walking down past a short line and back up does not
+    /// restore the original column (a goal column belongs to the view, and
+    /// arrives with the multi-cursor work).
+    pub fn moveCursorLine(self: *EditorState, delta: isize) !void {
+        if (delta == 0) return;
+        const len = self.buffer.length();
+        const cur = @min(self.cursor, len);
+        var start = try self.lineStartBefore(cur);
+        const column = cur - start;
+        var steps: usize = @abs(delta);
+        while (steps > 0) : (steps -= 1) {
+            if (delta < 0) {
+                if (start == 0) break;
+                start = try self.lineStartBefore(start - 1);
+            } else {
+                const end = try self.lineEndAfter(start);
+                if (end >= len) break;
+                start = end + 1;
+            }
+        }
+        const line_end = try self.lineEndAfter(start);
+        try self.cursorTo(@min(start + column, line_end));
+    }
+
     /// Moves the cursor to `offset`, clamped to the buffer length. If the
     /// clamped offset lands mid-codepoint, it snaps FORWARD to the next
     /// codepoint boundary, so `cursorTo` can never place the cursor
