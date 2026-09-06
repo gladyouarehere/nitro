@@ -508,6 +508,7 @@ fn drive(editor: *state.EditorState, font: *atlas.Atlas, options: Options) !Stat
             while (pushed < options.text.len and pushed <= want) {
                 pushed = try feed(&pool, id, options.text, pushed, chunk);
             }
+            if (pushed == options.text.len and !pool.get(id).?.terminal_received) try pool.finish(id);
 
             // 2. Reveal, then open one span per newly revealed codepoint so
             // each arriving character expands from zero width.
@@ -628,6 +629,7 @@ fn driveCollapse(
     // complete without touching the document.
     const id = try pool.stage(options.start, options.end, "");
     _ = pool.revealAll(id);
+    try pool.finish(id);
 
     // Collapse lays out the ORIGINAL text. A deletion preview has already
     // removed its range, so rendering that preview could not animate the

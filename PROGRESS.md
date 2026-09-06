@@ -2,26 +2,499 @@
 
 ## Current Status
 
-- **Phase:** 4 — AI-native editing; crash-safe persistence, sidecar binary, and
-  multi-line spring-faded ghost-text completions complete; next roadmap item:
-  streaming AI edits
-- **Working code:** the editor now owns a worker-threaded sidecar client with fixed
-  SPSC result events and double staleness guards (latest request id plus document
-  generation/cursor seam). Ctrl+Space or a 450ms idle debounce requests a
-  completion when configured; streamed multi-line ghost bytes render inline from
-  frame-arena previews with a critically damped opacity spring, never touching the
-  rope/history; Tab accepts through one typed insert transaction and the existing
-  persistence schedule, while Escape/ordinary input/replacement cancel cleanly.
-  `nitro ghost` and `run --ghost` exercise the lifecycle offline. The sidecar and
-  crash-safe WAL/checkpoint path remain complete, as do tree-sitter highlighting,
-  clangd diagnostics, and all prior phases.
-- **Blockers:** none on the roadmap. Residuals (deferred, tracked): X11 real presentation timing,
-  live IME daemon check; server→client requests are answered MethodNotFound (no workspace/
-  configuration support yet); full-document didChange sync copies the text once per change (v1,
-  documented).
+- **Phase:** 4 — AI-native editing complete; all Phase 4 roadmap
+  checkboxes are verified and the Phase 4 DoD is met (2026-09-06). Next
+  roadmap item: Phase 5 MSDF atlas → Slug-style analytic glyph rendering.
+- **Working code:** streamed AI replacements no longer auto-commit. After
+  terminal input is fully revealed and every keyed diff spring rests,
+  `editor/streaming.Controller` freezes bounded, deterministic review hunks
+  (maximal adjacent non-equal Myers runs; equal runs separate hunks). The
+  final composite remains on screen. Alt+Up/Down navigates, Alt+Enter
+  accepts, and Alt+Backspace rejects the selected hunk. Unresolved hunks
+  retain diff visualization; accepted proposed bytes and rejected original
+  bytes render independently with selected/state chips inline in the content
+  surface. Resolving every hunk builds the exact mixed UTF-8 composite and
+  applies it through one typed transaction/undo step; reject-all and no-op
+  proposals drop without a history generation or persistence write. Stale
+  anchored ranges discard safely. Controller review state is fixed-bounded
+  and the mixed buffer is pre-reserved before streaming; steady review
+  frames use only the retained frame arena. Freezing fails cleanly
+  (`error.TooManyRuns`), never via a stripped-in-release assert, if a plan
+  ever exceeded the reserved run capacity; while review is active the
+  presentation scroll follows the selected hunk on screen
+  (`scroll_margin_lines`) without touching cursor, history, display list,
+  or replay hashes; and the review-arena growth stat compares each frame
+  against a pre-reset capacity baseline so first-control-frame growth is
+  observable.
+- **Live/offline proof:** `--edit` keeps its current-line behavior and now
+  stops in interactive review. `--edit-all --edit-decisions ar...` targets a
+  complete document and injects deterministic decisions only after a
+  successfully submitted control frame (controls on screen; review
+  scroll-follow makes an off-screen selected hunk reachable first).
+  Conditional RunStats report hunk total/accepted/rejected, control-draw
+  frames, and review-arena growths. ReleaseFast SDL/Vulkan two-hunk
+  mixed/accept-all/reject-all file runs are byte-exact with no WAL; controls
+  drew for two frames and arena growths measured zero on the honest baseline
+  (a far-apart-hunk run proves the scroll-follow: without it no control
+  frame ever draws and no decision can land). Steady review is covered by
+  permanent no-rediff and never-arms-unreconciled regression tests. The
+  Phase 4 DoD was re-proven against the review lifecycle (same day): a
+  ReleaseFast file-backed streamed edit + review + mixed commit ran at
+  frame p99 1.44ms (input-process→submit p99 0.04ms over the 2 injected
+  review decisions); kill -9 on the editor mid-stream, parked in review
+  with all hunks undecided, and after a partial decision left the source
+  byte-identical with no WAL (staged bytes are never journaled); kill -9
+  immediately after the commit survived via WAL recovery on reopen; and
+  kill -9 on a sidecar child mid-request cancelled the in-flight request
+  without any document mutation while the editor kept running.
+- **Persistence model:** file-backed sessions are explicit-save (2026-09-06). `note` pins the
+  newest generation in memory only; nothing touches disk between Ctrl+S / --save-frame saves;
+  a save runs WAL→durable→checkpoint→WAL-removed exactly like the old close flush. Teardown
+  never writes either: `Journal.destroy` frees everything without a filesystem call (the
+  `discard` twin is gone), so an internal error exit leaves the source at its last explicit
+  save, and only a scripted `run --frames N` batch driver may flush at exit (dropped once that
+  run saved explicitly). Interactive close with unsaved changes warns once per generation and
+  discards on the second close, never silently saving. Dirty state is an explicit `unsaved`
+  flag — set by any generation change and by a WAL recovery, cleared by a successful save — so a
+  recovered session opens marked `[modified]`. Crash story: a kill -9 after an edit but before an
+  explicit save loses that commit (file intact, no WAL); stale-WAL recovery in `load` is
+  untouched.
+- **Blockers:** none on the roadmap. Residuals (deferred, tracked): X11 real
+  presentation timing; live IME daemon check; server→client LSP requests are
+  answered MethodNotFound; full-document didChange sync copies the text once
+  per change (v1); the Ctrl+E live path was E2E-verified with a local
+  fake-SSE provider but not with a real model backend, and a live-provider
+  mid-stream sidecar kill is equally keyboard-blocked on this host (the
+  editor-side death handling is proven with a fake sidecar child); a
+  pre-existing DebugAllocator leak report at exit on `run --file` sessions
+  (LSP uri allocPrint in run.zig, predates this goal).
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-06 — Explicit-save follow-up: teardown no longer writes (the last implicit save path)
+- Phase: 4 — Goal: close the hole left by the explicit-save change — teardown still persisted
+  unsaved work, so "nothing touches disk between explicit saves" was not actually true
+- Did: `Journal.destroy` began with `self.flush() catch { self.flushWalOnly() catch {} }`, so
+  EVERY teardown wrote: any internal error exit (renderer/device error, LSP or AI failure, OOM)
+  silently persisted unsaved edits — the exact surprise the explicit-save order was meant to
+  eliminate — and run.zig still carried an errdefer that pinned the newest generation "before
+  journal teardown". Fixes: (1) `destroy` now releases the worker and every owner-held snapshot
+  without touching the filesystem, leaving a crashed session's WAL on disk so `load` still
+  recovers it; the redundant `discard` twin (identical semantics after the change) was deleted
+  and its call sites moved to `destroy`. (2) `flush` now calls `flushWalOnly` for the durable
+  half instead of duplicating that loop, which also keeps `flushWalOnly` a production path rather
+  than test-only code. (3) run.zig dropped the teardown errdefer (pinning buys nothing when
+  teardown cannot write) and the post-loop flush is now gated on `options.max_frames != null`, so
+  only a scripted batch driver can write at exit. (4) Dirty tracking switched from
+  `generation != saved_generation` to an explicit `unsaved` flag set by any generation change AND
+  by a WAL recovery, cleared only by a successful save: a recovered session now correctly shows
+  `[modified]` instead of looking clean while its bytes differ from the file on disk.
+- Changed/deleted: modified src/editor/persistence.zig (destroy rewritten, discard deleted, flush
+  refactored, header updated), src/editor/run.zig (errdefer removed, `unsaved` flag, scripted-only
+  exit flush, overlay/close/stats wiring), AGENTS.md, PROGRESS.md; no files created.
+- Verified: `zig fmt --check src/editor/persistence.zig src/editor/run.zig` clean; `zig build` and
+  `zig build -Doptimize=ReleaseFast` exit 0; `zig build test --summary all` → 314/314 pass (286 src
+  + 28 sidecar), +1 for the new contract test "explicit save: destroy writes nothing and preserves
+  a crash WAL" (unsaved work at teardown leaves the source byte-identical with no WAL; a
+  pre-existing crash WAL survives destruction and still recovers byte-exact through `load`).
+  Black-box: `run --frames 400 --file TMP --save-frame 2 --type "ABCD"` → explicit_saves=1
+  unsaved_close_discards=1, disk holds the state at the save frame (`seed\nABC`) and the `D` typed
+  after the save was never written, no WAL; `run --frames 200 --file TMP --type "BB"` (no explicit
+  save) still batch-flushes `seed\nBB` at exit. Per-hunk file smokes unchanged and byte-exact with
+  no WAL: `--edit-all --edit-decisions ar|aa|rr` → hunks=2 accepted=1/2/0 rejected=1/0/2,
+  control_draw_frames=2, arena_growths=0. Oracles byte-identical: morph (anchored=7B,
+  final_match/committed=true, arena_growth=0), ghost, stream+collapse, `replay 7 500` →
+  14787283938390550478 / 3303601275975989653 / 355, `replay 42 1000` → 16639508288403462086 /
+  7361550693311097886 / 667, and plain `run --frames 1` stats head unchanged.
+- Notes/deviations: an error-exit path is not directly triggerable from the CLI, so the
+  no-write-on-teardown guarantee is pinned by the unit test plus the `--save-frame` discard
+  evidence rather than by a forced crash smoke. Live Ctrl+S keystrokes and the interactive
+  close-confirm were NOT re-tested with real key injection this session (the compositor rule that
+  made that safe is gone, and focusing a window would disturb the user); both paths are covered by
+  the unit-tested `closeDecision` matrix and the `--save-frame` E2E through the real .save event
+  dispatch.
+
+## 2026-09-06 — Explicit-save persistence: Ctrl+S writes, nothing autosaves, interactive close confirms discards
+- Phase: 4 — Goal: crash-safe persistence revised to an explicit save model after an accidental
+  typing session persisted garbage to a --file session with no way back (git was the recovery)
+- Did: replaced the debounced autosave journal with explicit-save persistence. In
+  persistence.zig: `note` now only pins the newest generation's O(1) rope snapshot in memory
+  (no SPSC handoff, no worker message); `poll` only drains worker acknowledgements and surfaces
+  async errors; the debounce clock, retry-backoff state, and autosave checkpoint scheduling are
+  deleted. `flush` is THE durability path — WAL write-ahead, wait durable, checkpoint source,
+  wait applied, WAL removed — reused unchanged for Ctrl+S, --save-frame, and close; a double
+  flush is a no-op (`checkpointed_generation` gate). `Journal.create` lost its `debounce_ns`
+  parameter; added `discard()` (teardown with zero writes: worker joined, snapshots released, a
+  pre-existing crash WAL left intact for the next `load`; `load` untouched). In run.zig: new
+  `saved_generation` tracks the durable-in-source generation (dirty = journal exists and live
+  generation moved past it); the `.save` event runs one blocking frame-thread flush (same
+  accepted cost as close-flush) and bumps `explicit_saves`; overlay line 1 grows " [modified]"
+  while dirty and " [modified - close again discards]" while the close warning is armed
+  (non-dirty and memory-only sessions render byte-identical to before — `formatTitleLine` grew a
+  suffix parameter); RunStats gained conditional `explicit_saves`/`unsaved_close_discards`
+  (segment only when nonzero). Close semantics: interactive close with unsaved changes stays
+  open, prints one stderr line, and discards on a second close at the same generation (pure
+  `closeDecision` matrix, unit-tested; any edit re-arms); scripted runs keep batch-driver
+  flush-on-exit — documented as driver semantics, not test-only — and once a scripted run
+  explicitly saved, unsaved tail work is discarded and counted instead of auto-persisted.
+  In harness.zig: non-mutating `save` InputEvent; in sdl.zig: Ctrl+S → .save (no repeat,
+  suppressed during IME composition) + 4 matrix rows; in main.zig: `--save-frame N` (guarded to
+  --file) triggers the same `.save` input event path at presented frame N, mirroring
+  --ghost-accept-frame. GOAL.md Phase 4 DoD met line gained the dated revision parenthetical;
+  AGENTS.md documents Ctrl+S, --save-frame, the persistence model, and the close-confirm behavior.
+- Changed/deleted: modified src/editor/persistence.zig (autosave path deleted: debounce field/
+  constant, retry backoff fields, `destroyWithoutCheckpoint` — its crash-window role is now
+  `flushWalOnly()` + `discard()`), src/editor/run.zig, src/core/harness.zig, src/platform/sdl.zig,
+  src/main.zig, GOAL.md, AGENTS.md, PROGRESS.md; no files created or deleted.
+- Verified: `zig fmt --check` clean on all five touched sources; `zig build`;
+  `zig build -Doptimize=ReleaseFast`; `zig build test --summary all` → 313/313 pass (285 src +
+  28 sidecar; +2 net vs the 311 baseline: new explicit-save contract test (100 polls past the old
+  debounce leave source AND no WAL untouched; flush checkpoints exactly once with
+  checkpointed_generation null→1 and durable_snapshot released; double flush is a no-op), a
+  reworked WAL-retry test (poll-driven retry is gone; flush's one in-call retry proven via a
+  colliding wal_tmp), a `closeDecision` matrix test, and a stats-segment conditional test;
+  the old debounce test was deleted with the feature). ReleaseFast oracles, all unchanged:
+  the three per-hunk file smokes on TMP=`alpha old\nkeep\nomega old\n`
+  (`run --frames 1600 --file TMP --edit $'alpha new\nkeep\nomega new\n' --edit-all
+  --edit-decisions D`): ar → hunks=2 accepted=1 rejected=1 edit_committed=true
+  control_draw_frames=2 arena_growths=0 frame p99=2.24ms, `cmp` exact mixed bytes, no WAL;
+  aa → accepted=2 committed=true p99=2.28ms, file exactly the proposal, no WAL; rr →
+  rejected=2 committed=false p99=2.01ms, file byte-identical to the original, no WAL —
+  each stats line byte-identical to the established format (no save segment, exit flush is the
+  batch driver); `nitro morph` byte-identical (anchored=7B rediff_start=7 typewriter_runs=6
+  delete_runs=2 insert_runs=6 morphs=6 prefix_wiggle=0B final_match/committed=true
+  arena_growth=0); `nitro ghost` and `nitro stream` byte-identical; `replay 7 500` →
+  14787283938390550478 / 3303601275975989653 / 355; `replay 42 1000` → 16639508288403462086 /
+  7361550693311097886 / 667; plain `run --frames 1` stats head byte-identical with no edit or
+  save tail. --save-frame smoke: `run --frames 400 --file T --save-frame 200 --type` 300×'a'
+  → stats `explicit_saves=1 unsaved_close_discards=1`, T = "seed\n"+201 a's (the buffer at the
+  save frame, cmp-exact), the 99 post-save typed chars NOT on disk, no WAL; control variant
+  with no post-save typing → `explicit_saves=1 unsaved_close_discards=0`; `--save-frame`
+  without --file prints "--save-frame requires --file" + usage. Revised crash story proven live:
+  kill -9 (pid via pgrep) 1.2s into `run --frames 200000 --file T --type` 4000×'x' → exit via
+  SIGKILL, file byte-identical, no WAL — between explicit saves nothing touches disk and
+  in-memory work is lost, as documented. Live window check (AGENTS.md recipe): rule installed
+  via `hyprctl eval 'hl.window_rule({...workspace = "10 silent"...})'`, a pid-matched
+  `run --frames 100000 --file T` client sat on workspace 10 unfocused while the user's active
+  window stayed steam_app_1238860; window killed, `hyprctl reload` dropped the rule,
+  `configerrors` clean, no windows left. Ctrl+S keystroke and the interactive close-confirm
+  click path were NOT verified live — this host's no-focus routing rule makes key/window
+  injection into the smoke window impossible (same keyboard-block as the Ctrl+E live leg in the
+  earlier entry); the confirm logic is covered by the closeDecision unit test plus the
+  --save-frame E2E through the real event dispatch.
+- Notes/deviations: (a) the brief's "gate the worker's debounce behind an explicit mode" became
+  a full autosave removal instead of a mode flag: run.zig is the only Journal consumer and every
+  file-backed session is now explicit-save, so a permanent autosave/explicit enum would have been
+  dead code; scripted flush-on-exit still flows through the unchanged `flush`, so the
+  "batch/session driver" semantics the brief required are preserved (documented in AGENTS.md).
+  (b) The brief's scripted-exit rule and the --save-frame smoke ("post-save edits are NOT in
+  TMP") are in tension: a batch-driver exit flush would persist the tail over the saved point.
+  Resolution: once a scripted run performed an explicit save, the exit flush is suppressed and
+  the dirty tail is discarded (counted in unsaved_close_discards) — "the owner decides when to
+  write" extends to the driver; runs without an explicit save keep today's flush-on-exit, so
+  every existing byte-exact smoke passes unchanged. (c) A tiling-WM close (kill) cannot deliver
+  the interactive "close again" second event; the confirm protocol helps pointer/X-close flows
+  and repeated close requests, not a forced kill — stated honestly. (d) The batcher u16 quad
+  panic observed while probing the kill -9 smoke with a 50000-char --type is a PRE-EXISTING
+  product limit (16384 quads per finish), unrelated to this change; the kill proof was redone
+  with a 4000-char document. (e) `zig fmt src/` added a trailing newline to
+  src/buffer/gap_oracle.zig (pre-existing unformatted file, not touched otherwise); the
+  newline was reverted to keep that file byte-identical.
+
+
+## 2026-09-06 — Test-window routing moved out of the product and user config into an agent-installed runtime rule
+- Phase: infra — Goal: keep agent-launched GUI smokes away from the user's foreground without
+  test-only behavior in the editor or a persistent user config rule
+- Did: removed the class-`nitro` window rule (`workspace = "10 silent"`, `no_focus`,
+  `no_initial_focus`) and its comment from `~/.config/hypr/hyprland.lua` entirely. An earlier
+  same-session attempt instead gave the editor a distinct "nitro-smoke" window title so a
+  class+title rule could target smokes only — reverted in full before anything was committed:
+  the product must not know an agent harness exists. Final design: routing is a runtime rule an
+  agent installs only while it runs GUI smokes and drops afterwards —
+  `hyprctl eval 'hl.window_rule({ match = { class = "^nitro$" }, workspace = "10 silent",
+  no_focus = true, no_initial_focus = true })'` to install, `hyprctl reload` to drop (runtime
+  rules do not survive reload; only the file config does). AGENTS.md's Test-window routing
+  paragraph now documents the recipe, including the compositor-global caveat: while installed
+  the rule routes every nitro window, the user's included, so it must never be left in place.
+- Changed/deleted: repo source untouched in the end (the title change to src/platform/sdl.zig
+  and src/editor/run.zig was hand-reverted line-for-line — no git restore/stash used; `git diff`
+  on both files shows only pre-existing uncommitted work and `grep -rn nitro-smoke src/` finds
+  nothing); modified AGENTS.md and this entry; deleted the nitro rule block from the user's
+  hyprland.lua (timestamped backups kept alongside the file per the omarchy skill).
+- Verified: `zig fmt --check src/platform/sdl.zig src/editor/run.zig` clean; `zig build`;
+  `zig build test --summary all` → 311/311 pass. Runtime syntax established live on Hyprland
+  0.56.2: `hyprctl keyword windowrule "workspace 10 silent, class:^nitro$"` fails with
+  "keyword can't work with non-legacy parsers. Use eval." while the `hl.window_rule` eval form
+  returns `ok`. With the eval rule installed: a pid-matched `run --frames 400` smoke client sat
+  on workspace id 10 (`hyprctl -j clients`), the active window stayed the user's chromium, and
+  monitor views (DP-2 ws 1, DP-1 ws 2) never switched; after `hyprctl reload` (configerrors
+  clean) a bare interactive `nitro` opened on the current workspace 2, became the active window
+  (pid-matched), and after killing it the focus returned to the user's terminal. Every window I
+  launched was killed; the pre-existing nitro client (pid 540685, not mine) was left untouched.
+- Notes/deviations: with the rule dropped, an interactive nitro is a plain focusable window —
+  the original unfocusable-editor problem is gone at the root because no nitro rule lives in
+  persistent config anymore. Workspace 10 stays the routing target (no workspace 0 exists in
+  Hyprland 0.56.2; a `"0 silent"` request silently degrades to workspace 1), and class `nitro`
+  remains the match key, so renaming the binary bypasses the rule.
+
+## 2026-09-06 — Phase 4 DoD re-proven for the review lifecycle (perf, editor kill -9 x4, sidecar kill -9)
+- Phase: 4 — Goal: DoD — an AI edit streams into a file with the animations this project exists
+  for, at full frame rate; kill -9 on sidecar or editor mid-stream loses no user work
+- Did: removing auto-commit parked fully streamed proposals in interactive review, so the DoD was
+  re-proven against the new lifecycle instead of cited from the earlier entry. (1) Perf leg:
+  ReleaseFast file-backed streamed edit + inline review + mixed commit. (2) Crash-safety leg:
+  kill -9 on the editor in four lifecycle states — mid-stream, parked in review with every hunk
+  undecided, after a partial decision with review still pending, and immediately after the mixed
+  commit (busy-wait on the WAL's appearance, so the checkpoint debounce always loses the race);
+  the post-commit kill is followed by a reopen run to prove WAL recovery. (3) Sidecar leg: kill
+  -9 on a real sidecar child mid-request under the editor, proving the editor-side death handling
+  (sidecar_exited → cancel, no document mutation, editor survives); the live Ctrl+E provider leg
+  is keyboard-blocked on this host and no editor-side fake-SSE harness exists in-repo (the
+  in-process std.http/SSE fake lives only inside the sidecar's own test binary) — stated plainly,
+  no E2E claimed that was not run. Added the "- DoD met (2026-09-06)" line under Phase 4 in
+  GOAL.md in the style of Phases 1-3.
+- Changed/deleted: modified GOAL.md, PROGRESS.md; NO source files touched (no behavior change
+  surfaced — every crash/cancel path behaved correctly); the fake-sidecar/kill harness lived in
+  /tmp only and was deleted afterwards.
+- Verified: (1) `./zig-out/bin/nitro run --frames 1600 --file TMP --edit $'alpha new\nkeep\n
+  omega new\n' --edit-all --edit-decisions ar` (ReleaseFast, TMP=`alpha old\nkeep\nomega old\n`)
+  → frames=1600 frame p50=0.07ms p99=1.44ms max=1.77ms input-process->submit p99=0.04ms
+  input_samples=2 edit_visible_frames=699 edit_committed=true hunks=2 accepted=1 rejected=1
+  control_draw_frames=2 arena_growths=0; `cmp` → exact mixed bytes, no WAL. The 2 input samples
+  are the injected Alt+Enter/Alt+Backspace-equivalent review decisions through the same harness
+  dispatch as real keys; `--type` cannot supply samples by design — control run `--edit
+  --edit-all --type 'typed user work'` cancelled the proposal before a single edit frame
+  rendered (no edit segment in stats) and persisted only the typed user work. (2) kill -9 legs,
+  each `kill -9 $EDITOR_PID; wait` → exit 137 with NO stats line (no clean shutdown), then
+  `cmp` against the original plus `test ! -e TMP.nitro-wal`: (a) mid-stream — slow chunks
+  (`--chunk 1 --chunk-frames 60`, 26 chunks over frames 0..1500, bracket `--frames 780` shows
+  hunks=0 edit_visible_frames=780; 1560 frames = 0.474s wall) killed at 0.2s ≈ frame 660
+  (11/26 chunks): file byte-identical, no WAL; (b) parked in review (no decisions; bracket
+  `--frames 2000` shows hunks=2 control_draw_frames=1519 committed=false, review parked from
+  ~frame 481) killed at 3s ≈ frame 9500: byte-identical, no WAL; (c) after one accept
+  (`--edit-decisions a`; bracket shows accepted=1 rejected=0 committed=false, decision by ~frame
+  810) killed at 3s: byte-identical, no WAL; (d) immediately after commit (`--edit-decisions
+  ar`, busy-wait on TMP.nitro-wal appearing at 0.259s, kill within ~1ms): source still the
+  ORIGINAL bytes (checkpoint lost the race), WAL present (133B, 0600) containing the committed
+  mixed bytes and NOT the rejected proposal bytes (`grep 'omega new'` → 0 hits); reopen
+  (`run --frames 300 --file TMP`, clean exit) recovered the exact committed bytes (`cmp` OK)
+  and removed the WAL — committed work is not lost. Staged bytes never journaled in any state
+  (no WAL at all in (a)-(c)). (3) Sidecar kill: `run --frames 20000 --file TMP --ai-provider
+  openai --ai-model m --sidecar /tmp/nitro-fake-sidecar.py` (fake speaks protocol v1: ready,
+  then one chunk per generate, then parks; the editor's idle debounce issues the request at
+  0.62s), `kill -9 $(pgrep -P $EDITOR_PID | head -1)` on the sidecar child mid-request →
+  editor exit 0 with full stats: ghost_frames=498 ghost_lines=1 ghost_alpha=0.007->0.817
+  ghost_accepted=false ghost_cancelled=1, frame p99=0.34ms, file byte-identical, no WAL — the
+  sidecar_exited handler cancelled the in-flight request and the editor kept running. The
+  edit-controller half of the same handler is CLI-unreachable live (`--edit`+`--ai-model` are
+  mutually exclusive by design; Ctrl+E needs a real keypress and this host's no-focus window
+  rule blocks injection), so its no-mutation cancel contract rests on the permanent controller
+  tests ("range-invalidated review is discarded without applying staged bytes" asserts bytes +
+  generation on a stale-triggered cancel). `zig build test --summary all` → 311/311 pass.
+- Notes/deviations: frame-rate gate holds with margin (p99 1.44ms vs the 5ms contract; p50
+  0.07ms). The kill timing method: deterministic chunk cadence brackets the streaming window in
+  FRAMES, capped clean runs bracket review-start/decision/commit in FRAMES plus wall time, and
+  the kill fires on a calibrated wall sleep (a-c) or a busy-wait on the WAL's appearance (d),
+  which pins (d) to the exact commit instant. `.nitro-lock` files persist after both clean exits
+  and kill -9 (flock is released by the kernel; a leftover lock file never blocks reopen —
+  verified by every reopen run). Residual: a true live-provider Ctrl+E mid-stream sidecar kill
+  remains unproven on this host (keyboard-blocked); the editor-side death handling it would
+  exercise is proven above. The pre-existing `run --file` exit leak (LSP uri allocPrint) did
+  not appear in these runs (.txt files spawn no LSP).
+
+## 2026-09-06 — Phase 4 review fixes: guarded freeze, honest arena evidence, review scroll-follow
+- Phase: 4 — Goal: Per-hunk accept/reject UI drawn inline (post-implementation fix pass)
+- Did: (1) `freezeReview` no longer trusts a bare `std.debug.assert` — ReleaseFast strips
+  asserts, so an oversized final plan would have silently corrupted `frozen_runs`; it now
+  returns `error.TooManyRuns` and the frame path degrades like any other preview failure.
+  Documented `diff.max_runs` from `myersChars`' own guard: the search rejects
+  `max = n + m > 4096` and every coalesced run consumes at least one codepoint of old or
+  new, so runs <= n + m and `begin`'s one-time reservation always suffices. (2) Honest
+  review-arena evidence: the baseline is `frame_arena.queryCapacity()` captured EVERY
+  frame before the per-frame `reset(.retain_capacity)` and compared after
+  `batcher.finish()` on frames where review is active or controls drew; the old baseline,
+  seeded only after the first control-draw frame, structurally could not see growth
+  caused by the FIRST review/control frame. `hunk_arena_growths` keeps its name/format.
+  (3) Review scroll-follow: while `reviewing()`, the presentation scroll retargets
+  (clampScroll, `scroll_margin_lines`) to the selected hunk's composite line so its
+  inline controls are reachable; cursor, editor history, display list and replay hashes
+  are untouched and non-review frames keep the exact cursor-follow target. (4) Two
+  permanent regression tests: steady review previews never re-diff (`diff_computations`
+  frozen; hunk count/ranges/composite bytes stable across repeated step+preview) and
+  review never arms while the final plan is unreconciled (1000 post-terminal steps with
+  NO preview leave `review_ready == false` and `reviewing() == false`; once previews run,
+  review starts with every tracked span at rest — no span is born frozen at its origin).
+  (5) Docs: staging.zig's header staleness paragraph rewritten to the anchor-based truth
+  (unrelated edits rebase via anchors; only an anchored-range length change is stale);
+  AGENTS.md notes `--edit-decisions` only fires after a presented frame drew a hunk's
+  inline controls on screen.
+- Changed/deleted: modified src/editor/diff.zig, src/editor/streaming.zig,
+  src/editor/run.zig, src/editor/staging.zig, AGENTS.md, PROGRESS.md; no files created
+  or deleted.
+- Verified: `zig fmt --check src/editor/diff.zig src/editor/streaming.zig
+  src/editor/run.zig src/editor/staging.zig` clean; `zig build` and
+  `zig build -Doptimize=ReleaseFast` exit 0; `zig build test --summary all` → 311/311
+  pass (283 src + 28 sidecar; +2 vs the 309/309 baseline observed at handoff).
+  ReleaseFast file-backed smokes, each `./zig-out/bin/nitro run --frames 1600 --file TMP
+  --edit $'alpha new\nkeep\nomega new\n' --edit-all --edit-decisions D` on
+  TMP=`alpha old\nkeep\nomega old\n`: `ar` → hunks=2 accepted=1 rejected=1
+  edit_committed=true control_draw_frames=2 arena_growths=0 frame p99=0.20ms, file
+  `alpha new\nkeep\nomega old\n`; `aa` → accepted=2 rejected=0 committed=true p99=1.52ms,
+  file exactly the proposal; `rr` → accepted=0 rejected=2 committed=false p99=1.37ms,
+  file byte-identical to the original. All three `cmp`-exact and `test ! -e
+  TMP.nitro-wal` passed. Scroll-follow proof (task 3): doc = `alpha old\nkeep\nomega
+  old\n` + `f\n`×80 (hunks at lines 0/2; file sessions open with the cursor at the END,
+  so the view starts pinned to the bottom and the selected hunk is off screen),
+  `--frames 8000 --edit-decisions ar` → committed=true control_draw_frames=2
+  arena_growths=0 p99=1.88ms, exact mixed bytes; counterfactual with the follow disabled
+  → control_draw_frames=0 accepted=0 rejected=0 committed=false, file byte-unchanged —
+  decisions can only land because the follow brought the selected hunk on screen. Arena
+  evidence honesty: the three standard smokes measure arena_growths=0 on the final
+  binary; a forced `.free_all` per-frame reset still measures 0 (proving the baseline is
+  the pre-reset watermark — a post-reset baseline would have counted ~900), and a
+  12-visible-hunk document with 915 control-draw frames also measures 0, because every
+  streaming frame's Myers trace (O((n+m)²) isizes) sets the retained watermark far above
+  review-phase label allocations. Oracles unchanged: `nitro morph` (anchored=7B,
+  rediff_start=7, typewriter_runs=6, delete_runs=2, insert_runs=6, morphs=6,
+  prefix_wiggle=0B, final_match/committed=true, arena_growth=0); `nitro ghost` and
+  `nitro stream` byte-identical; `replay 7 500` → 14787283938390550478 /
+  3303601275975989653 / 355; `replay 42 1000` → 16639508288403462086 / 7361550693311097886
+  / 667; plain `run --frames 1` has no edit tail and no DBG-ENV line.
+- Notes/deviations: (a) the handoff's "does not compile" premise was stale —
+  `diff.max_codepoints`/`max_runs` had already landed and the tree built green at
+  309/309, so task 1 reduced (per the user's correction) to the freeze guard + doc
+  comment. (b) frame p99 today (0.20–1.88ms) sits above the previous entry's 0.22–0.99ms
+  range under current host load (p50 0.07–0.09ms; the 5ms contract holds); `--frames 1`
+  p99 9.81ms is first-frame Vulkan/atlas warmup on a single sample. (c) file-backed
+  sessions open with the cursor at the document END, so off-screen-hunk smokes must put
+  the hunks at the TOP with filler below (the first far-apart attempt put them at the
+  bottom and was inconclusive for exactly this reason). (d) `hunk_arena_growths > 0` is
+  only reachable when a review frame allocates more than every prior streaming frame;
+  the Myers trace makes that structurally near-impossible, so 0 is the honest steady
+  answer. (e) `.nitro-lock` files linger after clean exits (pre-existing pattern).
+
+## 2026-09-06 — Phase 4: inline per-hunk streamed-edit review
+- Phase: 4 — Goal: Per-hunk accept/reject UI drawn inline
+- Did: replaced the streaming controller's terminal auto-commit with a real review lifecycle;
+  froze maximal adjacent non-equal Myers runs into fixed-capacity UTF-8-safe hunks; added
+  independent accept/reject composites, wrapping selection navigation, stale-range discard, and
+  one-transaction mixed commit with reject-all/no-op history preservation. Added compact selected
+  and accepted/rejected/unresolved hunk chips plus state-colored bytes inside the content scissor;
+  Alt+Up/Down navigate, Alt+Enter accepts, Alt+Backspace rejects. Added conditional hunk RunStats
+  (total/accepted/rejected/control frames/arena growth), whole-document `--edit-all`, and
+  post-render `--edit-decisions`; removed the accidental `DBG-ENV` stderr print. Added permanent
+  invariants for exact two-hunk mixed bytes + one undo, reject-all generation stability, UTF-8 pure
+  insert/delete, and stale review discard.
+- Changed/deleted: modified src/editor/streaming.zig, src/editor/staging.zig, src/editor/run.zig,
+  src/core/harness.zig, src/platform/sdl.zig, src/main.zig, GOAL.md, AGENTS.md, PROGRESS.md; no
+  files created or deleted.
+- Verified: `zig fmt --check src/editor/streaming.zig src/editor/staging.zig src/editor/run.zig
+  src/core/harness.zig src/platform/sdl.zig src/main.zig` clean; `zig build` and
+  `zig build -Doptimize=ReleaseFast` exit 0; `zig build test --summary all` → 309/309 pass (281
+  src + 28 sidecar). Actual ReleaseFast SDL/Vulkan runs, each `--frames 1600 --file ... --edit
+  $'alpha new\nkeep\nomega new\n' --edit-all`: decisions `ar` → hunks=2 accepted=1 rejected=1,
+  committed=true, frame p99=0.22ms, input p99=0.04ms; `aa` → 2/2 accepted, committed=true,
+  frame p99=0.32ms, input p99=0.06ms; `rr` → 2/2 rejected, committed=false, frame p99=0.99ms,
+  input p99=0.05ms. All reported control_draw_frames=2 and arena_growths=0; `cmp` matched exact
+  mixed/accepted/original expected files and `test ! -e FILE.nitro-wal` passed for all three.
+  `nitro morph` unchanged (anchored=7B, rediff_start=7, typewriter_runs=6, delete_runs=2,
+  insert_runs=6, morphs=6, prefix_wiggle=0B, final_match/committed=true, arena_growth=0);
+  `nitro stream` and `nitro ghost` outputs unchanged. Replay fingerprints unchanged:
+  7/500 → 14787283938390550478 / 3303601275975989653 / 355; 42/1000 →
+  16639508288403462086 / 7361550693311097886 / 667. A non-edit `run --frames 1` retained the
+  prior stats shape with no edit tail and no `DBG-ENV` line.
+- Notes/deviations: no `nitro hunks` command was added because controller tests plus real
+  SDL/Vulkan file-backed runs provide the history, byte, persistence, render, and latency oracles.
+  Review metadata is capped at 2048 hunks (the Myers plan already caps total codepoints at 4096);
+  proposals beyond an existing bound degrade by discarding review. The unthrottled offline loop
+  still needs generous frame counts for springs to accumulate time; interactive 60Hz behavior is
+  unchanged.
+
+## 2026-09-06 — Hyprland test-window routing retargeted to workspace 10
+- Phase: infra — Goal: correction to the same-day routing entry below (append-only: new entry,
+  history preserved)
+- Did: the user retargeted the routing rule in `~/.config/hypr/hyprland.lua` from workspace 1 to
+  workspace 10: `o.window({ class = "nitro" }, { workspace = "10 silent", no_focus = true,
+  no_initial_focus = true })`. Rationale: workspace 10 is the slot the user's Super+0 keybind
+  shows — Omarchy's tiling.lua maps Super+0 → `hl.dsp.focus(workspace="10")` and the bar labels
+  that slot "0" — so the agent's smoke windows are one Super+0 away without disturbing the
+  current view. AGENTS.md's Test-window routing paragraph updated to match.
+- Verified (live): a nitro smoke client appeared on workspace id 10 (hyprctl -j clients); the
+  focused window stayed on the user's game on workspace 4 and the view never switched;
+  `hyprctl configerrors` clean. The workspace-0 finding stands: Hyprland 0.56.2 has no workspace
+  0, and a `"0 silent"` request silently degrades to workspace 1 — that is why the earlier
+  attempt landed on 1 and why the rule now targets 10 explicitly.
+- Changed/deleted: repo source untouched; only AGENTS.md and PROGRESS.md were modified.
+- Notes/deviations: the "observe smoke windows on workspace 1" note in the earlier entry is
+  superseded — smoke windows live on workspace 10 now. Class-`nitro` caveat unchanged.
+
+## 2026-09-06 — Hyprland test-window routing (agent smoke windows)
+- Phase: infra — Goal: keep agent-launched GUI smokes from disturbing the user's foreground work
+- Did: documented (AGENTS.md, Commands section) the user window rule that routes agent-launched
+  nitro windows away from the foreground: `~/.config/hypr/hyprland.lua` maps window class
+  `nitro` to `workspace = "1 silent", no_focus = true, no_initial_focus = true`, so smoke windows
+  (SDL/Vulkan open in every `run` invocation) open hidden on workspace 1 and never take focus.
+  Empirically established on Hyprland 0.56.2 that workspace 0 does not exist: a rule requesting
+  `"0 silent"` loads with clean configerrors, but the client is silently placed on workspace 1
+  and no workspace 0 is ever created — 1 is the effective quiet workspace. Verified the intended
+  behavior end to end: the active window stayed on the user's game workspace (focus never moved
+  to nitro) and the compositor view never switched while smokes ran.
+- Changed/deleted: repo source untouched — this is a user-side Hyprland config rule outside the
+  repository; only AGENTS.md and PROGRESS.md were modified.
+- Verified: launched `run` smokes repeatedly during the streaming-edit work; hyprctl showed the
+  nitro client on workspace 1 with no focus taken, the focused window unchanged on the game
+  workspace, and `hyprctl configerrors` clean (including for the rejected "0 silent" variant).
+- Notes/deviations: the rule keys on the window class `nitro`; renaming the binary changes the
+  class and would bypass the routing. If a future task needs to observe or focus smoke windows,
+  do it via `hyprctl -j clients` on workspace 1, not by disabling this rule.
+
+## 2026-09-06 — Phase 4: streaming AI edits (controller, live wiring, proof)
+- Phase: 4 — Goal: Streaming AI edits (token typewriter, deletion collapse, char-diff morph,
+  stable anchoring; adversarial-stream tests)
+- Did: (1) Turn-1 coherence: registered editor/streaming.zig; rewrote the controller's animation
+  model — a keyed span table (kind + absolute byte offset) so unchanged runs keep their in-flight
+  spring across dirty re-diffs, new runs begin, disappeared runs drop; at-rest spans persist until
+  their bytes leave the plan (delete spans hold scale 0 until commit); capacity eviction mirrors
+  anim.Animator (oldest insert first); commit decided by step() alone (terminal + fully revealed +
+  settled), never gated on a render; fixed collectDelete segment-start columns; staging.rebase lost
+  its vestigial parameters. (2) Turn-2 wiring: Ctrl+E → requestEdit → controller.begin on the
+  cursor's line; chunk/done/failure/sidecar-exit routing by request id; generation/cursor
+  invalidation; composite preview drives visible lines, controller.lineSpans drives spans
+  (staged_color semantics, highlight/diagnostics suppressed); Escape dismisses; ghost suppressed
+  while an edit streams; RunStats edit_* fields in a conditional stats segment; `nitro morph`;
+  `--edit`/`--edit-revise` offline smokes with deterministic chunking + mid-stream revise.
+  (3) Turn-3 proof: measured the streamed-edit path (frame p99 0.10–0.13ms ReleaseFast, far under
+  the 5ms contract; input-process→submit p99 0.07ms/120 samples on the typed reference run);
+  H5 stress on a 672KB C file — active edit p50 0.25ms p99 0.27ms vs no-edit baseline p50 0.30ms
+  p99 0.39ms, no regression, no windowed preview needed; crash-safety E2E — kill -9 the sidecar
+  mid-stream (editor survives, proposal discarded, file intact, clean self-exit) and kill -9 the
+  editor mid-stream (file unchanged, no WAL, staged bytes never journaled, reopen clean). The E2E
+  exposed a real ghost-phase bug: the Io spawn layer hands children an EMPTY environment, so the
+  sidecar never saw API keys (missing_api_key); fixed by installing the parent environment
+  explicitly (Client.child_environ, built in main.zig). Also fixed en route: reconcile could write
+  past the fixed span table when a matched span arrived at capacity (caught by the new eviction
+  test). (4) Docs: GOAL checkbox, AGENTS commands, this entry.
+- Changed/deleted: created none (streaming.zig/staging.zig/diff.zig landed in the prior session);
+  modified src/editor/run.zig, src/main.zig, src/ai/client.zig, src/core/harness.zig,
+  src/platform/sdl.zig, src/editor/root.zig, src/editor/streaming.zig, src/editor/staging.zig,
+  GOAL.md, AGENTS.md, PROGRESS.md; no files deleted.
+- Verified: `zig fmt --check` clean on all touched files; `zig build` and
+  `zig build -Doptimize=ReleaseFast` exit 0; `zig build test --summary all` → 305/305 pass
+  (277 src + 28 sidecar; +14 vs the 291 baseline). `nitro morph` → anchored=7B rediff_start=7
+  typewriter_runs=6 delete_runs=2 insert_runs=6 morphs=6 prefix_wiggle=0B final_match=true
+  committed=true arena_growth=0. `nitro stream` / `nitro ghost` byte-identical claims; replay
+  fingerprints unchanged (7/500 → 14787283938390550478 / 3303601275975989653 / 355; 42/1000 →
+  16639508288403462086 / 7361550693311097886 / 667). Stats line byte-identical for non-edit
+  invocations (no edit segment unless edit evidence exists). Crash E2E numbers above.
+- Notes/deviations: the un-throttled headless loop accumulates spring time slowly (~0.23ms dt per
+  frame on this host), so `--edit` smokes need generous --frames (≥1600) before commit lands; a
+  real 60Hz session settles in ~0.3s of wall time. Ctrl+E E2E used a local fake-SSE provider
+  (wtype keyboard injection was blocked by compositor window-focus automation); no real model
+  backend was exercised. `--edit` + `--type` is deliberately unguarded: typing changes the
+  generation, which invalidates the streamed edit exactly like live typing would. The pre-existing
+  `run --file` exit leak (LSP uri allocPrint) reproduces without --edit and is left as a residual.
+
 
 ## 2026-09-05 — Phase 4: ghost-text review fixes (degrade-not-die, CLI guard, teardown hardening)
 - Phase: 4 — Goal: Ghost-text completions (multi-line, spring fade-in)

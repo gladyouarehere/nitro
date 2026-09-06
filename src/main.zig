@@ -1,18 +1,27 @@
 //! nitro — entry point and CLI dispatch.
 //!
 //! - `nitro` (no args): launches the interactive editor (editor/run).
-//! - `nitro run [--frames N] [--type TEXT] [--stream TEXT] [--ghost TEXT]`
-//!   launches the real editor. `--type` injects text through input; `--stream`
-//!   drives the Phase 2 edit animation; `--ghost` injects an offline
-//!   completion and `--ghost-accept-frame N` accepts it deterministically.
-//!   Real sidecar completions use `--ai-provider`, `--ai-model`,
-//!   `--ai-base-url`, and `--sidecar`; Ctrl+Space requests, Tab accepts, and
-//!   Escape dismisses.
+//! - `nitro run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT]
+//!   [--ghost TEXT] [--edit TEXT] [--edit-revise TEXT] [--edit-all]
+//!   [--edit-decisions ar...] [--ghost-accept-frame N] [--save-frame N]`:
+//!   launches the real editor. `--type` injects
+//!   text through input; `--stream` drives the Phase 2 edit animation;
+//!   `--ghost` injects an offline completion and `--ghost-accept-frame N`
+//!   accepts it deterministically. `--edit` streams an offline AI replacement
+//!   for the cursor's current line; `--edit-all` targets the whole document
+//!   and `--edit-decisions` drives post-stream hunk review after a rendered
+//!   controls frame. Real sidecar completions use `--ai-provider`,
+//!   `--ai-model`, `--ai-base-url`, and `--sidecar`: Ctrl+Space requests a
+//!   ghost, Ctrl+E requests a streamed line edit, Tab accepts a ghost, Escape
+//!   dismisses, and Alt+Up/Down/Enter/Backspace operate hunk review.
 //! - `nitro stream [--frames N] [--cps F] [--at N] [--text TEXT]`: the
 //!   headless deterministic Phase 2 insert-expand plus deletion-collapse demo
 //!   (no window, fixed frame deltas); prints one statistics line for each.
 //! - `nitro ghost`: deterministic offline ghost lifecycle smoke (multiline
 //!   preview, spring fade, replacement, staleness, cancellation, acceptance).
+//! - `nitro morph`: deterministic offline adversarial-streaming-edit demo
+//!   (model revising earlier text mid-stream → re-anchor tail only); prints
+//!   one statistics line.
 //! - `nitro replay [seed] [events]`: deterministic headless replay through
 //!   core/harness, prints the ReplayResult fields.
 //! - `nitro --version` / `nitro version`: prints `nitro {version}`.
@@ -28,10 +37,12 @@ pub const version = "0.0.0";
 fn printUsage() void {
     std.debug.print(
         "usage: nitro [run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT] [--cps F] [--chunk N] [--chunk-frames N]\n" ++
-            "                  [--ghost TEXT] [--ghost-accept-frame N]\n" ++
+            "                  [--ghost TEXT] [--ghost-accept-frame N] [--save-frame N]\n" ++
+            "                  [--edit TEXT] [--edit-revise TEXT] [--edit-all] [--edit-decisions ar...]\n" ++
             "                  [--ai-provider NAME] [--ai-model NAME] [--ai-base-url URL] [--sidecar PATH]\n" ++
             "             | stream [--frames N] [--cps F] [--at N] [--text TEXT]\n" ++
             "             | ghost\n" ++
+            "             | morph\n" ++
             "             | replay [seed] [events]\n" ++
             "             | version]\n",
         .{},
@@ -50,6 +61,8 @@ pub fn main(init: std.process.Init) !void {
         var type_demo: ?[]const u8 = null;
         var stream_demo: ?[]const u8 = null;
         var ghost_demo: ?[]const u8 = null;
+        var edit_demo: ?[]const u8 = null;
+        var edit_revise: ?[]const u8 = null;
         while (args.next()) |arg| {
             if (std.mem.eql(u8, arg, "--frames")) {
                 const n = args.next() orelse {
@@ -80,12 +93,38 @@ pub fn main(init: std.process.Init) !void {
                     printUsage();
                     return;
                 };
+            } else if (std.mem.eql(u8, arg, "--edit")) {
+                edit_demo = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--edit-revise")) {
+                edit_revise = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--edit-all")) {
+                options.edit_all = true;
+            } else if (std.mem.eql(u8, arg, "--edit-decisions")) {
+                options.edit_decisions = args.next() orelse {
+                    printUsage();
+                    return;
+                };
             } else if (std.mem.eql(u8, arg, "--ghost-accept-frame")) {
                 const v = args.next() orelse {
                     printUsage();
                     return;
                 };
                 options.ghost_accept_frame = std.fmt.parseInt(u64, v, 10) catch {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--save-frame")) {
+                const v = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                options.save_frame = std.fmt.parseInt(u64, v, 10) catch {
                     printUsage();
                     return;
                 };
@@ -148,6 +187,8 @@ pub fn main(init: std.process.Init) !void {
         options.type_demo = type_demo;
         options.stream_demo = stream_demo;
         options.ghost_demo = ghost_demo;
+        options.edit_demo = edit_demo;
+        options.edit_revise = edit_revise;
         // Invalid UTF-8 argv would surface later as error.InvalidUtf8 escaping
         // run(); reject it here with a usage message instead.
         if (stream_demo) |text| {
@@ -164,8 +205,44 @@ pub fn main(init: std.process.Init) !void {
                 return;
             }
         }
+        if (edit_demo) |text| {
+            if (!std.unicode.utf8ValidateSlice(text)) {
+                std.debug.print("--edit TEXT must be valid UTF-8\n", .{});
+                printUsage();
+                return;
+            }
+        }
+        if (edit_revise) |text| {
+            if (!std.unicode.utf8ValidateSlice(text)) {
+                std.debug.print("--edit-revise TEXT must be valid UTF-8\n", .{});
+                printUsage();
+                return;
+            }
+        }
+        if (options.edit_decisions) |decisions| {
+            for (decisions) |decision| {
+                if (decision != 'a' and decision != 'r') {
+                    std.debug.print("--edit-decisions accepts only 'a' and 'r'\n", .{});
+                    printUsage();
+                    return;
+                }
+            }
+        }
         if (stream_demo != null and ghost_demo != null) {
             std.debug.print("--stream and --ghost are mutually exclusive\n", .{});
+            printUsage();
+            return;
+        }
+        // The scripted --stream demo drives staging's shadow directly; the
+        // live controller path (--edit, or Ctrl+E with a sidecar) owns the
+        // same pool. Only one staged-edit pipeline may run per session.
+        if (stream_demo != null and edit_demo != null) {
+            std.debug.print("--stream and --edit are mutually exclusive\n", .{});
+            printUsage();
+            return;
+        }
+        if (ghost_demo != null and edit_demo != null) {
+            std.debug.print("--ghost and --edit are mutually exclusive: a live staged edit suppresses ghost proposals\n", .{});
             printUsage();
             return;
         }
@@ -174,11 +251,43 @@ pub fn main(init: std.process.Init) !void {
             printUsage();
             return;
         }
+        if (edit_revise != null and edit_demo == null) {
+            std.debug.print("--edit-revise requires --edit\n", .{});
+            printUsage();
+            return;
+        }
+        if (options.edit_all and edit_demo == null) {
+            std.debug.print("--edit-all requires --edit\n", .{});
+            printUsage();
+            return;
+        }
+        if (options.edit_decisions != null and edit_demo == null) {
+            std.debug.print("--edit-decisions requires --edit\n", .{});
+            printUsage();
+            return;
+        }
+        if (options.save_frame != null and options.file_path == null) {
+            std.debug.print("--save-frame requires --file\n", .{});
+            printUsage();
+            return;
+        }
         if (ghost_demo != null and options.ai_model != null) {
             std.debug.print("--ghost and --ai-model are mutually exclusive: --ghost drives the deterministic offline demo, which --ai-model's idle debounce would replace\n", .{});
             printUsage();
             return;
         }
+        if (edit_demo != null and options.ai_model != null) {
+            std.debug.print("--edit and --ai-model are mutually exclusive: --edit drives the deterministic offline demo through the controller the live Ctrl+E path would drive\n", .{});
+            printUsage();
+            return;
+        }
+        // The sidecar child must see this process's environment (provider
+        // API keys): the Io spawn layer hands children an empty environment
+        // unless one is installed explicitly.
+        var child_environ = std.process.Environ.Map.init(init.gpa);
+        defer child_environ.deinit();
+        try child_environ.putPosixBlock(init.minimal.environ.block.view());
+        options.child_environ = &child_environ;
         // RunStats are printed by run() itself on exit.
         _ = try editor.run.run(init.gpa, init.io, options);
         return;
@@ -269,6 +378,21 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}\n", .{editor.ghost.formatDemoStats(&buf, stats)});
         return;
     }
+    if (std.mem.eql(u8, sub, "morph")) {
+        if (args.next() != null) {
+            printUsage();
+            return;
+        }
+        // Deterministic adversarial-stream demo: a patience-anchored prefix
+        // survives the model revising its earlier output mid-stream; only
+        // the active tail is re-diffed and re-anchored, and the final target
+        // commits as one undoable morph.
+        const stats = try editor.streaming.runAdversarial(init.gpa);
+        var buf: [256]u8 = undefined;
+        std.debug.print("{s}\n", .{editor.streaming.formatDemoStats(&buf, stats)});
+        return;
+    }
+
     if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "version")) {
         std.debug.print("nitro {s}\n", .{version});
         return;

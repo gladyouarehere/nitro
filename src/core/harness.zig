@@ -34,6 +34,18 @@ pub const InputEvent = union(enum) {
     completion_request,
     completion_accept,
     completion_dismiss,
+    /// Ctrl+E: request a streamed AI edit of the cursor's current line.
+    /// Non-mutating here; the real editor runner intercepts it.
+    edit_request,
+    /// Alt+Up/Down move the selected post-stream review hunk.
+    hunk_previous,
+    hunk_next,
+    /// Alt+Enter accepts and Alt+Backspace rejects the selected hunk.
+    hunk_accept,
+    hunk_reject,
+    /// Ctrl+S: explicit save of a file-backed session. Non-mutating here;
+    /// the real editor runner intercepts it.
+    save,
 };
 
 /// Render-ready snapshot of the editor content (v1):
@@ -136,7 +148,16 @@ pub const Harness = struct {
             // Presentation/controller commands are intercepted by the real
             // editor runner. The headless harness deliberately treats them
             // as non-mutating events.
-            .completion_request, .completion_accept, .completion_dismiss => {},
+            .completion_request,
+            .completion_accept,
+            .completion_dismiss,
+            .edit_request,
+            .save,
+            .hunk_previous,
+            .hunk_next,
+            .hunk_accept,
+            .hunk_reject,
+            => {},
         }
         try self.refreshDisplay();
         self.foldDisplayHash();

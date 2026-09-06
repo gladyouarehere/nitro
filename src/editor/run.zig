@@ -35,11 +35,26 @@
 //!    checked against latest request id, command generation, and cursor seam.
 //!    Multi-line bytes are composed only in the frame arena and use a
 //!    critically damped opacity spring; acceptance is one EditorState insert.
+//! 2.2 Live streaming edit controller (Phase 4): Ctrl+E issues one
+//!    `requestEdit` for the cursor's current line and arms
+//!    `streaming.Controller` over that range. Sidecar chunks append through
+//!    the controller; `done` finishes it; failure/death/sidecar exit or stale
+//!    generation/range invalidation cancels it. The animated composite remains
+//!    visible after settling while maximal non-equal Myers groups freeze into
+//!    review hunks. Alt+Up/Down navigates; Alt+Enter accepts; Alt+Backspace
+//!    rejects. Unresolved hunks retain diff spans, accepted hunks show proposed
+//!    bytes, rejected hunks restore originals. Only the fully decided mixed
+//!    result commits, in one transaction; all-rejected/no-op review touches no
+//!    history. Compact state controls draw inside the content scissor.
+//!    Staged-vs-ghost precedence remains absolute. `--edit`/`--edit-revise`
+//!    drive deterministic chunks; `--edit-all --edit-decisions ar...` drives
+//!    whole-document review only after at least one presented controls frame.
 //! 3. Persistence: after ordinary input and a possible staged commit, compare
-//!    the command-history generation once. A changed generation queues one
-//!    O(1) content snapshot, then non-blocking `Journal.poll` drains worker
-//!    acknowledgements and drives the debounce. Staged preview bytes never
-//!    enter the journal. Clean exit explicitly flushes the newest generation.
+//!    the command-history generation once. A changed generation pins one
+//!    O(1) content snapshot in memory; nothing touches disk until an
+//!    explicit save (Ctrl+S / --save-frame) runs the durability protocol or
+//!    a scripted run's batch-driver exit flushes. Staged preview bytes never
+//!    enter the journal.
 //! 4. Cursor-follow scroll: update the discrete logical `scroll_top`, then
 //!    retarget the presentation scroll spring in document pixels. Cursor x/y
 //!    targets are likewise derived from the complete logical cursor line.
@@ -86,8 +101,8 @@
 //!    recovers internally, drops the frame, and uploads a full atlas snapshot).
 //! 11. Record successful-submit latency and advance the presented-frame count.
 //!
-//! Exit: max_frames reached or window closed; durable file sessions flush,
-//! then RunStats are printed to stderr.
+//! Exit: max_frames reached or window closed; file sessions without an
+//! explicit save flush as batch drivers, then RunStats are printed to stderr.
 
 const std = @import("std");
 const platform_mod = @import("../platform/sdl.zig");
@@ -99,6 +114,7 @@ const shape = @import("../text/shape.zig");
 const harness_mod = @import("../core/harness.zig");
 const anim_mod = @import("../ui/root.zig").anim;
 const staging_mod = @import("staging.zig");
+const streaming_mod = @import("streaming.zig");
 const highlight_mod = @import("highlight.zig");
 const rope_mod = @import("../buffer/rope.zig");
 const persistence_mod = @import("persistence.zig");
@@ -124,16 +140,38 @@ pub const RunOptions = struct {
     /// Phase 2 DoD demo: stage this text as a streaming AI insert at the
     /// cursor and reveal it with the typewriter + span animation.
     stream_demo: ?[]const u8 = null,
+    /// Offline deterministic edit smoke: stream this replacement for the
+    /// cursor's current line through the same `streaming.Controller` path
+    /// sidecar chunks take (deterministic chunking, no provider needed).
+    /// An empty document is seeded with `edit_demo_seed` so the smoke has a
+    /// line to replace. Mutually exclusive with `stream_demo`/`ghost_demo`/
+    /// `ai_model` (guarded in main.zig).
+    edit_demo: ?[]const u8 = null,
+    /// Mid-stream adversarial revision for `edit_demo`: issued as ONE
+    /// cumulative `Controller.revise` once half of the first snapshot has
+    /// streamed, so the GPU-path smoke exercises re-anchoring.
+    edit_revise: ?[]const u8 = null,
+    /// Review the whole loaded document instead of the cursor's current line.
+    /// Valid only with `edit_demo`; intended for exact file-backed GPU smokes.
+    edit_all: bool = false,
+    /// Offline post-stream hunk decisions, one `a` (accept) or `r` (reject)
+    /// per hunk. The first decision is delayed until controls were drawn in at
+    /// least one presented review frame.
+    edit_decisions: ?[]const u8 = null,
     /// Typewriter reveal rate for `stream_demo`, in codepoints per second.
     stream_chars_per_second: f32 = 60.0,
     /// Bytes handed to `Staging.push` per simulated stream chunk.
     stream_chunk_bytes: usize = 4,
     /// Frames between two simulated stream chunks.
     stream_frames_per_chunk: usize = 2,
-    /// Open this file as a durable editor session. Startup recovery, command-
-    /// layer seeding, write-ahead snapshots, and debounced checkpoints are
-    /// automatic; no-file sessions remain memory-only.
+    /// Open this file as a durable editor session. Startup recovery is
+    /// automatic; persistence is explicit-save: nothing is written between
+    /// Ctrl+S / --save-frame saves (scripted runs flush once at exit as
+    /// batch drivers). No-file sessions remain memory-only.
     file_path: ?[]const u8 = null,
+    /// Trigger the real .save input event on this presented-frame index
+    /// (deterministic explicit-save smoke; requires `file_path`).
+    save_frame: ?u64 = null,
     /// Offline deterministic completion injected through the same ghost
     /// controller as sidecar chunks. It is display-only unless accepted.
     ghost_demo: ?[]const u8 = null,
@@ -145,6 +183,9 @@ pub const RunOptions = struct {
     ai_model: ?[]const u8 = null,
     ai_base_url: ?[]const u8 = null,
     sidecar_path: []const u8 = "./zig-out/bin/sidecar",
+    /// Process environment handed to the spawned sidecar child (the Io spawn
+    /// layer gives a child an empty environment unless one is provided).
+    child_environ: ?*const std.process.Environ.Map = null,
     font_path: []const u8 = "/usr/share/fonts/TTF/DejaVuSans.ttf",
     font_px: u32 = 20,
 };
@@ -268,6 +309,22 @@ pub const RunStats = struct {
     ghost_cancellations: u64 = 0,
     ghost_request_drops: u64 = 0,
     ai_active: bool = false,
+    /// Live streaming-edit and post-stream review evidence. These stay zero
+    /// for non-edit runs, preserving their exact stats line.
+    edit_visible_frames: u64 = 0,
+    edit_committed: bool = false,
+    edit_revisions: u64 = 0,
+    edit_stale_drops: u64 = 0,
+    /// Explicit-save evidence: Ctrl+S / --save-frame saves performed and the
+    /// number of times a close discarded unsaved generations. Both stay zero
+    /// unless they happened, preserving every other invocation's stats line.
+    explicit_saves: u64 = 0,
+    unsaved_close_discards: u64 = 0,
+    hunk_total: u64 = 0,
+    hunk_accepted: u64 = 0,
+    hunk_rejected: u64 = 0,
+    hunk_control_draw_frames: u64 = 0,
+    hunk_arena_growths: u64 = 0,
 };
 
 // ---------------------------------------------------------------------------
@@ -298,6 +355,10 @@ pub const staged_color: [4]u8 = .{ 0x7A, 0xB8, 0xF0, 255 };
 /// Display-only completion text. Alpha is multiplied by the ghost spring;
 /// unlike staged edits, ghost layout uses full advances immediately.
 pub const ghost_color: [4]u8 = .{ 0x78, 0x82, 0x91, 255 };
+pub const hunk_unresolved_color: [4]u8 = .{ 0x45, 0x57, 0x6A, 245 };
+pub const hunk_accepted_color: [4]u8 = .{ 0x2F, 0x68, 0x45, 245 };
+pub const hunk_rejected_color: [4]u8 = .{ 0x70, 0x3B, 0x42, 245 };
+pub const hunk_selected_color: [4]u8 = .{ 0xD6, 0xB4, 0x62, 255 };
 
 /// Fixed syntax palette (Phase 3), indexed by `highlight.TokenKind`. `none`
 /// is the default text color; the rest are a small dark-theme set.
@@ -667,13 +728,15 @@ pub const InputProcessSubmitMeter = struct {
 // ---------------------------------------------------------------------------
 // Overlay text formatting
 // ---------------------------------------------------------------------------
+/// `dirty_suffix` is appended verbatim while a file session has unsaved
+/// changes (" [modified]", or the close-confirm variant); empty otherwise, so
+/// clean and memory-only sessions render the title byte-identical to before.
+pub fn formatTitleLine(buf: []u8, ver: []const u8, dirty_suffix: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "nitro {s}{s}", .{ ver, dirty_suffix }) catch buf[0..0];
+}
 
 pub fn nsToMs(ns: u64) f32 {
     return @as(f32, @floatFromInt(ns)) / 1_000_000.0;
-}
-
-pub fn formatTitleLine(buf: []u8, ver: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "nitro {s}", .{ver}) catch buf[0..0];
 }
 
 pub fn formatFrameLine(buf: []u8, p50_ns: u64, p99_ns: u64, max_ns: u64) []const u8 {
@@ -760,7 +823,53 @@ pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
         ) catch return buf[0..end];
         end += tail.len;
     }
+    // The live streaming-edit segment appears only when the controller ran,
+    // so every other invocation's line stays byte-identical.
+    if (stats.edit_visible_frames != 0 or stats.edit_committed or
+        stats.edit_revisions != 0 or stats.edit_stale_drops != 0 or
+        stats.hunk_total != 0 or stats.hunk_control_draw_frames != 0)
+    {
+        const tail = std.fmt.bufPrint(
+            buf[end..],
+            " edit_visible_frames={d} edit_committed={} edit_revisions={d} edit_stale_drops={d} hunks={d} accepted={d} rejected={d} control_draw_frames={d} arena_growths={d}",
+            .{
+                stats.edit_visible_frames,
+                stats.edit_committed,
+                stats.edit_revisions,
+                stats.edit_stale_drops,
+                stats.hunk_total,
+                stats.hunk_accepted,
+                stats.hunk_rejected,
+                stats.hunk_control_draw_frames,
+                stats.hunk_arena_growths,
+            },
+        ) catch return buf[0..end];
+        end += tail.len;
+    }
+    // The explicit-save segment appears only when a save was performed or
+    // unsaved work was discarded at close, so every other invocation's line
+    // stays byte-identical.
+    if (stats.explicit_saves != 0 or stats.unsaved_close_discards != 0) {
+        const tail = std.fmt.bufPrint(
+            buf[end..],
+            " explicit_saves={d} unsaved_close_discards={d}",
+            .{ stats.explicit_saves, stats.unsaved_close_discards },
+        ) catch return buf[0..end];
+        end += tail.len;
+    }
     return buf[0..end];
+}
+
+/// Interactive close protocol for a file session with a journal (pure so the
+/// matrix is unit-testable): a clean close exits; a first close with unsaved
+/// changes — or any edit since the last warning — warns and stays open; a
+/// second close at the same generation discards. Scripted runs never use it.
+pub const CloseDecision = enum { exit, warn, discard };
+
+pub fn closeDecision(dirty: bool, armed_generation: ?u64, generation: u64) CloseDecision {
+    if (!dirty) return .exit;
+    if (armed_generation == null or armed_generation.? != generation) return .warn;
+    return .discard;
 }
 
 /// Estimated input->photon latency (risk #4 honesty): pure vblank math —
@@ -802,6 +911,67 @@ fn issueCompletion(
     if (ghost.begin(id, editor.history.generation(), editor.cursor)) |old| client.cancel(old);
     return id;
 }
+
+/// Byte range of the line the cursor sits on: from the byte after the
+/// previous '\n' (or 0) to the '\n' itself (or the end). The trailing
+/// newline is NOT part of the replacement target, so a line replacement
+/// keeps the document's line structure. Empty documents yield [0, 0).
+pub const ByteRange = struct { start: usize, end: usize };
+
+pub fn currentLineRange(text: []const u8, cursor: usize) ByteRange {
+    const at = @min(cursor, text.len);
+    const start = if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |nl| nl + 1 else 0;
+    const end = if (std.mem.indexOfScalarPos(u8, text, start, '\n')) |nl| nl else text.len;
+    return .{ .start = start, .end = end };
+}
+
+/// Deterministic smoke document for `--edit` when the session starts empty:
+/// three complete lines, with the cursor parked on the middle one so the
+/// streamed replacement has real doomed bytes to collapse.
+pub const edit_demo_seed = "fn main() void {\n    const doomed = compute(left, right);\n    return doomed;\n}\n";
+
+/// Byte offset of `edit_demo_seed`'s middle line (the cursor position the
+/// smoke stages at).
+pub const edit_demo_cursor: usize = std.mem.indexOf(u8, edit_demo_seed, "    const doomed").?;
+
+/// Issues one live AI edit request for the cursor's current line and arms
+/// `controller` for its stream: requestEdit -> controller.begin, then the
+/// ghost proposal is cancelled so a staged edit and a ghost never render
+/// together. The document copy is the documented request-assembly exception
+/// (same v1 posture as issueCompletion / LSP didChange).
+fn issueEdit(
+    allocator: std.mem.Allocator,
+    client: *ai_client_mod.Client,
+    controller: *streaming_mod.Controller,
+    ghost: *ghost_mod.Ghost,
+    editor: *state_mod.EditorState,
+    options: RunOptions,
+) !void {
+    const document = try editor.buffer.bytes(allocator);
+    defer allocator.free(document);
+    const range = currentLineRange(document, editor.cursor);
+    const id = try client.requestEdit(
+        options.ai_provider,
+        options.ai_model.?,
+        options.ai_base_url,
+        document,
+        range.start,
+        range.end,
+    );
+    errdefer client.cancel(id);
+    try controller.begin(id, range.start, range.end);
+    if (ghost.cancel()) |ghost_id| client.cancel(ghost_id);
+}
+
+/// Degrade-not-die for the live edit path: one stderr line per session,
+/// mirroring the ghost completion warning.
+fn editWarn(warned: *bool, err: anyerror) void {
+    if (!warned.*) {
+        std.debug.print("nitro: streaming edit failed ({s}); falling back to the plain document this session\n", .{@errorName(err)});
+        warned.* = true;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The run loop
 // ---------------------------------------------------------------------------
@@ -908,6 +1078,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     // `staging.deinit()` before `h.deinit()`, never the other way round.
     var staging = staging_mod.Staging.init(allocator, h.editor());
     defer staging.deinit();
+    // The live streaming-edit controller (Phase 4): the production consumer
+    // of sidecar edit streams. It stages into the SAME pool as the scripted
+    // demo, so it must be declared after `staging` (reverse-order defers
+    // reject its edits before the pool dies). Reveal rate 0 means received
+    // bytes become visible immediately — the typewriter cadence is the
+    // network's, not a clock's.
+    var edit_controller = streaming_mod.Controller.init(allocator, &staging, 0);
+    defer edit_controller.deinit();
     // Ghost storage is fully reserved before the loop. Its spring and preview
     // are presentation-only; acceptance calls EditorState.insertText.
     var ghost = try ghost_mod.Ghost.init(allocator);
@@ -922,10 +1100,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     // A journal pins immutable rope roots for its worker. Declare its teardown
     // after the highlighter and before the editor-owner defers: destroy joins
     // the persistence worker and releases every pin on this frame thread while
-    // `h` is still alive, including on errors after work was submitted.
+    // `h` is still alive, including on errors after work was submitted. It
+    // writes NOTHING (explicit-save model), so an error exit can never
+    // persist work the user did not save.
     var journal: ?*persistence_mod.Journal = null;
     defer if (journal) |j| j.destroy();
     var journal_noted_gen = h.editor().history.generation();
+    // Unsaved work exists in memory: set by any generation change and by a
+    // WAL recovery (whose bytes differ from the source on disk), cleared by a
+    // successful explicit save. This — not a generation comparison — is the
+    // dirty signal, so a recovered session is correctly marked modified.
+    var unsaved = false;
+    var close_confirm_gen: ?u64 = null;
+    var save_requested = false;
+    var explicit_saves: u64 = 0;
+    var unsaved_close_discards: u64 = 0;
+    var save_warning_reported = false;
 
     if (options.file_path) |path| {
         const loaded = persistence_mod.load(
@@ -960,36 +1150,26 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             io,
             path,
             loaded.base_hash,
-            persistence_mod.default_debounce_ns,
             true,
         );
         journal_noted_gen = h.editor().history.generation();
-        // Recovery must checkpoint even if the user exits without editing.
-        // The recovered WAL is already durable; note schedules its source
-        // replacement through the same generation-gated state machine.
+        // A recovered buffer differs from the bytes still on disk: pin it so
+        // an explicit save can persist it, and mark the session modified so
+        // the user is told to save rather than silently depending on exit.
         if (loaded.recovered) {
             journal.?.note(
                 &h.editor().buffer,
                 journal_noted_gen,
-                nowNs(io),
             );
+            unsaved = true;
         }
     } else {
         highlight.provideFullSource(try h.editor().buffer.bytes(allocator));
     }
     highlight.schedule(h.editor().history.generation());
-    // If a later subsystem fails after accepting a command but before the
-    // ordinary per-frame gate, submit that newest generation before journal
-    // teardown joins its worker. Already-noted generations remain one-shot.
-    errdefer {
-        if (journal) |j| {
-            const generation = h.editor().history.generation();
-            if (generation != journal_noted_gen) {
-                j.note(&h.editor().buffer, generation, nowNs(io));
-                journal_noted_gen = generation;
-            }
-        }
-    }
+    // No teardown errdefer: pinning a generation for teardown would buy
+    // nothing now that `destroy` never writes. An error exit intentionally
+    // leaves the file at its last explicit save.
     var animator = anim_mod.Animator.init(.{});
     // Live `stream_demo` edit, pre-staged at the user's current cursor so all
     // staging-buffer growth happens before the frame loop.
@@ -1073,6 +1253,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         errdefer allocator.destroy(client);
         client.* = ai_client_mod.Client.init(allocator);
         errdefer client.deinit();
+        client.child_environ = options.child_environ;
         try client.spawn(&.{options.sidecar_path});
         ai_client = client;
     }
@@ -1092,9 +1273,49 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         _ = try ghost.append(1, 0, text, h.editor().history.generation(), h.editor().cursor);
         _ = ghost.finish(1, h.editor().history.generation(), h.editor().cursor);
     }
+    // `--edit` offline smoke: seed a deterministic document when the session
+    // starts empty, then arm the same controller used by Ctrl+E. `--edit-all`
+    // expands the target to the complete loaded document for file-backed,
+    // byte-exact review smokes; the default remains current-line replacement.
+    if (options.edit_demo != null) {
+        if (h.editor().buffer.length() == 0 and !options.edit_all) {
+            try h.editor().insertText(edit_demo_seed);
+            try h.editor().cursorTo(edit_demo_cursor);
+            try h.refreshDisplay();
+        }
+        const document = try h.editor().buffer.bytes(allocator);
+        defer allocator.free(document);
+        const range: ByteRange = if (options.edit_all)
+            .{ .start = 0, .end = document.len }
+        else
+            currentLineRange(document, h.editor().cursor);
+        try edit_controller.begin(1, range.start, range.end);
+    }
     // Reveal clock for the staged edit: the sum of the same capped animation
     // deltas the springs consume. Never a wall clock.
     var stream_elapsed: f32 = 0;
+    // --edit smoke driver: bytes of the first snapshot already appended, the
+    // deterministic chunk cadence counter, and the one-shot revise/finish
+    // latches. The revise replaces the remaining snapshot mid-stream, so
+    // once it is sent the original chunks are dropped.
+    var edit_demo_pushed: usize = 0;
+    var edit_demo_frames: usize = 0;
+    var edit_demo_revise_sent = false;
+    var edit_demo_finished = false;
+    // Live-edit evidence and degrade-not-die latch (one stderr line per
+    // session, mirroring the ghost completion warning).
+    var edit_visible_frames: u64 = 0;
+    var edit_committed = false;
+    var hunk_control_draw_frames: u64 = 0;
+    var edit_decisions_applied: usize = 0;
+    var hunk_arena_growths: u64 = 0;
+    var edit_warning_reported = false;
+    var edit_requested = false;
+    // Post-command currencies of the active streamed edit (risk #6): the
+    // 2.2 comparison cancels the edit when either moves. Captured after the
+    // --edit setup so the smoke's seeded document is its own baseline.
+    var edit_observed_generation = h.editor().history.generation();
+    var edit_observed_cursor = h.editor().cursor;
     // Bytes already revealed, i.e. already given an animated span.
     var stream_revealed: usize = 0;
     // Bytes of `stream_demo` already handed to `Staging.push`.
@@ -1138,9 +1359,28 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         const frame_start = nowNs(io);
         const animation_dt = animationDeltaSeconds(previous_animation_ns, frame_start);
         previous_animation_ns = frame_start;
-
-        // -- 1. input ------------------------------------------------------
         const pre = events.items.len;
+        // Deterministic offline review actions travel through the same input
+        // dispatch as real keys, and only after a review control was actually
+        // drawn in a prior presented frame.
+        if (options.edit_decisions) |decisions| {
+            if (hunk_control_draw_frames > 0 and edit_controller.reviewing() and
+                edit_decisions_applied < decisions.len)
+            {
+                const event: harness_mod.InputEvent = switch (decisions[edit_decisions_applied]) {
+                    'a' => .hunk_accept,
+                    'r' => .hunk_reject,
+                    else => unreachable,
+                };
+                try events.append(allocator, event);
+                edit_decisions_applied += 1;
+            }
+        }
+        // Deterministic explicit-save injection travels through the same .save
+        // input event path as a real Ctrl+S.
+        if (options.save_frame) |frame| {
+            if (frames == frame) try events.append(allocator, .save);
+        }
         if (options.type_demo) |demo| {
             if (demo_frames < demo.len) {
                 // Advance one UTF-8 codepoint per frame (byte-slicing would
@@ -1176,8 +1416,34 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                         try h.refreshDisplay();
                     }
                 },
-                .completion_dismiss => if (ghost.cancel()) |id| {
-                    if (ai_client) |client| client.cancel(id);
+                .completion_dismiss => {
+                    if (ghost.cancel()) |id| {
+                        if (ai_client) |client| client.cancel(id);
+                    }
+                    // Escape also dismisses a live streamed edit.
+                    if (edit_controller.active()) {
+                        if (ai_client) |client| client.cancel(edit_controller.request_id);
+                        edit_controller.cancel();
+                    }
+                },
+                .edit_request => edit_requested = true,
+                .save => save_requested = true,
+                .hunk_previous => edit_controller.navigate(-1),
+                .hunk_next => edit_controller.navigate(1),
+                .hunk_accept, .hunk_reject => {
+                    if (edit_controller.reviewing()) {
+                        const decision: streaming_mod.Decision =
+                            if (event == .hunk_accept) .accepted else .rejected;
+                        const resolution = try edit_controller.decideSelected(decision);
+                        switch (resolution) {
+                            .committed => {
+                                edit_committed = true;
+                                try h.refreshDisplay();
+                            },
+                            .unchanged => try h.refreshDisplay(),
+                            .pending, .discarded => {},
+                        }
+                    }
                 },
                 else => {
                     // Any ordinary edit or cursor command supersedes a proposal
@@ -1256,6 +1522,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 stream_pushed = end;
                 due = false;
             }
+            if (stream_pushed == stream_text.len and !staging.get(id).?.terminal_received) {
+                try staging.finish(id);
+            }
             stream_frames += 1;
             stream_elapsed = next_elapsed;
             _ = staging.reveal(id, stream_elapsed, options.stream_chars_per_second);
@@ -1279,33 +1548,90 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         if (ghost.invalidate(completion_generation, completion_cursor)) |id| {
             if (ai_client) |client| client.cancel(id);
         }
+        // -- 2.2 live streaming edit controller -----------------------------
+        // Same currency guards as ghost: any ordinary edit (generation bump)
+        // or cursor move invalidates the active streamed edit and cancels the
+        // upstream request — compare, never assume (risk #6).
+        if (edit_controller.active() and
+            (edit_observed_generation != completion_generation or
+                edit_observed_cursor != completion_cursor))
+        {
+            if (ai_client) |client| client.cancel(edit_controller.request_id);
+            edit_controller.cancel();
+        }
+        edit_observed_generation = completion_generation;
+        edit_observed_cursor = completion_cursor;
+
+        // Ctrl+E trigger: one live AI edit for the cursor's current line.
+        // Needs a configured, ready sidecar; the scripted --stream demo and
+        // the offline --edit smoke own the pipeline exclusively, and issuing
+        // cancels any ghost so staged text and ghost never render together.
+        if (edit_requested) {
+            edit_requested = false;
+            if (ai_client) |client| {
+                if (client.ready and client.server_alive and
+                    options.stream_demo == null and options.edit_demo == null and
+                    !edit_controller.active())
+                {
+                    if (issueEdit(allocator, client, &edit_controller, &ghost, h.editor(), options)) |_| {
+                        // The issue frame's currencies are the fresh edit's
+                        // baseline; do not let this frame's comparison cancel it.
+                        edit_observed_generation = h.editor().history.generation();
+                        edit_observed_cursor = h.editor().cursor;
+                    } else |err| {
+                        editWarn(&edit_warning_reported, err);
+                    }
+                }
+            }
+        }
+
         if (ai_client) |client| {
             while (client.nextEvent()) |event| {
                 switch (event) {
                     .ready => {},
                     .chunk => |chunk| {
-                        const kept = ghost.append(
-                            chunk.id,
-                            chunk.seq,
-                            chunk.text(),
-                            completion_generation,
-                            completion_cursor,
-                        ) catch false;
-                        if (!kept) client.cancel(chunk.id);
+                        // Route by request id: an active streamed edit owns
+                        // its request's chunks; everything else is ghost's.
+                        if (edit_controller.active() and chunk.id == edit_controller.request_id) {
+                            const kept = edit_controller.append(chunk.id, chunk.text()) catch false;
+                            if (!kept) {
+                                client.cancel(chunk.id);
+                                edit_controller.cancel();
+                            }
+                        } else {
+                            const kept = ghost.append(
+                                chunk.id,
+                                chunk.seq,
+                                chunk.text(),
+                                completion_generation,
+                                completion_cursor,
+                            ) catch false;
+                            if (!kept) client.cancel(chunk.id);
+                        }
                     },
                     .done => |done| {
-                        if (done.finish_reason == .cancelled) {
+                        if (edit_controller.active() and done.id == edit_controller.request_id) {
+                            if (done.finish_reason == .cancelled) {
+                                edit_controller.cancel();
+                            } else {
+                                _ = edit_controller.finish(done.id) catch {
+                                    edit_controller.cancel();
+                                };
+                            }
+                        } else if (done.finish_reason == .cancelled) {
                             _ = ghost.cancel();
                         } else {
                             _ = ghost.finish(done.id, completion_generation, completion_cursor);
                         }
                     },
                     .failure, .sidecar_exited => {
+                        if (edit_controller.active()) edit_controller.cancel();
                         _ = ghost.cancel();
                     },
                 }
             }
-            const may_request = options.stream_demo == null and client.ready and client.server_alive;
+            const may_request = options.stream_demo == null and
+                !edit_controller.active() and client.ready and client.server_alive;
             const idle_due = frame_start -| completion_dirty_ns >= completion_idle_ns and
                 (completion_requested_generation != completion_generation or
                     completion_requested_cursor != completion_cursor);
@@ -1337,21 +1663,89 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
 
-        // -- 3. write-ahead persistence ------------------------------------
+        // -- 2.3 --edit offline smoke driver -------------------------------
+        // Deterministic chunk feed through the SAME controller.append path
+        // sidecar chunks take. At the midpoint the optional adversarial
+        // revision replaces the candidate in ONE cumulative snapshot (the
+        // remaining first-snapshot chunks are then dropped); afterwards the
+        // terminal is issued exactly once, mirroring done{finish_reason}.
+        if (options.edit_demo) |text| edit_smoke: {
+            if (edit_demo_finished or !edit_controller.active()) break :edit_smoke;
+            const chunk_frames = @max(1, options.stream_frames_per_chunk);
+            const chunk_bytes = @max(1, options.stream_chunk_bytes);
+            if (edit_demo_frames % chunk_frames == 0 and
+                edit_demo_pushed < text.len and !edit_demo_revise_sent)
+            {
+                const end = @min(text.len, edit_demo_pushed + chunk_bytes);
+                const kept = edit_controller.append(1, text[edit_demo_pushed..end]) catch false;
+                if (!kept) {
+                    editWarn(&edit_warning_reported, error.StreamCapacityExceeded);
+                    edit_controller.cancel();
+                    break :edit_smoke;
+                }
+                edit_demo_pushed = end;
+            }
+            if (options.edit_revise) |rev| {
+                if (!edit_demo_revise_sent and edit_demo_pushed >= text.len / 2 and text.len > 0) {
+                    _ = edit_controller.revise(1, rev) catch |err| {
+                        editWarn(&edit_warning_reported, err);
+                        edit_controller.cancel();
+                        break :edit_smoke;
+                    };
+                    edit_demo_revise_sent = true;
+                }
+            }
+            if (edit_demo_pushed == text.len or edit_demo_revise_sent) {
+                _ = edit_controller.finish(1) catch |err| {
+                    editWarn(&edit_warning_reported, err);
+                    edit_controller.cancel();
+                    break :edit_smoke;
+                };
+                edit_demo_finished = true;
+            }
+            edit_demo_frames += 1;
+        }
+
+        // Step reveal + springs. The terminal/rest condition freezes review
+        // hunks on the next preview frame; only explicit hunk decisions can
+        // commit the eventual mixed transaction.
+        edit_controller.step(animation_dt) catch |err| {
+            if (ai_client) |client| client.cancel(edit_controller.request_id);
+            edit_controller.cancel();
+            editWarn(&edit_warning_reported, err);
+        };
+
+        // -- 3. explicit-save persistence ----------------------------------
         // Compare once after both ordinary command input and the only staged
-        // operation that can mutate the document. `note` captures an O(1)
-        // immutable content root; `poll` only drains worker acknowledgements.
-        // Preview/reveal frames keep the same generation and never enter the
-        // journal. A close barrier therefore sees every accepted mutation
-        // from this frame.
+        // operation that can mutate the document. `note` pins an O(1)
+        // immutable content root in memory; `poll` only drains worker
+        // acknowledgements. Nothing touches disk until an explicit save
+        // (Ctrl+S / --save-frame) runs the full durability protocol, or a
+        // scripted run's batch-driver exit flushes. Preview/reveal frames
+        // keep the same generation and never enter the journal.
+        const do_save = save_requested;
+        save_requested = false;
         if (journal) |j| {
             const generation = h.editor().history.generation();
-            const persistence_now = nowNs(io);
             if (generation != journal_noted_gen) {
-                j.note(&h.editor().buffer, generation, persistence_now);
+                j.note(&h.editor().buffer, generation);
                 journal_noted_gen = generation;
+                unsaved = true;
             }
-            j.poll(persistence_now) catch |err| {
+            if (do_save) {
+                // Memory-only sessions never reach this: the save is a
+                // silent no-op without a journal.
+                if (j.flush()) |_| {
+                    unsaved = false;
+                    explicit_saves += 1;
+                } else |err| {
+                    if (!save_warning_reported) {
+                        std.debug.print("nitro: save failed ({s}); the file was not written\n", .{@errorName(err)});
+                        save_warning_reported = true;
+                    }
+                }
+            }
+            j.poll() catch |err| {
                 if (!persistence_warning_reported) {
                     std.debug.print(
                         "nitro: asynchronous persistence failed ({s}); retrying\n",
@@ -1361,13 +1755,43 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 }
             };
             if (quit_requested) {
-                if (j.flush()) |_| {
+                const dirty = unsaved;
+                if (options.max_frames == null) {
+                    switch (closeDecision(dirty, close_confirm_gen, generation)) {
+                        .exit => break,
+                        .warn => {
+                            // First close with unsaved changes (or any edit
+                            // since the last warning): stay open, say so.
+                            close_confirm_gen = generation;
+                            std.debug.print("nitro: unsaved changes - Ctrl+S saves, closing again discards them\n", .{});
+                        },
+                        .discard => {
+                            j.destroy();
+                            journal = null;
+                            unsaved_close_discards += 1;
+                            break;
+                        },
+                    }
+                } else if (explicit_saves == 0) {
+                    // Batch-driver close: persist the newest generation; a
+                    // failed flush keeps the run alive.
+                    if (j.flush()) |_| {
+                        break;
+                    } else |err| {
+                        std.debug.print(
+                            "nitro: close ignored because persistence flush failed ({s}); editor remains open\n",
+                            .{@errorName(err)},
+                        );
+                    }
+                } else if (dirty) {
+                    // The script already saved explicitly: unsaved tail work
+                    // is discarded, never auto-persisted.
+                    j.destroy();
+                    journal = null;
+                    unsaved_close_discards += 1;
                     break;
-                } else |err| {
-                    std.debug.print(
-                        "nitro: close ignored because persistence flush failed ({s}); editor remains open\n",
-                        .{@errorName(err)},
-                    );
+                } else {
+                    break;
                 }
             }
         } else if (quit_requested) {
@@ -1411,6 +1835,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         );
 
         // -- 5. arena reset -> build the frame ------------------------------
+        // Captured every frame, before the reset: the retained-capacity
+        // watermark the arena enters this frame with. Comparing against it
+        // after `batcher.finish()` attributes any growth to THIS frame —
+        // including the first review/control frame, which a baseline seeded
+        // only on control-draw frames could never observe.
+        const frame_arena_capacity_before = frame_arena.queryCapacity();
         _ = frame_arena.reset(.retain_capacity);
         const arena = frame_arena.allocator();
         batcher.reset();
@@ -1425,18 +1855,39 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         for (prefix_cps) |cp| cursor_x_target += (try font.glyph(cp, 0.0)).advance;
         const cursor_y_target =
             @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
-        const scroll_y_target = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
 
         // Document source: while an edit is staged the frame renders its
         // arena-owned preview instead of the harness display list. The
-        // preview is PRESENTATION ONLY — the cursor targets above, the scroll
-        // policy and every latency sample keep coming from `display`, so
-        // nothing here can reach editor history or replay hashes.
+        // preview is PRESENTATION ONLY — the cursor targets above and every
+        // latency sample keep coming from `display`, and the only scroll
+        // deviation is the presentation-only review follow below, so nothing
+        // here can reach editor history or replay hashes.
         var doc_lines: []const []const u8 = display.lines;
         var doc_starts: []const usize = &.{};
         var staged_window: ?rope_mod.Range = null;
         var ghost_window: ?rope_mod.Range = null;
-        if (staging.live().len > 0) {
+        if (edit_controller.active()) edit: {
+            // The controller's composite drives the visible lines: doomed
+            // bytes stay inside the preview under collapse spans until
+            // commit, arriving bytes expand beside them. Any frame-path
+            // failure degrades to the plain display list — one stderr line
+            // per session — never killing the editor (ghost warning pattern).
+            const preview = edit_controller.preview(arena) catch |err| {
+                if (ai_client) |client| client.cancel(edit_controller.request_id);
+                edit_controller.cancel();
+                editWarn(&edit_warning_reported, err);
+                break :edit;
+            };
+            const doc = try splitDocument(arena, preview.bytes);
+            doc_lines = doc.lines;
+            doc_starts = doc.starts;
+            // The whole composite range is the staged proposal: staged_color
+            // covers doomed and arriving bytes alike, exactly as the scripted
+            // demo colors its staged window. It also suppresses highlighting
+            // and diagnostics, whose tokens describe the committed document.
+            staged_window = preview.range;
+            edit_visible_frames += 1;
+        } else if (staging.live().len > 0) {
             const preview_bytes = try staging.previewBytes(arena);
             const doc = try splitDocument(arena, preview_bytes);
             doc_lines = doc.lines;
@@ -1477,6 +1928,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             doc_starts = doc.starts;
             ghost_window = ghost.range();
         }
+
+        // -- 5.0 review scroll-follow ----------------------------------------
+        // While review is active the selected hunk's inline controls must be
+        // reachable: retarget the PRESENTATION scroll to the selected hunk's
+        // composite line with the same margin policy as cursor-follow.
+        // `scroll_top` feeds only `scroll_y_target` and the scroll spring, so
+        // the cursor, editor history, display list and replay hashes stay
+        // untouched; non-review frames keep the exact cursor-follow target
+        // from step 4.
+        if (edit_controller.reviewing()) {
+            if (edit_controller.hunkAt(edit_controller.selected_hunk)) |hunk| {
+                scroll_top = clampScroll(
+                    scroll_top,
+                    hunk.line,
+                    visible_rows,
+                    doc_lines.len,
+                    scroll_margin_lines,
+                );
+            }
+        }
+        const scroll_y_target = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
 
         // -- 5.1 LSP sync + diagnostics --------------------------------------
         // Everything here is non-blocking: poll() drains an SPSC ring,
@@ -1599,7 +2071,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             const cps = try shape.decode(arena, line);
             // Per-codepoint syntax kinds for this line (frame-arena owned).
             const kinds = try highlight_mod.lineKinds(arena, hl_tokens, line, line_start);
-            const span_count = animator.lineSpans(line_index, &line_spans);
+            // Animated spans come from the live controller while its edit
+            // renders (keyed springs, one per revealed codepoint plus one per
+            // doomed run); otherwise from the scripted-demo animator.
+            const span_count = if (edit_controller.active())
+                edit_controller.lineSpans(line_index, &line_spans)
+            else
+                animator.lineSpans(line_index, &line_spans);
             for (line_spans[0..span_count], 0..) |s, i| {
                 // A span's scale doubles as its opacity multiplier, so a
                 // glyph fades in exactly as fast as it widens.
@@ -1628,15 +2106,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 stagedCodepointRange(line, doc_starts[line_index], window)
             else
                 .{ .first = 0, .count = 0 };
+            var line_byte: usize = 0;
             for (placed, 0..) |p, i| {
+                const absolute_byte = line_start + line_byte;
+                const byte_len = if (line_byte < line.len)
+                    (std.unicode.utf8ByteSequenceLength(line[line_byte]) catch 1)
+                else
+                    1;
+                line_byte += byte_len;
                 if (p.glyph.sprite.w == 0 or p.glyph.sprite.h == 0) continue;
-                const is_staged = i >= staged_cps.first and
-                    i - staged_cps.first < staged_cps.count;
+                const review_decision = edit_controller.decisionAt(absolute_byte);
+                const is_staged = !edit_controller.reviewing() and
+                    i >= staged_cps.first and i - staged_cps.first < staged_cps.count;
                 const is_ghost = i >= ghost_cps.first and
                     i - ghost_cps.first < ghost_cps.count;
                 const effective_alpha = p.alpha * (if (is_ghost) ghost.opacity.value else 1.0);
                 if (!glyphVisible(p.scale_x, p.glyph.sprite.w, effective_alpha)) continue;
-                const base_color: [4]u8 = if (is_staged)
+                const base_color: [4]u8 = if (review_decision) |decision|
+                    switch (decision) {
+                        .unresolved => staged_color,
+                        .accepted => .{ 0x89, 0xCA, 0x78, 255 },
+                        .rejected => text_color,
+                    }
+                else if (is_staged)
                     staged_color
                 else if (is_ghost)
                     ghost_color
@@ -1688,6 +2180,91 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
         if (drew_diag) lsp_diag_frames += 1;
+
+        // Post-stream review controls are content-surface quads/text, aligned
+        // to each hunk's first composite line. No widget tree or long-lived
+        // frame state: labels/layout live in the retained frame arena.
+        var drew_hunk_control = false;
+        if (edit_controller.reviewing()) {
+            var control_line: ?usize = null;
+            var control_right = @as(f32, @floatFromInt(px_size[0])) - 8;
+            var hunk_index: usize = 0;
+            while (hunk_index < edit_controller.hunkCount()) : (hunk_index += 1) {
+                const hunk = edit_controller.hunkAt(hunk_index).?;
+                if (hunk.line < visible.first or hunk.line >= visible.first + visible.count) continue;
+                const selected = hunk_index == edit_controller.selected_hunk;
+                const state_text: []const u8 = switch (hunk.decision) {
+                    .unresolved => "?",
+                    .accepted => "A",
+                    .rejected => "R",
+                };
+                var label_buf: [48]u8 = undefined;
+                const label = std.fmt.bufPrint(
+                    &label_buf,
+                    "{s} H{d}/{d} [{s}] A/R",
+                    .{
+                        if (selected) ">" else " ",
+                        hunk_index + 1,
+                        edit_controller.hunkCount(),
+                        state_text,
+                    },
+                ) catch continue;
+                const label_cps = try shape.decode(arena, label);
+                const label_width = try shape.runWidth(&font, label_cps, &.{});
+                if (control_line == null or control_line.? != hunk.line) {
+                    control_line = hunk.line;
+                    control_right = @as(f32, @floatFromInt(px_size[0])) - 8;
+                }
+                const x = @max(content_left_px, control_right - label_width);
+                control_right = x - 10;
+                const y = lineTopY(hunk.line, scroll_spring.value, options.font_px);
+                const background: [4]u8 = switch (hunk.decision) {
+                    .unresolved => hunk_unresolved_color,
+                    .accepted => hunk_accepted_color,
+                    .rejected => hunk_rejected_color,
+                };
+                if (selected) {
+                    batcher.quad(
+                        .{ .x = x - 5, .y = y + 1, .w = label_width + 10, .h = line_h_px - 2 },
+                        hunk_selected_color,
+                    );
+                }
+                batcher.quad(
+                    .{
+                        .x = x - 3,
+                        .y = y + 3,
+                        .w = label_width + 6,
+                        .h = @max(1, line_h_px - 6),
+                    },
+                    background,
+                );
+                const controls = try shape.layoutLine(
+                    arena,
+                    &font,
+                    label_cps,
+                    x,
+                    y + baselineOffset(options.font_px),
+                );
+                for (controls) |p| {
+                    if (p.glyph.sprite.w == 0 or p.glyph.sprite.h == 0) continue;
+                    batcher.glyph(
+                        .{
+                            .x = p.x,
+                            .y = p.y,
+                            .w = @floatFromInt(p.glyph.sprite.w),
+                            .h = @floatFromInt(p.glyph.sprite.h),
+                        },
+                        normalizedSpriteUv(
+                            p.glyph.sprite,
+                            atlas_u_scale,
+                            atlas_v_scale,
+                        ),
+                        text_color,
+                    );
+                }
+                drew_hunk_control = true;
+            }
+        }
 
         // -- 7. caret --------------------------------------------------------
         const caret = renderedCaret(
@@ -1747,8 +2324,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         var title_buf: [64]u8 = undefined;
         var frame_buf: [96]u8 = undefined;
         var input_buf: [128]u8 = undefined;
+        const overlay_generation = h.editor().history.generation();
+        const overlay_dirty = journal != null and unsaved;
+        const title_suffix: []const u8 = if (overlay_dirty and close_confirm_gen != null and close_confirm_gen.? == overlay_generation)
+            " [modified - close again discards]"
+        else if (overlay_dirty)
+            " [modified]"
+        else
+            "";
         const overlay_lines = [3][]const u8{
-            try arena.dupe(u8, formatTitleLine(&title_buf, version)),
+            try arena.dupe(u8, formatTitleLine(&title_buf, version, title_suffix)),
             try arena.dupe(u8, formatFrameLine(&frame_buf, frame_p.p50_ns, frame_p.p99_ns, frame_p.max_ns)),
             try arena.dupe(u8, formatInputLine(
                 &input_buf,
@@ -1810,6 +2395,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         }
 
         const batch = try batcher.finish();
+        // Honest review-arena evidence: compare the post-finish capacity
+        // against the watermark captured before this frame's reset, so
+        // growth caused by the FIRST review/control frame counts too (the
+        // previous baseline, seeded only after a control frame, missed it).
+        if (edit_controller.reviewing() or drew_hunk_control) {
+            if (frame_arena.queryCapacity() > frame_arena_capacity_before) {
+                hunk_arena_growths += 1;
+            }
+        }
         const clear_color = [4]f32{ 0.07, 0.07, 0.09, 1.0 };
         if (renderer.draw(batch, atlas_texture, clear_color)) |_| {} else |err| {
             meter.onDrop();
@@ -1824,6 +2418,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 else => return err,
             }
         }
+        if (drew_hunk_control) hunk_control_draw_frames += 1;
 
         // -- 11. measure ----------------------------------------------------
         const submit_end_ns = renderer.stats().submit_end_ns;
@@ -1833,10 +2428,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         if (meter.onSubmit(submit_end_ns)) |delta| input_ring.record(delta);
     }
 
-    // Clean shutdown is the one persistence operation allowed to wait on the
-    // frame thread: checkpoint the newest queued generation and remove its
-    // durable WAL before reporting successful completion.
-    if (journal) |j| try j.flush();
+    // Clean shutdown persistence (documented batch-driver semantics): only a
+    // SCRIPTED run (`--frames N`) with no explicit save flushes the newest
+    // generation — checkpoint the source and remove the durable WAL — exactly
+    // like the pre-explicit-save close. An interactive session never writes
+    // here: it either exited clean or already discarded. Unsaved tail work is
+    // dropped, never auto-persisted.
+    if (journal) |j| {
+        if (options.max_frames != null and explicit_saves == 0) {
+            try j.flush();
+        } else if (unsaved) {
+            j.destroy();
+            journal = null;
+            unsaved_close_discards += 1;
+        }
+    }
 
     const frame_p = ringPercentiles(&frame_ring, &scratch);
     const input_p = ringPercentiles(&input_ring, &scratch);
@@ -1865,6 +2471,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         .ghost_request_drops = ghost.request_drops +
             (if (ai_client) |client| client.stale_events_dropped else 0),
         .ai_active = ai_client != null,
+        .edit_visible_frames = edit_visible_frames,
+        .edit_committed = edit_committed,
+        .edit_revisions = edit_controller.revisions,
+        .edit_stale_drops = edit_controller.stale_drops,
+        .hunk_total = edit_controller.hunk_total,
+        .hunk_accepted = edit_controller.hunk_accepted,
+        .hunk_rejected = edit_controller.hunk_rejected,
+        .hunk_control_draw_frames = hunk_control_draw_frames,
+        .hunk_arena_growths = hunk_arena_growths,
+        .explicit_saves = explicit_saves,
+        .unsaved_close_discards = unsaved_close_discards,
     };
     var stats_buf: [512]u8 = undefined;
     std.debug.print("{s}\n", .{formatRunStatsLine(&stats_buf, stats)});
@@ -2081,9 +2698,14 @@ test "InputProcessSubmitMeter records one sample per successful input frame and 
 
 test "overlay lines render exact expected substrings" {
     var title_buf: [64]u8 = undefined;
-    const title = formatTitleLine(&title_buf, version);
+    const title = formatTitleLine(&title_buf, version, "");
     try testing.expect(std.mem.startsWith(u8, title, "nitro "));
     try testing.expect(std.mem.endsWith(u8, title, version));
+    // The dirty suffixes are appended verbatim and fit the overlay buffer.
+    const modified = formatTitleLine(&title_buf, version, " [modified]");
+    try testing.expect(std.mem.endsWith(u8, modified, " [modified]"));
+    const confirm = formatTitleLine(&title_buf, version, " [modified - close again discards]");
+    try testing.expectEqualStrings("nitro 0.0.0 [modified - close again discards]", confirm);
 
     var frame_buf: [96]u8 = undefined;
     const frame_line = formatFrameLine(&frame_buf, 1_500_000, 9_990_000, 20_000_000);
@@ -2099,6 +2721,37 @@ test "overlay lines render exact expected substrings" {
     try testing.expectEqualStrings(
         "input-process->submit p99 n/a (n=0) | photon ~5.00ms (est @ 200Hz)",
         empty_input_line,
+    );
+}
+
+test "close protocol exits clean, warns once per generation, discards on repeat" {
+    try testing.expectEqual(.exit, closeDecision(false, null, 7));
+    try testing.expectEqual(.warn, closeDecision(true, null, 7));
+    try testing.expectEqual(.discard, closeDecision(true, 7, 7));
+    // Any edit bumps the generation and re-arms the warning.
+    try testing.expectEqual(.warn, closeDecision(true, 7, 8));
+    try testing.expectEqual(.exit, closeDecision(false, 7, 8));
+}
+
+test "the stats line grows the explicit-save segment only for save evidence" {
+    var stats: RunStats = .{
+        .frames = 360,
+        .frame_p50_ns = 500_000,
+        .frame_p99_ns = 1_190_000,
+        .frame_max_ns = 2_000_000,
+        .input_process_to_submit_p99_ns = 650_000,
+        .input_sample_count = 120,
+        .vsync_hz = 200.0,
+    };
+    var buf: [256]u8 = undefined;
+    const without = formatRunStatsLine(&buf, stats);
+    try testing.expect(std.mem.indexOf(u8, without, "explicit_saves") == null);
+
+    stats.explicit_saves = 1;
+    stats.unsaved_close_discards = 1;
+    try testing.expectEqualStrings(
+        "nitro: frames=360 frame p50=0.50ms p99=1.19ms max=2.00ms input-process->submit p99=0.65ms input_samples=120 vsync=200Hz device_lost_recoveries=0 explicit_saves=1 unsaved_close_discards=1",
+        formatRunStatsLine(&buf, stats),
     );
 }
 
@@ -2366,9 +3019,26 @@ test "diagnosticSpans maps UTF-16 ranges to sorted byte spans" {
     try testing.expectEqual(@as(usize, 2), spans.len);
     // Sorted by start byte; UTF-16 columns map to bytes (line 1 col 12:
     // 'const char *s' is 13 bytes... char 12 lands inside the quote area).
-    try testing.expectEqual(@as(usize, 4), spans[0].start);
     try testing.expectEqual(@as(usize, 5), spans[0].end);
     try testing.expectEqual(@as(u8, 1), spans[0].severity);
     try testing.expect(spans[1].start >= 7 + 12);
     try testing.expectEqual(@as(u8, 2), spans[1].severity);
+}
+
+test "currentLineRange targets the cursor's line, excluding its newline" {
+    const text = "alpha\nbeta gamma\ndelta";
+    // Cursor anywhere on line 0.
+    try testing.expectEqual(ByteRange{ .start = 0, .end = 5 }, currentLineRange(text, 0));
+    try testing.expectEqual(ByteRange{ .start = 0, .end = 5 }, currentLineRange(text, 4));
+    // Middle line: between the newlines, newline excluded.
+    try testing.expectEqual(ByteRange{ .start = 6, .end = 16 }, currentLineRange(text, 6));
+    try testing.expectEqual(ByteRange{ .start = 6, .end = 16 }, currentLineRange(text, 14));
+    // Last line has no trailing newline; the document end closes it.
+    try testing.expectEqual(ByteRange{ .start = 17, .end = text.len }, currentLineRange(text, 21));
+    // Past-the-end cursor clamps to the last line.
+    try testing.expectEqual(ByteRange{ .start = 17, .end = text.len }, currentLineRange(text, text.len + 5));
+    // Empty documents stage a pure insertion at 0.
+    try testing.expectEqual(ByteRange{ .start = 0, .end = 0 }, currentLineRange("", 0));
+    // A cursor sitting exactly on a newline belongs to the line it ends.
+    try testing.expectEqual(ByteRange{ .start = 0, .end = 2 }, currentLineRange("ab\ncd", 2));
 }

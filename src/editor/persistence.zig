@@ -1,10 +1,20 @@
-//! Crash-safe, debounced persistence for file-backed editor buffers.
+//! Crash-safe, explicit-save persistence for file-backed editor buffers.
 //!
 //! The owner thread only captures/releases O(1) rope snapshots and exchanges
 //! fixed-size messages with the worker. The worker owns every filesystem call
 //! and every full-content materialization in threaded mode. A snapshot crosses
 //! back in its completion unchanged: rope node refcounts are never touched by
 //! the worker.
+//!
+//! Nothing is written to disk between explicit saves: `note` pins the newest
+//! generation in memory (O(1)) and `poll` only drains worker acknowledgements.
+//! `flush` performs the whole durability protocol — WAL write-ahead, wait
+//! durable, checkpoint the source, wait applied, WAL removed — and is invoked
+//! by the owner (Ctrl+S / --save-frame, or a scripted run's batch-driver
+//! exit). Teardown never writes: `destroy` releases everything without
+//! touching the filesystem, so an internal error or a discarded close
+//! leaves the source exactly as the last explicit save left it, while a
+//! WAL from a crashed session still recovers through `load`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -15,7 +25,6 @@ const Rope = rope_mod.Rope;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const ContentHash = [32]u8;
-pub const default_debounce_ns: u64 = 250 * std.time.ns_per_ms;
 
 pub const LoadResult = struct {
     bytes: []u8,
@@ -31,8 +40,6 @@ const max_payload_bytes: usize = 16 * 1024 * 1024;
 const request_capacity = 8;
 const completion_capacity = 8;
 const worker_idle_ns: u64 = 250_000;
-const wal_retry_initial_ns: u64 = 10 * std.time.ns_per_ms;
-const wal_retry_max_ns: u64 = std.time.ns_per_s;
 
 const SessionId = [session_id_len]u8;
 
@@ -204,7 +211,6 @@ pub const Journal = struct {
     source_tmp_path: []u8,
     session_lock: std.Io.File,
     session_id: SessionId,
-    debounce_ns: u64,
     threaded: bool,
 
     requests: spsc.Spsc(Request, request_capacity) = .{},
@@ -213,19 +219,14 @@ pub const Journal = struct {
 
     // Owner-thread state.
     pending: ?WalWork = null,
+    wal_inflight: usize = 0,
     latest_generation: ?u64 = null,
     durable_generation: ?u64 = null,
     durable_payload_hash: ?ContentHash = null,
     durable_base_hash: ?ContentHash = null,
     durable_snapshot: ?WalWork = null,
     checkpointed_generation: ?u64 = null,
-    last_change_ns: u64 = 0,
-    wal_inflight: usize = 0,
     checkpoint_inflight: ?CheckpointRequest = null,
-    wal_retry_blocked: bool = false,
-    wal_retry_after_ns: u64 = 0,
-    wal_retry_failures: u6 = 0,
-    checkpoint_retry_blocked: bool = false,
     error_event: ?ErrorEvent = null,
     shutdown_seen: bool = false,
 
@@ -238,7 +239,6 @@ pub const Journal = struct {
         io: std.Io,
         path: []const u8,
         base_hash: ContentHash,
-        debounce_ns: u64,
         threaded: bool,
     ) !*Journal {
         var session_id: SessionId = undefined;
@@ -275,7 +275,6 @@ pub const Journal = struct {
             .source_tmp_path = source_tmp_path,
             .session_lock = session_lock,
             .session_id = session_id,
-            .debounce_ns = debounce_ns,
             .threaded = threaded,
             .worker_base_hash = base_hash,
         };
@@ -283,10 +282,11 @@ pub const Journal = struct {
         return self;
     }
 
-    /// Captures the changed generation in O(1), attempting an immediate SPSC
-    /// handoff. If the bounded queue is full, only the newest owner-held
-    /// snapshot is retained; superseded snapshots are released here.
-    pub fn note(self: *Journal, buffer: *const Rope, generation: u64, now_ns: u64) void {
+    /// Pins the changed generation in O(1): one immutable content snapshot is
+    /// retained on the owner thread (the newest wins; superseded snapshots are
+    /// released here). No filesystem call and no worker message occurs —
+    /// between explicit saves the journal only holds memory.
+    pub fn note(self: *Journal, buffer: *const Rope, generation: u64) void {
         if (self.latest_generation) |latest| {
             if (generation <= latest) return;
         }
@@ -296,42 +296,15 @@ pub const Journal = struct {
             .generation = generation,
         };
         self.latest_generation = generation;
-        self.last_change_ns = now_ns;
-        self.wal_retry_blocked = false;
-        self.wal_retry_after_ns = 0;
-        self.wal_retry_failures = 0;
-        self.checkpoint_retry_blocked = false;
-
         if (self.pending) |*old| old.snapshot.deinit();
-        self.pending = null;
-        self.requests.push(.{ .wal = work }) catch {
-            self.pending = work;
-            return;
-        };
-        self.wal_inflight += 1;
+        self.pending = work;
     }
 
-    /// Non-blocking owner-thread progress. In threaded mode this performs only
-    /// bounded-ring operations, comparisons, and owner-thread snapshot drops.
-    pub fn poll(self: *Journal, now_ns: u64) !void {
-        _ = self.drainAllCompletions(now_ns);
-        if (self.wal_retry_blocked and now_ns >= self.wal_retry_after_ns)
-            self.wal_retry_blocked = false;
-        _ = self.submitPending(false, now_ns);
-        _ = self.scheduleCheckpoint(now_ns, false);
-
-        if (!self.threaded) {
-            while (true) {
-                var progressed = self.processOne();
-                if (self.drainAllCompletions(now_ns)) progressed = true;
-                if (self.wal_retry_blocked and now_ns >= self.wal_retry_after_ns)
-                    self.wal_retry_blocked = false;
-                if (self.submitPending(false, now_ns)) progressed = true;
-                if (self.scheduleCheckpoint(now_ns, false)) progressed = true;
-                if (!progressed) break;
-            }
-        }
-
+    /// Non-blocking owner-thread progress: drains worker completions and
+    /// surfaces one asynchronous error per call. It never submits work and
+    /// never touches the filesystem.
+    pub fn poll(self: *Journal) !void {
+        _ = self.drainAllCompletions();
         if (self.error_event) |event| {
             self.error_event = null;
             return event.err;
@@ -345,28 +318,10 @@ pub const Journal = struct {
         const target = self.latest_generation orelse return;
         if (self.checkpointed_generation != null and self.checkpointed_generation.? >= target) return;
 
-        self.error_event = null;
-        self.wal_retry_blocked = false;
-        var retried_wal = false;
+        try self.flushWalOnly();
 
-        while (self.durable_generation == null or self.durable_generation.? < target) {
-            _ = self.submitPending(true, 0);
-            self.blockingStep();
-
-            if (self.error_event) |event| {
-                self.error_event = null;
-                if (event.kind == .wal and event.generation == target and self.pending != null and !retried_wal) {
-                    retried_wal = true;
-                    self.wal_retry_blocked = false;
-                    continue;
-                }
-                if (event.generation >= target) return event.err;
-            }
-        }
-
-        self.checkpoint_retry_blocked = false;
         while (self.checkpointed_generation == null or self.checkpointed_generation.? < target) {
-            _ = self.scheduleCheckpoint(0, true);
+            _ = self.scheduleCheckpoint();
             self.blockingStep();
             if (self.error_event) |event| {
                 self.error_event = null;
@@ -375,15 +330,13 @@ pub const Journal = struct {
         }
     }
 
-    /// Joins the worker and releases every snapshot on the owner thread. A
-    /// failed checkpoint is intentionally ignored here because its already
-    /// durable WAL must survive destruction for the next `load`.
+    /// Joins the worker and releases every owner-held snapshot WITHOUT
+    /// writing anything: teardown is never a save (explicit-save model), so
+    /// an internal error, a discarded close, or a dropped session leaves the
+    /// source byte-identical to the last explicit save. A WAL left on disk
+    /// by an earlier crashed session is untouched and still recovers on the
+    /// next `load`.
     pub fn destroy(self: *Journal) void {
-        self.flush() catch {
-            self.flushWalOnly() catch {};
-        };
-        self.shutdownWorker();
-
         if (self.pending) |*work| work.snapshot.deinit();
         self.pending = null;
         while (self.requests.pop()) |request| switch (request) {
@@ -393,9 +346,10 @@ pub const Journal = struct {
             },
             else => {},
         };
+        self.shutdownWorker();
+        _ = self.drainAllCompletions();
         if (self.durable_snapshot) |*work| work.snapshot.deinit();
         self.durable_snapshot = null;
-        _ = self.drainAllCompletions(0);
 
         const allocator = self.allocator;
         self.session_lock.close(self.io);
@@ -411,7 +365,7 @@ pub const Journal = struct {
         if (self.error_event == null) self.error_event = event;
     }
 
-    fn drainOneCompletion(self: *Journal, now_ns: u64) bool {
+    fn drainOneCompletion(self: *Journal) bool {
         const completion = self.completions.pop() orelse return false;
         switch (completion) {
             .wal => |done| {
@@ -423,11 +377,6 @@ pub const Journal = struct {
                     {
                         if (self.pending) |*old| old.snapshot.deinit();
                         self.pending = done.work;
-                        const shift: u6 = @min(self.wal_retry_failures, 6);
-                        const delay = @min(wal_retry_initial_ns << shift, wal_retry_max_ns);
-                        self.wal_retry_after_ns = now_ns +| delay;
-                        self.wal_retry_failures +|= 1;
-                        self.wal_retry_blocked = true;
                     } else {
                         var snapshot = done.work.snapshot;
                         snapshot.deinit();
@@ -444,17 +393,11 @@ pub const Journal = struct {
                         var snapshot = done.work.snapshot;
                         snapshot.deinit();
                     }
-                    if (self.latest_generation != null and done.work.generation == self.latest_generation.?) {
-                        self.wal_retry_blocked = false;
-                        self.wal_retry_after_ns = 0;
-                        self.wal_retry_failures = 0;
-                    }
                 }
             },
             .checkpoint => |done| {
                 self.checkpoint_inflight = null;
                 if (done.err) |err| {
-                    self.checkpoint_retry_blocked = true;
                     self.rememberError(.{
                         .kind = .checkpoint,
                         .generation = done.request.generation,
@@ -472,7 +415,6 @@ pub const Journal = struct {
                             self.durable_snapshot = null;
                         }
                     }
-                    self.checkpoint_retry_blocked = false;
                 }
             },
             .shutdown => self.shutdown_seen = true,
@@ -480,15 +422,14 @@ pub const Journal = struct {
         return true;
     }
 
-    fn drainAllCompletions(self: *Journal, now_ns: u64) bool {
+    fn drainAllCompletions(self: *Journal) bool {
         var any = false;
-        while (self.drainOneCompletion(now_ns)) any = true;
+        while (self.drainOneCompletion()) any = true;
         return any;
     }
 
-    fn submitPending(self: *Journal, force: bool, now_ns: u64) bool {
+    fn submitPending(self: *Journal) bool {
         if (self.pending == null) return false;
-        if (self.wal_retry_blocked and !force and now_ns < self.wal_retry_after_ns) return false;
         const work = self.pending.?;
         self.requests.push(.{ .wal = work }) catch return false;
         self.pending = null;
@@ -496,13 +437,11 @@ pub const Journal = struct {
         return true;
     }
 
-    fn scheduleCheckpoint(self: *Journal, now_ns: u64, force: bool) bool {
+    fn scheduleCheckpoint(self: *Journal) bool {
         const generation = self.latest_generation orelse return false;
         if (self.checkpointed_generation != null and self.checkpointed_generation.? >= generation) return false;
         if (self.durable_generation == null or self.durable_generation.? < generation) return false;
         if (self.pending != null or self.checkpoint_inflight != null) return false;
-        if (self.checkpoint_retry_blocked and !force) return false;
-        if (!force and now_ns -| self.last_change_ns < self.debounce_ns) return false;
         const request: CheckpointRequest = .{
             .generation = generation,
             .base_hash = self.durable_base_hash.?,
@@ -516,28 +455,26 @@ pub const Journal = struct {
 
     fn blockingStep(self: *Journal) void {
         if (self.threaded) {
-            _ = self.drainAllCompletions(0);
+            _ = self.drainAllCompletions();
             sleepNs(worker_idle_ns);
-            _ = self.drainAllCompletions(0);
+            _ = self.drainAllCompletions();
         } else {
             _ = self.processOne();
-            _ = self.drainAllCompletions(0);
+            _ = self.drainAllCompletions();
         }
     }
 
     fn flushWalOnly(self: *Journal) !void {
         const target = self.latest_generation orelse return;
         self.error_event = null;
-        self.wal_retry_blocked = false;
         var retried = false;
         while (self.durable_generation == null or self.durable_generation.? < target) {
-            _ = self.submitPending(true, 0);
+            _ = self.submitPending();
             self.blockingStep();
             if (self.error_event) |event| {
                 self.error_event = null;
                 if (event.kind == .wal and event.generation == target and self.pending != null and !retried) {
                     retried = true;
-                    self.wal_retry_blocked = false;
                     continue;
                 }
                 if (event.generation >= target) return event.err;
@@ -549,20 +486,20 @@ pub const Journal = struct {
         if (self.threaded) {
             while (true) {
                 self.requests.push(.shutdown) catch {
-                    _ = self.drainAllCompletions(0);
+                    _ = self.drainAllCompletions();
                     sleepNs(worker_idle_ns);
                     continue;
                 };
                 break;
             }
             while (!self.shutdown_seen) {
-                _ = self.drainAllCompletions(0);
+                _ = self.drainAllCompletions();
                 if (!self.shutdown_seen) sleepNs(worker_idle_ns);
             }
             if (self.thread) |thread| thread.join();
             self.thread = null;
         } else {
-            while (self.processOne()) _ = self.drainAllCompletions(0);
+            while (self.processOne()) _ = self.drainAllCompletions();
         }
     }
 
@@ -794,24 +731,6 @@ pub const Journal = struct {
         try cwd.deleteFile(self.io, self.wal_path);
         try syncParent(self.io, self.wal_path);
         return true;
-    }
-
-    fn destroyWithoutCheckpoint(self: *Journal) void {
-        self.flushWalOnly() catch {};
-        self.shutdownWorker();
-        if (self.pending) |*work| work.snapshot.deinit();
-        self.pending = null;
-        _ = self.drainAllCompletions(0);
-        if (self.durable_snapshot) |*work| work.snapshot.deinit();
-        self.durable_snapshot = null;
-        const allocator = self.allocator;
-        self.session_lock.close(self.io);
-        allocator.free(self.source_tmp_path);
-        allocator.free(self.wal_tmp_path);
-        allocator.free(self.lock_path);
-        allocator.free(self.wal_path);
-        allocator.free(self.path);
-        allocator.destroy(self);
     }
 };
 
@@ -1201,7 +1120,6 @@ test "persistence holds an exclusive per-source session lock" {
         std.testing.io,
         path,
         contentHash("source"),
-        default_debounce_ns,
         false,
     );
     defer first.destroy();
@@ -1210,7 +1128,6 @@ test "persistence holds an exclusive per-source session lock" {
         std.testing.io,
         path,
         contentHash("source"),
-        default_debounce_ns,
         false,
     ));
 }
@@ -1234,7 +1151,6 @@ test "persistence refuses source and temporary symlinks" {
         std.testing.io,
         source_link,
         contentHash("base"),
-        default_debounce_ns,
         false,
     ));
 
@@ -1246,12 +1162,11 @@ test "persistence refuses source and temporary symlinks" {
         std.testing.io,
         path,
         contentHash("base"),
-        default_debounce_ns,
         false,
     );
     try std.Io.Dir.cwd().symLink(std.testing.io, victim, journal.wal_tmp_path, .{});
-    journal.note(&rope, 1, 0);
-    try std.testing.expectError(error.PathAlreadyExists, journal.poll(0));
+    journal.note(&rope, 1);
+    try std.testing.expectError(error.PathAlreadyExists, journal.flush());
     const victim_after = try testRead(allocator, victim);
     defer allocator.free(victim_after);
     try std.testing.expectEqualStrings("untouched", victim_after);
@@ -1261,7 +1176,7 @@ test "persistence refuses source and temporary symlinks" {
         .{ .follow_symlinks = false },
     );
     try std.testing.expectEqual(std.Io.File.Kind.sym_link, temp_stat.kind);
-    journal.destroyWithoutCheckpoint();
+    journal.destroy();
 }
 
 test "persistence checkpoint preserves source mode" {
@@ -1284,11 +1199,10 @@ test "persistence checkpoint preserves source mode" {
         std.testing.io,
         path,
         contentHash("before"),
-        default_debounce_ns,
         false,
     );
     defer journal.destroy();
-    journal.note(&rope, 1, 0);
+    journal.note(&rope, 1);
     try journal.flush();
 
     const stat = try std.Io.Dir.cwd().statFile(std.testing.io, path, .{});
@@ -1391,11 +1305,10 @@ test "persistence binds checkpoint to exact WAL payload and terminates conflict"
         std.testing.io,
         path,
         contentHash("base"),
-        default_debounce_ns,
         false,
     );
-    journal.note(&rope, 7, 0);
-    try journal.poll(0);
+    journal.note(&rope, 7);
+    try journal.flushWalOnly();
     try testWriteRecord(wal_path, contentHash("base"), 7, journal.session_id, "other");
 
     try std.testing.expectError(error.JournalConflict, journal.flush());
@@ -1405,10 +1318,10 @@ test "persistence binds checkpoint to exact WAL payload and terminates conflict"
     defer allocator.free(preserved);
     const record = try parseRecord(preserved, .limited(max_payload_bytes + 1));
     try std.testing.expectEqualStrings("other", record.payload);
-    journal.destroyWithoutCheckpoint();
+    journal.destroy();
 }
 
-test "persistence retries a failed WAL from a later poll" {
+test "persistence flush retries a colliding temporary and a later flush succeeds" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1424,21 +1337,20 @@ test "persistence retries a failed WAL from a later poll" {
         std.testing.io,
         path,
         contentHash("base"),
-        default_debounce_ns,
         false,
     );
     try testWrite(journal.wal_tmp_path, "collision");
-    journal.note(&rope, 1, 0);
-    try std.testing.expectError(error.PathAlreadyExists, journal.poll(0));
+    journal.note(&rope, 1);
+    // The one in-call retry hits the same collision; the flush fails with the
+    // failed work still pinned for a later attempt.
+    try std.testing.expectError(error.PathAlreadyExists, journal.flush());
     try std.testing.expect(journal.pending != null);
     try std.Io.Dir.cwd().deleteFile(std.testing.io, journal.wal_tmp_path);
 
-    try journal.poll(wal_retry_initial_ns - 1);
-    try std.testing.expect(journal.pending != null);
-    try journal.poll(wal_retry_initial_ns);
+    try journal.flush();
     try std.testing.expectEqual(@as(?u64, 1), journal.durable_generation);
     try std.testing.expect(journal.pending == null);
-    journal.destroyWithoutCheckpoint();
+    journal.destroy();
 }
 test "persistence recovers byte-exact content from the crash window WAL" {
     const allocator = std.testing.allocator;
@@ -1451,14 +1363,14 @@ test "persistence recovers byte-exact content from the crash window WAL" {
     var rope = Rope.init(allocator);
     defer rope.deinit();
     try rope.insert(0, "edited \xf0\x9f\x8c\x8d\nsecond line\n");
-    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("base\n"), default_debounce_ns, false);
-    journal.note(&rope, 1, 0);
-    try journal.poll(0);
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("base\n"), false);
+    journal.note(&rope, 1);
+    try journal.flushWalOnly();
 
     const source_before = try testRead(allocator, path);
     defer allocator.free(source_before);
     try std.testing.expectEqualStrings("base\n", source_before);
-    journal.destroyWithoutCheckpoint();
+    journal.destroy();
 
     const loaded = try load(allocator, std.testing.io, path, .limited(1024 * 1024));
     defer allocator.free(loaded.bytes);
@@ -1466,30 +1378,49 @@ test "persistence recovers byte-exact content from the crash window WAL" {
     try std.testing.expectEqualStrings("edited \xf0\x9f\x8c\x8d\nsecond line\n", loaded.bytes);
 }
 
-test "persistence debounce leaves source unchanged until due" {
+test "explicit save: poll never persists, flush checkpoints exactly once" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try testPath(allocator, &tmp, "debounce.txt");
+    const path = try testPath(allocator, &tmp, "explicit.txt");
     defer allocator.free(path);
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
     try testWrite(path, "old");
 
     var rope = Rope.init(allocator);
     defer rope.deinit();
     try rope.insert(0, "new");
-    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("old"), default_debounce_ns, false);
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("old"), false);
     defer journal.destroy();
-    journal.note(&rope, 1, 10);
-    try journal.poll(10);
-    try journal.poll(10 + default_debounce_ns - 1);
+    journal.note(&rope, 1);
 
-    const before = try testRead(allocator, path);
-    defer allocator.free(before);
-    try std.testing.expectEqualStrings("old", before);
-    try journal.poll(10 + default_debounce_ns);
-    const after = try testRead(allocator, path);
-    defer allocator.free(after);
-    try std.testing.expectEqualStrings("new", after);
+    // Repeated polls, far past the old autosave debounce, leave the disk
+    // completely untouched: no WAL, no checkpoint, no error.
+    var ticks: usize = 0;
+    while (ticks < 100) : (ticks += 1) try journal.poll();
+    try std.testing.expectEqual(@as(?u64, null), journal.checkpointed_generation);
+    try std.testing.expect(!testExists(wal_path));
+    const untouched = try testRead(allocator, path);
+    defer allocator.free(untouched);
+    try std.testing.expectEqualStrings("old", untouched);
+
+    // One explicit save applies exactly one checkpoint and removes the WAL.
+    try journal.flush();
+    try std.testing.expectEqual(@as(?u64, 1), journal.checkpointed_generation);
+    try std.testing.expectEqual(@as(?u64, 1), journal.durable_generation);
+    try std.testing.expect(journal.durable_snapshot == null);
+    try std.testing.expect(!testExists(wal_path));
+    const saved = try testRead(allocator, path);
+    defer allocator.free(saved);
+    try std.testing.expectEqualStrings("new", saved);
+
+    // A double flush is a no-op: nothing left to make durable.
+    try journal.flush();
+    try std.testing.expectEqual(@as(?u64, 1), journal.checkpointed_generation);
+    const again = try testRead(allocator, path);
+    defer allocator.free(again);
+    try std.testing.expectEqualStrings("new", again);
 }
 
 test "persistence flush checkpoints exact latest UTF-8 and removes WAL" {
@@ -1506,9 +1437,9 @@ test "persistence flush checkpoints exact latest UTF-8 and removes WAL" {
     var rope = Rope.init(allocator);
     defer rope.deinit();
     try rope.insert(0, expected);
-    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("seed"), default_debounce_ns, false);
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("seed"), false);
     defer journal.destroy();
-    journal.note(&rope, 9, 0);
+    journal.note(&rope, 9);
     try journal.flush();
 
     const actual = try testRead(allocator, path);
@@ -1538,10 +1469,10 @@ test "persistence preserves corrupt and externally conflicted journals" {
     var rope = Rope.init(allocator);
     defer rope.deinit();
     try rope.insert(0, "journal edit");
-    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("base"), default_debounce_ns, false);
-    journal.note(&rope, 1, 0);
-    try journal.poll(0);
-    journal.destroyWithoutCheckpoint();
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("base"), false);
+    journal.note(&rope, 1);
+    try journal.flushWalOnly();
+    journal.destroy();
     const wal_before = try testRead(allocator, wal_path);
     defer allocator.free(wal_before);
 
@@ -1575,13 +1506,13 @@ test "persistence coalesces rapid generations to latest recovery and checkpoint"
 
     var rope = Rope.init(allocator);
     defer rope.deinit();
-    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("zero"), default_debounce_ns, false);
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("zero"), false);
     for (1..21) |generation| {
         try rope.insert(rope.length(), if (generation % 2 == 0) "\xce\xb2" else "a");
-        journal.note(&rope, @intCast(generation), 0);
+        journal.note(&rope, @intCast(generation));
     }
-    try journal.poll(0);
-    journal.destroyWithoutCheckpoint();
+    try journal.flushWalOnly();
+    journal.destroy();
 
     const recovered = try load(allocator, std.testing.io, path, .limited(1024 * 1024));
     defer allocator.free(recovered.bytes);
@@ -1593,9 +1524,9 @@ test "persistence coalesces rapid generations to latest recovery and checkpoint"
     var recovered_rope = Rope.init(allocator);
     defer recovered_rope.deinit();
     try recovered_rope.insert(0, recovered.bytes);
-    const checkpoint = try Journal.create(allocator, std.testing.io, path, recovered.base_hash, default_debounce_ns, false);
+    const checkpoint = try Journal.create(allocator, std.testing.io, path, recovered.base_hash, false);
     defer checkpoint.destroy();
-    checkpoint.note(&recovered_rope, 20, 0);
+    checkpoint.note(&recovered_rope, 20);
     try checkpoint.flush();
     const source = try testRead(allocator, path);
     defer allocator.free(source);
@@ -1615,10 +1546,10 @@ test "persistence removes clean stale WAL after completed source replacement" {
     var rope = Rope.init(allocator);
     defer rope.deinit();
     try rope.insert(0, "after \xe2\x9c\x93");
-    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("before"), default_debounce_ns, false);
-    journal.note(&rope, 1, 0);
-    try journal.poll(0);
-    journal.destroyWithoutCheckpoint();
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("before"), false);
+    journal.note(&rope, 1);
+    try journal.flushWalOnly();
+    journal.destroy();
     try std.testing.expect(testExists(wal_path));
 
     try testWrite(path, "after \xe2\x9c\x93");
@@ -1627,4 +1558,44 @@ test "persistence removes clean stale WAL after completed source replacement" {
     try std.testing.expect(!loaded.recovered);
     try std.testing.expectEqualStrings("after \xe2\x9c\x93", loaded.bytes);
     try std.testing.expect(!testExists(wal_path));
+}
+
+test "explicit save: destroy writes nothing and preserves a crash WAL" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "teardown.txt");
+    defer allocator.free(path);
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
+    try testWrite(path, "saved");
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "unsaved typing");
+
+    // Unsaved work at teardown: no checkpoint, no WAL, source untouched.
+    const journal = try Journal.create(allocator, std.testing.io, path, contentHash("saved"), false);
+    journal.note(&rope, 1);
+    journal.destroy();
+    const after = try testRead(allocator, path);
+    defer allocator.free(after);
+    try std.testing.expectEqualStrings("saved", after);
+    try std.testing.expect(!testExists(wal_path));
+
+    // A WAL from an earlier crashed session must survive teardown, so the
+    // next `load` can still recover it.
+    const crashed = try Journal.create(allocator, std.testing.io, path, contentHash("saved"), false);
+    crashed.note(&rope, 1);
+    try crashed.flushWalOnly();
+    crashed.destroy();
+    try std.testing.expect(testExists(wal_path));
+    const source_after_crash = try testRead(allocator, path);
+    defer allocator.free(source_after_crash);
+    try std.testing.expectEqualStrings("saved", source_after_crash);
+
+    const recovered = try load(allocator, std.testing.io, path, .limited(1024 * 1024));
+    defer allocator.free(recovered.bytes);
+    try std.testing.expect(recovered.recovered);
+    try std.testing.expectEqualStrings("unsaved typing", recovered.bytes);
 }

@@ -27,10 +27,13 @@
 //! path-copies rope nodes through the long-lived staging allocator and is not
 //! frame-path safe.
 //!
-//! Staleness (risk #6): every edit records the `History` generation it was
-//! staged against. A commit or byte preview whose base generation no longer
-//! matches is refused (`error.StaleEdit`) instead of using offsets against a
-//! different document — never assumed valid, always compared.
+//! Staleness (risk #6): every edit anchors its replacement range on the
+//! document rope. An unrelated transaction re-resolves both anchors and the
+//! edit rebases to the moved offsets; only a change in the anchored range's
+//! own length — something landed inside it — is stale, reported by
+//! `isStale` and refused by the next commit/preview with `error.StaleEdit`
+//! instead of using offsets that no longer describe the same bytes. Never
+//! assumed valid, always compared.
 
 const std = @import("std");
 const rope = @import("../buffer/rope.zig");
@@ -72,6 +75,14 @@ pub const StagedEdit = struct {
     phase: Phase,
     /// `History.generation()` when the edit was staged (risk #6).
     base_generation: u64,
+    /// Byte prefix whose placement is frozen across streamed revisions.
+    /// Only the active tail at or after this UTF-8 boundary may be replaced.
+    stable_prefix: usize,
+    /// Anchors live on the document rope, never the speculative branch.
+    start_anchor: rope.Rope.Anchor,
+    end_anchor: rope.Rope.Anchor,
+    /// A provider stream stays open across network pauses until `finish`.
+    terminal_received: bool,
 };
 
 /// Pool of live staged edits plus the cached shadow branch they preview.
@@ -108,7 +119,11 @@ pub const Staging = struct {
     /// base version. The document is untouched: pending edits are dropped,
     /// not committed.
     pub fn deinit(self: *Staging) void {
-        for (self.edits[0..self.count]) |*edit| edit.text.deinit(self.allocator);
+        for (self.edits[0..self.count]) |*edit| {
+            self.editor.buffer.destroyAnchor(edit.start_anchor);
+            self.editor.buffer.destroyAnchor(edit.end_anchor);
+            edit.text.deinit(self.allocator);
+        }
         self.count = 0;
         self.releaseShadow();
         self.* = undefined;
@@ -152,6 +167,10 @@ pub const Staging = struct {
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.allocator);
         try buf.appendSlice(self.allocator, text);
+        const start_anchor = try self.editor.buffer.createAnchor(start, .left);
+        errdefer self.editor.buffer.destroyAnchor(start_anchor);
+        const end_anchor = try self.editor.buffer.createAnchor(end, .right);
+        errdefer self.editor.buffer.destroyAnchor(end_anchor);
 
         const id = self.next_id;
         self.next_id += 1;
@@ -163,10 +182,98 @@ pub const Staging = struct {
             .visible = 0,
             .phase = .streaming,
             .base_generation = self.editor.history.generation(),
+            .stable_prefix = 0,
+            .start_anchor = start_anchor,
+            .end_anchor = end_anchor,
+            .terminal_received = false,
         };
         self.count += 1;
         self.dirty = true;
         return id;
+    }
+
+    /// Advances the immutable streamed prefix. Anchoring is presentation
+    /// state: it does not touch the rope or history. `upto` must be a
+    /// codepoint boundary already revealed to the user, and never moves
+    /// backwards.
+    pub fn anchor(self: *Staging, id: Id, upto: usize) !void {
+        const edit = self.findMut(id) orelse return error.UnknownEdit;
+        if (upto < edit.stable_prefix or upto > edit.visible) return error.OutOfBounds;
+        if (!sliceBoundary(edit.text.items, upto)) return error.NotCodepointBoundary;
+        edit.stable_prefix = upto;
+    }
+
+    /// Description of the one active-tail character morph produced by
+    /// `revise`. Byte ranges are relative to the old/new replacement texts.
+    pub const Revision = struct {
+        old_changed: rope.Range,
+        new_changed: rope.Range,
+        stable_prefix: usize,
+        retained_suffix_bytes: usize,
+    };
+
+    /// Replaces the streamed candidate with a cumulative provider snapshot.
+    ///
+    /// The anchored prefix is immutable: a snapshot attempting to alter it is
+    /// rejected, leaving all state untouched. Within the active tail, the
+    /// longest common prefix and suffix are retained and only the changed
+    /// character range is retyped. `visible` may move backwards to that
+    /// active-tail character boundary, but never before `stable_prefix`; this
+    /// is the stable-anchoring rule that prevents committed text from
+    /// wiggling while still allowing a model to revise earlier tail output.
+    ///
+    /// Call `reserve` before the frame loop. If `snapshot` exceeds the
+    /// reserved capacity this returns `error.StreamCapacityExceeded` rather
+    /// than allocating on the frame path.
+    pub fn revise(self: *Staging, id: Id, snapshot: []const u8) !Revision {
+        const index = self.indexOf(id) orelse return error.UnknownEdit;
+        if (!self.refreshAnchors(index)) return error.StaleEdit;
+        const edit = &self.edits[index];
+        if (!std.unicode.utf8ValidateSlice(snapshot)) return error.InvalidUtf8;
+        if (snapshot.len > edit.text.capacity) return error.StreamCapacityExceeded;
+        if (snapshot.len < edit.stable_prefix or
+            !std.mem.eql(u8, edit.text.items[0..edit.stable_prefix], snapshot[0..edit.stable_prefix]))
+        {
+            return error.RevisesStablePrefix;
+        }
+
+        const old = edit.text.items;
+        var prefix = edit.stable_prefix;
+        const common_limit = @min(old.len, snapshot.len);
+        while (prefix < common_limit and old[prefix] == snapshot[prefix]) : (prefix += 1) {}
+        while (prefix > edit.stable_prefix and
+            (!sliceBoundary(old, prefix) or !sliceBoundary(snapshot, prefix)))
+        {
+            prefix -= 1;
+        }
+
+        var suffix: usize = 0;
+        while (suffix < old.len - prefix and
+            suffix < snapshot.len - prefix and
+            old[old.len - 1 - suffix] == snapshot[snapshot.len - 1 - suffix])
+        {
+            suffix += 1;
+        }
+        while (suffix > 0 and
+            (!sliceBoundary(old, old.len - suffix) or
+                !sliceBoundary(snapshot, snapshot.len - suffix)))
+        {
+            suffix -= 1;
+        }
+
+        const revision: Revision = .{
+            .old_changed = .{ .start = prefix, .end = old.len - suffix },
+            .new_changed = .{ .start = prefix, .end = snapshot.len - suffix },
+            .stable_prefix = edit.stable_prefix,
+            .retained_suffix_bytes = suffix,
+        };
+        edit.text.resize(self.allocator, snapshot.len) catch unreachable;
+        @memcpy(edit.text.items, snapshot);
+        edit.visible = @max(edit.stable_prefix, @min(edit.visible, prefix));
+        edit.phase = .streaming;
+        edit.terminal_received = false;
+        self.dirty = true;
+        return revision;
     }
 
     /// Ensures `id`'s streamed text can hold at least `byte_capacity` bytes.
@@ -177,9 +284,8 @@ pub const Staging = struct {
         try edit.text.ensureTotalCapacity(self.allocator, byte_capacity);
     }
 
-    /// Appends streamed bytes to a `.streaming` edit. `error.NotStreaming`
-    /// once the reveal has caught up with the whole text (see `reveal`),
-    /// `error.UnknownEdit` for a dead id.
+    /// Appends streamed bytes to a `.streaming` edit. Network pauses never
+    /// close a stream; only `finish` makes further pushes invalid.
     ///
     /// A chunk boundary may split a codepoint, so validation is applied to
     /// the ACCUMULATED text and only rejects bytes that no continuation can
@@ -197,15 +303,24 @@ pub const Staging = struct {
         self.dirty = true;
     }
 
+    /// Records provider terminal `done`. Until this call, revealing every
+    /// received byte leaves the edit streaming across arbitrary network
+    /// pauses. A trailing incomplete UTF-8 sequence is never terminal.
+    pub fn finish(self: *Staging, id: Id) !void {
+        const edit = self.findMut(id) orelse return error.UnknownEdit;
+        if (edit.phase != .streaming) return error.NotStreaming;
+        if (!std.unicode.utf8ValidateSlice(edit.text.items)) return error.InvalidUtf8;
+        edit.terminal_received = true;
+        if (edit.visible == edit.text.items.len) edit.phase = .staged;
+    }
+
     /// Advances the typewriter reveal of `id` to `revealedBytes(text,
     /// elapsed_seconds, chars_per_second)` and returns the resulting
     /// `visible`. Monotonic: a reveal never un-reveals, so a jittery clock or
     /// an out-of-order call cannot make text disappear. 0 for a dead id.
     ///
-    /// Reaching the end of the accumulated text ends the stream: the phase
-    /// flips `.streaming` -> `.staged`, after which `push` is rejected. A
-    /// producer with more to send must therefore push before the reveal
-    /// catches up (the caller owns the reveal rate, so this is its choice).
+    /// Reaching the end of received bytes does not end a live provider
+    /// stream. The phase flips only after `finish` records terminal `done`.
     pub fn reveal(self: *Staging, id: Id, elapsed_seconds: f32, chars_per_second: f32) usize {
         const edit = self.findMut(id) orelse return 0;
         const want = revealedBytes(edit.text.items, elapsed_seconds, chars_per_second);
@@ -213,7 +328,7 @@ pub const Staging = struct {
             edit.visible = want;
             self.dirty = true;
         }
-        if (edit.phase == .streaming and edit.visible == edit.text.items.len) edit.phase = .staged;
+        if (edit.phase == .streaming and edit.terminal_received and edit.visible == edit.text.items.len) edit.phase = .staged;
         return edit.visible;
     }
 
@@ -226,7 +341,7 @@ pub const Staging = struct {
             edit.visible = want;
             self.dirty = true;
         }
-        if (edit.phase == .streaming and edit.visible == edit.text.items.len) edit.phase = .staged;
+        if (edit.phase == .streaming and edit.terminal_received and edit.visible == edit.text.items.len) edit.phase = .staged;
         return edit.visible;
     }
 
@@ -243,12 +358,12 @@ pub const Staging = struct {
         return self.edits[0..self.count];
     }
 
-    /// Whether `id` was staged against a document version that no longer
-    /// matches (risk #6). True for an unknown id: a missing edit is never
-    /// reported as fresh.
-    pub fn isStale(self: *const Staging, id: Id) bool {
-        const edit = self.get(id) orelse return true;
-        return edit.base_generation != self.editor.history.generation();
+    /// Whether the anchored document range can no longer be rebased safely.
+    /// Unrelated edits before/after it are adopted from document anchors; a
+    /// change in the anchored range length is stale.
+    pub fn isStale(self: *Staging, id: Id) bool {
+        const index = self.indexOf(id) orelse return true;
+        return !self.refreshAnchors(index);
     }
 
     /// The cached shadow branch used by branch mechanics and debugging.
@@ -276,13 +391,13 @@ pub const Staging = struct {
     /// `error.StaleEdit` is returned. Codepoint-boundary enforcement happens
     /// once at `stage` time; this deliberately performs no redundant
     /// boundary scans.
-    pub fn previewBytes(self: *const Staging, allocator: std.mem.Allocator) ![]u8 {
-        const generation = self.editor.history.generation();
+    pub fn previewBytes(self: *Staging, allocator: std.mem.Allocator) ![]u8 {
         const document_len = self.editor.buffer.length();
         var order: [max_edits]usize = undefined;
 
-        for (self.edits[0..self.count], 0..) |edit, slot| {
-            if (edit.base_generation != generation) return error.StaleEdit;
+        for (0..self.count) |slot| {
+            if (!self.refreshAnchors(slot)) return error.StaleEdit;
+            const edit = &self.edits[slot];
             if (edit.start > edit.end or edit.end > document_len or edit.visible > edit.text.items.len) {
                 return error.OutOfBounds;
             }
@@ -366,8 +481,10 @@ pub const Staging = struct {
     /// Byte range of `id`'s revealed text inside the current shadow: `start`
     /// shifted by the net byte delta of every live edit that starts earlier,
     /// spanning `visible` bytes. Null for an unknown or dead id.
-    pub fn shadowRange(self: *const Staging, id: Id) ?rope.Range {
-        const edit = self.get(id) orelse return null;
+    pub fn shadowRange(self: *Staging, id: Id) ?rope.Range {
+        const index = self.indexOf(id) orelse return null;
+        if (!self.refreshAnchors(index)) return null;
+        const edit = &self.edits[index];
         var shift: isize = 0;
         for (self.edits[0..self.count]) |other| {
             if (other.id == edit.id or other.start >= edit.start) continue;
@@ -377,31 +494,25 @@ pub const Staging = struct {
         return .{ .start = start, .end = start + edit.visible };
     }
 
-    /// Commits `id`: the staged->commit morph endpoint. Applies the FULL text
-    /// (not the revealed prefix) as ONE transaction through
-    /// `EditorState.applyTransaction`, so one speculative edit is exactly one
-    /// undo step, and moves the cursor past the inserted text.
-    ///
-    /// `error.StaleEdit` if the document moved since staging (nothing is
-    /// mutated), `error.UnknownEdit` for a dead id. A no-op edit (empty range
-    /// and empty text) is dropped without touching the history.
-    ///
-    /// Surviving edits are re-based: one that starts at or after the
-    /// committed range shifts by the net byte delta and adopts the new
-    /// generation (the shift IS the rebase, so it stays committable); one
-    /// that starts before the range keeps its offsets and is likewise
-    /// re-based. An edit overlapping the committed range cannot be resolved
-    /// and is dropped — unreachable while `stage` rejects conflicts, kept as
-    /// defense in depth.
+    /// Commits `id`'s staged full text as one typed transaction.
     pub fn commit(self: *Staging, id: Id) !void {
+        const edit = self.get(id) orelse return error.UnknownEdit;
+        try self.commitReplacement(id, edit.text.items);
+    }
+
+    /// Commits caller-provided replacement bytes for `id` as ONE transaction.
+    /// This is the per-hunk review endpoint: the mixed accepted/rejected
+    /// composite is borrowed only for the call and copied by History before
+    /// the staged edit is released.
+    pub fn commitReplacement(self: *Staging, id: Id, replacement: []const u8) !void {
         const index = self.indexOf(id) orelse return error.UnknownEdit;
+        if (!self.refreshAnchors(index)) return error.StaleEdit;
+        if (!std.unicode.utf8ValidateSlice(replacement)) return error.InvalidUtf8;
         const edit = &self.edits[index];
-        if (edit.base_generation != self.editor.history.generation()) return error.StaleEdit;
 
         const start = edit.start;
         const end = edit.end;
-        const full = edit.text.items;
-        const full_len = full.len;
+        const replacement_len = replacement.len;
 
         var ops: [2]commands.EditOp = undefined;
         var op_count: usize = 0;
@@ -409,24 +520,22 @@ pub const Staging = struct {
             ops[op_count] = .{ .delete = .{ .start = start, .end = end } };
             op_count += 1;
         }
-        if (full_len > 0) {
-            ops[op_count] = .{ .insert = .{ .at = start, .text = full } };
+        if (replacement_len > 0) {
+            ops[op_count] = .{ .insert = .{ .at = start, .text = replacement } };
             op_count += 1;
         }
         if (op_count > 0) {
-            // Applied before anything is dropped: a failure leaves the edit
-            // live and the pool untouched.
             try self.editor.applyTransaction(
                 .{ .ops = ops[0..op_count], .label = "staged" },
-                .{ .undo_cursor = start, .redo_cursor = start + full_len },
+                .{ .undo_cursor = start, .redo_cursor = start + replacement_len },
             );
         }
 
         edit.phase = .committed;
         self.removeAt(index);
-        self.rebase(start, end, full_len);
+        self.rebase();
         self.dirty = true;
-        try self.editor.cursorTo(start + full_len);
+        try self.editor.cursorTo(start + replacement_len);
     }
 
     /// Discards `id` and releases everything it owns. The document is never
@@ -453,6 +562,9 @@ pub const Staging = struct {
         const base_len = base.length();
         var order: [max_edits]usize = undefined;
         for (0..self.count) |slot| order[slot] = slot;
+        for (0..self.count) |slot| {
+            if (!self.refreshAnchors(slot)) return error.StaleEdit;
+        }
         // Insertion sort by descending `start`; at most `max_edits` items.
         var sorted: usize = 1;
         while (sorted < self.count) : (sorted += 1) {
@@ -487,23 +599,16 @@ pub const Staging = struct {
         self.base = null;
     }
 
-    /// Re-bases the surviving edits after `[start, end)` became `len` bytes.
-    fn rebase(self: *Staging, start: usize, end: usize, len: usize) void {
-        const delta = @as(isize, @intCast(len)) - @as(isize, @intCast(end - start));
-        const generation = self.editor.history.generation();
+    /// Re-bases the surviving edits after any commit through the document
+    /// anchors. Edits whose anchored range changed length cannot be resolved
+    /// and are dropped (see `refreshAnchors`).
+    fn rebase(self: *Staging) void {
         var i: usize = 0;
         while (i < self.count) {
-            const edit = &self.edits[i];
-            if (edit.start >= end) {
-                edit.start = @intCast(@as(isize, @intCast(edit.start)) + delta);
-                edit.end = @intCast(@as(isize, @intCast(edit.end)) + delta);
-            } else if (edit.end > start) {
-                // Overlaps the committed range: unresolvable, so drop it
-                // rather than preview offsets that mean nothing.
+            if (!self.refreshAnchors(i)) {
                 self.removeAt(i);
                 continue;
             }
-            edit.base_generation = generation;
             i += 1;
         }
     }
@@ -512,11 +617,30 @@ pub const Staging = struct {
     /// `live()` keeps stage order. The final removal also releases both rope
     /// snapshots immediately; no obsolete document version remains pinned.
     fn removeAt(self: *Staging, index: usize) void {
+        self.editor.buffer.destroyAnchor(self.edits[index].start_anchor);
+        self.editor.buffer.destroyAnchor(self.edits[index].end_anchor);
         self.edits[index].text.deinit(self.allocator);
         var i = index;
         while (i + 1 < self.count) : (i += 1) self.edits[i] = self.edits[i + 1];
         self.count -= 1;
         if (self.count == 0) self.releaseShadow();
+    }
+
+    /// Resolve document-owned anchors after an unrelated transaction. Equal
+    /// anchored length proves the replacement range itself did not expand or
+    /// collapse; edits before/after are rebased without discarding the stream.
+    fn refreshAnchors(self: *Staging, index: usize) bool {
+        const edit = &self.edits[index];
+        const generation = self.editor.history.generation();
+        if (edit.base_generation == generation) return true;
+        const start = self.editor.buffer.anchorOffset(edit.start_anchor);
+        const end = self.editor.buffer.anchorOffset(edit.end_anchor);
+        if (end < start or end - start != edit.end - edit.start) return false;
+        edit.start = start;
+        edit.end = end;
+        edit.base_generation = generation;
+        self.dirty = true;
+        return true;
     }
 
     fn indexOf(self: *const Staging, id: Id) ?usize {
@@ -548,6 +672,13 @@ fn isCodepointBoundary(buffer: *const rope.Rope, allocator: std.mem.Allocator, o
     const window = try buffer.slice(allocator, .{ .start = offset, .end = offset + 1 });
     defer allocator.free(window);
     return (window[0] & 0xC0) != 0x80;
+}
+
+/// Whether `offset` is a UTF-8 codepoint boundary in an already validated
+/// slice. The end boundary is valid.
+fn sliceBoundary(text: []const u8, offset: usize) bool {
+    return offset <= text.len and
+        (offset == text.len or (text[offset] & 0xC0) != 0x80);
 }
 
 /// Typewriter schedule `visible-chars = f(time)`: the byte length of the
@@ -798,6 +929,7 @@ test "the shadow document is the base plus the revealed prefix" {
     try expectShadow(&st, "abc1def");
     try testing.expectEqual(@as(usize, 2), st.reveal(id, 2.0, 1.0));
     try expectShadow(&st, "abc12def");
+    try st.finish(id);
     try testing.expectEqual(@as(usize, 3), st.revealAll(id));
     try expectShadow(&st, "abc123def");
     try testing.expectEqual(Phase.staged, st.get(id).?.phase);
@@ -860,38 +992,34 @@ test "a staged replace deletes and inserts atomically" {
     try expectRope(&editor.buffer, "goodbye world");
 }
 
-test "external document change stales every edit before commit can rebase" {
+test "document anchors rebase unrelated edits and reject range overlap" {
     var editor = state.EditorState.init(testing.allocator);
     defer editor.deinit();
     try editor.insertText("hello");
 
     var st = Staging.init(testing.allocator, &editor);
     defer st.deinit();
-    const id = try st.stage(5, 5, " world");
-    const other = try st.stage(0, 1, "H");
+    const id = try st.stage(1, 4, "ELL");
     _ = st.revealAll(id);
-    _ = st.revealAll(other);
-    const base_generation = st.get(id).?.base_generation;
-    try testing.expect(!st.isStale(id));
-    try testing.expect(!st.isStale(other));
 
-    // The user types: neither staged offset set may be adopted into the new
-    // generation merely because one edit attempted to commit.
+    // An edit after the replacement range is unrelated. The anchors keep the
+    // staged range valid across the new document generation.
+    try editor.cursorTo(5);
     try editor.insertText("!");
-    const generation = editor.history.generation();
-    try testing.expect(st.isStale(id));
-    try testing.expect(st.isStale(other));
+    try testing.expect(!st.isStale(id));
+    const preview = try st.previewBytes(testing.allocator);
+    defer testing.allocator.free(preview);
+    try testing.expectEqualStrings("hELLo!", preview);
+    try st.commit(id);
+    try expectRope(&editor.buffer, "hELLo!");
 
-    try testing.expectError(error.StaleEdit, st.previewBytes(testing.allocator));
-    try testing.expectError(error.StaleEdit, st.commit(id));
-    try expectRope(&editor.buffer, "hello!");
-    try testing.expectEqual(generation, editor.history.generation());
-    try testing.expectEqual(@as(usize, 5), st.get(id).?.start);
-    try testing.expectEqual(@as(usize, 5), st.get(id).?.end);
-    try testing.expectEqual(@as(usize, 0), st.get(other).?.start);
-    try testing.expectEqual(@as(usize, 1), st.get(other).?.end);
-    try testing.expectEqual(base_generation, st.get(id).?.base_generation);
-    try testing.expectEqual(base_generation, st.get(other).?.base_generation);
+    // Expanding inside a newly staged range changes its anchored length and
+    // is therefore rejected rather than guessed at.
+    const overlap = try st.stage(1, 4, "ell");
+    try editor.cursorTo(2);
+    try editor.insertText("X");
+    try testing.expect(st.isStale(overlap));
+    try testing.expectError(error.StaleEdit, st.commit(overlap));
 }
 
 test "reject drops the edit and cached pins without touching document state" {
@@ -1011,9 +1139,14 @@ test "push accumulates a stream whose chunks split a multi-byte codepoint" {
 
     try testing.expectEqualStrings("日", st.get(id).?.text.items);
     try expectShadow(&st, "a日b");
-    // The reveal caught up with the stream, so the edit is closed.
+    // Catching up during a network pause stays open; a later chunk is valid.
+    try testing.expectEqual(Phase.streaming, st.get(id).?.phase);
+    try st.push(id, "x");
+    try st.finish(id);
+    _ = st.revealAll(id);
+    try testing.expectEqualStrings("日x", st.get(id).?.text.items);
     try testing.expectEqual(Phase.staged, st.get(id).?.phase);
-    try testing.expectError(error.NotStreaming, st.push(id, "x"));
+    try testing.expectError(error.NotStreaming, st.push(id, "!"));
 
     // Bytes no continuation can rescue are rejected, leaving the text intact.
     const other = try st.stage(2, 2, "");
@@ -1046,11 +1179,11 @@ test "shadow is cached until something dirties it" {
     try testing.expect(st.dirty);
     try expectShadow(&st, "abcXY");
 
-    // So does a document edit, even though no staged edit changed.
-    try editor.cursorTo(3);
+    // So does an unrelated document edit before the anchored insertion.
+    try editor.cursorTo(0);
     try editor.insertText("d");
     try testing.expect(!st.dirty); // only the generation moved
-    try expectShadow(&st, "abcXYd");
+    try expectShadow(&st, "dabcXY");
 }
 
 test "stage rejects offsets that split a multi-byte codepoint and mutates nothing" {
@@ -1125,4 +1258,95 @@ test "boundary check sits between bounds and UTF-8 checks in precedence" {
     try testing.expectError(error.OutOfBounds, st.stage(0, 6, "X"));
     // A boundary-respecting range with invalid text still reports InvalidUtf8.
     try testing.expectError(error.InvalidUtf8, st.stage(0, 0, "\xff"));
+}
+
+test "adversarial streamed revision reanchors only the active tail" {
+    var editor = state.EditorState.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insertText("before\nold\n");
+    const seeded_generation = editor.history.generation();
+
+    var st = Staging.init(testing.allocator, &editor);
+    defer st.deinit();
+    const id = try st.stage(0, editor.buffer.length(), "");
+    try st.reserve(id, 128);
+    _ = try st.revise(id, "alpha\nwrong tail\nkeep");
+    _ = st.revealAll(id);
+    try st.anchor(id, "alpha\n".len);
+
+    const revision = try st.revise(id, "alpha\nright tail\nkeep");
+    try testing.expectEqual("alpha\n".len, revision.stable_prefix);
+    try testing.expect(revision.old_changed.start >= revision.stable_prefix);
+    try testing.expect(revision.new_changed.start >= revision.stable_prefix);
+    try testing.expectEqual("alpha\n".len, st.get(id).?.visible);
+    try testing.expectEqualStrings("alpha\nright tail\nkeep", st.get(id).?.text.items);
+
+    // A provider may retract bytes in its active tail, but never a byte the
+    // renderer has anchored. Rejection is atomic.
+    try testing.expectError(
+        error.RevisesStablePrefix,
+        st.revise(id, "ALPHA\nright tail\nkeep"),
+    );
+    try testing.expectEqualStrings("alpha\nright tail\nkeep", st.get(id).?.text.items);
+    try testing.expectEqual("alpha\n".len, st.get(id).?.visible);
+
+    _ = st.revealAll(id);
+    try st.commit(id);
+    try expectRope(&editor.buffer, "alpha\nright tail\nkeep");
+    try testing.expectEqual(seeded_generation + 1, editor.history.generation());
+    try testing.expect(try editor.undo());
+    try expectRope(&editor.buffer, "before\nold\n");
+}
+
+test "a revision retreats visible to the divergence point but never below the anchor" {
+    var editor = state.EditorState.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insertText("seed\n");
+
+    var st = Staging.init(testing.allocator, &editor);
+    defer st.deinit();
+    const id = try st.stage(0, editor.buffer.length(), "");
+    try st.reserve(id, 128);
+    _ = try st.revise(id, "seed\nalpha beta gamma");
+    _ = st.revealAll(id);
+    try st.anchor(id, "seed\n".len);
+
+    // Divergence mid-tail: visible retreats exactly to the divergence point.
+    _ = try st.revise(id, "seed\nalpha BETA gamma");
+    try testing.expectEqual("seed\nalpha ".len, st.get(id).?.visible);
+
+    // Divergence at the anchor itself: visible clamps to the anchored prefix
+    // and can never retreat below it.
+    _ = try st.revise(id, "seed\nALPHA BETA gamma");
+    try testing.expectEqual("seed\n".len, st.get(id).?.visible);
+    try testing.expectEqualStrings("seed\nALPHA BETA gamma", st.get(id).?.text.items);
+}
+
+test "revision divergence is clamped back to UTF-8 codepoint boundaries" {
+    var editor = state.EditorState.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insertText("x");
+
+    var st = Staging.init(testing.allocator, &editor);
+    defer st.deinit();
+    const id = try st.stage(0, 1, "");
+    try st.reserve(id, 64);
+    _ = try st.revise(id, "a\xe6\x97\xa5x"); // a日x
+
+    // Byte comparison diverges inside the multi-byte codepoint (both share
+    // the 0xE6 lead); the divergence clamps back to the boundary where 日
+    // starts, and the retained suffix stays codepoint-aligned.
+    const revision = try st.revise(id, "a\xe6\x9c\xacx"); // a本x
+    const old_text = "a\xe6\x97\xa5x";
+    const new_text = "a\xe6\x9c\xacx";
+    for ([_]usize{ revision.old_changed.start, revision.old_changed.end }) |at| {
+        try testing.expect(sliceBoundary(old_text, at));
+    }
+    for ([_]usize{ revision.new_changed.start, revision.new_changed.end }) |at| {
+        try testing.expect(sliceBoundary(new_text, at));
+    }
+    try testing.expectEqual(@as(usize, 4), revision.old_changed.end);
+    try testing.expectEqual(@as(usize, 1), revision.new_changed.start);
+    try testing.expectEqual(@as(usize, 4), revision.new_changed.end);
+    try testing.expectEqual(@as(usize, 1), revision.retained_suffix_bytes);
 }

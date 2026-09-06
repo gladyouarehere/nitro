@@ -1,2 +1,9 @@
 zig-out/
 .zig-cache/
+
+# Editor session artifacts written next to an edited file: the per-source
+# session lock, the write-ahead journal, and its atomic-replace temporaries.
+*.nitro-lock
+*.nitro-wal
+*.nitro-wal.tmp-*
+*.nitro-tmp-*

@@ -3,8 +3,8 @@
 //! All pipe reads/writes and JSON allocation live on one worker thread. The
 //! editor exchanges owned requests and fixed-size result events through the
 //! shared lock-free SPSC primitive. `nextEvent` drops any result whose request
-//! id is no longer the latest issued id; the editor's ghost layer performs the
-//! independent document-generation/cursor guard.
+//! id is no longer the latest issued id; the document-generation/cursor guard
+//! belongs to the consuming layer (ghost text today, streaming edits next).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -178,6 +178,11 @@ pub const Client = struct {
     ready: bool = false,
     server_alive: bool = true,
     stale_events_dropped: u64 = 0,
+    /// Environment handed to the spawned sidecar child. The Io layer gives a
+    /// child an EMPTY environment unless a map is provided explicitly, so the
+    /// editor installs its own process environment here (the sidecar reads
+    /// provider API keys and NITRO_SIDECAR_CONFIG from it).
+    child_environ: ?*const std.process.Environ.Map = null,
 
     pub fn init(allocator: Allocator) Client {
         return .{ .allocator = allocator };
@@ -207,6 +212,11 @@ pub const Client = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
+            // `environ_map == null` hands the child an EMPTY environment in
+            // this Io implementation, which would strip the provider API
+            // keys the sidecar reads from its environment. The editor passes
+            // its own process environment explicitly.
+            .environ_map = self.child_environ,
         });
         errdefer child.kill(self.io_threaded.?.io());
         const pipe = try lsp_client.PipeTransport.create(
@@ -236,6 +246,71 @@ pub const Client = struct {
             "Complete the code at <CURSOR>. Return only the exact text to insert, with no markdown fences.\n\n{s}<CURSOR>{s}",
             .{ document[prefix_start..at], document[at..suffix_end] },
         );
+        return self.enqueueGenerate(provider, model, base_url, prompt);
+    }
+
+    /// Enqueues one streaming replacement of `document[start..end)` and
+    /// returns its monotonically increasing id: the request half of a
+    /// streaming AI edit, whose chunks are the exact replacement bytes.
+    ///
+    /// `start == end` is a pure insertion at that point. Errors, checked in
+    /// this order: `error.OutOfBounds` for `start > end` or an `end` past the
+    /// document; `error.NotCodepointBoundary` when an edge lands inside a
+    /// multi-byte codepoint — the same rule `editor/staging.zig` enforces at
+    /// stage time, so a request can only ever describe a stageable range;
+    /// `error.TargetTooLarge` when the range itself exceeds `context_bytes`.
+    /// The target is never truncated: a replacement generated for a partial
+    /// range would corrupt the document, so an oversized range is refused.
+    ///
+    /// Both context flanks are bounded by `context_bytes` and cut back onto
+    /// codepoint boundaries, so one request copies at most three budgets and
+    /// the prompt is always valid UTF-8 for the JSON wire.
+    pub fn requestEdit(
+        self: *Client,
+        provider: protocol.Provider,
+        model: []const u8,
+        base_url: ?[]const u8,
+        document: []const u8,
+        start: usize,
+        end: usize,
+    ) !i64 {
+        if (start > end or end > document.len) return error.OutOfBounds;
+        if (!isCodepointBoundary(document, start) or !isCodepointBoundary(document, end)) {
+            return error.NotCodepointBoundary;
+        }
+        if (end - start > context_bytes) return error.TargetTooLarge;
+        const before_start = boundaryAtOrAfter(document, start -| context_bytes);
+        const after_end = boundaryAtOrBefore(document, @min(document.len, end + context_bytes));
+        const prompt = try std.fmt.allocPrint(
+            self.allocator,
+            "Rewrite the marked target range. Return only the exact replacement bytes for " ++
+                "<TARGET>, with no markdown fences, no explanation, and no surrounding " ++
+                "context. An empty target means the exact text to insert at that point." ++
+                "\n\n<CONTEXT_BEFORE>{s}</CONTEXT_BEFORE><TARGET>{s}</TARGET>" ++
+                "<CONTEXT_AFTER>{s}</CONTEXT_AFTER>",
+            .{ document[before_start..start], document[start..end], document[end..after_end] },
+        );
+        return self.enqueueGenerate(provider, model, base_url, prompt);
+    }
+
+    /// Enqueues one streaming `generate` carrying `prompt` and returns its
+    /// monotonically increasing id.
+    ///
+    /// Takes ownership of `prompt` on every path, success or failure: each
+    /// request entry point builds exactly one allocation and hands it over,
+    /// so none of them carries a cleanup obligation of its own. Every editor
+    /// request shares one generation configuration — deterministic, one
+    /// bounded token budget, streaming — so the sidecar sees a single
+    /// convention. A failed enqueue consumes the id without publishing it:
+    /// `latest_request_id` advances only once the request is queued, so a
+    /// rejected request can never claim results.
+    fn enqueueGenerate(
+        self: *Client,
+        provider: protocol.Provider,
+        model: []const u8,
+        base_url: ?[]const u8,
+        prompt: []u8,
+    ) !i64 {
         errdefer self.allocator.free(prompt);
         const model_copy = try self.allocator.dupe(u8, model);
         errdefer self.allocator.free(model_copy);
@@ -331,6 +406,32 @@ pub const Client = struct {
     }
 };
 
+/// Whether `offset` is a UTF-8 codepoint boundary of `document`: both ends
+/// always are, and an interior offset is unless it holds a continuation byte
+/// (10xxxxxx). This is the rule `editor/staging.zig` applies to rope offsets,
+/// expressed over a plain slice because the AI tree never imports the editor.
+fn isCodepointBoundary(document: []const u8, offset: usize) bool {
+    if (offset == 0 or offset >= document.len) return true;
+    return (document[offset] & 0xC0) != 0x80;
+}
+
+/// First codepoint boundary at or after `offset`. A context window cut to a
+/// byte budget can land mid-codepoint; the head-side cut moves forward, so the
+/// window shrinks rather than carrying a partial sequence onto the wire.
+fn boundaryAtOrAfter(document: []const u8, offset: usize) usize {
+    var at = @min(offset, document.len);
+    while (!isCodepointBoundary(document, at)) at += 1;
+    return at;
+}
+
+/// Last codepoint boundary at or before `offset`: the tail-side mirror, so
+/// that window shrinks too.
+fn boundaryAtOrBefore(document: []const u8, offset: usize) usize {
+    var at = @min(offset, document.len);
+    while (!isCodepointBoundary(document, at)) at -= 1;
+    return at;
+}
+
 fn sleepMs(ms: usize) void {
     var req: std.os.linux.timespec = .{
         .sec = @intCast(ms / std.time.ms_per_s),
@@ -400,4 +501,98 @@ test "worker parses hostile line boundaries into fixed allocation-free events" {
     try testing.expectEqualStrings("a\nb", chunk.text());
     try testing.expectEqual(protocol.FinishReason.stop, inbound.pop().?.done.finish_reason);
     try testing.expect(std.mem.indexOf(u8, memory.output.items, "\"type\":\"hello\"") != null);
+}
+
+test "requestEdit refuses unstageable ranges and queues a UTF-8-safe streaming replacement" {
+    var client = Client.init(testing.allocator);
+    defer client.deinit();
+
+    const small = "let x = 1;";
+    try testing.expectError(error.OutOfBounds, client.requestEdit(.llama_cpp, "m", null, small, 4, 3));
+    try testing.expectError(error.OutOfBounds, client.requestEdit(.llama_cpp, "m", null, small, 0, small.len + 1));
+    // "é" is two bytes, so offset 2 is a continuation byte: neither edge of a
+    // replacement may land there, exactly as staging demands at stage time.
+    const multibyte = "aébc";
+    try testing.expectError(error.NotCodepointBoundary, client.requestEdit(.llama_cpp, "m", null, multibyte, 2, 3));
+    try testing.expectError(error.NotCodepointBoundary, client.requestEdit(.llama_cpp, "m", null, multibyte, 0, 2));
+    // A target the wire budget cannot carry is refused, never truncated.
+    const oversized = try testing.allocator.alloc(u8, context_bytes + 2);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, 'x');
+    try testing.expectError(
+        error.TargetTooLarge,
+        client.requestEdit(.llama_cpp, "m", null, oversized, 0, oversized.len),
+    );
+    // A rejected request queues nothing and never claims an id.
+    try testing.expect(client.send_ring.pop() == null);
+    try testing.expectEqual(@as(i64, 0), client.latest_request_id);
+
+    // Both flanks exceed the budget and every flank codepoint is three bytes,
+    // so an unsnapped cut would slice one in half: `context_bytes` is not a
+    // multiple of three, so the raw cut lands inside a codepoint on each side.
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(testing.allocator);
+    const flank_codepoints = context_bytes / 3 + 16;
+    for (0..flank_codepoints) |_| try doc.appendSlice(testing.allocator, "日");
+    const target_start = doc.items.len;
+    try doc.appendSlice(testing.allocator, "old();");
+    const target_end = doc.items.len;
+    for (0..flank_codepoints) |_| try doc.appendSlice(testing.allocator, "日");
+
+    const id = try client.requestEdit(
+        .openai,
+        "model-x",
+        "http://127.0.0.1:8080/v1",
+        doc.items,
+        target_start,
+        target_end,
+    );
+    try testing.expectEqual(@as(i64, 1), id);
+    try testing.expectEqual(id, client.latest_request_id);
+
+    const queued = client.send_ring.pop().?;
+    defer queued.deinit(testing.allocator);
+    const generate = queued.generate;
+    try testing.expectEqual(id, generate.id);
+    try testing.expectEqual(protocol.Provider.openai, generate.provider);
+    try testing.expectEqualStrings("model-x", generate.model);
+    try testing.expectEqualStrings("http://127.0.0.1:8080/v1", generate.base_url.?);
+    try testing.expect(generate.stream);
+    try testing.expectEqual(@as(?u32, 512), generate.params.max_tokens);
+    try testing.expectEqual(@as(?f64, 0.0), generate.params.temperature);
+    try testing.expectEqual(@as(usize, 0), generate.params.stop.len);
+    try testing.expectEqual(@as(usize, 1), generate.messages.len);
+
+    const prompt = generate.messages[0].content;
+    // A truncated flank must never put a partial codepoint on the JSON wire.
+    try testing.expect(std.unicode.utf8ValidateSlice(prompt));
+    // The target range is carried verbatim between its own markers.
+    const marked = try std.fmt.allocPrint(
+        testing.allocator,
+        "<TARGET>{s}</TARGET>",
+        .{doc.items[target_start..target_end]},
+    );
+    defer testing.allocator.free(marked);
+    try testing.expect(std.mem.indexOf(u8, prompt, marked) != null);
+    // Each flank stays inside one context budget.
+    const before_open = std.mem.indexOf(u8, prompt, "<CONTEXT_BEFORE>").? + "<CONTEXT_BEFORE>".len;
+    const before_close = std.mem.indexOf(u8, prompt, "</CONTEXT_BEFORE>").?;
+    try testing.expect(before_close - before_open <= context_bytes);
+    const after_open = std.mem.indexOf(u8, prompt, "<CONTEXT_AFTER>").? + "<CONTEXT_AFTER>".len;
+    const after_close = std.mem.indexOf(u8, prompt, "</CONTEXT_AFTER>").?;
+    try testing.expect(after_close - after_open <= context_bytes);
+
+    // A later edit request supersedes the earlier one by id comparison, and an
+    // empty range is accepted as a pure insertion.
+    const newest = try client.requestEdit(.openai, "model-x", null, small, 3, 3);
+    try testing.expectEqual(id + 1, newest);
+    try testing.expectEqual(newest, client.latest_request_id);
+    var old_chunk: ChunkEvent = .{ .id = id, .seq = 0, .len = 3 };
+    @memcpy(old_chunk.bytes[0..3], "old");
+    var new_chunk: ChunkEvent = .{ .id = newest, .seq = 0, .len = 3 };
+    @memcpy(new_chunk.bytes[0..3], "new");
+    try client.recv_ring.push(.{ .chunk = old_chunk });
+    try client.recv_ring.push(.{ .chunk = new_chunk });
+    try testing.expectEqualStrings("new", client.nextEvent().?.chunk.text());
+    try testing.expectEqual(@as(u64, 1), client.stale_events_dropped);
 }

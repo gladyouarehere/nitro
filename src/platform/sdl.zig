@@ -27,12 +27,25 @@ pub const Composition = struct {
 pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_len: usize) ?harness.InputEvent {
     const ctrl = (mod & c.SDL_KMOD_CTRL) != 0;
     const shift = (mod & c.SDL_KMOD_SHIFT) != 0;
+    const alt = (mod & c.SDL_KMOD_ALT) != 0;
     switch (key) {
-        // Typematic keys: repeats drive deletion and caret movement.
-        c.SDLK_BACKSPACE => return .backspace,
+        // Typematic keys: repeats drive deletion and caret movement. Review
+        // controls are non-repeating and inactive during IME composition.
+        c.SDLK_BACKSPACE => {
+            if (alt) return if (!repeat and composition_len == 0) .hunk_reject else null;
+            return .backspace;
+        },
         c.SDLK_DELETE => return .delete_forward,
         c.SDLK_LEFT => return .cursor_left,
         c.SDLK_RIGHT => return .cursor_right,
+        c.SDLK_UP => {
+            if (!alt or repeat or composition_len > 0) return null;
+            return .hunk_previous;
+        },
+        c.SDLK_DOWN => {
+            if (!alt or repeat or composition_len > 0) return null;
+            return .hunk_next;
+        },
         // Everything below ignores repeats.
         c.SDLK_HOME => return if (!repeat) .cursor_home else null,
         c.SDLK_END => return if (!repeat) .cursor_end else null,
@@ -49,9 +62,22 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             return .completion_dismiss;
         },
         c.SDLK_RETURN, c.SDLK_KP_ENTER => {
-            if (repeat) return null;
-            if (composition_len > 0) return null; // IME confirms the commit with Return
+            if (repeat or composition_len > 0) return null;
+            if (alt) return .hunk_accept;
             return .newline;
+        },
+        c.SDLK_E => {
+            // Ctrl+E: request a streamed AI edit of the cursor's line.
+            // Distinct from the ghost controls (Ctrl+Space/Tab/Escape) and
+            // from undo/redo; ignored inside an active IME composition.
+            if (!ctrl or repeat or composition_len > 0) return null;
+            return .edit_request;
+        },
+        c.SDLK_S => {
+            // Ctrl+S: explicit save of a file-backed session. Non-repeating
+            // and swallowed by an active IME composition, like Ctrl+E.
+            if (!ctrl or repeat or composition_len > 0) return null;
+            return .save;
         },
         c.SDLK_Z => {
             if (!ctrl or repeat) return null;
@@ -230,15 +256,37 @@ test "key mapping matrix" {
     try expectMap(c.SDLK_RETURN, none, false, 3, null);
     try expectMap(c.SDLK_KP_ENTER, none, false, 1, null);
 
+    // Post-stream hunk review: Alt+Up/Down navigate, Alt+Enter accepts,
+    // Alt+Backspace rejects. They never repeat or conflict with text/IME.
+    try expectMap(c.SDLK_UP, alt, false, 0, .hunk_previous);
+    try expectMap(c.SDLK_DOWN, alt, false, 0, .hunk_next);
+    try expectMap(c.SDLK_RETURN, alt, false, 0, .hunk_accept);
+    try expectMap(c.SDLK_KP_ENTER, alt, false, 0, .hunk_accept);
+    try expectMap(c.SDLK_BACKSPACE, alt, false, 0, .hunk_reject);
+    try expectMap(c.SDLK_UP, alt, true, 0, null);
+    try expectMap(c.SDLK_RETURN, alt, false, 1, null);
+    try expectMap(c.SDLK_BACKSPACE, alt, false, 1, null);
+
     // Ghost completion controls are non-repeating and stay out of an active
     // IME composition: Ctrl+Space requests, Tab accepts, Escape dismisses.
     try expectMap(c.SDLK_SPACE, ctrl, false, 0, .completion_request);
     try expectMap(c.SDLK_SPACE, none, false, 0, null);
     try expectMap(c.SDLK_SPACE, ctrl, true, 0, null);
     try expectMap(c.SDLK_SPACE, ctrl, false, 1, null);
-    try expectMap(c.SDLK_TAB, none, false, 0, .completion_accept);
-    try expectMap(c.SDLK_TAB, none, true, 0, null);
-    try expectMap(c.SDLK_TAB, none, false, 1, null);
+    // Ctrl+E requests a streamed AI edit of the cursor's line: distinct from
+    // the ghost controls, non-repeating, and swallowed by an active IME.
+    try expectMap(c.SDLK_E, ctrl, false, 0, .edit_request);
+    try expectMap(c.SDLK_E, ctrl, true, 0, null);
+    try expectMap(c.SDLK_E, ctrl, false, 1, null);
+    try expectMap(c.SDLK_E, none, false, 0, null);
+    // Ctrl+S saves a file-backed session explicitly: non-repeating and
+    // swallowed by an active IME composition.
+    try expectMap(c.SDLK_S, ctrl, false, 0, .save);
+    try expectMap(c.SDLK_S, ctrl, true, 0, null);
+    try expectMap(c.SDLK_S, ctrl, false, 1, null);
+    try expectMap(c.SDLK_S, none, false, 0, null);
+
+    // Escape dismisses: repeats and IME composition are ignored.
     try expectMap(c.SDLK_ESCAPE, none, false, 0, .completion_dismiss);
     try expectMap(c.SDLK_ESCAPE, none, true, 0, null);
     try expectMap(c.SDLK_ESCAPE, none, false, 1, null);

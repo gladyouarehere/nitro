@@ -61,15 +61,72 @@ zig build -Doptimize=ReleaseFast # release
 zig build test                   # unit tests (use --summary all — silent on success)
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
-./zig-out/bin/nitro run --frames 900 --file foo.c     # file-backed crash-safe autosave; C-family highlighting + live clangd diagnostics
+./zig-out/bin/nitro run --frames 900 --file foo.c     # file-backed session, explicit-save persistence (Ctrl+S/--save-frame writes; nothing autosaves); C-family highlighting + live clangd diagnostics
 ./zig-out/bin/nitro run --frames 40000 --stream "…" --cps 45  # live streamed AI-edit demo to commit
-./zig-out/bin/nitro run --frames 300 --ghost $'one\n two' --ghost-accept-frame 120  # offline live ghost render/accept
-./zig-out/bin/nitro run --ai-provider llama_cpp --ai-model MODEL --ai-base-url http://127.0.0.1:8080/v1/chat/completions  # Ctrl+Space request, Tab accept, Esc dismiss
-./zig-out/bin/nitro ghost                        # deterministic offline ghost lifecycle smoke
+./zig-out/bin/nitro run --frames 1600 --edit "TEXT" [--edit-revise "TEXT"]  # offline stream into interactive per-hunk review
+./zig-out/bin/nitro run --frames 1600 --file foo.c --edit "TEXT" --edit-all --edit-decisions ar  # whole-file deterministic review smoke; a=accept, r=reject after a rendered control frame
+./zig-out/bin/nitro run --frames N --file foo.c --save-frame M --type "…"  # deterministic explicit-save smoke: the real .save event path fires at presented frame M; post-save edits stay in memory (requires --file)
+./zig-out/bin/nitro morph                       # deterministic adversarial-stream demo (headless)
+./zig-out/bin/nitro ghost                        # offline live ghost render/accept
 ./zig-out/bin/nitro stream                       # headless Phase 2 DoD: insert-expand + deletion-collapse invariant lines
 ./zig-out/bin/nitro replay [seed] [events]       # headless deterministic replay
 ./zig-out/bin/sidecar                            # stdio JSON-lines AI daemon, protocol v1 (src/ai) — driven by the editor; probe manually by piping JSON lines
 ```
+
+Note: `--edit-decisions` only injects a decision after a presented frame actually drew a hunk's
+inline controls on screen — an off-screen selected hunk receives no decision until review
+scroll-follow brings it into view.
+
+Keybinds (interactive): Ctrl+Space requests a ghost completion, Tab accepts, Escape dismisses;
+Ctrl+S explicitly saves a file-backed session (Ctrl+E requests a streamed AI edit of the
+cursor's current line; live sidecar session required — `--ai-provider`/`--ai-model`/`--ai-base-url`
+as with completions). Once its post-stream hunk review
+appears, Alt+Up selects the previous hunk, Alt+Down selects the next hunk, Alt+Enter accepts the
+selected hunk, and Alt+Backspace rejects it.
+
+Persistence model (2026-09-06): file-backed sessions are explicit-save. Between saves nothing is
+written to disk — no debounced WAL, no auto-checkpoint. Ctrl+S runs the full durability protocol
+(WAL write-ahead, wait durable, checkpoint source, wait applied, WAL removed); a crash mid-save
+recovers byte-exact from the WAL on reopen. Close semantics: an interactive session closing with
+unsaved changes stays open with a stderr warning and a "[modified - close again discards]" overlay
+marker; closing again without editing discards and exits, and any edit re-arms the warning. It
+never silently saves on close. Exception (batch-driver semantics, not test-only): a self-terminating
+scripted `run --frames N` session flushes the newest generation once at exit, so deterministic
+file smokes persist; once such a run performed an explicit save (--save-frame), unsaved tail work
+is discarded at exit instead. Teardown itself never writes: `Journal.destroy` releases everything
+without touching the filesystem (there is no `discard` twin any more), so an internal error exit
+leaves the source exactly as the last explicit save left it, while a WAL from a crashed session
+still recovers on the next open. A recovered session opens marked `[modified]`, because its bytes
+differ from the file on disk until you save. A kill -9 between an accepted edit and the next
+explicit save loses that commit (file intact, in-memory work gone — same as any conventional
+editor).
+
+Test-window routing (this host): agent-launched `nitro` smokes open real SDL/Vulkan windows, and
+the routing that keeps them away from the user's foreground is an agent-installed runtime rule —
+not persistent config and not app behavior. The editor binary is test-agnostic (no smoke titles,
+no test-only behavior), and `~/.config/hypr/hyprland.lua` carries no nitro rule, so a
+user-launched interactive nitro is an ordinary focusable window on the current workspace. Before
+running GUI smokes, install the rule yourself:
+
+```sh
+hyprctl eval 'hl.window_rule({ match = { class = "^nitro$" }, workspace = "10 silent", no_focus = true, no_initial_focus = true })'
+hyprctl reload   # drop the rule again as soon as your smokes are done
+```
+
+The rule is compositor-global while installed: EVERY nitro window, including one the user
+launches, is routed to workspace 10 and made unfocusable — so install it right before the smoke
+batch and reload immediately after; never leave it in place. Runtime rules vanish on reload (only
+the file config survives), which is the drop mechanism; `hyprctl configerrors` confirms clean.
+Workspace 10 is the slot the user's Super+0 keybind shows: Omarchy's tiling.lua maps Super+0 →
+`hl.dsp.focus(workspace="10")` and the bar labels that slot "0", so the agent's smoke windows
+are one Super+0 away without ever disturbing the current view. Host specifics (Hyprland 0.56.2,
+Lua config): `hyprctl keyword windowrule "workspace 10 silent, class:^nitro$"` FAILS here with
+"keyword can't work with non-legacy parsers. Use eval." — use the `hl.window_rule` eval form
+above. Hyprland 0.56.2 also has no workspace 0 — a rule requesting `"0 silent"` parses cleanly
+but the client is silently placed on workspace 1 and no workspace 0 is ever created (the first
+attempt hit exactly that), hence 10. The rule matches the window class `nitro`; renaming the
+binary changes the class and would bypass it.
+
 Device-loss fault injection for the editor binary (risk #5): `NITRO_FAULT_DEVICE_LOST=<frame>` fires
 a real VK_ERROR_DEVICE_LOST on that frame; `NITRO_FAULT_DEVICE_LOST_SITE=fence|acquire|submit|present`
 selects the call site (default submit); `NITRO_FAULT_DEVICE_LOST_REPEAT=<n>` repeats it (default 1).

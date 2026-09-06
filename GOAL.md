@@ -169,11 +169,28 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
       via comptime-imported module; cancellation semantics (editor cancel → sidecar aborts request);
       API keys via env/config, never in repo (2026-09-05)
 - [x] Ghost-text completions (multi-line, spring fade-in) (2026-09-05)
-- [ ] Streaming AI edits: token typewriter, deletion collapse, char-diff morph, stable anchoring;
-      adversarial-stream tests (model revising earlier text mid-stream → re-anchor tail only)
-- [ ] Per-hunk accept/reject UI drawn inline
+- [x] Streaming AI edits: token typewriter, deletion collapse, char-diff morph, stable anchoring;
+      adversarial-stream tests (model revising earlier text mid-stream → re-anchor tail only) (2026-09-06)
+- [x] Per-hunk accept/reject UI drawn inline (2026-09-06)
 - DoD: an AI edit streams into a file with the animations this project exists for, at full frame rate;
       kill -9 on sidecar or editor mid-stream loses no user work
+- DoD met (2026-09-06): ReleaseFast file-backed streamed edit through inline review and mixed
+      commit — frames p50=0.07ms p99=1.44ms, input-process→submit p99=0.04ms over the 2 injected
+      review decisions (typing deliberately invalidates a proposal, so review keys are the real
+      input path), edit animation+review rendered on 699 of 1600 frames, committed file
+      byte-exact. kill -9 on the editor mid-stream, parked in review with all hunks undecided,
+      and after a partial decision: source byte-identical, no WAL — staged bytes are never
+      journaled; kill -9 immediately after the mixed commit (busy-wait on the WAL's appearance,
+      source still original): reopen recovered the exact committed bytes via WAL and removed it.
+      kill -9 on a sidecar child mid-request (fake sidecar speaking the real protocol v1; the
+      live Ctrl+E provider leg is keyboard-blocked on this host): editor cancelled the in-flight
+      request, survived to a clean exit with the file unchanged. 311/311 tests.
+      (Revised 2026-09-06: persistence is explicit-save — Ctrl+S / --save-frame
+      run WAL→durable→checkpoint→WAL-removed, and nothing touches disk between
+      saves; a kill -9 after an accepted AI edit but before an explicit save now
+      loses that commit (file intact, in-memory work gone — like any
+      conventional editor), while scripted `run` sessions keep batch-driver
+      flush-on-exit. See PROGRESS.md 2026-09-06.)
 
 ### Phase 5 — Frontier
 - [ ] MSDF atlas → Slug-style analytic glyph rendering (zoom-perfect text, compute queue overlap)
