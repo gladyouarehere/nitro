@@ -1,0 +1,69 @@
+//! Real-server integration gate using the same Client as the windowed editor.
+const std = @import("std");
+const extensions = @import("../editor/extensions.zig");
+const client_mod = @import("client.zig");
+
+pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, expect_diagnostics: bool) !void {
+    var runtime = try extensions.Runtime.initWithConfig(allocator, false);
+    defer runtime.deinit();
+    const language = runtime.language(path) orelse return error.NoLanguageConfiguration;
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var cwd = try std.Io.Dir.cwd().openDir(io, ".", .{});
+    defer cwd.close(io);
+    const length = try cwd.realPath(io, &directory);
+    const absolute = try std.fs.path.resolve(allocator, &.{ directory[0..length], path });
+    defer allocator.free(absolute);
+    const uri = try std.mem.concat(allocator, u8, &.{ "file://", absolute });
+    defer allocator.free(uri);
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024));
+    defer allocator.free(text);
+    var client = try client_mod.Client.init(allocator, uri, language.name);
+    defer client.deinit();
+    client.server_stderr = true;
+    try client.spawn(language.server);
+    try client.initialize();
+    var initialized = false;
+    var got_feature = false;
+    var changed = false;
+    var cleared = false;
+    // A bounded 20 second gate; failed startup/response/diagnostics fails the command.
+    for (0..2000) |_| {
+        try client.poll();
+        if (!client.server_alive) return error.LanguageServerExited;
+        while (client.nextFailure()) |item| {
+            var failure = item;
+            defer failure.deinit(allocator);
+            std.debug.print("LSP failure: {any}: {s}\n", .{ failure.kind, failure.message });
+            return error.LanguageServerRequestFailed;
+        }
+        while (client.nextResponse()) |item| {
+            var response = item;
+            defer response.deinit(allocator);
+            if (response.kind == .initialize) {
+                initialized = true;
+                try client.openDocument(text);
+                if (!expect_diagnostics) _ = try client.hover(0);
+            } else if (response.kind == .hover) {
+                got_feature = true;
+                cleared = true;
+            }
+        }
+        if (client.latestDiagnostics()) |diagnostics| {
+            if (diagnostics.items.len > 0) got_feature = true;
+            if (changed and diagnostics.items.len == 0) cleared = true;
+        }
+        if (expect_diagnostics and got_feature and !changed) {
+            try client.changeDocument("");
+            changed = true;
+        }
+        if (initialized and got_feature and cleared) {
+            try client.closeDocument();
+            std.debug.print("PASS {s}: initialize -> open -> {s} -> close\n", .{ language.name, if (expect_diagnostics) "diagnostics -> change -> diagnostics cleared" else "hover response" });
+            return;
+        }
+        var pause: std.os.linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+        _ = std.os.linux.nanosleep(&pause, null);
+    }
+    std.debug.print("FAIL {s}: initialized={} feature={} cleared={}\n", .{ language.name, initialized, got_feature, cleared });
+    return error.LanguageServerTimedOut;
+}

@@ -25,19 +25,27 @@ pub const InputEvent = union(enum) {
     backspace,
     delete_forward,
     newline,
-    cursor_left, // one codepoint left
-    cursor_right, // one codepoint right
-    cursor_up, // one line up, keeping the byte column
-    cursor_down, // one line down, keeping the byte column
-    cursor_home, // start of the cursor's line
-    cursor_end, // end of the cursor's line
+    cursor_left,
+    cursor_right,
+    cursor_up,
+    cursor_down,
+    cursor_home,
+    cursor_end,
+    cursor_left_select,
+    cursor_right_select,
+    cursor_up_select,
+    cursor_down_select,
+    cursor_home_select,
+    cursor_end_select,
+    cursor_add_up,
+    cursor_add_down,
+    cursor_remove,
     undo,
     redo,
     completion_request,
     completion_accept,
     completion_dismiss,
     /// Ctrl+E: request a streamed AI edit of the cursor's current line.
-    /// Non-mutating here; the real editor runner intercepts it.
     edit_request,
     /// Alt+Up/Down move the selected post-stream review hunk.
     hunk_previous,
@@ -45,21 +53,31 @@ pub const InputEvent = union(enum) {
     /// Alt+Enter accepts and Alt+Backspace rejects the selected hunk.
     hunk_accept,
     hunk_reject,
-    /// Ctrl+S: explicit save of a file-backed session. Non-mutating here;
-    /// the real editor runner intercepts it.
+    /// Ctrl+S: explicit save of a file-backed session.
     save,
-    /// Ctrl+= / Ctrl+- / Ctrl+0: view-level font scaling. Non-mutating — the
-    /// document is unchanged and only the runner's layout size moves.
     font_increase,
     font_decrease,
     font_reset,
-    /// M-x: the command palette. Non-mutating; the runner owns the overlay.
     palette,
-    /// Ctrl+P: the file picker — and, while a picker is open, "previous
-    /// entry", which is why one event covers both.
     picker_files,
-    /// Ctrl+N: next entry in an open picker.
+    picker_buffers,
+    extension_command: usize,
     picker_next,
+    /// Platform input is translated here but consumed by the interactive
+    /// runner, not by the headless document core.
+    mouse_button_down: MouseButton,
+    mouse_button_up: MouseButton,
+    mouse_motion: MousePoint,
+    mouse_wheel: MouseWheel,
+};
+
+pub const MousePoint = struct { x: f32, y: f32 };
+pub const MouseButton = struct { x: f32, y: f32, button: u8, clicks: u8 = 1 };
+pub const MouseWheel = struct { x: f32, y: f32 };
+
+pub const DisplayCursor = struct {
+    line: usize,
+    col: usize,
 };
 
 /// Render-ready snapshot of the editor content (v1):
@@ -67,16 +85,13 @@ pub const InputEvent = union(enum) {
 /// arena-owned copies valid until the next display rebuild.
 pub const DisplayList = struct {
     lines: []const []const u8,
-    /// Document byte offset of each line's first byte, parallel to `lines`.
-    /// The view needs it to map a selection (which is a byte range) onto the
-    /// rows it draws, and multi-cursor will want the same mapping.
     line_offsets: []const usize,
-    cursor_line: usize, // 0-based
-    cursor_col: usize, // bytes from line start (v1)
-    /// Selected byte range, or null. Not folded into the replay hash: it is
-    /// view state, and folding it would change every recorded hash.
+    cursor_line: usize,
+    cursor_col: usize,
+    cursors: []const DisplayCursor,
+    /// Selected byte range, or null. Not folded into the replay hash.
     selection: ?EditorState.Range,
-    generation: u64, // history generation at rebuild time
+    generation: u64,
 };
 
 /// Headless driver: input queue → editor core → display list.
@@ -106,6 +121,7 @@ pub const Harness = struct {
                 .line_offsets = &.{0},
                 .cursor_line = 0,
                 .cursor_col = 0,
+                .cursors = &.{.{ .line = 0, .col = 0 }},
                 .selection = null,
                 .generation = 0,
             },
@@ -144,31 +160,39 @@ pub const Harness = struct {
             .backspace => try ed.backspace(),
             .delete_forward => try ed.deleteForward(),
             .newline => try ed.newline(),
-            .cursor_left => try ed.moveCursor(-1),
-            .cursor_right => try ed.moveCursor(1),
-            .cursor_up => try ed.moveCursorLine(-1),
-            .cursor_down => try ed.moveCursorLine(1),
-            .cursor_home, .cursor_end => {
-                const len = ed.buffer.length();
-                const cur = @min(ed.cursor, len);
-                var target: usize = undefined;
-                switch (event) {
-                    .cursor_home => {
-                        target = 0;
-                        if (cur > 0) {
-                            const before = try ed.buffer.slice(self.step_arena.allocator(), .{ .start = 0, .end = cur });
-                            if (std.mem.lastIndexOfScalar(u8, before, '\n')) |nl| target = nl + 1;
-                        }
-                    },
-                    .cursor_end => {
-                        target = len;
-                        const after = try ed.buffer.slice(self.step_arena.allocator(), .{ .start = cur, .end = len });
-                        if (std.mem.indexOfScalar(u8, after, '\n')) |nl| target = cur + nl;
-                    },
-                    else => unreachable,
-                }
-                try ed.cursorTo(target);
+            .cursor_left => {
+                ed.clearSelection();
+                try ed.moveCursor(-1);
             },
+            .cursor_right => {
+                ed.clearSelection();
+                try ed.moveCursor(1);
+            },
+            .cursor_up => {
+                ed.clearSelection();
+                try ed.moveCursorLine(-1);
+            },
+            .cursor_down => {
+                ed.clearSelection();
+                try ed.moveCursorLine(1);
+            },
+            .cursor_home => {
+                ed.clearSelection();
+                try ed.moveCursorHome();
+            },
+            .cursor_end => {
+                ed.clearSelection();
+                try ed.moveCursorEnd();
+            },
+            .cursor_left_select => try ed.moveCursorSelect(-1),
+            .cursor_right_select => try ed.moveCursorSelect(1),
+            .cursor_up_select => try ed.moveCursorLineSelect(-1),
+            .cursor_down_select => try ed.moveCursorLineSelect(1),
+            .cursor_home_select => try ed.moveCursorHomeSelect(),
+            .cursor_end_select => try ed.moveCursorEndSelect(),
+            .cursor_add_up => try ed.addCursorUp(),
+            .cursor_add_down => try ed.addCursorDown(),
+            .cursor_remove => ed.removeCursor(),
             .undo => {
                 _ = try ed.undo();
             },
@@ -188,11 +212,17 @@ pub const Harness = struct {
             .font_reset,
             .palette,
             .picker_files,
+            .picker_buffers,
+            .extension_command,
             .picker_next,
             .hunk_previous,
             .hunk_next,
             .hunk_accept,
             .hunk_reject,
+            .mouse_button_down,
+            .mouse_button_up,
+            .mouse_motion,
+            .mouse_wheel,
             => {},
         }
         try self.refreshDisplay();
@@ -245,14 +275,24 @@ pub const Harness = struct {
         while (it.next()) |line| : (i += 1) {
             lines[i] = line;
             offsets[i] = offset;
-            offset += line.len + 1; // the newline that split it
+            offset += line.len + 1;
         }
         std.debug.assert(i == lines.len);
+        const cursor_points = try arena.alloc(DisplayCursor, ed.cursorCount());
+        for (cursor_points, 0..) |*point, ci| {
+            const at = @min(ed.cursorOffset(ci), content.len);
+            const start = if (std.mem.lastIndexOfScalar(u8, content[0..at], '\n')) |nl| nl + 1 else 0;
+            point.* = .{
+                .line = std.mem.countScalar(u8, content[0..at], '\n'),
+                .col = at - start,
+            };
+        }
         self.display_list = .{
             .lines = lines,
             .line_offsets = offsets,
             .cursor_line = std.mem.countScalar(u8, content[0..cur], '\n'),
             .cursor_col = cur - line_start,
+            .cursors = cursor_points,
             .selection = ed.selectionRange(),
             .generation = ed.history.generation(),
         };
@@ -546,4 +586,20 @@ test "scripted and hand-built sequences keep the buffer valid UTF-8" {
     d = harness.display();
     try testing.expectEqualStrings("héllo", d.lines[0]);
     try testing.expect(std.unicode.utf8ValidateSlice(d.lines[0]));
+}
+test "display exposes primary and secondary cursor points" {
+    var harness = Harness.init(testing.allocator);
+    defer harness.deinit();
+    try harness.push(.{ .insert_text = "a\nb" });
+    try harness.push(.cursor_up);
+    try harness.push(.cursor_home);
+    try harness.push(.cursor_add_down);
+    try harness.push(.{ .insert_text = "é" });
+    _ = try harness.run();
+    const d = harness.display();
+    try testing.expectEqual(@as(usize, 2), d.cursors.len);
+    try testing.expectEqual(@as(usize, 0), d.cursors[0].line);
+    try testing.expectEqual(@as(usize, 2), d.cursors[0].col);
+    try testing.expectEqual(@as(usize, 1), d.cursors[1].line);
+    try testing.expectEqual(@as(usize, 2), d.cursors[1].col);
 }

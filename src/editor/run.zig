@@ -84,8 +84,10 @@
 //!    START within the first `cursor_col` bytes (a column landing mid-codepoint
 //!    counts that codepoint's full advance; outline metrics are allocation-free
 //!    because advances are subpixel-bucket independent). The animated x is
-//!    offset by the content left inset only while rendering. The 2px solid
-//!    caret remains blink-gated.
+//!    offset by the content left inset only while rendering. The caret is
+//!    blink-gated; it is 2px outside modal insert/command-line modes and
+//!    covers the current codepoint's advance (or a space at line end) in
+//!    modal normal/visual modes.
 //! 8. IME: platform.composition.text is drawn from the same animated caret
 //!    point; platform.setCaretArea anchors the candidate window every frame
 //!    (window coordinates — scaled from drawable pixels for
@@ -114,6 +116,8 @@ const picker_mod = @import("picker.zig");
 const commands_mod = @import("commands.zig");
 const modal_mod = @import("modal.zig");
 const palette_mod = @import("palette.zig");
+const buffers_mod = @import("buffers.zig");
+const extensions_mod = @import("extensions.zig");
 const spring_mod = @import("../ui/root.zig").spring;
 const outline_mod = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
@@ -365,6 +369,13 @@ pub const RunStats = struct {
     /// unless they happened, preserving every other invocation's stats line.
     explicit_saves: u64 = 0,
     unsaved_close_discards: u64 = 0,
+    /// Times the buffer followed a write to the open file made outside this
+    /// session. Zero unless it happened, so every other stats line is unchanged.
+    external_reloads: u64 = 0,
+    /// Loop iterations that drew nothing because the frame would have been
+    /// identical to the one already on screen. Only interactive sessions idle,
+    /// so this is zero for every scripted and benchmark run.
+    idle_frames: u64 = 0,
     hunk_total: u64 = 0,
     hunk_accepted: u64 = 0,
     hunk_rejected: u64 = 0,
@@ -560,13 +571,17 @@ pub const StatusInfo = struct {
     font_px: u32 = 20,
     /// Editing mode, e.g. "NORMAL"; empty when modal editing is off.
     mode: []const u8 = "",
+    /// Another nitro session owns this file's lock, so this one cannot save
+    /// it. Shown continuously: learning it at save time is too late.
+    read_only: bool = false,
 };
 
 /// Left half of the status bar: what is being edited, and whether it is safe.
 pub fn formatStatusLeft(buf: []u8, info: StatusInfo) []const u8 {
     const name = info.path orelse "[scratch]";
-    return std.fmt.bufPrint(buf, "{s}{s}", .{
+    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{
         name,
+        if (info.read_only) "  [read-only: open elsewhere]" else "",
         if (info.modified) "  [modified]" else "",
     }) catch buf[0..0];
 }
@@ -677,6 +692,53 @@ pub fn clampScroll(
     return @min(s, max_scroll);
 }
 
+/// Add one SDL wheel delta to a fractional document-space target. Positive
+/// SDL y scrolls toward the document beginning; the three-row tick scale is
+/// intentionally independent of the frame rate and the spring does the
+/// actual motion between targets.
+pub fn wheelScrollTarget(current_px: f32, wheel_y: f32, line_h_px: f32, content_h_px: f32, line_count: usize) f32 {
+    if (!std.math.isFinite(current_px) or !std.math.isFinite(wheel_y) or
+        !std.math.isFinite(line_h_px) or !std.math.isFinite(content_h_px) or
+        line_h_px <= 0 or content_h_px < 0)
+    {
+        return 0;
+    }
+    const max_scroll = @max(
+        0.0,
+        @as(f32, @floatFromInt(line_count)) * line_h_px - content_h_px,
+    );
+    return std.math.clamp(current_px - wheel_y * line_h_px * 3.0, 0.0, max_scroll);
+}
+
+/// Mouse hit-testing counterpart to the renderer's codepoint walk. The
+/// returned offset is always a UTF-8 boundary and chooses the nearest side of
+/// each glyph advance, so clicking the left half of a character places the
+/// caret before it and the right half places it after it.
+pub fn byteOffsetAtX(font: *outline_mod.Font, line: []const u8, x: f32) !usize {
+    if (!std.math.isFinite(x) or x <= 0) return 0;
+    var byte: usize = 0;
+    var pen: f32 = 0;
+    while (byte < line.len) {
+        const width = std.unicode.utf8ByteSequenceLength(line[byte]) catch 1;
+        const end = @min(line.len, byte + width);
+        const cp = std.unicode.utf8Decode(line[byte..end]) catch 0xFFFD;
+        const glyph = try font.glyph(cp);
+        if (x < pen + glyph.advance * 0.5) return byte;
+        pen += glyph.advance;
+        byte = end;
+    }
+    return line.len;
+}
+
+/// Convert drawable-pixel mouse y to a document line. Content chrome and the
+/// status bar are deliberately not editor hit targets.
+pub fn documentLineAtY(y: f32, scroll_y_px: f32, font_px: u32, line_count: usize, content_h_px: f32) ?usize {
+    const top = contentTopPx(font_px);
+    if (!std.math.isFinite(y) or y < top or y >= top + content_h_px or line_count == 0) return null;
+    const row = @as(usize, @intFromFloat(@floor((y - top + @max(0.0, scroll_y_px)) / lineHeight(font_px))));
+    return if (row < line_count) row else line_count - 1;
+}
+
 // ---------------------------------------------------------------------------
 // Cursor geometry
 // ---------------------------------------------------------------------------
@@ -697,6 +759,39 @@ pub fn cursorPixelX(segments: []const ByteAdvance, col_bytes: usize) f32 {
     }
     return x;
 }
+/// Codepoint beginning at (or containing) `col`, or null for line end/invalid UTF-8.
+fn caretCodepoint(line: []const u8, col: usize) ?u21 {
+    var start = @min(col, line.len);
+    if (start >= line.len) return null;
+    while (start > 0 and (line[start] & 0xC0) == 0x80) start -= 1;
+    const byte_len = std.unicode.utf8ByteSequenceLength(line[start]) catch return null;
+    if (start + byte_len > line.len) return null;
+    return std.unicode.utf8Decode(line[start .. start + byte_len]) catch null;
+}
+
+/// Width of a caret in the requested mode. Modal normal/visual modes cover the
+/// character under the cursor; insert and command-line modes use a thin caret.
+fn caretWidth(
+    font: *const outline_mod.Font,
+    line: []const u8,
+    col: usize,
+    block: bool,
+) f32 {
+    if (!block) return cursor_width_px;
+    const glyph: ?outline_mod.Glyph = if (caretCodepoint(line, col)) |codepoint|
+        font.glyph(codepoint) catch null
+    else
+        font.glyph(' ') catch null;
+    if (glyph) |resolved| return resolved.advance;
+    return cursor_width_px;
+}
+
+/// Vim's cursor remains a block while it is selecting. Only insert and the
+/// command line use the thin caret; the modal mode still owns navigation in
+/// visual mode even though the selection was started by a mouse drag.
+pub fn blockCaretEnabled(enabled: bool, mode: modal_mod.Mode) bool {
+    return enabled and mode != .insert and mode != .command_line;
+}
 
 pub const CaretPoint = struct { x: f32, y: f32 };
 
@@ -713,9 +808,27 @@ pub fn renderedCaret(
     };
 }
 
-/// Caret blink phase: visible for the first half of each 2*period cycle.
-pub fn blinkVisible(elapsed_ms: u64) bool {
+/// How long the caret keeps blinking after the last input before settling
+/// solid. A blinking caret is the only thing that makes an untouched editor
+/// draw at all, and it costs a GPU wakeup twice a second forever — which on a
+/// laptop is a periodic current step the regulators can be heard answering.
+/// Long enough that it still reads as a blinking caret while you work.
+pub const blink_timeout_ms: u64 = 10_000;
+
+/// Caret blink phase: visible for the first half of each 2*period cycle, then
+/// solid once the editor has been left alone.
+pub fn blinkVisible(elapsed_ms: u64, enabled: bool) bool {
+    if (!enabled or elapsed_ms >= blink_timeout_ms) return true;
     return (elapsed_ms / blink_period_ms) % 2 == 0;
+}
+
+/// The blink toggle the loop still has to wake for, or null once the caret has
+/// settled solid and there is nothing periodic left to draw.
+pub fn nextBlinkToggleNs(since_input_ns: u64, enabled: bool) ?u64 {
+    if (!enabled) return null;
+    const blink_ns = blink_period_ms * std.time.ns_per_ms;
+    if (since_input_ns >= blink_timeout_ms * std.time.ns_per_ms) return null;
+    return blink_ns - (since_input_ns % blink_ns);
 }
 
 // ---------------------------------------------------------------------------
@@ -847,7 +960,10 @@ pub const ScriptAction = union(enum) {
 /// types TEXT one codepoint per frame, `wait` idles a frame, `wait:N` idles N,
 /// and anything else is a key name (`enter`, `C-s`, `M-x`). Returns actions in
 /// order, one per frame. The returned slice borrows `spec`.
-pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8) ![]ScriptAction {
+///
+/// `bindings` are the extension keybinds, consulted first exactly as `pump`
+/// does, so a scripted key reaches whatever the user's config bound it to.
+pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8, bindings: []const platform_mod.Binding) ![]ScriptAction {
     var actions: std.ArrayList(ScriptAction) = .empty;
     errdefer actions.deinit(allocator);
     var tokens = std.mem.splitScalar(u8, spec, '|');
@@ -874,7 +990,10 @@ pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8) ![]ScriptActi
             try actions.append(allocator, .wait);
             continue;
         }
-        const event = platform_mod.scriptKey(token) orelse return error.InvalidScript;
+        const chord = platform_mod.scriptChord(token) orelse return error.InvalidScript;
+        const event = platform_mod.matchBinding(bindings, chord, "any") orelse
+            platform_mod.mapKey(chord.key, chord.modifiers, false, 0) orelse
+            return error.InvalidScript;
         try actions.append(allocator, .{ .key = event });
     }
     return actions.toOwnedSlice(allocator);
@@ -956,6 +1075,14 @@ pub fn applyModalEffect(
             }
             try editor.cursorTo(ins.at + ins.text.len);
         },
+        .replace => |replacement| {
+            const ops = [_]commands_mod.EditOp{
+                .{ .delete = .{ .start = replacement.range.start, .end = replacement.range.end } },
+                .{ .insert = .{ .at = replacement.range.start, .text = replacement.text } },
+            };
+            try editor.applyTransaction(.{ .ops = &ops }, .{ .undo_cursor = editor.cursor, .redo_cursor = replacement.range.start });
+            try editor.cursorTo(replacement.range.start);
+        },
         .undo => _ = try editor.undo(),
         .redo => _ = try editor.redo(),
         .save => requests.save.* = true,
@@ -991,10 +1118,7 @@ pub fn applyModalEffect(
 /// Result of switching the session to another file.
 pub const OpenOutcome = enum {
     opened,
-    /// Unsaved work would have been discarded. Explicit-save persistence
-    /// means silently dropping it is the one thing an editor must never do,
-    /// so the switch is refused and the user is told.
-    refused_modified,
+    already_open,
     /// Unreadable, not a regular file, or too large.
     failed,
 };
@@ -1005,12 +1129,18 @@ pub const OpenRequest = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
+    buffer_index: ?usize = null,
     harness: *harness_mod.Harness,
-    highlight: *highlight_mod.Highlighter,
+    highlight: **highlight_mod.Highlighter,
+    buffers: *buffers_mod.Buffers,
+    extensions: *extensions_mod.Runtime,
     journal: *?*persistence_mod.Journal,
     unsaved: *bool,
     lsp: *?*lsp_mod.client.Client,
     lsp_language: *?[]const u8,
+    lsp_phase: *LspPhase,
+    read_only: *bool,
+    source_stamp: *?persistence_mod.SourceStamp,
     open_path: *?[]const u8,
     open_path_owned: *?[]u8,
 };
@@ -1023,80 +1153,358 @@ pub const OpenRequest = struct {
 /// running server does not handle (a .zig file under clangd) closes the
 /// document and leaves the client idle rather than feeding it text it will
 /// only be confused by; switching back to a C-family file re-opens it.
-pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
-    if (request.unsaved.*) return .refused_modified;
-    const loaded = persistence_mod.load(
-        request.allocator,
-        request.io,
-        request.path,
-        source_read_limit,
-    ) catch return .failed;
-    errdefer request.allocator.free(loaded.bytes);
+/// How long the loop may sleep when it drew nothing: until the caret's next
+/// blink toggle or the next external-file check, whichever comes first.
+///
+/// A fixed 16ms timeout wakes the machine 62 times a second to discover that
+/// nothing changed. That is not just wasted work — a laptop's regulators hear a
+/// load switching on and off at 60Hz, and some of them sing about it. Waking on
+/// deadlines instead drops a settled editor to single-digit wakeups a second.
+///
+/// The exception is the second after input, when a language server, the
+/// highlighter or an AI stream is likely to answer: those are polled, because
+/// the alternative is a visible delay while the user is still working.
+pub fn idleWaitMs(
+    now_ns: u64,
+    last_input_ns: u64,
+    last_check_ns: u64,
+    check_period_ns: u64,
+    blink_enabled: bool,
+) i32 {
+    const since_input = now_ns -| last_input_ns;
+    const until_check = (last_check_ns +| check_period_ns) -| now_ns;
+    // The caret's phase runs from the last input, so waking after a toggle
+    // would make the blink visibly irregular. Once it settles solid there is
+    // no periodic work left and the loop can sleep out the whole check period.
+    var wait_ns = if (nextBlinkToggleNs(since_input, blink_enabled)) |until_toggle|
+        @min(until_toggle, until_check)
+    else
+        until_check;
+    if (since_input < settle_ns) wait_ns = @min(wait_ns, poll_wait_ms * std.time.ns_per_ms);
+    return @intCast(std.math.clamp(wait_ns / std.time.ns_per_ms, min_idle_wait_ms, max_idle_wait_ms));
+}
 
-    const editor = request.harness.editor();
-    // One transaction through the command layer, like every other mutation
-    // (decision #15): the swap is undoable and the generation moves once.
-    const length = editor.buffer.length();
+/// How long after the last input the loop keeps polling for async answers.
+pub const settle_ns: u64 = std.time.ns_per_s;
+/// The polling interval used during that window.
+pub const poll_wait_ms: u64 = 16;
+/// Shortest and longest the loop will block when it has nothing to draw.
+pub const min_idle_wait_ms: u64 = 8;
+pub const max_idle_wait_ms: u64 = 250;
+
+/// Nanoseconds between display refreshes, or 0 when the rate is unusable.
+pub fn refreshPeriodNs(vsync_hz: f32) u64 {
+    if (!std.math.isFinite(vsync_hz) or vsync_hz <= 1 or vsync_hz > 1000) return 0;
+    return @intFromFloat(@as(f64, std.time.ns_per_s) / @as(f64, vsync_hz));
+}
+
+/// Advances `target` — the time the next frame should START — by one refresh
+/// period and returns how long to wait for it, in milliseconds.
+///
+/// The wait has to come off a running target rather than off the frame just
+/// finished: a frame's duration already CONTAINS the previous wait, so pacing
+/// against it would alternate a full period with none and average out at twice
+/// the refresh rate. A frame that overran by more than a period gives up on
+/// catching up and re-bases, so a slow patch cannot bank a debt of instant
+/// frames.
+pub fn paceFrame(target: *u64, now_ns: u64, period_ns: u64) i32 {
+    if (period_ns == 0) return 0;
+    if (target.* + period_ns < now_ns) target.* = now_ns;
+    target.* += period_ns;
+    if (target.* <= now_ns) return 0;
+    return @intCast(@min((target.* - now_ns) / std.time.ns_per_ms, 16));
+}
+
+/// What `adoptExternalChange` did this frame.
+pub const ReloadOutcome = enum { unchanged, reloaded, failed };
+
+/// The byte range in which `old` and `new` actually differ: the common prefix
+/// and common suffix are left alone, so an external tool rewriting one function
+/// produces a transaction the size of that function rather than of the file.
+/// Both ends are pulled back to UTF-8 boundaries.
+pub fn changedRange(old: []const u8, new: []const u8) struct { start: usize, old_end: usize, new_end: usize } {
+    const shortest = @min(old.len, new.len);
+    var start: usize = 0;
+    while (start < shortest and old[start] == new[start]) start += 1;
+    while (start > 0 and start < old.len and (old[start] & 0xc0) == 0x80) start -= 1;
+
+    var tail: usize = 0;
+    while (tail < shortest - start and
+        old[old.len - tail - 1] == new[new.len - tail - 1]) tail += 1;
+    var old_end = old.len - tail;
+    var new_end = new.len - tail;
+    while (old_end < old.len and (old[old_end] & 0xc0) == 0x80) {
+        old_end += 1;
+        new_end += 1;
+    }
+    return .{ .start = start, .old_end = old_end, .new_end = new_end };
+}
+
+/// Follow the file. Another nitro, an LLM, a formatter or `git checkout` wrote
+/// it, and the buffer adopts that content immediately — no prompt, because a
+/// prompt in this position is a modal dialog between the user and a tool they
+/// asked to run. It goes through the command layer as ONE transaction, so the
+/// local text this replaced is one Ctrl+Z away instead of gone.
+pub fn adoptExternalChange(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    h: *harness_mod.Harness,
+    highlight: *highlight_mod.Highlighter,
+    journal: ?*persistence_mod.Journal,
+    path: []const u8,
+) ReloadOutcome {
+    const disk = persistence_mod.readSource(allocator, io, path, source_read_limit) catch return .failed;
+    defer allocator.free(disk);
+    const current = h.editor().buffer.bytes(allocator) catch return .failed;
+    defer allocator.free(current);
+    if (std.mem.eql(u8, current, disk)) return .unchanged;
+
+    const range = changedRange(current, disk);
     var ops: [2]commands_mod.EditOp = undefined;
-    var op_count: usize = 0;
-    if (length != 0) {
-        ops[op_count] = .{ .delete = .{ .start = 0, .end = length } };
-        op_count += 1;
+    var count: usize = 0;
+    if (range.old_end > range.start) {
+        ops[count] = .{ .delete = .{ .start = range.start, .end = range.old_end } };
+        count += 1;
     }
-    if (loaded.bytes.len != 0) {
-        ops[op_count] = .{ .insert = .{ .at = 0, .text = loaded.bytes } };
-        op_count += 1;
+    if (range.new_end > range.start) {
+        ops[count] = .{ .insert = .{ .at = range.start, .text = disk[range.start..range.new_end] } };
+        count += 1;
     }
-    if (op_count != 0) {
-        try editor.applyTransaction(
-            .{ .ops = ops[0..op_count], .label = "open file" },
-            .{ .undo_cursor = 0, .redo_cursor = 0 },
-        );
+    const cursor = h.editor().cursor;
+    h.editor().applyTransaction(
+        .{ .ops = ops[0..count], .label = "reload from disk" },
+        .{ .undo_cursor = cursor, .redo_cursor = @min(cursor, disk.len) },
+    ) catch return .failed;
+    // The cursor keeps its byte offset where the file still reaches, which for
+    // an edit below it means staying exactly where the user left it.
+    h.editor().cursorTo(@min(cursor, disk.len)) catch return .failed;
+    h.editor().clearSelection();
+    h.refreshDisplay() catch return .failed;
+    const owned = allocator.dupe(u8, disk) catch return .failed;
+    highlight.provideFullSource(owned); // takes ownership
+    highlight.schedule(h.editor().history.generation());
+    // Later WAL records must recover from what the file holds now.
+    if (journal) |j| j.rebase(disk);
+    return .reloaded;
+}
+
+/// Where the language server for the open document stands. `initializing`
+/// until its initialize response lands; a reused server is already `ready`.
+pub const LspPhase = enum { initializing, ready, failed };
+
+pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var cwd_dir = try std.Io.Dir.cwd().openDir(request.io, ".", .{});
+    defer cwd_dir.close(request.io);
+    const directory_len = try cwd_dir.realPath(request.io, &directory);
+    const cwd = directory[0..directory_len];
+    const path = try std.fs.path.resolve(request.allocator, &.{ cwd, request.path });
+    defer request.allocator.free(path);
+    if (request.buffer_index == null) if (request.open_path.*) |current| {
+        const canonical = try std.fs.path.resolve(request.allocator, &.{ cwd, current });
+        defer request.allocator.free(canonical);
+        if (std.mem.eql(u8, canonical, path)) return .already_open;
+    };
+    // Reserve everything before transferring ownership of the active state.
+    try request.buffers.items.ensureUnusedCapacity(request.allocator, 1);
+    const old_path = if (request.open_path.*) |name|
+        try std.fs.path.resolve(request.allocator, &.{ cwd, name })
+    else
+        null;
+    var transferred = false;
+    errdefer if (!transferred) if (old_path) |name| request.allocator.free(name);
+    const owned = try request.allocator.dupe(u8, path);
+    errdefer if (!transferred) request.allocator.free(owned);
+    var next: buffers_mod.Buffer = undefined;
+    const existing = request.buffer_index orelse request.buffers.find(path);
+    const scratch = if (existing) |index| request.buffers.items.items[index].path == null else false;
+    if (existing) |index| {
+        next = request.buffers.items.orderedRemove(index);
+    } else {
+        const loaded = persistence_mod.load(request.allocator, request.io, path, source_read_limit) catch {
+            if (old_path) |name| request.allocator.free(name);
+            request.allocator.free(owned);
+            return .failed;
+        };
+        defer request.allocator.free(loaded.bytes);
+        var state = @import("state.zig").EditorState.init(request.allocator);
+        errdefer state.deinit();
+        try state.insertText(loaded.bytes);
+        try state.cursorTo(0);
+        const syntax = try createSyntax(request.allocator, request.io, request.extensions, path);
+        errdefer syntax.destroy();
+        syntax.provideFullSource(try request.allocator.dupe(u8, loaded.bytes));
+        // Another nitro session holding this file is not a reason to refuse it:
+        // reading is safe, only the write-ahead protocol needs the lock. Open it
+        // without a journal and let the runner disable saving.
+        var read_only = false;
+        const new_journal = persistence_mod.Journal.create(request.allocator, request.io, path, loaded.base_hash, true) catch |err| blk: {
+            if (err != error.AlreadyOpenElsewhere) return err;
+            read_only = true;
+            break :blk null;
+        };
+        next = .{
+            .path = null,
+            .state = state,
+            .highlight = syntax,
+            .journal = new_journal,
+            .modified = loaded.recovered,
+            .read_only = read_only,
+            .stamp = persistence_mod.sourceStamp(request.io, path),
+        };
     }
-    try editor.cursorTo(0);
+    request.buffers.items.appendAssumeCapacity(.{
+        .path = old_path,
+        .state = request.harness.editor_state,
+        .highlight = request.highlight.*,
+        .journal = request.journal.*,
+        .modified = request.unsaved.*,
+        .read_only = request.read_only.*,
+        .stamp = request.source_stamp.*,
+    });
+    request.harness.editor_state = next.state;
+    transferred = true;
+    request.highlight.* = next.highlight;
+    request.highlight.*.observe(request.harness.editor());
+    request.journal.* = next.journal;
+    request.unsaved.* = next.modified;
+    request.read_only.* = next.read_only;
+    request.source_stamp.* = next.stamp;
+    if (next.path) |name| request.allocator.free(name);
+    if (request.open_path_owned.*) |previous| request.allocator.free(previous);
+    request.open_path_owned.* = if (scratch) null else owned;
+    request.open_path.* = if (scratch) null else owned;
+    if (scratch) request.allocator.free(owned);
     try request.harness.refreshDisplay();
-    request.highlight.provideFullSource(loaded.bytes); // takes ownership
 
-    if (request.journal.*) |old| {
-        old.destroy();
-        request.journal.* = null;
-    }
-    request.journal.* = persistence_mod.Journal.create(
-        request.allocator,
-        request.io,
-        request.path,
-        loaded.base_hash,
-        true,
-    ) catch null;
-    request.unsaved.* = loaded.recovered;
-
-    if (request.lsp.*) |client| {
-        // Order matters: the server must be told to forget the old document
-        // before it is told about the new one.
-        client.closeDocument() catch {};
-        if (languageIdForPath(request.path)) |language| {
-            if (fileUriFor(request.allocator, request.path)) |new_uri| {
-                defer request.allocator.free(new_uri);
-                client.setDocument(new_uri, language) catch {};
-                const text = request.harness.editor().buffer.bytes(request.allocator) catch null;
-                if (text) |bytes| {
-                    defer request.allocator.free(bytes);
-                    client.openDocument(bytes) catch {};
-                }
-                request.lsp_language.* = language;
-            } else |_| {}
-        } else {
-            // Nothing this server can say about the new file is worth
-            // hearing; the client stays alive for the next C-family switch.
-            request.lsp_language.* = null;
+    // A parked buffer may have been sitting on stale text while an agent or
+    // another editor rewrote the file. Adopt it on the way in, for the same
+    // reason the foreground buffer does: the file is the shared truth.
+    if (!scratch) {
+        const current = persistence_mod.sourceStamp(request.io, path);
+        const moved = if (current) |now_stamp|
+            next.stamp == null or !now_stamp.eql(next.stamp.?)
+        else
+            false;
+        if (moved) {
+            _ = adoptExternalChange(
+                request.allocator,
+                request.io,
+                request.harness,
+                request.highlight.*,
+                request.journal.*,
+                path,
+            );
+            request.source_stamp.* = current;
+            request.unsaved.* = false;
         }
     }
 
-    const owned = try request.allocator.dupe(u8, request.path);
-    if (request.open_path_owned.*) |previous| request.allocator.free(previous);
-    request.open_path_owned.* = owned;
-    request.open_path.* = owned;
+    const language = request.extensions.language(path);
+    reuse: {
+        // Re-point a server that already speaks this file's language instead of
+        // paying for a fresh index: switching between two C files should not
+        // restart clangd.
+        const client = request.lsp.* orelse break :reuse;
+        const wanted = language orelse break :reuse;
+        if (scratch or !client.server_alive or !serverServes(client, wanted)) break :reuse;
+        const new_uri = fileUriFor(request.allocator, path) catch break :reuse;
+        defer request.allocator.free(new_uri);
+        // Order matters: the server must be told to forget the old document
+        // before it is told about the new one.
+        client.closeDocument() catch break :reuse;
+        client.setDocument(new_uri, wanted.name) catch break :reuse;
+        const text = request.harness.editor().buffer.bytes(request.allocator) catch break :reuse;
+        defer request.allocator.free(text);
+        client.openDocument(text) catch break :reuse;
+        request.lsp_language.* = wanted.name;
+        request.lsp_phase.* = .ready;
+        return .opened;
+    }
+    if (request.lsp.*) |client| deinitClient(client, request.allocator);
+    request.lsp.* = if (scratch) null else startLanguageServer(request.allocator, request.extensions, path);
+    request.lsp_language.* = if (language) |lang| lang.name else null;
+    request.lsp_phase.* = .initializing;
+
     return .opened;
+}
+
+fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extensions_mod.Runtime, path: []const u8) !*highlight_mod.Highlighter {
+    if (extensions.language(path)) |language| {
+        if (language.grammar) |grammar| {
+            const builtin = std.mem.eql(u8, grammar, "builtin:c");
+            var owned_query: ?[]u8 = null;
+            defer if (owned_query) |query| allocator.free(query);
+            const query = if (language.query.len != 0)
+                language.query
+            else if (builtin)
+                @embedFile("../extensions/c/highlights.scm")
+            else if (language.query_file) |query_path| blk: {
+                owned_query = std.Io.Dir.cwd().readFileAlloc(io, query_path, allocator, .limited(1024 * 1024)) catch |err| {
+                    std.debug.print("nitro: highlighting query unavailable for {s}: {s}\n", .{ language.name, @errorName(err) });
+                    break :blk null;
+                };
+                break :blk owned_query;
+            } else null;
+            if (query) |source| {
+                return highlight_mod.Highlighter.createGrammar(allocator, true, .{
+                    .library = if (builtin) null else grammar,
+                    .symbol = language.symbol,
+                    .query = source,
+                }) catch |err| {
+                    std.debug.print("nitro: highlighting unavailable for {s}: {s}\n", .{ language.name, @errorName(err) });
+                    return highlight_mod.Highlighter.createGrammar(allocator, true, .{ .query = "" });
+                };
+            }
+        }
+    }
+    return highlight_mod.Highlighter.createGrammar(allocator, true, .{ .query = "" });
+}
+
+fn startLanguageServer(allocator: std.mem.Allocator, extensions: *extensions_mod.Runtime, path: []const u8) ?*lsp_mod.client.Client {
+    const language = extensions.language(path) orelse return null;
+    if (language.server.len == 0) return null;
+    const uri = fileUriFor(allocator, path) catch return null;
+    defer allocator.free(uri);
+    const client = allocator.create(lsp_mod.client.Client) catch return null;
+    client.* = lsp_mod.client.Client.init(allocator, uri, language.name) catch {
+        allocator.destroy(client);
+        return null;
+    };
+    const argv = allocator.dupe([]const u8, language.server) catch {
+        deinitClient(client, allocator);
+        return null;
+    };
+    defer allocator.free(argv);
+    const managed = std.mem.concatWithSentinel(allocator, u8, &.{ extensions.server_bin, language.server[0] }, 0) catch {
+        deinitClient(client, allocator);
+        return null;
+    };
+    defer allocator.free(managed);
+    if (std.mem.indexOfScalar(u8, language.server[0], '/') == null) {
+        if (std.c.access(managed, 1) == 0) argv[0] = managed;
+    }
+    client.spawn(argv) catch |err| {
+        std.debug.print("nitro: {s} language server unavailable ({s}); install {s} or configure editor.language\n", .{ language.name, @errorName(err), language.server[0] });
+        deinitClient(client, allocator);
+        return null;
+    };
+    client.initialize() catch {
+        deinitClient(client, allocator);
+        return null;
+    };
+    client.command = language.server;
+    return client;
+}
+
+/// True when `client` was started from the very command `language` asks for,
+/// so switching to that file is a didClose/didOpen rather than a respawn.
+fn serverServes(client: *const lsp_mod.client.Client, language: extensions_mod.Language) bool {
+    if (client.command.len != language.server.len) return false;
+    for (client.command, language.server) |running, wanted| {
+        if (!std.mem.eql(u8, running, wanted)) return false;
+    }
+    return true;
 }
 
 /// Legible bounds for interactive font scaling (Ctrl+= / Ctrl+-).
@@ -1385,6 +1793,22 @@ pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
         ) catch return buf[0..end];
         end += tail.len;
     }
+    if (stats.external_reloads != 0) {
+        const tail = std.fmt.bufPrint(
+            buf[end..],
+            " external_reloads={d}",
+            .{stats.external_reloads},
+        ) catch return buf[0..end];
+        end += tail.len;
+    }
+    if (stats.idle_frames != 0) {
+        const tail = std.fmt.bufPrint(
+            buf[end..],
+            " idle_frames={d}",
+            .{stats.idle_frames},
+        ) catch return buf[0..end];
+        end += tail.len;
+    }
     return buf[0..end];
 }
 
@@ -1534,7 +1958,9 @@ fn windowScale(p: *const platform_mod.Platform) f32 {
     var w: c_int = 0;
     var h: c_int = 0;
     _ = platform_mod.c.SDL_GetWindowSize(win, &w, &h);
-    return @as(f32, @floatFromInt(@max(w, 0))) / @as(f32, @floatFromInt(px[0]));
+    if (w <= 0) return 1;
+    const scale = @as(f32, @floatFromInt(px[0])) / @as(f32, @floatFromInt(w));
+    return if (std.math.isFinite(scale) and scale > 0) scale else 1;
 }
 
 /// After device loss the renderer rebuilt every device-scoped resource.
@@ -1546,10 +1972,72 @@ fn recoverOutlines(
     try renderer.uploadOutlines(font.curves);
 }
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunStats {
+/// Turns every `editor.bind` into a chord the platform layer can match, and
+/// says out loud why any of them was dropped: a keybind that silently does
+/// nothing is the worst way to learn a config has a typo.
+pub fn resolveBindings(
+    allocator: std.mem.Allocator,
+    extensions: *extensions_mod.Runtime,
+) !std.ArrayList(platform_mod.Binding) {
+    var bindings: std.ArrayList(platform_mod.Binding) = .empty;
+    errdefer bindings.deinit(allocator);
+    for (extensions.bindings.items) |binding| {
+        var parts = std.mem.splitScalar(u8, binding.keys, '+');
+        var modifiers: platform_mod.c.SDL_Keymod = 0;
+        var key: platform_mod.c.SDL_Keycode = 0;
+        while (parts.next()) |part| {
+            const name = std.mem.trim(u8, part, " ");
+            if (std.ascii.eqlIgnoreCase(name, "ctrl")) {
+                modifiers |= platform_mod.c.SDL_KMOD_CTRL;
+            } else if (std.ascii.eqlIgnoreCase(name, "alt")) {
+                modifiers |= platform_mod.c.SDL_KMOD_ALT;
+            } else if (std.ascii.eqlIgnoreCase(name, "shift")) {
+                modifiers |= platform_mod.c.SDL_KMOD_SHIFT;
+            } else {
+                const owned = try allocator.dupeZ(u8, name);
+                defer allocator.free(owned);
+                key = platform_mod.c.SDL_GetKeyFromName(owned);
+            }
+        }
+        if (key == 0) {
+            std.debug.print("nitro: keybind \"{s}\" names no key this system knows\n", .{binding.keys});
+            continue;
+        }
+        // A chord without Ctrl or Alt also arrives as text input, so binding it
+        // would make the key both run a command and type itself.
+        if (modifiers & (platform_mod.c.SDL_KMOD_CTRL | platform_mod.c.SDL_KMOD_ALT) == 0) {
+            std.debug.print("nitro: keybind \"{s}\" needs Ctrl or Alt; plain keys stay text input\n", .{binding.keys});
+            continue;
+        }
+        var event = extensions_mod.action(binding.command);
+        for (extensions.names.items, 0..) |name, i| {
+            if (std.mem.eql(u8, name, binding.command)) event = .{ .extension_command = i };
+        }
+        if (event) |input| {
+            try bindings.append(allocator, .{ .key = key, .modifiers = modifiers, .event = input, .mode = binding.mode });
+        } else {
+            std.debug.print("nitro: keybind \"{s}\" runs \"{s}\", which no extension or built-in defines\n", .{ binding.keys, binding.command });
+        }
+    }
+    return bindings;
+}
+
+pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptions) !RunStats {
+    var extensions = try extensions_mod.Runtime.init(allocator);
+    defer extensions.deinit();
+    var options = requested_options;
+    if (extensions.font_size) |size| {
+        if (options.font_px == (RunOptions{}).font_px) options.font_px = size;
+    }
+    if (extensions.text_sharpen) |sharpen| {
+        if (options.text_sharpen == (RunOptions{}).text_sharpen) options.text_sharpen = sharpen;
+    }
     // -- long-lived setup --------------------------------------------------
     var platform = try platform_mod.Platform.init(allocator);
     defer platform.deinit();
+    var bindings = try resolveBindings(allocator, &extensions);
+    defer bindings.deinit(allocator);
+    platform.bindings = bindings.items;
 
     // Renderer init failure (headless/no display) surfaces as-is: this
     // binary IS the interactive product; CI exercises the headless replay.
@@ -1579,6 +2067,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
 
     var h = harness_mod.Harness.init(allocator);
     defer h.deinit();
+    var buffers = buffers_mod.Buffers.init(allocator);
+    defer buffers.deinit();
 
     var events: std.ArrayList(harness_mod.InputEvent) = .empty;
     defer events.deinit(allocator);
@@ -1619,14 +2109,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     var quit_command = false;
     var modal = modal_mod.Modal.init(allocator);
     defer modal.deinit();
-    modal.enabled = options.modal;
+    modal.enabled = options.modal or extensions.vim;
     // What the view highlights. Recomputed after every modal key from the
     // same text the engine saw, so the highlight is byte-for-byte the range
     // an operator would consume — a selection that draws one span and deletes
     // another is worse than none.
     var visual_span: ?modal_mod.Effect.Range = null;
     const script_actions: ?[]const ScriptAction = if (options.script) |spec|
-        try parseScript(allocator, spec)
+        try parseScript(allocator, spec, bindings.items)
     else
         null;
     defer if (script_actions) |actions| allocator.free(actions);
@@ -1636,6 +2126,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     const vsync_hz = displayRefreshHz(&platform);
     var scroll_top: usize = 0;
     var scroll_spring = spring_mod.Spring.init(0, .{});
+    // Wheel input owns a fractional pixel target. `scroll_top` remains the
+    // integer cursor-follow bookkeeping value, while this target lets a
+    // trackpad or high-resolution wheel glide through partial rows.
+    var scroll_target_px: f32 = 0;
+    var follow_cursor = true;
+    var mouse_drag_active = false;
+    var mouse_drag_moved = false;
+    var mouse_anchor_offset: usize = 0;
     var cursor_x_spring = spring_mod.Spring.init(0, .{});
     var cursor_y_spring = spring_mod.Spring.init(0, .{});
     // Staging borrows `h`'s editor (a stable pointer into the Harness local),
@@ -1658,7 +2156,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     // Syntax highlighter (Phase 3): owns the tree-sitter parser + worker
     // thread. The frame thread only observes mutations, feeds the request
     // ring, and drains token results — it never parses (decision #12).
-    var highlight = try highlight_mod.Highlighter.create(allocator, true);
+    var highlight = try createSyntax(allocator, io, &extensions, options.file_path orelse "");
     defer highlight.destroy();
     highlight.observe(h.editor());
 
@@ -1676,6 +2174,23 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     // successful explicit save. This — not a generation comparison — is the
     // dirty signal, so a recovered session is correctly marked modified.
     var unsaved = false;
+    // The open file loaded, but another nitro session owns writing it, so this
+    // session must not run the write-ahead protocol against the same WAL.
+    var read_only = false;
+    // Identity of the source as this session last saw it, so a write by anyone
+    // else is distinguishable from our own save.
+    var source_stamp: ?persistence_mod.SourceStamp = null;
+    var last_stamp_check_ns: u64 = 0;
+    var external_reloads: u64 = 0;
+    // Pixels the renderer last actually presented, and whether the next frame
+    // must go through regardless. `idle_frames` is evidence that it works.
+    var last_drawn_fingerprint: ?u64 = null;
+    var force_redraw = true;
+    var idle_frames: u64 = 0;
+    // When the next frame should begin, for display pacing.
+    var next_frame_target_ns: u64 = 0;
+    // A blinking caret is the only periodic redraw an untouched editor has.
+    const caret_blink = extensions.caret_blink;
     var close_confirm_gen: ?u64 = null;
     var save_requested = false;
     var explicit_saves: u64 = 0;
@@ -1717,22 +2232,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         // holds its command-layer copy.
         highlight.provideFullSource(loaded.bytes);
 
-        journal = try persistence_mod.Journal.create(
+        // A file another nitro already owns still opens; only writing is off.
+        journal = persistence_mod.Journal.create(
             allocator,
             io,
             path,
             loaded.base_hash,
             true,
-        );
+        ) catch |err| blk: {
+            if (err != error.AlreadyOpenElsewhere) return err;
+            read_only = true;
+            std.debug.print(
+                "nitro: {s} is open in another nitro session — opened read-only\n",
+                .{path},
+            );
+            break :blk null;
+        };
         journal_noted_gen = h.editor().history.generation();
+        source_stamp = persistence_mod.sourceStamp(io, path);
         // A recovered buffer differs from the bytes still on disk: pin it so
         // an explicit save can persist it, and mark the session modified so
         // the user is told to save rather than silently depending on exit.
         if (loaded.recovered) {
-            journal.?.note(
-                &h.editor().buffer,
-                journal_noted_gen,
-            );
+            if (journal) |j| j.note(&h.editor().buffer, journal_noted_gen);
             unsaved = true;
         }
     } else {
@@ -1750,9 +2272,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     // binary can be spawned. Everything below runs through the client's
     // non-blocking API; the frame thread never waits on the server.
     const lsp_debounce_ns: u64 = 300 * std.time.ns_per_ms;
+    // How often the open file's identity is re-checked. Fast enough that an
+    // agent's write lands while the user is still looking at it, slow enough
+    // that the syscall never shows up in a frame budget.
+    const external_check_ns: u64 = 250 * std.time.ns_per_ms;
     var lsp_client: ?*lsp_mod.client.Client = null;
     var lsp_language: ?[]const u8 = null;
-    var lsp_phase: enum { initializing, ready, failed } = .initializing;
+    var lsp_phase: LspPhase = .initializing;
     // Editor generation of the last sync issued to the server; the view
     // renders diagnostics only when their snapshot generation matches the
     // current display generation (risk #6, view side).
@@ -1765,49 +2291,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
     var lsp_diag_frames: u64 = 0;
     defer allocator.free(diag_spans);
     defer if (lsp_client) |c| deinitClient(c, allocator);
-    lsp_setup: {
-        const lang = languageIdForPath(options.file_path orelse break :lsp_setup) orelse
-            break :lsp_setup;
-        lsp_language = lang;
-        const c = allocator.create(lsp_mod.client.Client) catch break :lsp_setup;
-        errdefer allocator.destroy(c);
-        const uri = fileUriFor(allocator, options.file_path.?) catch {
-            allocator.destroy(c);
-            break :lsp_setup;
-        };
-        // `Client.init` DUPLICATES the uri, so this one is ours to release on
-        // every path out of here. It was not released on the success path,
-        // which is the DebugAllocator leak that has been reported at exit on
-        // every `run --file` session since the LSP client landed.
-        defer allocator.free(uri);
-        c.* = lsp_mod.client.Client.init(allocator, uri, lang) catch {
-            allocator.destroy(c);
-            break :lsp_setup;
-        };
-        // Same spawn candidates as before the lsp-module fixes; the client's
-        // own spawn path builds the PipeTransport, wires the worker thread,
-        // and owns child + Io.Threaded for teardown.
-        const candidates = [_][]const []const u8{
-            &.{"clangd"},
-            &.{"/usr/bin/clangd"},
-            &.{"/usr/local/bin/clangd"},
-        };
-        var spawned = false;
-        for (candidates) |argv| {
-            c.spawn(argv) catch continue;
-            spawned = true;
-            break;
-        }
-        if (!spawned) {
-            deinitClient(c, allocator);
-            break :lsp_setup;
-        }
-        c.initialize() catch {
-            deinitClient(c, allocator);
-            break :lsp_setup;
-        };
-        lsp_client = c;
-    }
+    if (open_path) |path| lsp_client = startLanguageServer(allocator, &extensions, path);
     // AI sidecar (Phase 4): explicit configuration enables real requests.
     // The child pipes are owned by a worker; the frame thread touches only
     // fixed SPSC events. A dead sidecar disables completion for this session.
@@ -1970,8 +2454,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 demo_frames += len;
             }
         }
+        platform.bindings_enabled = !picker.open and modal.mode != .command_line;
+        platform.binding_mode = if (modal.enabled) @tagName(modal.mode) else "insert";
         const pumped = platform.pump(&events, &text_buf);
-        const quit_requested = pumped.quit or quit_command;
+        var quit_requested = pumped.quit;
         const appended = events.items.len - pre;
         if (appended > 0) {
             // Start the latency window immediately after the completed SDL
@@ -1983,7 +2469,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             meter.onInputProcessed(appended, input_process_start_ns);
         }
         var manual_completion = false;
-        for (events.items[pre..]) |event| {
+        var event_index = pre;
+        while (event_index < events.items.len) : (event_index += 1) {
+            const event = events.items[event_index];
+            // A wheel gesture intentionally releases cursor-follow until the
+            // next real editor action. Otherwise a cursor parked at line 0
+            // would immediately cancel every downward wheel tick.
+            switch (event) {
+                .mouse_wheel => {},
+                else => follow_cursor = true,
+            }
             // An open picker owns the keyboard: text edits the query, the
             // document is untouched, and nothing reaches the harness.
             if (picker.open) {
@@ -2001,24 +2496,47 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                         if (chosen) |entry| {
                             picker_accepts += 1;
                             switch (kind) {
-                                .files => {
+                                .files, .buffers => {
+                                    if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
+                                        status_message = "finish or dismiss the proposed edit before switching files";
+                                        continue;
+                                    }
+                                    while (try h.step()) {}
+                                    unsaved = unsaved or h.editor().history.generation() != journal_noted_gen;
+                                    if (ghost.cancel()) |id| {
+                                        if (ai_client) |client| client.cancel(id);
+                                    }
                                     const outcome = try openFileInSession(.{
                                         .allocator = allocator,
                                         .io = io,
                                         .path = entry.text,
+                                        .buffer_index = if (kind == .buffers) @as(usize, entry.id) else null,
                                         .harness = &h,
-                                        .highlight = highlight,
+                                        .highlight = &highlight,
+                                        .buffers = &buffers,
+                                        .extensions = &extensions,
                                         .journal = &journal,
                                         .unsaved = &unsaved,
                                         .lsp = &lsp_client,
                                         .lsp_language = &lsp_language,
+                                        .lsp_phase = &lsp_phase,
+                                        .read_only = &read_only,
+                                        .source_stamp = &source_stamp,
                                         .open_path = &open_path,
                                         .open_path_owned = &open_path_owned,
                                     });
                                     switch (outcome) {
                                         .opened => {
                                             files_opened += 1;
+                                            lsp_snapshot_version = -1;
+                                            try extensions.invoke("file_opened", true, &h, open_path, &events, allocator);
+                                            visual_span = null;
+                                            _ = modal.escape(.{ .text = "", .cursor = 0 });
+                                            h.editor().clearSelection();
+                                            close_confirm_gen = null;
                                             scroll_top = 0;
+                                            scroll_target_px = 0;
+                                            follow_cursor = true;
                                             scroll_spring.snap(0);
                                             journal_noted_gen = h.editor().history.generation();
                                             // The server was just handed the
@@ -2028,13 +2546,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                                             lsp_synced_gen = journal_noted_gen;
                                             lsp_dirty_gen = journal_noted_gen;
                                             diag_gen = 0;
+                                            if (read_only) {
+                                                status_message = "opened read-only — another nitro session owns this file";
+                                            }
                                         },
-                                        .refused_modified => status_message = "unsaved changes — save first (Ctrl+S)",
+                                        .already_open => {},
                                         .failed => status_message = "could not open that file",
                                     }
                                 },
                                 .commands => {
                                     palette_runs += 1;
+                                    if (entry.id >= palette_mod.commands.len) {
+                                        const index = entry.id - palette_mod.commands.len;
+                                        if (index < extensions.names.items.len) {
+                                            try extensions.invoke(extensions.names.items[index], false, &h, open_path, &events, allocator);
+                                            status_message = extensions.notification();
+                                        }
+                                        continue;
+                                    }
                                     const action: palette_mod.Action = @enumFromInt(entry.id);
                                     switch (action) {
                                         .save => save_requested = true,
@@ -2047,6 +2576,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                                         .font_decrease => try events.append(allocator, .font_decrease),
                                         .font_reset => try events.append(allocator, .font_reset),
                                         .open_file => try events.append(allocator, .picker_files),
+                                        .open_buffers => try events.append(allocator, .picker_buffers),
                                         .toggle_modal => {
                                             modal.enabled = !modal.enabled;
                                             modal.mode = .normal;
@@ -2060,6 +2590,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                             }
                         }
                     },
+                    .mouse_button_down, .mouse_button_up, .mouse_motion, .mouse_wheel => {},
                     else => {},
                 }
                 continue;
@@ -2118,7 +2649,40 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                     },
                     .newline => {
                         if (modal.mode == .command_line) {
-                            try applyModalEffect(&h, modal.commandSubmit(), requests);
+                            const command = std.mem.trim(u8, modal.commandText(), " \t");
+                            if (std.mem.eql(u8, command, "bn") or std.mem.eql(u8, command, "bnext") or std.mem.eql(u8, command, "bp") or std.mem.eql(u8, command, "bprevious")) {
+                                const previous = command[1] == 'p';
+                                _ = modal.commandSubmit();
+                                if (buffers.items.items.len > 0) {
+                                    try events.append(allocator, .picker_buffers);
+                                    if (previous) for (1..buffers.items.items.len) |_| {
+                                        try events.append(allocator, .cursor_down);
+                                    };
+                                    try events.append(allocator, .newline);
+                                }
+                                continue;
+                            }
+                            if (std.mem.eql(u8, command, "buffers") or std.mem.eql(u8, command, "ls")) {
+                                _ = modal.commandSubmit();
+                                try events.append(allocator, .picker_buffers);
+                                continue;
+                            }
+                            var extension_ran = false;
+                            for (extensions.names.items) |name| {
+                                if (std.mem.eql(u8, name, command)) {
+                                    try extensions.invoke(name, false, &h, open_path, &events, allocator);
+                                    status_message = extensions.notification();
+                                    extension_ran = true;
+                                    break;
+                                }
+                            }
+                            if (extension_ran) {
+                                _ = modal.commandSubmit();
+                                continue;
+                            }
+                            const text = try h.editor().buffer.bytes(allocator);
+                            defer allocator.free(text);
+                            try applyModalEffect(&h, try modal.submit(.{ .text = text, .cursor = h.editor().cursor }), requests);
                         } else {
                             try h.push(.cursor_down);
                         }
@@ -2128,8 +2692,89 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 if (consumed) continue;
             }
             switch (event) {
+                .mouse_button_down => |mouse| {
+                    if (mouse.button != platform_mod.c.SDL_BUTTON_LEFT or
+                        modal.mode == .command_line or
+                        edit_controller.active() or edit_controller.reviewing() or
+                        ghost.visible() or staging.live().len != 0) continue;
+                    const scale = windowScale(&platform);
+                    const px = mouse.x * scale;
+                    const py = mouse.y * scale;
+                    const current_display = h.display();
+                    const current_px = platform.pixelSize();
+                    const current_content_h = contentHeightPx(current_px[1], layout_font_px);
+                    const line = documentLineAtY(
+                        py,
+                        scroll_spring.value,
+                        layout_font_px,
+                        current_display.lines.len,
+                        current_content_h,
+                    ) orelse continue;
+                    const offset = current_display.line_offsets[line] +
+                        try byteOffsetAtX(&font, current_display.lines[line], px - content_left_px * scale);
+                    try h.editor().cursorTo(offset);
+                    h.editor().clearSelection();
+                    try h.refreshDisplay();
+                    mouse_anchor_offset = offset;
+                    mouse_drag_active = true;
+                    mouse_drag_moved = false;
+                    visual_span = null;
+                },
+                .mouse_motion => |mouse| {
+                    if (!mouse_drag_active) continue;
+                    const scale = windowScale(&platform);
+                    const px = mouse.x * scale;
+                    const py = mouse.y * scale;
+                    const current_display = h.display();
+                    const current_px = platform.pixelSize();
+                    const current_content_h = contentHeightPx(current_px[1], layout_font_px);
+                    const line = documentLineAtY(
+                        py,
+                        scroll_spring.value,
+                        layout_font_px,
+                        current_display.lines.len,
+                        current_content_h,
+                    ) orelse continue;
+                    const offset = current_display.line_offsets[line] +
+                        try byteOffsetAtX(&font, current_display.lines[line], px - content_left_px * scale);
+                    if (offset != h.editor().cursor) {
+                        if (!mouse_drag_moved) {
+                            h.editor().setSelectionAnchor(mouse_anchor_offset);
+                            mouse_drag_moved = true;
+                            if (modal.enabled) modal.mode = .visual;
+                        }
+                        try h.editor().cursorTo(offset);
+                        try h.refreshDisplay();
+                        visual_span = null;
+                    }
+                },
+                .mouse_button_up => |mouse| {
+                    if (mouse.button == platform_mod.c.SDL_BUTTON_LEFT) mouse_drag_active = false;
+                },
+                .mouse_wheel => |wheel| {
+                    const current_px = platform.pixelSize();
+                    const current_line_h = lineHeight(layout_font_px);
+                    const current_content_h = contentHeightPx(current_px[1], layout_font_px);
+                    const line_count = h.display().lines.len;
+                    // SDL's positive y means away from the user, i.e. scroll
+                    // the document toward its beginning. Three rows per wheel
+                    // tick matches the established cursor-follow margin.
+                    scroll_target_px = wheelScrollTarget(
+                        scroll_target_px,
+                        wheel.y,
+                        current_line_h,
+                        current_content_h,
+                        line_count,
+                    );
+                    scroll_top = if (current_line_h > 0)
+                        @intFromFloat(@floor(scroll_target_px / current_line_h))
+                    else
+                        0;
+                    follow_cursor = false;
+                },
                 .palette => {
-                    var entries: [palette_mod.commands.len]picker_mod.Entry = undefined;
+                    const entries = try allocator.alloc(picker_mod.Entry, palette_mod.commands.len + extensions.names.items.len);
+                    defer allocator.free(entries);
                     for (palette_mod.commands, 0..) |command, i| {
                         entries[i] = .{
                             .text = command.name,
@@ -2137,7 +2782,25 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                             .id = @intFromEnum(command.action),
                         };
                     }
-                    try picker.show(.commands, &entries);
+                    for (extensions.names.items, palette_mod.commands.len..) |name, i| entries[i] = .{ .text = name, .detail = "extension", .id = @intCast(i) };
+                    try picker.show(.commands, entries);
+                },
+                .extension_command => |index| {
+                    if (index < extensions.names.items.len) {
+                        try extensions.invoke(extensions.names.items[index], false, &h, open_path, &events, allocator);
+                        status_message = extensions.notification();
+                    }
+                },
+                .picker_buffers => {
+                    var entries: std.ArrayList(picker_mod.Entry) = .empty;
+                    defer entries.deinit(allocator);
+                    for (buffers.items.items, 0..) |buffer, i| {
+                        const detail: []const u8 = if (buffer.read_only)
+                            (if (buffer.modified) "[+] read-only" else "read-only")
+                        else if (buffer.modified) "[+]" else "open";
+                        try entries.append(allocator, .{ .text = buffer.path orelse "[untitled]", .detail = detail, .id = @intCast(i) });
+                    }
+                    try picker.show(.buffers, entries.items);
                 },
                 .picker_files => {
                     if (file_entries == null)
@@ -2473,6 +3136,46 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             editWarn(&edit_warning_reported, err);
         };
 
+        // -- 2.9 follow the file -------------------------------------------
+        // Anyone may write the open file: another nitro, an agent, a formatter,
+        // `git checkout`. The buffer follows it rather than asking, because a
+        // prompt here interrupts the user for a change they arranged. One stat
+        // on a timer, never a read, unless the identity actually moved.
+        if (open_path) |watched| {
+            if (frame_start -| last_stamp_check_ns >= external_check_ns) {
+                last_stamp_check_ns = frame_start;
+                const current = persistence_mod.sourceStamp(io, watched);
+                const moved = if (current) |now_stamp|
+                    source_stamp == null or !now_stamp.eql(source_stamp.?)
+                else
+                    false;
+                // A staged or reviewed AI edit owns the document's presentation;
+                // adopting underneath it would rebase hunks onto text they were
+                // never computed against. Leave the stamp alone and retry later.
+                const busy = edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0;
+                if (moved and !busy) {
+                    source_stamp = current;
+                    if (ghost.cancel()) |id| {
+                        if (ai_client) |client| client.cancel(id);
+                    }
+                    switch (adoptExternalChange(allocator, io, &h, highlight, journal, watched)) {
+                        .reloaded => {
+                            external_reloads += 1;
+                            visual_span = null;
+                            close_confirm_gen = null;
+                            journal_noted_gen = h.editor().history.generation();
+                            // The buffer now IS the file: nothing to save, and
+                            // the server needs the new text like any other edit.
+                            unsaved = false;
+                            status_message = "file changed on disk — reloaded (Ctrl+Z restores your version)";
+                        },
+                        .unchanged => {},
+                        .failed => status_message = "the file changed on disk but could not be re-read",
+                    }
+                }
+            }
+        }
+
         // -- 3. explicit-save persistence ----------------------------------
         // Compare once after both ordinary command input and the only staged
         // operation that can mutate the document. `note` pins an O(1)
@@ -2483,6 +3186,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         // keep the same generation and never enter the journal.
         const do_save = save_requested;
         save_requested = false;
+        quit_requested = quit_requested or quit_command;
+        quit_command = false;
+        const active_generation = h.editor().history.generation();
+        if (active_generation != journal_noted_gen) {
+            if (journal) |j| j.note(&h.editor().buffer, active_generation);
+            journal_noted_gen = active_generation;
+            unsaved = true;
+        }
+        if (do_save and journal == null) {
+            quit_requested = false;
+            status_message = if (read_only)
+                "another nitro session owns this file — close it there to save here"
+            else
+                "this buffer has no file path";
+        }
         if (journal) |j| {
             const generation = h.editor().history.generation();
             if (generation != journal_noted_gen) {
@@ -2496,7 +3214,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 if (j.flush()) |_| {
                     unsaved = false;
                     explicit_saves += 1;
+                    if (open_path) |p| source_stamp = persistence_mod.sourceStamp(io, p);
+                    try extensions.invoke("file_saved", true, &h, open_path, &events, allocator);
                 } else |err| {
+                    quit_requested = false;
+                    status_message = "save failed — buffer remains open";
                     if (!save_warning_reported) {
                         std.debug.print("nitro: save failed ({s}); the file was not written\n", .{@errorName(err)});
                         save_warning_reported = true;
@@ -2513,7 +3235,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 }
             };
             if (quit_requested) {
-                const dirty = unsaved;
+                const dirty = unsaved or buffers.modified();
                 if (options.max_frames == null) {
                     switch (closeDecision(dirty, close_confirm_gen, generation)) {
                         .exit => break,
@@ -2553,10 +3275,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 }
             }
         } else if (quit_requested) {
-            // Unsaved sessions have no durability barrier and need no final
-            // render after their close request has been processed.
-            break;
+            if (options.max_frames != null or closeDecision(unsaved or buffers.modified(), close_confirm_gen, active_generation) != .warn) break;
+            close_confirm_gen = active_generation;
+            status_message = "unsaved buffers — save them or close again to discard";
         }
+        // A save with no journal was already answered above, with the reason
+        // that actually applies: no path, or another session owning the file.
 
         // Schedule persistence before any later platform/render failure can
         // abort this frame after an accepted editor mutation.
@@ -2584,13 +3308,28 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         const content_h_px = contentHeightPx(px_size[1], layout_font_px);
         const line_h_px = lineHeight(layout_font_px);
         const visible_rows = linesOnScreen(px_size[1], layout_font_px);
-        scroll_top = clampScroll(
-            scroll_top,
-            display.cursor_line,
-            visible_rows,
-            display.lines.len,
-            scroll_margin_lines,
+        const max_scroll_px = @max(
+            0.0,
+            @as(f32, @floatFromInt(display.lines.len)) * line_h_px - content_h_px,
         );
+        scroll_target_px = std.math.clamp(scroll_target_px, 0.0, max_scroll_px);
+        const target_top = if (line_h_px > 0)
+            @as(usize, @intFromFloat(@floor(scroll_target_px / line_h_px)))
+        else
+            0;
+        if (follow_cursor) {
+            const followed_top = clampScroll(
+                target_top,
+                display.cursor_line,
+                visible_rows,
+                display.lines.len,
+                scroll_margin_lines,
+            );
+            scroll_top = followed_top;
+            if (followed_top != target_top) scroll_target_px = @as(f32, @floatFromInt(followed_top)) * line_h_px;
+        } else {
+            scroll_top = target_top;
+        }
 
         // -- 5. arena reset -> build the frame ------------------------------
         // Captured every frame, before the reset: the retained-capacity
@@ -2620,6 +3359,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         // latency sample keep coming from `display`, and the only scroll
         // deviation is the presentation-only review follow below, so nothing
         // here can reach editor history or replay hashes.
+        const block_cursor = blockCaretEnabled(modal.enabled, modal.mode);
+        const primary_cursor_width = caretWidth(
+            &font,
+            cursor_line_text,
+            display.cursor_col,
+            block_cursor,
+        );
         var doc_lines: []const []const u8 = display.lines;
         var doc_starts: []const usize = &.{};
         var staged_window: ?rope_mod.Range = null;
@@ -2704,9 +3450,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                     doc_lines.len,
                     scroll_margin_lines,
                 );
+                scroll_target_px = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
             }
         }
-        const scroll_y_target = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
+        const scroll_y_target = scroll_target_px;
 
         // -- 5.1 LSP sync + diagnostics --------------------------------------
         // Everything here is non-blocking: poll() drains an SPSC ring,
@@ -2717,6 +3464,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         // syncing and polling for the rest of the run — no respawn attempts.
         if (lsp_client) |c| {
             if (!c.server_alive) {
+                // Say it once, on the transition. The server's own stderr is
+                // silenced so it cannot scribble over the editor, so name the
+                // command that reproduces the failure with that output on.
+                if (lsp_phase != .failed and c.command.len != 0) {
+                    std.debug.print(
+                        "nitro: {s} stopped responding; run `nitro lsp-check {s}` to see why\n",
+                        .{ c.command[0], open_path orelse "FILE" },
+                    );
+                    status_message = "language server stopped — editing continues without it";
+                }
                 lsp_phase = .failed;
             } else {
                 const gen = h.editor().history.generation();
@@ -2976,6 +3733,45 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         }
         if (drew_diag) lsp_diag_frames += 1;
 
+        // Secondary carets are committed-document geometry. A staged,
+        // ghost, or review presentation has a different line map, so its
+        // byte columns are intentionally not drawn until the presentation
+        // returns to the committed display. The primary caret below retains
+        // its spring/blink/IME behavior.
+        if (display.cursors.len > 1 and staged_window == null and
+            ghost_window == null and !edit_controller.reviewing())
+        {
+            for (display.cursors[1..]) |cursor| {
+                if (cursor.line < visible.first or
+                    cursor.line >= visible.first + visible.count or
+                    cursor.line >= display.lines.len) continue;
+                const cursor_line = display.lines[cursor.line];
+                var col = @min(cursor.col, cursor_line.len);
+                // Cursor-producing APIs promise codepoint alignment. Keep
+                // rendering defensive if a malformed display reaches here:
+                // never hand a partial UTF-8 sequence to shape.decode.
+                while (col > 0 and col < cursor_line.len and
+                    (cursor_line[col] & 0xC0) == 0x80) col -= 1;
+                const secondary_prefix_cps = try shape.decode(arena, cursor_line[0..col]);
+                const x = content_left_px + (try shape.runWidth(&font, secondary_prefix_cps, &.{}));
+                const secondary_cursor_width = caretWidth(
+                    &font,
+                    cursor_line,
+                    col,
+                    block_cursor,
+                );
+                batcher.quad(
+                    .{
+                        .x = x,
+                        .y = lineTopY(cursor.line, scroll_spring.value, layout_font_px),
+                        .w = secondary_cursor_width,
+                        .h = line_h_px,
+                    },
+                    cursor_color,
+                );
+            }
+        }
+
         // Post-stream review controls are content-surface quads/text, aligned
         // to each hunk's first composite line. No widget tree or long-lived
         // frame state: labels/layout live in the retained frame arena.
@@ -3066,9 +3862,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             layout_font_px,
         );
         const elapsed_ms = (nowNs(io) -| blink_reset_ns) / std.time.ns_per_ms;
-        if (blinkVisible(elapsed_ms)) {
+        if (blinkVisible(elapsed_ms, caret_blink)) {
             batcher.quad(
-                .{ .x = caret.x, .y = caret.y, .w = cursor_width_px, .h = line_h_px },
+                .{ .x = caret.x, .y = caret.y, .w = primary_cursor_width, .h = line_h_px },
                 cursor_color,
             );
         }
@@ -3107,6 +3903,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         batcher.popScissor();
 
         // -- 9. latency overlay ---------------------------------------------
+        // Bracketed so the idle check can ignore it: this readout reports the
+        // cost of drawing, so it changes every time it is drawn and would keep
+        // the editor awake forever describing its own redraws.
+        const overlay_from = batcher.mark();
         const last_stats = renderer.stats();
         const frame_p = ringPercentiles(&frame_ring, &scratch);
         const input_p = ringPercentiles(&input_ring, &scratch);
@@ -3158,6 +3958,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
 
+        const overlay_to = batcher.mark();
+
         // -- 9b. status bar --------------------------------------------------
         // Drawn last of the 2D content so it always wins the bottom strip,
         // and outside the content scissor so a scrolled document cannot clip
@@ -3178,7 +3980,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             );
             const status: StatusInfo = .{
                 .path = open_path,
-                .modified = journal != null and unsaved,
+                // A read-only buffer has no journal but its edits are still
+                // real and still unsaved — more urgent to flag, not less.
+                .modified = unsaved and (journal != null or read_only),
+                .read_only = read_only,
                 .line = display.cursor_line + 1,
                 .column = display.cursor_col + 1,
                 .lines = display.lines.len,
@@ -3195,7 +4000,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             // the one after it.
             var command_buf: [256]u8 = undefined;
             const command_line: []const u8 = if (modal.mode == .command_line)
-                std.fmt.bufPrint(&command_buf, ":{s}", .{modal.commandText()}) catch ":"
+                std.fmt.bufPrint(&command_buf, "{s}{s}", .{ if (modal.search_direction) |forward| (if (forward) "/" else "?") else ":", modal.commandText() }) catch ":"
             else
                 "";
             const left_text = if (command_line.len != 0)
@@ -3335,6 +4140,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
 
         // -- 10. analytic compute + submit ----------------------------------
 
+        const fingerprint = batcher.fingerprintExcluding(overlay_from, overlay_to);
         const batch = try batcher.finish();
         // Honest review-arena evidence: compare the post-finish capacity
         // against the watermark captured before this frame's reset, so
@@ -3346,6 +4152,31 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
             }
         }
         const clear_color = [4]f32{ 0.07, 0.07, 0.09, 1.0 };
+        // An interactive session that would draw exactly what is already on
+        // screen draws nothing at all, and blocks in the next pump instead of
+        // spinning. A scripted or benchmark run always draws: its frame count
+        // and captures are the measurement. A resize or a device-loss recovery
+        // forces one through, because then the swapchain images are new even
+        // when the batch is not.
+        const must_draw = options.max_frames != null or
+            pumped.resized or
+            force_redraw or
+            last_drawn_fingerprint == null or
+            last_drawn_fingerprint.? != fingerprint;
+        force_redraw = false;
+        if (!must_draw) {
+            idle_frames += 1;
+            platform.idle_wait_ms = idleWaitMs(
+                nowNs(io),
+                blink_reset_ns,
+                last_stamp_check_ns,
+                external_check_ns,
+                caret_blink,
+            );
+            continue;
+        }
+        platform.idle_wait_ms = 0;
+        last_drawn_fingerprint = fingerprint;
         if (renderer.draw(batch, clear_color)) |_| {} else |err| {
             meter.onDrop();
             switch (err) {
@@ -3354,6 +4185,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
                 // immutable outline table before continuing.
                 error.DeviceLost => {
                     try recoverOutlines(&renderer, &font);
+                    force_redraw = true;
                     continue;
                 },
                 else => return err,
@@ -3383,6 +4215,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         frames += 1;
         frame_ring.record(frame_end - frame_start);
         if (meter.onSubmit(submit_end_ns)) |delta| input_ring.record(delta);
+
+        // Pace the next frame to the display. MAILBOX never blocks the
+        // presenter, so an animation — a moving caret, a blink, an insert
+        // expanding — otherwise renders as fast as the GPU allows: hundreds of
+        // frames for every one the monitor can show. Waiting out the rest of
+        // the refresh period costs no input latency, because input returns from
+        // the wait immediately; it only stops us drawing frames nobody sees.
+        platform.idle_wait_ms = if (options.max_frames != null)
+            0
+        else
+            paceFrame(&next_frame_target_ns, frame_end, refreshPeriodNs(vsync_hz));
     }
 
     // Clean shutdown persistence (documented batch-driver semantics): only a
@@ -3442,6 +4285,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: RunOptions) !RunSt
         .hunk_control_draw_frames = hunk_control_draw_frames,
         .hunk_arena_growths = hunk_arena_growths,
         .explicit_saves = explicit_saves,
+        .external_reloads = external_reloads,
+        .idle_frames = idle_frames,
         .unsaved_close_discards = unsaved_close_discards,
         .analytic_curves = font.curves.len,
         .analytic_zoom = options.zoom,
@@ -3567,6 +4412,371 @@ test "lineTopY transforms document lines through fractional scroll" {
     try testing.expectEqual(@as(f32, 152), lineTopY(2, 14, 20));
 }
 
+test "mouse document hit testing ignores chrome and clamps lines" {
+    try testing.expectEqual(@as(?usize, null), documentLineAtY(100, 0, 20, 10, 660));
+    try testing.expectEqual(@as(?usize, 0), documentLineAtY(106, 0, 20, 10, 660));
+    try testing.expectEqual(@as(?usize, 2), documentLineAtY(170, 14, 20, 10, 660));
+    try testing.expectEqual(@as(?usize, 9), documentLineAtY(700, 0, 20, 10, 660));
+}
+
+test "a running server is reused for its own language and replaced otherwise" {
+    const a = testing.allocator;
+    var runtime = try extensions_mod.Runtime.initWithConfig(a, false);
+    defer runtime.deinit();
+    var client = try lsp_mod.client.Client.init(a, "file:///tmp/one.c", "c");
+    defer client.deinit();
+    // Nothing spawned this client, so it claims no command and serves nothing.
+    try testing.expect(!serverServes(&client, runtime.language("other.c").?));
+    client.command = runtime.language("one.c").?.server;
+    try testing.expect(serverServes(&client, runtime.language("other.c").?));
+    // clangd covers C++ too, so that switch keeps the same process...
+    try testing.expect(serverServes(&client, runtime.language("other.cpp").?));
+    // ...while a different server means a restart.
+    try testing.expect(!serverServes(&client, runtime.language("other.py").?));
+    // A prefix of the same argv is not the same command.
+    client.command = runtime.language("other.py").?.server[0..1];
+    try testing.expect(!serverServes(&client, runtime.language("other.py").?));
+}
+
+test "frame pacing holds one refresh period per frame and never banks a debt" {
+    try testing.expectEqual(@as(u64, 8_333_333), refreshPeriodNs(120));
+    try testing.expectEqual(@as(u64, 16_666_666), refreshPeriodNs(60));
+    // An unusable refresh rate disables pacing rather than inventing one.
+    for ([_]f32{ 0, 1, -60, 2000, std.math.nan(f32), std.math.inf(f32) }) |bad| {
+        try testing.expectEqual(@as(u64, 0), refreshPeriodNs(bad));
+    }
+
+    const period = refreshPeriodNs(120);
+    const start: u64 = 1_000_000_000;
+    var target: u64 = 0;
+    // First frame: nothing to catch up to, so the target is one period out.
+    try testing.expectEqual(@as(i32, 8), paceFrame(&target, start, period));
+    try testing.expectEqual(start + period, target);
+
+    // On schedule: the frame began at the target and spent 400us working, so
+    // the wait is the REST of the period, not another whole one. Pacing off
+    // the frame's own duration (which contains the previous wait) is what would
+    // double the rate, so this is the case that matters.
+    const work: u64 = 400_000;
+    var now = target + work;
+    try testing.expectEqual(@as(i32, 7), paceFrame(&target, now, period));
+    try testing.expectEqual(start + 2 * period, target);
+
+    // A frame that used the whole period waits not at all...
+    now = target + period;
+    try testing.expectEqual(@as(i32, 0), paceFrame(&target, now, period));
+    // ...and one that fell far behind re-bases instead of owing free frames.
+    now = target + 10 * period;
+    try testing.expectEqual(@as(i32, 8), paceFrame(&target, now, period));
+    try testing.expectEqual(now + period, target);
+
+    // A very slow display cannot stall the loop past the idle timeout.
+    var slow: u64 = 0;
+    try testing.expectEqual(@as(i32, 16), paceFrame(&slow, start, refreshPeriodNs(10)));
+    // No usable period means no pacing at all.
+    var unused: u64 = 0;
+    try testing.expectEqual(@as(i32, 0), paceFrame(&unused, start, 0));
+    try testing.expectEqual(@as(u64, 0), unused);
+}
+
+test "changedRange narrows to the edit and never splits a codepoint" {
+    // A pure append touches only the tail.
+    var r = changedRange("abc", "abcdef");
+    try testing.expectEqual(@as(usize, 3), r.start);
+    try testing.expectEqual(@as(usize, 3), r.old_end);
+    try testing.expectEqual(@as(usize, 6), r.new_end);
+    // A pure prefix insert touches only the head.
+    r = changedRange("abc", "xabc");
+    try testing.expectEqual(@as(usize, 0), r.start);
+    try testing.expectEqual(@as(usize, 0), r.old_end);
+    try testing.expectEqual(@as(usize, 1), r.new_end);
+    // One changed word in the middle of a line: neither end moves.
+    r = changedRange("return 1\n", "return 2\n");
+    try testing.expectEqual(@as(usize, 7), r.start);
+    try testing.expectEqual(@as(usize, 8), r.old_end);
+    try testing.expectEqual(@as(usize, 8), r.new_end);
+    // Deletion to nothing.
+    r = changedRange("gone", "");
+    try testing.expectEqual(@as(usize, 0), r.start);
+    try testing.expectEqual(@as(usize, 4), r.old_end);
+    try testing.expectEqual(@as(usize, 0), r.new_end);
+    // Identical inputs describe an empty range.
+    r = changedRange("same", "same");
+    try testing.expectEqual(r.start, r.old_end);
+    try testing.expectEqual(r.start, r.new_end);
+    // The naive common prefix of "aé" and "aè" stops INSIDE the two-byte
+    // codepoint (they share the leading 0xC3); the range must back up to the
+    // character start or the rope would be handed a broken codepoint.
+    r = changedRange("a\u{e9}", "a\u{e8}");
+    try testing.expectEqual(@as(usize, 1), r.start);
+    try testing.expectEqual(@as(usize, 3), r.old_end);
+    try testing.expectEqual(@as(usize, 3), r.new_end);
+}
+
+test "an external write is adopted as one transaction that undo can reverse" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &directory);
+    const path = try std.mem.concat(a, u8, &.{ directory[0..len], "/watched.txt" });
+    defer a.free(path);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "watched.txt", .data = "def hello():\n    return 1\n" });
+
+    var h = harness_mod.Harness.init(a);
+    defer h.deinit();
+    var syntax = try highlight_mod.Highlighter.create(a, false);
+    defer syntax.destroy();
+    syntax.observe(h.editor());
+    try h.editor().insertText("def hello():\n    return 1\n");
+    try h.refreshDisplay();
+    // Local, unsaved work: the thing the reload is allowed to replace.
+    try h.editor().cursorTo(4);
+    try h.editor().insertText("LOCAL ");
+    const edited = try h.editor().buffer.bytes(a);
+    defer a.free(edited);
+
+    const stamp = persistence_mod.sourceStamp(testing.io, path);
+    try testing.expect(stamp != null);
+
+    // Someone else rewrites the file.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "watched.txt", .data = "def hello():\n    return 2\n" });
+    try testing.expectEqual(ReloadOutcome.reloaded, adoptExternalChange(a, testing.io, &h, syntax, null, path));
+    const adopted = try h.editor().buffer.bytes(a);
+    defer a.free(adopted);
+    try testing.expectEqualStrings("def hello():\n    return 2\n", adopted);
+
+    // No prompt, but nothing is lost either: one undo is the user's version.
+    try testing.expect(try h.editor().undo());
+    const restored = try h.editor().buffer.bytes(a);
+    defer a.free(restored);
+    try testing.expectEqualStrings(edited, restored);
+
+    // Adopting content the buffer already has is not an edit at all.
+    try testing.expect(try h.editor().redo());
+    try testing.expectEqual(ReloadOutcome.unchanged, adoptExternalChange(a, testing.io, &h, syntax, null, path));
+    // A file that disappeared is not an edit to adopt.
+    try tmp.dir.deleteFile(testing.io, "watched.txt");
+    try testing.expectEqual(ReloadOutcome.failed, adoptExternalChange(a, testing.io, &h, syntax, null, path));
+    try testing.expectEqual(@as(?persistence_mod.SourceStamp, null), persistence_mod.sourceStamp(testing.io, path));
+}
+
+test "a parked buffer adopts a file rewritten while it was in the background" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &directory);
+    const first = try std.mem.concat(a, u8, &.{ directory[0..len], "/first.txt" });
+    defer a.free(first);
+    const second = try std.mem.concat(a, u8, &.{ directory[0..len], "/second.txt" });
+    defer a.free(second);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.txt", .data = "first" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "second.txt", .data = "second" });
+
+    var h = harness_mod.Harness.init(a);
+    defer h.deinit();
+    var buffers = buffers_mod.Buffers.init(a);
+    defer buffers.deinit();
+    var syntax = try highlight_mod.Highlighter.create(a, false);
+    defer syntax.destroy();
+    var journal: ?*persistence_mod.Journal = null;
+    defer if (journal) |j| j.destroy();
+    var runtime = try extensions_mod.Runtime.initWithConfig(a, false);
+    defer runtime.deinit();
+    var path: ?[]const u8 = null;
+    var owned: ?[]u8 = null;
+    defer if (owned) |p| a.free(p);
+    var dirty = false;
+    var lsp: ?*lsp_mod.client.Client = null;
+    var language: ?[]const u8 = null;
+    var phase: LspPhase = .initializing;
+    var read_only = false;
+    var stamp: ?persistence_mod.SourceStamp = null;
+    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = first, .harness = &h, .highlight = &syntax, .buffers = &buffers, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned };
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    // Unsaved local work, then park the buffer by switching away.
+    try h.editor().cursorTo(0);
+    try h.editor().insertText("LOCAL ");
+    dirty = true;
+    const local = try h.editor().buffer.bytes(a);
+    defer a.free(local);
+    request.path = second;
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+
+    // An agent rewrites the parked file. Coming back adopts it rather than
+    // showing text that no longer matches what any other tool would read.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.txt", .data = "first, rewritten" });
+    request.path = first;
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    const shown = try h.editor().buffer.bytes(a);
+    defer a.free(shown);
+    try testing.expectEqualStrings("first, rewritten", shown);
+    try testing.expect(!dirty);
+    // The parked edit is still one undo away, exactly as in the foreground.
+    try testing.expect(try h.editor().undo());
+    const restored = try h.editor().buffer.bytes(a);
+    defer a.free(restored);
+    try testing.expectEqualStrings(local, restored);
+}
+
+test "a file another session locked opens read-only instead of failing the open" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &directory);
+    const own = try std.mem.concat(a, u8, &.{ directory[0..len], "/own.txt" });
+    defer a.free(own);
+    const taken = try std.mem.concat(a, u8, &.{ directory[0..len], "/taken.txt" });
+    defer a.free(taken);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "own.txt", .data = "own" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "taken.txt", .data = "taken" });
+
+    // Stand in for the other nitro process: hold the session lock on one file.
+    const loaded = try persistence_mod.load(a, testing.io, taken, source_read_limit);
+    defer a.free(loaded.bytes);
+    const other_session = try persistence_mod.Journal.create(a, testing.io, taken, loaded.base_hash, false);
+    defer other_session.destroy();
+
+    var h = harness_mod.Harness.init(a);
+    defer h.deinit();
+    var buffers = buffers_mod.Buffers.init(a);
+    defer buffers.deinit();
+    var syntax = try highlight_mod.Highlighter.create(a, false);
+    defer syntax.destroy();
+    var journal: ?*persistence_mod.Journal = null;
+    defer if (journal) |j| j.destroy();
+    var runtime = try extensions_mod.Runtime.initWithConfig(a, false);
+    defer runtime.deinit();
+    var path: ?[]const u8 = null;
+    var owned: ?[]u8 = null;
+    defer if (owned) |p| a.free(p);
+    var dirty = false;
+    var lsp: ?*lsp_mod.client.Client = null;
+    var language: ?[]const u8 = null;
+    var phase: LspPhase = .initializing;
+    var read_only = false;
+    var stamp: ?persistence_mod.SourceStamp = null;
+    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = own, .harness = &h, .highlight = &syntax, .buffers = &buffers, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned };
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    try testing.expect(!read_only);
+    try testing.expect(journal != null);
+
+    // The locked file still opens, with its real contents, and only saving is off.
+    request.path = taken;
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    try testing.expect(read_only);
+    try testing.expect(journal == null);
+    const text = try h.editor().buffer.bytes(a);
+    defer a.free(text);
+    try testing.expectEqualStrings("taken", text);
+
+    // Switching away parks the flag with its buffer and restores the writable one...
+    request.path = own;
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    try testing.expect(!read_only);
+    try testing.expect(journal != null);
+    // ...and coming back finds the buffer still marked read-only.
+    request.path = taken;
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    try testing.expect(read_only);
+    try testing.expect(journal == null);
+}
+
+test "the status bar names a read-only buffer and still flags its edits" {
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "main.py",
+        formatStatusLeft(&buf, .{ .path = "main.py" }),
+    );
+    try testing.expectEqualStrings(
+        "main.py  [read-only: open elsewhere]",
+        formatStatusLeft(&buf, .{ .path = "main.py", .read_only = true }),
+    );
+    // Unsavable edits are more urgent to flag, not less: both markers show.
+    try testing.expectEqualStrings(
+        "main.py  [read-only: open elsewhere]  [modified]",
+        formatStatusLeft(&buf, .{ .path = "main.py", .read_only = true, .modified = true }),
+    );
+    try testing.expectEqualStrings(
+        "[scratch]",
+        formatStatusLeft(&buf, .{}),
+    );
+}
+
+test "buffer switching retains dirty text cursor undo history and disk contents" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &directory);
+    const first = try std.mem.concat(a, u8, &.{ directory[0..len], "/first.txt" });
+    defer a.free(first);
+    const second = try std.mem.concat(a, u8, &.{ directory[0..len], "/second.txt" });
+    defer a.free(second);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.txt", .data = "first" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "second.txt", .data = "second" });
+    var h = harness_mod.Harness.init(a);
+    defer h.deinit();
+    var buffers = buffers_mod.Buffers.init(a);
+    defer buffers.deinit();
+    var syntax = try highlight_mod.Highlighter.create(a, false);
+    defer syntax.destroy();
+    var journal: ?*persistence_mod.Journal = null;
+    defer if (journal) |j| j.destroy();
+    var runtime = try extensions_mod.Runtime.initWithConfig(a, false);
+    defer runtime.deinit();
+    var path: ?[]const u8 = null;
+    var owned: ?[]u8 = null;
+    defer if (owned) |p| a.free(p);
+    var dirty = false;
+    var lsp: ?*lsp_mod.client.Client = null;
+    var language: ?[]const u8 = null;
+    var phase: LspPhase = .initializing;
+    var read_only = false;
+    var stamp: ?persistence_mod.SourceStamp = null;
+    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = first, .harness = &h, .highlight = &syntax, .buffers = &buffers, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned };
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    try h.editor().insertText("edited ");
+    dirty = true;
+    const cursor = h.editor().cursor;
+    request.path = second;
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    try h.editor().insertText("other ");
+    dirty = true;
+    request.path = first;
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    const text = try h.editor().buffer.bytes(a);
+    defer a.free(text);
+    try testing.expectEqualStrings("edited first", text);
+    try testing.expectEqual(cursor, h.editor().cursor);
+    try testing.expect(dirty);
+    try testing.expect(try h.editor().undo());
+    const undone = try h.editor().buffer.bytes(a);
+    defer a.free(undone);
+    try testing.expectEqualStrings("first", undone);
+    const disk = try tmp.dir.readFileAlloc(testing.io, "first.txt", a, .limited(1024));
+    defer a.free(disk);
+    try testing.expectEqualStrings("first", disk);
+    try testing.expect(buffers.modified());
+}
+
+test "wheel target preserves fractional motion and clamps document bounds" {
+    try testing.expectEqual(@as(f32, 45), wheelScrollTarget(0, -0.5, 30, 660, 100));
+    try testing.expectEqual(@as(f32, 0), wheelScrollTarget(12, 1, 30, 660, 10));
+    try testing.expectEqual(@as(f32, 2340), wheelScrollTarget(2390, -1, 30, 660, 100));
+}
+
+test "Vim visual modes keep the block caret outside insert and command line" {
+    try testing.expect(blockCaretEnabled(true, .normal));
+    try testing.expect(blockCaretEnabled(true, .visual));
+    try testing.expect(blockCaretEnabled(true, .visual_line));
+    try testing.expect(!blockCaretEnabled(true, .insert));
+    try testing.expect(!blockCaretEnabled(true, .command_line));
+    try testing.expect(!blockCaretEnabled(false, .normal));
+}
+
 test "animationDeltaSeconds rejects reversed time and caps stalls" {
     try testing.expectEqual(@as(f32, 0), animationDeltaSeconds(200, 100));
     try testing.expectEqual(@as(f32, 0), animationDeltaSeconds(200, 200));
@@ -3620,14 +4830,47 @@ test "cursorPixelX sums advances of codepoints starting within the column" {
     try testing.expectEqual(@as(f32, 26), cursorPixelX(&segments, 99)); // clamped
 }
 
+test "caretCodepoint resolves codepoints at and inside UTF-8 sequences" {
+    const text = "Aé";
+    const invalid = [_]u8{0xFF};
+    try testing.expectEqual(@as(?u21, 0x41), caretCodepoint(text, 0));
+    try testing.expectEqual(@as(?u21, 0xE9), caretCodepoint(text, 1));
+    try testing.expectEqual(@as(?u21, 0xE9), caretCodepoint(text, 2));
+    try testing.expectEqual(@as(?u21, null), caretCodepoint(text, text.len));
+    try testing.expectEqual(@as(?u21, null), caretCodepoint(&invalid, 0));
+}
+
 test "blinkVisible toggles at the 530ms period boundary" {
-    try testing.expect(blinkVisible(0));
-    try testing.expect(blinkVisible(529));
-    try testing.expect(!blinkVisible(530));
-    try testing.expect(!blinkVisible(1059));
-    try testing.expect(blinkVisible(1060));
+    try testing.expect(blinkVisible(0, true));
+    try testing.expect(blinkVisible(529, true));
+    try testing.expect(!blinkVisible(530, true));
+    try testing.expect(!blinkVisible(1059, true));
+    try testing.expect(blinkVisible(1060, true));
+    // Left alone, the caret settles solid: an untouched editor stops drawing
+    // entirely, and the loop stops waking for a toggle that will not come.
+    try testing.expect(blinkVisible(blink_timeout_ms, true));
+    try testing.expect(blinkVisible(blink_timeout_ms + blink_period_ms, true));
+    try testing.expect(nextBlinkToggleNs(std.time.ns_per_s, true) != null);
+    try testing.expectEqual(@as(?u64, null), nextBlinkToggleNs(blink_timeout_ms * std.time.ns_per_ms, true));
+    // Turned off in the config, it never blinks and never schedules a wakeup.
+    try testing.expect(blinkVisible(600, false));
+    try testing.expectEqual(@as(?u64, null), nextBlinkToggleNs(0, false));
     // Reset semantics: elapsed 0 right after input is always visible.
-    try testing.expect(blinkVisible(0));
+    try testing.expect(blinkVisible(0, true));
+}
+
+test "idle wait follows the nearest real deadline" {
+    const ms = std.time.ns_per_ms;
+    const check_period = 250 * ms;
+
+    // While async responses are likely, poll at 16ms even when every visible
+    // deadline is farther away.
+    try testing.expectEqual(@as(i32, 16), idleWaitMs(500 * ms, 0, 400 * ms, check_period, true));
+    // Once settled, an enabled blink wakes exactly at its next phase boundary.
+    try testing.expectEqual(@as(i32, 120), idleWaitMs(2_000 * ms, 0, 1_900 * ms, check_period, true));
+    // A solid caret has no phase deadline; only the file check remains.
+    try testing.expectEqual(@as(i32, 150), idleWaitMs(2_000 * ms, 0, 1_900 * ms, check_period, false));
+    try testing.expectEqual(@as(i32, 150), idleWaitMs(blink_timeout_ms * ms, 0, 9_900 * ms, check_period, true));
 }
 
 test "LatencyRing keeps the last window in oldest-first order" {

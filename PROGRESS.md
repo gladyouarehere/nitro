@@ -3,13 +3,21 @@
 ## Current Status
 
 - **Phase:** 5 — Frontier plus an unplanned Phase 5.5 of editor essentials
-  (2026-09-06), requested directly: the blurry-text fix, a status bar, runtime
+  (2026-09-08), requested directly: the blurry-text fix, a status bar, runtime
   font scaling, a fuzzy file picker, a command palette and vim-style modal
-  editing all landed, and the three things that shipped deferred were then
-  closed on request: visual mode (with a real selection model), a language
-  server that follows an opened file, and measured coverage sharpening.
-  Remaining roadmap items are multi-cursor on rope snapshots and the agent
-  workspace view.
+  editing all landed, the three deferred essentials were closed, multi-cursor
+  editing now runs on rope anchors, missing file paths open as empty regular
+  files, and Vim normal/visual modes render a character-width block caret.
+  The editor is now extensible: one Lua file in `~/.config/nitro` declares
+  settings, commands, keybinds, events and languages (`EXTENDING.md`), every
+  opened file keeps its own buffer with undo history and unsaved changes, and
+  20 language entries are configured and checked against real fixtures. C plus
+  optional system tree-sitter grammars provide syntax highlighting without
+  growing the binary. Browser OAuth login now covers OpenRouter, ChatGPT Codex,
+  and Claude website credentials with a mode-0600 auth store.
+- **Remaining roadmap items:** `:s` substitution and a non-modal find bar, and the agent workspace
+  view. Search motions, non-modal mouse selection, spring-driven wheel scrolling and a real buffer
+  list are implemented.
 - **Working code:** `text/outline.zig` pre-extracts every font line,
   quadratic, and cubic segment once into a flat immutable curve table.
   Shaping returns exact fractional metrics at any scale. The editor emits a
@@ -119,7 +127,10 @@
   basename matches outrank directory ones); `--vim` enables `modal.zig`, a
   pure key→`Effect` state machine covering normal/insert/command-line,
   motions with counts, d/c/y operators, one register, and `:w`/`:q`/`:wq`/`:q!`
-  routed through the runner's existing save and close paths.
+  routed through the runner's existing save and close paths. Left mouse click/drag now moves the
+  caret and selects; Shift navigation extends the same byte range, edits replace/delete it
+  atomically, Vim drags enter visual mode, and wheel/trackpad deltas glide through a fractional
+  scroll spring.
 - **Verification tooling:** `--capture PATH` writes a presented frame as a PNG
   read back from the swapchain image (no visible window required), and
   `--script "C-p|type:ve.c|enter|wait:20"` drives real key events through the
@@ -146,6 +157,336 @@
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-08 — Language catalog and browser provider login
+- Phase: 5 — Goal: language support and user-friendly AI provider access
+- Did: added optional tree-sitter highlighting/query loading for Python, JavaScript, Bash, Rust, Lua and Markdown; expanded standard capture-family mapping and host-side `eq?`/`any-of?` predicate evaluation; added browser PKCE login, refresh, status and logout for OpenRouter, ChatGPT Codex and Claude; routed ChatGPT through its Responses backend and Claude OAuth through its direct-inference headers.
+- Changed/deleted: `src/editor/highlight.zig`, `src/editor/extensions.zig`, `src/editor/run.zig`, `src/extensions/languages.lua`, `install_arch_packages.sh`, `sidecar/src/auth.zig`, `sidecar/src/keys.zig`, `sidecar/src/provider.zig`, `sidecar/src/session.zig`, `sidecar/src/main.zig`, `src/ai/protocol.zig`, `src/main.zig`, `AGENTS.md`, `PROGRESS.md`.
+- Verified: `zig build` passed; `zig build test --summary all` passed with 411/411 tests; `./zig-out/bin/nitro extensions` listed 20 languages; real `nitro run --frames 120 --file /tmp/nitro-language-smoke.lua --capture /tmp/nitro-language-smoke.png --capture-frame 60` rendered Lua highlighting and reported `resources=3/3`; `NITRO_AUTH_FILE=/tmp/nitro-auth-smoke.json ./zig-out/bin/nitro logout openrouter` created mode-600 storage and `nitro auth` reported all three providers signed out.
+- Notes/deviations: live OAuth token exchange was not performed because it would use the user's provider accounts; callback contracts and token/store parsing are covered by unit tests. ChatGPT login requires its allowlisted localhost port 1455; OpenRouter and Claude use loopback callback ports. The GUI capture emitted pre-existing validation warnings because the capture path transitions a swapchain image without transfer-src usage; the process completed and rendered the requested frame.
+
+## 2026-09-08 — Finished the interrupted extension and buffer session
+- Phase: 5.5 — Goal: readable extensions, extension-owned language policy, and lossless file switching
+- Did: completed the interrupted worktree rather than starting a second implementation. Fixed the
+  stale one-argument `blinkVisible` test left after `caret_blink` became a setting, exposed that
+  setting in `nitro extensions` and `EXTENDING.md`, and pinned idle scheduling to the nearest real
+  deadline with a regression test. Re-exercised the shipped Lua surface (`editor.settings`,
+  `editor.command`, `editor.bind`, `editor.on`, `editor.language`), the C extension's highlight
+  package, and the buffer picker round trip that must retain an unsaved document.
+- Changed/deleted: modified `src/editor/run.zig`, `src/main.zig`, `EXTENDING.md`, `AGENTS.md`,
+  `GOAL.md`, and `PROGRESS.md`. No repository file was created or deleted; the unrelated untracked
+  `main.py` remains untouched.
+- Verified:
+  - `zig build test --summary all` → **404/404 tests passed**; `zig build` and
+    `zig build -Doptimize=ReleaseFast` exit 0; `zig fmt --check` on every changed Zig file and
+    `git diff --check` pass.
+  - With a scratch config and plugin, `nitro extensions` reported `caret_blink=false`,
+    `font_size=18`, the `wrap document` command and its `Ctrl+Alt+W` bind, and an added Ruby language.
+    A real-window scripted keypress ran that Lua command through the editor and an explicit save
+    wrote `wrapped by extension`.
+  - A captured real Vulkan frame of `nitro-lang-smoke.c` visibly rendered the comment, C
+    types/keywords, function name, and number in distinct colours from
+    `src/extensions/c/highlights.scm`.
+  - The buffer smoke typed `X` into `a.txt`, opened `b.txt` through Ctrl+P, returned through
+    Ctrl+Shift+B, and saved: disk ended as `a.txt = XAAA`, `b.txt = BBB`.
+  - `./tools/lsp/test.sh` → **15 passed, 1 failed, 3 skipped**. The failure remains this host's
+    rustup shim without the rust-analyzer component; zls, gopls and lua-language-server are not
+    installed. Every installed configured server completed its real initialize/open/query/change/
+    close path.
+  - A 74-second interactive `caret_blink=false` run drew 20 frames, skipped 903 identical frames,
+    and `ps` reported 1.0% of one core after settling. The temporary Hyprland routing rule was
+    removed immediately after the smoke; `hyprctl configerrors` stayed clean.
+- Notes/deviations: no roadmap checkbox changed — the requested extension, language and buffer goals
+  were already checked by the interrupted session. This pass closed its compile break and supplied
+  fresh end-to-end evidence.
+
+## 2026-09-08 — Frame pacing: typing rendered 2200 fps, now 119
+- Phase: 5.5 — Goal: reported by the user ("when i write a sentence it jumps to 90%")
+- Did: skipping identical frames fixed the IDLE cost but nothing else — MAILBOX never blocks the
+  presenter, so the moment anything animated (a moving caret, the blink, an insert expanding) the
+  loop rendered as fast as the GPU allowed: **frame p50 0.45ms, ~2200 fps**, 18 frames for every one
+  a 120Hz display can show. Drawn frames are now spaced one refresh period apart by `paceFrame`,
+  which advances a running target and returns the wait that reaches it. Two things had to be right:
+  the wait comes off that TARGET, not off the frame just finished (a frame's duration already
+  contains the previous wait, so pacing against it alternates a full period with none and settles at
+  twice the refresh rate — measured, before the fix); and the wait is a DEADLINE LOOP inside `pump`
+  rather than one `SDL_WaitEventTimeout`, because the compositor posts an event after every present,
+  so a single call returns immediately and paces nothing. The loop keeps waiting until the deadline
+  unless the event produced an actual editor event, so real input still breaks out at once. A frame
+  more than a period late re-bases instead of banking a debt of instant frames. Scripted and
+  benchmark runs (`--frames N`) are not paced, so their throughput measurements are unchanged.
+- Changed/deleted: modified `src/editor/run.zig` (`refreshPeriodNs`, `paceFrame`, the pacing target),
+  `src/platform/sdl.zig` (deadline loop in `pump`), `AGENTS.md`, `GOAL.md`. Nothing created or
+  deleted.
+- Verified (exact):
+  - Continuous typing of the same 176-character sentence: interactive **frame p50 8.37ms (119 fps)**
+    against **0.45ms (2200 fps)** on the unpaced `--frames` path. 8.37ms is one 120Hz period.
+  - p99 input→submit **0.82ms**, better than both the 2.89ms it measured with idle-skipping alone and
+    the 3.96ms of the unpaced path: a submit no longer queues behind frames nobody will see. Well
+    inside the <5ms contract.
+  - Idle CPU 1.2% of one core over a 10s window (was 16.3% before any of this work).
+  - `zig build test --summary all` → `403/403 tests passed`, no leaks, including a new test pinning
+    `refreshPeriodNs` (120Hz → 8_333_333ns; 0/1/negative/2000Hz/NaN/inf → no pacing) and `paceFrame`
+    across first frame, on-schedule, exactly-a-full-period, far-behind re-base, a 10Hz display
+    clamped to the 16ms idle timeout, and the no-usable-period case.
+  - A captured frame from a paced interactive session renders the typed text correctly and the
+    matching Ctrl+S wrote `ABCDEFGHstart` to disk, so pacing did not cost input or drawing.
+- Notes/deviations:
+  - The first attempt paced off `frame_end - frame_start` and produced a clean-looking 8.19ms median
+    that was actually a mix of ~0.5ms drawn frames and 16ms idle ones. Median frame time is a
+    misleading statistic for a loop with two modes; the honest measurement was typing continuously so
+    every frame is a drawn frame.
+  - MAILBOX is kept. Pacing gives the frame rate FIFO would give without blocking in the presenter,
+    and the deadline loop means input still wakes the editor immediately, which is the whole reason
+    MAILBOX was chosen in the first place.
+
+## 2026-09-08 — An idle editor stops drawing: 2720 fps down to the caret blink
+- Phase: 5.5 — Goal: reported by the user ("1 editor uses 90% of gpu, is that normal?")
+- Did: it was not normal. An untouched session rendered **2720 frames per second** on a 120Hz
+  display (3000 frames in 1103ms, measured) — about 96% of that work thrown away by the compositor,
+  with MAILBOX present mode never throttling it and nothing in the loop asking whether anything had
+  changed. Now an interactive frame is drawn only when it would differ from what is already on
+  screen: `Batcher.fingerprintExcluding` hashes everything emitted this frame and the loop compares
+  it against the last frame actually drawn. When they match it skips the draw and `pump` blocks in
+  `SDL_WaitEventTimeout(16ms)` rather than spinning. Hashing the DRAW INPUT instead of tracking
+  which subsystem dirtied what means there is no signal to forget — anything visible is in the batch
+  — and a hash mismatch can only cause an extra draw, never a stale screen. A resize, a device-loss
+  recovery and the first frame force one through. Scripted/benchmark runs (`--frames N`) never idle,
+  so every existing measurement and capture is unchanged. `run` reports `idle_frames=N`.
+- Changed/deleted: modified `src/platform/sdl.zig` (event handling extracted to `handleEvent`, shared
+  by a new blocking wait and the drain loop; `idle_wait_ms`), `src/ui/batcher.zig` (`mark`,
+  `fingerprintExcluding`), `src/editor/run.zig`, `AGENTS.md`, `GOAL.md`. No files created or deleted.
+- Verified (exact):
+  - Before: 3000 frames in 1103 ms = 2720 fps with no input at all, on `vsync=120Hz`.
+  - After: idle CPU **1.6% of one core** over a 10s window (0.16s), against **16.3%** for the same
+    session with idling disabled (`--frames 100000`). Steady-state drawing is the caret blink's
+    ~2/s. GPU busy percent could not be read directly on this machine (Intel Arc Pro 130T,
+    `intel_gpu_top` not installed), so the evidence is the draw rate and CPU, not a GPU counter.
+  - Latency did not regress — it improved, because the GPU is no longer saturated with discarded
+    frames: p99 input→submit **2.89ms idling** vs **3.96ms always-drawing** on the same scripted
+    typing, both inside the <5ms contract.
+  - `zig build test --summary all` → `402/402 tests passed`, no leaks. A captured frame from an
+    idling interactive session shows the typed text on screen, and a scripted type+save in an
+    interactive (idling) session wrote the file, so input still flows and pixels still land.
+- Notes/deviations:
+  - The first attempt hashed the whole batch and barely helped (16.3% → 12.6%). The reason is worth
+    remembering: the latency overlay prints `photonEstimateMs(..., acquire_wait_ns)`, which changes
+    on every present — the HUD reports the cost of drawing, so drawing it changes it, and the editor
+    stayed awake forever describing its own redraws. The overlay's emission is now bracketed by two
+    `Batcher.mark()`s and excluded from the comparison, so it updates on frames that were drawn for
+    some other reason and freezes when the screen is still. That is also the honest reading: it
+    describes frames that are happening.
+  - Not done, and tracked in GOAL.md: the ~62 wakeups/second still rebuild the display list and
+    batch before discovering it is identical. That is the remaining 1.6%; skipping the build needs
+    real dirty tracking, which is exactly the fragile thing this approach was chosen to avoid.
+
+## 2026-09-08 — Buffers follow the file: external writes are adopted, not announced
+- Phase: 5.5 — Goal: requested directly (external tools/LLMs rewrite files; the editor should just
+  show the new content, no reload prompt)
+- Did: the open file's identity is re-stat'd every 250ms off the hot path
+  (`persistence.SourceStamp` — inode, size and mtime, because an atomic-replace save swaps the
+  inode, so mtime alone would miss it). When it moves, `adoptExternalChange` reads the file and
+  applies the difference; `changedRange` trims the common prefix and suffix (pulled back to UTF-8
+  boundaries) so rewriting one function produces a transaction the size of that function. It goes
+  through the command layer as ONE transaction, so there is no prompt AND no loss: `Ctrl+Z` restores
+  the user's version and continues into their earlier history. Background buffers carry their stamp
+  and adopt on switch-in. Our own saves re-stamp, so a save is never mistaken for someone else's
+  write. A live staged or reviewed AI edit defers adoption and leaves the stamp alone so the next
+  check retries — its hunks were computed against the old text. `Journal.rebase` moves the WAL's
+  base hash to the adopted content through the worker request ring (`worker_base_hash` is
+  worker-owned; writing it from the frame thread would be a data race), with `poll` retrying if the
+  ring was full, so crash recovery after a reload recovers from what the file actually holds.
+  `run --file` reports `external_reloads=N`, and the status bar says
+  "file changed on disk — reloaded (Ctrl+Z restores your version)".
+- Changed/deleted: modified `src/editor/persistence.zig`, `src/editor/run.zig`,
+  `src/editor/buffers.zig`, `src/editor/highlight.zig`, `AGENTS.md`, `GOAL.md`, `EXTENDING.md`.
+  No files created or deleted.
+- Verified (exact):
+  - `zig build test --summary all` → `402/402 tests passed`, no leaks. New tests: `changedRange`
+    against append/prepend/middle/deletion/identical inputs plus the "aé" → "aè" case whose naive
+    common prefix stops inside a two-byte codepoint; adoption applying, being undoable back to the
+    exact local text, reporting `unchanged` for content the buffer already has, and `failed` for a
+    file that vanished; and a parked buffer adopting a file rewritten while it was in the background
+    with its local edit still one undo away.
+  - Live: a 2500-frame session on `agent.py` while an outside process atomically replaced the file
+    reported `external_reloads=1`, and the captured frame shows the agent's text in the document and
+    the reload message in the status bar.
+  - Round trip: `--script "type:LOCAL |wait:2000|C-z|wait:60|C-s|wait:200"` with an external
+    overwrite mid-run gave `external_reloads=1 explicit_saves=1` and left `LOCAL original` on disk —
+    the reload was adopted, one undo restored the local version, and saving afterwards worked, which
+    is what proves the journal rebase did not break the write path.
+  - Two real instances on one file: A (lock holder) typed and saved; B, which had opened the same
+    file read-only, reported `external_reloads=1` without being touched. That is the reported
+    scenario end to end.
+- Notes/deviations:
+  - Deliberate deviation from "discard local changes": the reload IS immediate and unconditional, as
+    asked, but it is applied as a transaction rather than a raw buffer swap. Same fluency, and the
+    replaced text is one keystroke away instead of gone. Nothing about it asks the user anything.
+  - Found and fixed a pre-existing leak this exercised: `Highlighter.destroy` freed `unsent_seed` and
+    drained results but never drained the REQUEST ring, so a queued full-reparse request's seed
+    leaked whenever the editor shut down with one pending (opening a file then quitting, for
+    instance). It now frees them after joining the worker.
+  - Detection is a 250ms stat rather than inotify. inotify would need a directory watch with
+    basename filtering to survive the atomic renames that saves are made of; one stat on a timer is
+    invisible in the frame budget and correct across renames by construction. Worth revisiting if
+    the watched set ever grows past a handful of paths.
+
+## 2026-09-08 — A file open in another nitro opens read-only instead of killing the editor
+- Phase: 5.5 — Goal: reported by the user
+- Did: `Journal.create` refused a file whose session lock another nitro process holds, and both
+  callers used `try`, so the raw `error.WouldBlock` escaped. At startup that meant
+  `nitro run --file main.py` built the whole GPU stack and then exited with `error: WouldBlock` and
+  no window; picking an already-open file from the picker propagated the same error out of the frame
+  loop and **killed a running session, losing every unsaved buffer**. Reading a file never needed the
+  lock — only the write-ahead save protocol does. So: `acquireSessionLock`'s errno-flavoured
+  `WouldBlock` is mapped to `error.AlreadyOpenElsewhere` at the `Journal.create` boundary, both open
+  paths catch exactly that and open the file with no journal, and a new per-buffer `read_only` flag
+  (parked and restored with the rest of the buffer's state) drives what the user is told: a startup
+  line on stderr, a status message on switch, `[read-only: open elsewhere]` in the status bar, and
+  `read-only` in the buffer list. A save attempt now says "another nitro session owns this file —
+  close it there to save here" rather than the generic no-path message, and the file is not written.
+  A read-only buffer's edits also count as modified again, so quitting still warns about them.
+- Changed/deleted: modified `src/editor/persistence.zig`, `src/editor/buffers.zig`,
+  `src/editor/run.zig`, `EXTENDING.md`, `GOAL.md`. No files created or deleted.
+- Verified (exact):
+  - `zig build test --summary all` → `399/399 tests passed`, including a new run test that holds the
+    lock with a real second `Journal` and asserts the locked file still opens with its true contents,
+    with `journal == null` and `read_only` set, and that the flag parks and restores across switches;
+    a new `formatStatusLeft` test for the read-only and read-only+modified markers; and the
+    persistence lock test updated to expect `error.AlreadyOpenElsewhere`.
+  - Reproduced both failures before the fix with `flock -x 9 … 9>FILE.nitro-lock`: startup printed
+    `error: WouldBlock`, and the mid-session picker switch printed the same and exited.
+  - After: startup prints `nitro: locked.py is open in another nitro session — opened read-only` and
+    runs; the picker switch opens `beta.txt` (content shown), typing `Z` and pressing Ctrl+S leaves
+    `beta.txt` byte-identical on disk, and a captured frame shows the status bar reading
+    `another nitro session owns this file — close it there to save here`.
+- Notes/deviations:
+  - The captured frame is what caught the real bug in the first fix: a SECOND, unconditional
+    `status_message = "this buffer has no file path"` further down the same frame overwrote the
+    correct message. The duplicate is gone; that reason is now stated in exactly one place.
+  - Not done, and tracked in GOAL.md: re-taking the lock once the other session exits. It requires
+    re-reading the file, which would silently overwrite whatever that session wrote, so it needs a
+    reload prompt first. Today the read-only view lasts until nitro restarts.
+
+## 2026-09-08 — REVISION: extensibility is a shipped API, not a deferred phase
+- Phase: 5.5 — Goal: requested directly
+- Rationale: GOAL.md's non-goals said "extensibility comes after the core experience is unmatched".
+  The user asked for a plugin system for language servers, settings and commands, and asked that
+  adding commands and keybinds be easy and encouraged. Shipping it now is a deliberate reversal of
+  the ordering, not of the non-goal itself: the marketplace half — discovery, distribution,
+  third-party sandboxing, versioning — stays out, and the extension surface is one local Lua file
+  the user writes themselves.
+- Changed: GOAL.md non-goals line marked `(REVISED 2026-09-08 — see PROGRESS.md)`.
+
+## 2026-09-08 — Extension API, buffer list, more modal editing, and a tested language-server set
+- Phase: 5.5 — Goal: requested directly (plugin system, buffer list, vim keys, tested LSPs)
+- Did:
+  - **Extensions.** `src/editor/extensions.zig` embeds one Lua 5.4 state whose whole public surface
+    is `src/editor/extensions.lua`: `editor.settings`, `editor.command`, `editor.bind`, `editor.on`
+    and `editor.language`. Names are nitro's own — no `BufWritePost`, no autocmd vocabulary.
+    Callbacks return requested actions (`insert`, `replace`, `notify`, `run`) which the runner
+    applies through the command layer, so an extension edit is undoable and UTF-8-checked. Every
+    entry point runs under `nitro_lua_call` (`src/editor/lua_budget.c`), a count hook that errors
+    out of a runaway callback instead of hanging the editor. `~/.config/nitro/init.lua` plus its
+    `plugins/` directory are the only code loaded; a project directory never executes anything.
+    Extension commands appear in the palette and on the `:` line beside the built-ins.
+  - **Language packages.** `src/extensions/languages.lua` carries 19 language/server entries and
+    `src/extensions/c/highlights.scm` the C highlight query the core used to embed; `editor.language`
+    can point a language at a tree-sitter grammar `.so` plus its own query, so highlighting is now
+    configuration with a core engine rather than a hard-coded language.
+  - **Buffers.** `src/editor/buffers.zig` keeps every opened file's `EditorState`, highlighter,
+    journal and modified flag. Opening a file swaps those wholesale instead of refusing the switch,
+    so unsaved work survives. `Ctrl+Shift+B`, `:buffers`/`:ls` and `:bn`/`:bp` reach the list;
+    quitting warns while any buffer is modified.
+  - **Language servers.** Spawned per opened file from the language table, re-pointed with
+    didClose/didOpen when the new file uses the same server command (`serverServes`) and only
+    restarted otherwise. The client now declares real capabilities, answers `workspace/configuration`
+    with `{}` per item, answers `window/workDoneProgress/create`, sends `shutdown`/`exit` before
+    teardown, inherits the environment, and keeps server stderr out of the editor's terminal.
+    A server that dies names itself once and points at `nitro lsp-check`; editing continues.
+  - **Modal editing.** Text objects (`iw`/`aw`/`i(`/`a{`/`i"`…, so `ciw`, `daw`, `di(` work) with
+    counts that multiply an operator count; `f`/`F`/`t`/`T` with `;`/`,`; `r`; `s`/`S`/`X`; `/` and
+    `?` search with `n`/`N` and `*`/`#`; `J`; `%`; `Ctrl+R` redo; `:w!`/`:wq!`/`:x!`/`:write`.
+  - **Tooling.** `nitro extensions` prints what a config actually loaded and names every keybind it
+    had to reject; `nitro lsp-check PATH [diagnostics|hover]` drives one real server through the
+    editor's own client; `tools/lsp/test.sh` runs the whole matrix; `tools/lsp/install.sh` installs
+    the pinned npm set; `install_arch_packages.sh --with-lsp` installs the distro half.
+- Changed/deleted: created `EXTENDING.md`, `src/editor/extensions.zig`, `src/editor/extensions.lua`,
+  `src/editor/lua_budget.c`, `src/editor/buffers.zig`, `src/lsp/check.zig`, `src/extensions/`
+  (`languages.lua`, `c/init.lua`, `c/highlights.scm`), `tools/lsp/` (`package.json`,
+  `package-lock.json`, `install.sh`, `test.sh`, 19 fixtures). Modified `build.zig`,
+  `install_arch_packages.sh`, `AGENTS.md`, `GOAL.md`, `src/main.zig`, `src/core/harness.zig`,
+  `src/editor/{run,modal,highlight,palette,picker,root}.zig`, `src/lsp/{client,protocol}.zig`,
+  `src/platform/sdl.zig`. Nothing deleted.
+- Verified (exact):
+  - `zig build test --summary all` → `397/397 tests passed` (369 editor + 28 sidecar), including new
+    tests for buffer switching preserving dirty text/cursor/undo/disk contents, text objects and
+    counts, search and find operators, extension commands editing through undo, a Lua instruction
+    budget, keybind precedence by mode and declaration order, and the server-reuse decision.
+  - `zig build -Doptimize=ReleaseFast` → exit 0; `zig fmt --check` clean on every file touched.
+  - `./tools/lsp/test.sh` → **15 passed, 1 failed, 3 skipped**. Passing, each spawn → initialize →
+    didOpen → real diagnostics → edit → diagnostics cleared → close: python, typescript,
+    typescriptreact, javascript, javascriptreact, json, jsonc, css, scss, less, yaml, c, cpp; hover:
+    html, shellscript. Skipped because not installed here: zls, gopls, lua-language-server. Failing:
+    rust-analyzer — this machine's `~/.cargo/bin/rust-analyzer` is a rustup shim for a component that
+    is not installed (`Unknown binary 'rust-analyzer' in official toolchain`), so the server exits at
+    startup. That is an environment fault the runner is right to report, and the editor survives it.
+  - Real-window smokes on this Hyprland session: `run --vim --frames 60 --file vim.txt --save-frame 40
+    --script "type:ciw|type:bye|escape|type:j|type:f,|type:di(|wait:5"` turned
+    `hello world` / `keep(this, line)` into `bye world` / `keep()` on disk. A 90-frame run typing `X`
+    into `alpha.txt`, switching to `beta.txt` through Ctrl+P, returning through Ctrl+Shift+B and
+    saving wrote `XAAA` with `beta.txt` untouched — the unsaved edit survived the round trip.
+    With a scratch `XDG_CONFIG_HOME`, a config defining a command, binding `Ctrl+Alt+W` to it and
+    requiring a `plugins/greet.lua` package loaded, and the scripted chord ran the command
+    (`nitro extension: wrapped`).
+- Notes/deviations:
+  - The empty `capabilities` object was why css/scss/less/typescript/javascript published no
+    diagnostics at all: servers gate features on what the client declares. Declaring the real set is
+    what turned those five from FAIL to PASS.
+  - Replying `null` to `workspace/configuration` crashed vscode-css-language-server inside its lint
+    settings (`Cannot read properties of null (reading 'validProperties')`). An empty object per item
+    is the compatible reply and is what the client sends now.
+  - bash-language-server lints only through `shellcheck`; without it, it publishes an empty
+    diagnostics array. The runner holds it to hover in that case and `--with-lsp` installs shellcheck.
+  - `typescript` had to be pinned to 5.9.3: 7.0.2 no longer ships the `tsserver` build
+    typescript-language-server 6.0.0 expects, and the bundle test is what caught it.
+  - `--script` keys now resolve through the user's keybind table before the built-in map, so a
+    scripted run exercises the same path a real keypress takes.
+
+## 2026-09-08 — Keep Vim visual caret modal
+- Phase: 6 — Goal: Non-modal selection: Shift+arrows, and mouse click/drag
+- Did: fixed block-caret classification so Vim normal, visual, and visual-line modes use character-width block carets; only insert and command-line modes use thin carets. Added a regression test.
+- Changed/deleted: modified `src/editor/run.zig` and `PROGRESS.md`. No files created or deleted.
+- Verified: `zig fmt --check src/editor/run.zig src/platform/sdl.zig` → pass; `zig build -Doptimize=ReleaseFast` → exit 0; `zig build test --summary all` → editor tests 361/361 pass, sidecar tests 23/28 pass with 5 localhost fake-server bind failures (`unexpected errno: 1`) imposed by this sandbox.
+- Notes/deviations: mouse drag intentionally enters Vim visual mode; modal navigation remains active and now matches the caret shape.
+
+## 2026-09-07 — Harden mouse event delivery
+- Phase: 6 — Goal: Non-modal selection: Shift+arrows, and mouse click/drag
+- Did: made button classification derive from SDL's event type, guarded the drawable/window DPI scale against transient zero or non-finite values, and added a polled SDL left-button fallback that synthesizes missing transitions and held-drag motion once per pump.
+- Changed/deleted: modified `src/platform/sdl.zig` and `src/editor/run.zig`. No files created or deleted.
+- Verified: `zig fmt --check src/platform/sdl.zig src/editor/run.zig` → pass; `zig build -Doptimize=ReleaseFast` → exit 0. The compositor was still unavailable for a live pointer smoke (`hyprctl eval` socket timeout), so this hardening is compile-verified but not visually exercised on this host.
+- Notes/deviations: normal SDL events remain the primary path; polling only emits a transition when its state differs from the event-updated state, and refreshes motion while the left button is held.
+
+## 2026-09-07 — Mouse editing and smooth wheel scrolling
+- Phase: 6 — Goal: Non-modal selection: Shift+arrows, and mouse click/drag
+- Did: added typed SDL mouse button, drag-motion, and normalized wheel events; left-click maps drawable coordinates back to UTF-8-safe document offsets, drag selection uses the existing `EditorState.selection_anchor`, and Vim drags promote the modal engine to visual mode. Shift+arrows/Home/End extend selections, plain navigation clears them, and typing/Backspace/Delete replace or remove a selection as one command-layer transaction. Wheel/trackpad deltas now target fractional document pixels and are rendered by the existing critically damped scroll spring until the next caret action resumes follow.
+- Changed/deleted: modified `src/core/harness.zig`, `src/editor/state.zig`, `src/editor/run.zig`, `src/platform/sdl.zig`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`. No files created or deleted.
+- Verified: `zig fmt --check src/core/harness.zig src/editor/state.zig src/editor/run.zig src/platform/sdl.zig` → pass; `zig build` and `zig build -Doptimize=ReleaseFast` → exit 0; source test binary in `zig build test --summary all` → 360/360 pass, including selection replacement/deletion, mouse hit-test, and fractional wheel-target tests. The separate sidecar test binary remains 23/28 because its five localhost fake-server tests fail to bind with `unexpected errno: 1` in this sandbox. `./zig-out/bin/nitro replay 7 200` and `./zig-out/bin/nitro stream` → exit 0 with deterministic replay and animation invariants green; `git diff --check` → pass.
+- Notes/deviations: a real SDL/Vulkan window smoke could not be launched because `hyprctl eval` returned `Couldn't set socket timeout (2)` on this session, so no compositor-routed visual capture was claimed. The editor binary remains platform-agnostic; mouse events are intercepted by the interactive runner and never alter headless replay hashes.
+
+## 2026-09-07 — Missing-file open and Vim block caret
+- Phase: 5.5 — Goal: editor essentials
+- Did: changed file-backed startup so an absent source is created exclusively as an empty regular file, then follows the existing load, journal, save, and LSP initialization path. Added a persistence regression test. The existing `--vim` modal mode now draws a block caret using the current codepoint's glyph advance in normal mode, including a space-width block at line end; insert and ordinary modes retain the thin caret.
+- Changed/deleted: modified `src/editor/persistence.zig`, `src/editor/run.zig`, and `PROGRESS.md`. No repository files created or deleted; the existing untracked `main.py` was left untouched.
+- Verified: `zig build test --summary all` → 384/384 pass; `zig build` and `zig build -Doptimize=ReleaseFast` exit 0; `zig fmt --check src/editor/persistence.zig src/editor/run.zig` passes. A 120-frame `--vim --file /tmp/nitro-missing-vim.py` smoke with `type:iabc|escape|wait:20` created the previously absent file, wrote 3 bytes, and the captured frame visibly showed `NORMAL` with a filled block caret. A 600-frame ReleaseFast Vim smoke measured frame p50=0.39ms, p99=2.45ms, max=2.56ms, input-process→submit p99=43.94ms over 5 samples; `resources=3/3`, validation-silent.
+- Notes/deviations: concurrent creation retries the no-symlink regular-file opener on `PathAlreadyExists`; missing parent directories still fail normally. No roadmap checkbox changed because this closes editor behavior rather than a new Phase 5 item.
+
+## 2026-09-07 — Multi-cursor editing on rope anchors
+- Phase: 5 — Goal: Multi-cursor on rope snapshots
+- Did: added right-gravity rope anchors for a primary cursor plus secondary cursors; Ctrl+Alt+Up/Down adds an adjacent-line cursor at the same byte column and Ctrl+Alt+Backspace removes the newest secondary cursor. Typing, deletion, newline, movement and Home/End operate on every cursor as one descending-offset transaction, with anchor-safe undo/redo and UTF-8 boundary preservation. The harness exposes arena-owned display cursor points, and the renderer draws committed-document secondary carets without changing the animated primary caret or IME anchor.
+- Changed/deleted: modified `src/editor/state.zig`, `src/core/harness.zig`, `src/platform/sdl.zig`, `src/editor/run.zig`, `GOAL.md`, `AGENTS.md`, and `PROGRESS.md`. No files created or deleted.
+- Verified: `zig build test --summary all` → 382/382 pass; `zig build` and `zig build -Doptimize=ReleaseFast` exit 0; `zig fmt --check src/editor/state.zig src/core/harness.zig src/platform/sdl.zig src/editor/run.zig` passes. A 600-frame ReleaseFast GPU smoke using scripted multi-cursor insertion measured frame p50=0.45ms, p99=1.62ms, max=1.75ms, input-process→submit p99=1.70ms over 120 input samples; `resources=3/3`, validation-silent, and the captured settled frame visibly showed `aX` and `bX` with a caret after each.
+- Notes/deviations: the legacy primary `cursor` cache and seam contract remain for existing staging, modal, ghost and persistence callers; secondary display points are omitted from the existing replay hash so single-cursor fingerprints stay stable. Secondary carets are suppressed during staged, ghost and review previews because those presentation documents have different line maps.
 
 ## 2026-09-06 — Write down what is left
 - Phase: bookkeeping — Goal: enumerate open work so the next session starts from a list, not a read

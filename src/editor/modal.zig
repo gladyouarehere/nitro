@@ -43,6 +43,7 @@ pub const Effect = union(enum) {
     change: Range,
     /// Insert `text` at `at`, leaving the cursor after it.
     insert: Insert,
+    replace: struct { range: Range, text: []const u8 },
     /// Insert `text` at `at` and enter insert mode (o, O).
     open: Insert,
     undo,
@@ -64,6 +65,90 @@ pub const Effect = union(enum) {
 };
 
 const CharClass = enum { space, word, punct };
+
+fn objectClass(ch: u8, big: bool) CharClass {
+    const kind = classOf(ch);
+    return if (big and kind != .space) .word else kind;
+}
+
+/// Resolve a text object to a half-open byte range, shared by d/c/y.
+fn textObject(text: []const u8, offset: usize, key: u8, around: bool, count: usize) ?Effect.Range {
+    if (text.len == 0) return null;
+    const cursor = @min(offset, text.len - 1);
+    if (key == 'w' or key == 'W') {
+        const big = key == 'W';
+        var start = cursor;
+        var end = cursor + 1;
+        const kind = objectClass(text[cursor], big);
+        while (start > 0 and objectClass(text[start - 1], big) == kind) start -= 1;
+        while (end < text.len and objectClass(text[end], big) == kind) end += 1;
+        var left = count;
+        while (left > 1 and end < text.len) : (left -= 1) {
+            while (end < text.len and classOf(text[end]) == .space) end += 1;
+            if (end < text.len) {
+                const next = objectClass(text[end], big);
+                while (end < text.len and objectClass(text[end], big) == next) end += 1;
+            }
+        }
+        if (around) {
+            const before = end;
+            while (end < text.len and (text[end] == ' ' or text[end] == '\t')) end += 1;
+            if (end == before) while (start > 0 and (text[start - 1] == ' ' or text[start - 1] == '\t')) {
+                start -= 1;
+            };
+        }
+        return .{ .start = start, .end = end };
+    }
+    const pair: [2]u8 = switch (key) {
+        '(', ')', 'b' => .{ '(', ')' },
+        '[', ']' => .{ '[', ']' },
+        '{', '}', 'B' => .{ '{', '}' },
+        '<', '>' => .{ '<', '>' },
+        '"', '\'', '`' => .{ key, key },
+        else => return null,
+    };
+    if (pair[0] == pair[1]) {
+        var at = lineStart(text, cursor);
+        const limit = lineEnd(text, cursor);
+        var start: ?usize = null;
+        while (at < limit) : (at += 1) {
+            if (text[at] == '\\') {
+                at += 1;
+                continue;
+            }
+            if (text[at] != pair[0]) continue;
+            if (start) |begin| {
+                if (cursor <= at) return .{ .start = begin + @intFromBool(!around), .end = at + @intFromBool(around) };
+                start = null;
+            } else start = at;
+        }
+        return null;
+    }
+    var start = cursor + 1;
+    var depth: usize = 0;
+    while (start > 0) {
+        start -= 1;
+        if (text[start] == pair[1] and start != cursor) depth += 1;
+        if (text[start] != pair[0]) continue;
+        if (depth != 0) {
+            depth -= 1;
+            continue;
+        }
+        var end = start + 1;
+        var nested: usize = 0;
+        while (end < text.len) : (end += 1) {
+            if (text[end] == pair[0]) nested += 1;
+            if (text[end] == pair[1]) {
+                if (nested == 0) {
+                    if (end >= cursor) return .{ .start = start + @intFromBool(!around), .end = end + @intFromBool(around) };
+                    break;
+                }
+                nested -= 1;
+            }
+        }
+    }
+    return null;
+}
 
 fn classOf(ch: u8) CharClass {
     if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r') return .space;
@@ -159,6 +244,15 @@ pub const Modal = struct {
     operator: ?u8 = null,
     /// A `g` waiting for its second key.
     pending_g: bool = false,
+    pending_object: ?bool = null,
+    operator_count: usize = 1,
+    pending_find: ?u8 = null,
+    last_find: ?struct { kind: u8, target: u8 } = null,
+    pending_replace: bool = false,
+    replacement: [1]u8 = undefined,
+    search_direction: ?bool = null,
+    last_search: std.ArrayList(u8) = .empty,
+    search_forward: bool = true,
     /// The unnamed register, and whether it holds whole lines.
     register: std.ArrayList(u8) = .empty,
     register_linewise: bool = false,
@@ -172,6 +266,7 @@ pub const Modal = struct {
     pub fn deinit(self: *Modal) void {
         self.register.deinit(self.allocator);
         self.command.deinit(self.allocator);
+        self.last_search.deinit(self.allocator);
     }
 
     /// Name for the status bar. Empty when modal editing is off, so the bar
@@ -200,6 +295,11 @@ pub const Modal = struct {
         self.count = 0;
         self.operator = null;
         self.pending_g = false;
+        self.pending_object = null;
+        self.operator_count = 1;
+        self.pending_find = null;
+        self.pending_replace = false;
+        self.search_direction = null;
         self.command.clearRetainingCapacity();
         if (was_visual) return .select_clear;
         if (was_insert and view.cursor > lineStart(view.text, view.cursor)) {
@@ -238,20 +338,46 @@ pub const Modal = struct {
     /// Enter in the command line runs it.
     pub fn commandSubmit(self: *Modal) Effect {
         if (self.mode != .command_line) return .passthrough;
-        const line = self.command.items;
-        const effect: Effect = if (std.mem.eql(u8, line, "w"))
+        const line = std.mem.trim(u8, self.command.items, " \t");
+        const effect: Effect = if (std.mem.eql(u8, line, "w") or std.mem.eql(u8, line, "w!") or std.mem.eql(u8, line, "write"))
             .save
         else if (std.mem.eql(u8, line, "q"))
             .quit
         else if (std.mem.eql(u8, line, "q!"))
             .quit_discard
-        else if (std.mem.eql(u8, line, "wq") or std.mem.eql(u8, line, "x"))
+        else if (std.mem.eql(u8, line, "wq") or std.mem.eql(u8, line, "x") or std.mem.eql(u8, line, "wq!") or std.mem.eql(u8, line, "x!"))
             .save_and_quit
         else
             .unknown_command;
         self.command.clearRetainingCapacity();
         self.mode = .normal;
         return effect;
+    }
+
+    pub fn submit(self: *Modal, view: View) !Effect {
+        if (self.search_direction) |direction| {
+            self.search_direction = null;
+            self.mode = .normal;
+            self.search_forward = direction;
+            if (self.command.items.len != 0) {
+                self.last_search.clearRetainingCapacity();
+                try self.last_search.appendSlice(self.allocator, self.command.items);
+            }
+            self.command.clearRetainingCapacity();
+            return self.search(view, direction);
+        }
+        return self.commandSubmit();
+    }
+
+    fn search(self: *Modal, view: View, direction: bool) Effect {
+        const pattern = self.last_search.items;
+        if (pattern.len == 0 or view.text.len == 0) return .none;
+        const cursor = @min(view.cursor, view.text.len);
+        const target = if (direction)
+            std.mem.indexOfPos(u8, view.text, @min(cursor + 1, view.text.len), pattern) orelse std.mem.indexOf(u8, view.text, pattern)
+        else
+            std.mem.lastIndexOf(u8, view.text[0..cursor], pattern) orelse std.mem.lastIndexOf(u8, view.text, pattern);
+        return if (target) |at| .{ .move = at } else .none;
     }
 
     /// The `:` line as typed, for the status bar.
@@ -268,14 +394,40 @@ pub const Modal = struct {
     }
 
     fn takeCount(self: *Modal, default: usize) usize {
-        const value = if (self.count == 0) default else self.count;
+        const value = @min(100000, (if (self.count == 0) default else self.count) *| self.operator_count);
         self.count = 0;
+        self.operator_count = 1;
         return value;
     }
 
     fn normalKey(self: *Modal, view: View, ch: u8) !Effect {
         const text = view.text;
         const cursor = @min(view.cursor, text.len);
+
+        if (self.pending_replace) {
+            self.pending_replace = false;
+            if (ch >= 128 or cursor >= lineEnd(text, cursor)) return .none;
+            self.replacement[0] = ch;
+            return .{ .replace = .{ .range = .{ .start = cursor, .end = forward(text, cursor, 1) }, .text = &self.replacement } };
+        }
+        if (self.pending_find) |kind| {
+            self.pending_find = null;
+            self.last_find = .{ .kind = kind, .target = ch };
+            return self.findCharacter(view, kind, ch);
+        }
+
+        if (self.pending_object) |around| {
+            self.pending_object = null;
+            const op = self.operator orelse return .none;
+            self.operator = null;
+            const amount = self.takeCount(1);
+            const range = textObject(text, cursor, ch, around, amount) orelse return .none;
+            return self.rangeOperator(view, op, range, false);
+        }
+        if (self.operator != null and (ch == 'i' or ch == 'a')) {
+            self.pending_object = ch == 'a';
+            return .none;
+        }
 
         if (self.pending_g) {
             self.pending_g = false;
@@ -287,11 +439,75 @@ pub const Modal = struct {
         }
         // A leading zero is the "start of line" motion; later zeros are digits.
         if (ch >= '1' and ch <= '9' or (ch == '0' and self.count != 0)) {
-            self.count = self.count * 10 + (ch - '0');
+            self.count = @min(100000, self.count *| 10 +| (ch - '0'));
             return .none;
         }
 
         switch (ch) {
+            'f', 'F', 't', 'T' => {
+                self.pending_find = ch;
+                return .none;
+            },
+            ';', ',' => {
+                const previous = self.last_find orelse return .none;
+                const kind = if (ch == ';') previous.kind else switch (previous.kind) {
+                    'f' => @as(u8, 'F'),
+                    'F' => @as(u8, 'f'),
+                    't' => @as(u8, 'T'),
+                    else => @as(u8, 't'),
+                };
+                return self.findCharacter(view, kind, previous.target);
+            },
+            'r' => {
+                self.pending_replace = true;
+                return .none;
+            },
+            '/', '?' => {
+                self.mode = .command_line;
+                self.search_direction = ch == '/';
+                self.command.clearRetainingCapacity();
+                return .none;
+            },
+            'n', 'N' => return self.search(view, if (ch == 'n') self.search_forward else !self.search_forward),
+            '*', '#' => {
+                const range = textObject(text, cursor, 'w', false, 1) orelse return .none;
+                self.last_search.clearRetainingCapacity();
+                try self.last_search.appendSlice(self.allocator, text[range.start..range.end]);
+                self.search_forward = ch == '*';
+                return self.search(view, self.search_forward);
+            },
+            'J' => {
+                const end = lineEnd(text, cursor);
+                if (end >= text.len) return .none;
+                var next = end + 1;
+                while (next < text.len and (text[next] == ' ' or text[next] == '\t')) next += 1;
+                return .{ .replace = .{ .range = .{ .start = end, .end = next }, .text = " " } };
+            },
+            '%' => {
+                var at = cursor;
+                while (at < lineEnd(text, cursor) and std.mem.indexOfScalar(u8, "()[]{}", text[at]) == null) at += 1;
+                if (at >= text.len) return .none;
+                const pair_index = std.mem.indexOfScalar(u8, "()[]{}", text[at]) orelse return .none;
+                const opening = pair_index % 2 == 0;
+                const partner = "()[]{}"[if (opening) pair_index + 1 else pair_index - 1];
+                const original = text[at];
+                var depth: usize = 0;
+                while (true) {
+                    if (opening) {
+                        if (at + 1 >= text.len) break;
+                        at += 1;
+                    } else {
+                        if (at == 0) break;
+                        at -= 1;
+                    }
+                    if (text[at] == original) depth += 1;
+                    if (text[at] == partner) {
+                        if (depth == 0) return self.applyMotion(view, if (self.operator != null and opening) at + 1 else at, false);
+                        depth -= 1;
+                    }
+                }
+                return .none;
+            },
             'g' => {
                 self.pending_g = true;
                 return .none;
@@ -355,10 +571,14 @@ pub const Modal = struct {
                     return try self.lineOperator(view, ch, self.takeCount(1));
                 }
                 self.operator = ch;
+                self.operator_count = self.takeCount(1);
                 return .none;
             },
             'D' => return try self.rangeOperator(view, 'd', .{ .start = cursor, .end = lineEnd(text, cursor) }, false),
             'C' => return try self.rangeOperator(view, 'c', .{ .start = cursor, .end = lineEnd(text, cursor) }, false),
+            's' => return try self.rangeOperator(view, 'c', .{ .start = cursor, .end = forward(text, cursor, self.takeCount(1)) }, false),
+            'S' => return try self.lineOperator(view, 'c', self.takeCount(1)),
+            'X' => return try self.rangeOperator(view, 'd', .{ .start = backward(text, cursor, self.takeCount(1)), .end = cursor }, false),
             'Y' => return try self.lineOperator(view, 'y', self.takeCount(1)),
             'x' => {
                 if (self.selecting()) {
@@ -412,7 +632,12 @@ pub const Modal = struct {
                 self.command.clearRetainingCapacity();
                 return .none;
             },
-            else => return .none,
+            else => {
+                self.operator = null;
+                self.count = 0;
+                self.operator_count = 1;
+                return .none;
+            },
         }
     }
 
@@ -431,6 +656,31 @@ pub const Modal = struct {
             return try self.rangeOperator(view, operator, .{ .start = first, .end = last }, true);
         }
         return try self.rangeOperator(view, operator, .{ .start = start, .end = end }, false);
+    }
+
+    fn findCharacter(self: *Modal, view: View, kind: u8, target: u8) !Effect {
+        var at = @min(view.cursor, view.text.len);
+        const positive = kind == 'f' or kind == 't';
+        var steps = self.takeCount(1);
+        while (steps > 0) : (steps -= 1) {
+            if (positive) {
+                at = std.mem.indexOfScalarPos(u8, view.text[0..lineEnd(view.text, at)], @min(at + 1, view.text.len), target) orelse {
+                    self.operator = null;
+                    return .none;
+                };
+            } else {
+                const start = lineStart(view.text, at);
+                const found = std.mem.lastIndexOfScalar(u8, view.text[start..at], target) orelse {
+                    self.operator = null;
+                    return .none;
+                };
+                at = start + found;
+            }
+        }
+        if (kind == 't') at = backward(view.text, at, 1);
+        if (kind == 'T') at = forward(view.text, at, 1);
+        if (self.operator != null and positive) at = forward(view.text, at, 1);
+        return self.applyMotion(view, at, false);
     }
 
     fn verticalMotion(self: *Modal, view: View, delta: isize) !Effect {
@@ -933,4 +1183,40 @@ test "operators and motions survive an empty document" {
         }
     }
     try testing.expectEqual(Mode.normal, modal.mode);
+}
+
+test "operator text objects preserve separators and multiply counts" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const change = try press(&modal, "one two three", 5, "ciw");
+    try testing.expectEqual(Effect.Range{ .start = 4, .end = 7 }, change.change);
+    try testing.expectEqual(Mode.insert, modal.mode);
+    try testing.expectEqualStrings("two", modal.register.items);
+    _ = modal.escape(.{ .text = "", .cursor = 0 });
+    const around = try press(&modal, "one two three", 5, "daw");
+    try testing.expectEqual(Effect.Range{ .start = 4, .end = 8 }, around.delete);
+    const multiple = try press(&modal, "a b c d e f g", 0, "2d3w");
+    try testing.expectEqualStrings("a b c d e f ", modal.register.items);
+    try testing.expectEqual(@as(usize, 12), multiple.delete.end);
+    const nested = try press(&modal, "f(a, (b + c))", 7, "di(");
+    try testing.expectEqualStrings("b + c", modal.register.items);
+    try testing.expectEqual(Effect.Range{ .start = 6, .end = 11 }, nested.delete);
+    const quoted = try press(&modal, "x = \"hello\";", 7, "ci\"");
+    try testing.expectEqualStrings("hello", modal.register.items);
+    try testing.expectEqual(Effect.Range{ .start = 5, .end = 10 }, quoted.change);
+}
+
+test "search wraps and find operators include their target" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const found = try press(&modal, "abc.def", 0, "df.");
+    try testing.expectEqual(Effect.Range{ .start = 0, .end = 4 }, found.delete);
+    _ = try press(&modal, "one two one", 0, "/one");
+    try testing.expectEqual(@as(usize, 8), (try modal.submit(.{ .text = "one two one", .cursor = 0 })).move);
+    try testing.expectEqual(@as(usize, 0), (try press(&modal, "one two one", 8, "n")).move);
+    try testing.expectEqual(@as(usize, 8), (try press(&modal, "one two one", 0, "N")).move);
+    _ = try press(&modal, "", 0, ":w!");
+    try testing.expectEqual(Effect.save, modal.commandSubmit());
 }

@@ -55,17 +55,26 @@ pub const TokenKind = enum(u8) { none, comment, keyword, type, string, number, f
 /// One highlighted byte range over the document the worker last parsed.
 pub const TokenSpan = struct { start: usize, end: usize, kind: TokenKind };
 
-/// Maps a query capture name to a token class. Unknown captures (and the
-/// upstream `@variable` capture, which would repaint every identifier) fall
-/// back to `null` = unpainted. Mirrors the query below one-to-one.
+pub const Grammar = struct {
+    library: ?[]const u8 = null,
+    symbol: ?[:0]const u8 = null,
+    query: []const u8 = highlights_scm,
+};
+
+/// Maps standard tree-sitter highlight capture families to nitro's compact
+/// token palette. Qualifiers such as `@keyword.return` and
+/// `@function.method.call` intentionally inherit their root capture. Unknown
+/// captures (especially `@variable`, which would repaint every identifier)
+/// stay unpainted.
 fn kindForCapture(name: []const u8) ?TokenKind {
-    if (std.mem.eql(u8, name, "keyword")) return .keyword;
-    if (std.mem.eql(u8, name, "type")) return .type;
-    if (std.mem.eql(u8, name, "string")) return .string;
-    if (std.mem.eql(u8, name, "number")) return .number;
-    if (std.mem.eql(u8, name, "comment")) return .comment;
-    if (std.mem.eql(u8, name, "function") or std.mem.eql(u8, name, "function.special")) return .function;
-    if (std.mem.eql(u8, name, "constant")) return .constant;
+    const family = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+    if (std.mem.eql(u8, family, "keyword")) return .keyword;
+    if (std.mem.eql(u8, family, "type") or std.mem.eql(u8, family, "module")) return .type;
+    if (std.mem.eql(u8, family, "string") or std.mem.eql(u8, family, "character")) return .string;
+    if (std.mem.eql(u8, family, "number") or std.mem.eql(u8, family, "float")) return .number;
+    if (std.mem.eql(u8, family, "comment")) return .comment;
+    if (std.mem.eql(u8, family, "function") or std.mem.eql(u8, family, "method") or std.mem.eql(u8, family, "constructor")) return .function;
+    if (std.mem.eql(u8, family, "constant") or std.mem.eql(u8, family, "boolean")) return .constant;
     return null;
 }
 
@@ -75,34 +84,7 @@ fn kindForCapture(name: []const u8) ?TokenKind {
 /// is dropped — and the operator/delimiter/property/label/variable rules are
 /// omitted because unpainted text IS the default color). Captures are exactly
 /// the set `kindForCapture` maps.
-const highlights_scm =
-    \\(comment) @comment
-    \\
-    \\[
-    \\  "break" "case" "const" "continue" "default" "do" "else" "enum"
-    \\  "extern" "for" "goto" "if" "inline" "return" "sizeof" "static"
-    \\  "struct" "switch" "typedef" "union" "volatile" "while"
-    \\] @keyword
-    \\
-    \\(preproc_directive) @keyword
-    \\(preproc_function_def name: (identifier) @function.special)
-    \\
-    \\[
-    \\  (string_literal) (system_lib_string) (char_literal)
-    \\] @string
-    \\
-    \\(number_literal) @number
-    \\(null) @constant
-    \\
-    \\(type_identifier) @type
-    \\(primitive_type) @type
-    \\(sized_type_specifier) @type
-    \\
-    \\(call_expression function: (identifier) @function)
-    \\(call_expression function: (field_expression field: (field_identifier) @function))
-    \\(function_declarator declarator: (identifier) @function)
-    \\
-;
+const highlights_scm = @embedFile("../extensions/c/highlights.scm");
 
 // ---------------------------------------------------------------------------
 // Handoff records
@@ -206,6 +188,7 @@ pub const Highlighter = struct {
 
     // -- C state: worker thread only (once the thread exists) ---------------
     parser: *ts.TSParser,
+    library: ?std.DynLib = null,
     query: *ts.TSQuery,
     query_cursor: *ts.TSQueryCursor,
     tree: ?*ts.TSTree = null,
@@ -246,6 +229,10 @@ pub const Highlighter = struct {
     /// parse worker; tests pass `false` and drive `processRequests`
     /// synchronously for determinism.
     pub fn create(allocator: std.mem.Allocator, threaded: bool) !*Highlighter {
+        return createGrammar(allocator, threaded, .{});
+    }
+
+    pub fn createGrammar(allocator: std.mem.Allocator, threaded: bool, grammar: Grammar) !*Highlighter {
         const self = try allocator.create(Highlighter);
         errdefer allocator.destroy(self);
         self.* = .{
@@ -256,14 +243,20 @@ pub const Highlighter = struct {
         };
         self.parser = ts.ts_parser_new() orelse return error.ParserInitFailed;
         errdefer ts.ts_parser_delete(self.parser);
-        const language = tree_sitter_c() orelse return error.LanguageMissing;
+        errdefer if (self.library) |*lib| lib.close();
+        const language = if (grammar.library) |path| blk: {
+            self.library = try std.DynLib.open(path);
+            const symbol = grammar.symbol orelse return error.LanguageMissing;
+            const entry = self.library.?.lookup(*const fn () callconv(.c) ?*const ts.TSLanguage, symbol) orelse return error.LanguageMissing;
+            break :blk entry() orelse return error.LanguageMissing;
+        } else tree_sitter_c() orelse return error.LanguageMissing;
         if (!ts.ts_parser_set_language(self.parser, language)) return error.LanguageMissing;
 
         var error_offset: u32 = 0;
         self.query = ts.ts_query_new(
             language,
-            highlights_scm.ptr,
-            @intCast(highlights_scm.len),
+            grammar.query.ptr,
+            @intCast(grammar.query.len),
             &error_offset,
             &query_error_type,
         ) orelse {
@@ -292,6 +285,11 @@ pub const Highlighter = struct {
         if (self.current) |res| self.allocator.free(res.tokens);
         self.current = null;
         while (self.results.pop()) |res| self.allocator.free(res.tokens);
+        // A queued full-reparse request owns its seed until the worker consumes
+        // it; the worker is joined above, so nothing else will ever free these.
+        while (self.requests.pop()) |req| {
+            if (req.seed) |seed| self.allocator.free(seed);
+        }
         if (self.unsent_seed) |seed| self.allocator.free(seed);
         self.unsent_seed = null;
         self.pending.deinit(self.allocator);
@@ -301,6 +299,7 @@ pub const Highlighter = struct {
         ts.ts_query_cursor_delete(self.query_cursor);
         ts.ts_query_delete(self.query);
         ts.ts_parser_delete(self.parser);
+        if (self.library) |*lib| lib.close();
         self.allocator.destroy(self);
     }
 
@@ -523,31 +522,105 @@ pub const Highlighter = struct {
         }
     }
 
-    /// Runs the highlights query over the current tree and returns the
-    /// captured spans sorted ascending by start (equal starts: longer span
-    /// first, so the more specific shorter span wins the overlap in
-    /// `lineKinds`).
-    fn collectCaptures(self: *Highlighter) ![]TokenSpan {
-        var spans: std.ArrayList(TokenSpan) = .empty;
-        errdefer spans.deinit(self.allocator);
+/// The C query API intentionally leaves predicate evaluation to the host.
+/// Standard highlight queries use predicates for identifiers such as Lua's
+/// `self`, built-in names, and constants. Applying their captures without
+/// evaluating the predicate paints every identifier in the match. We support
+/// the exact-name predicates and reject regex/unknown predicates rather than
+/// silently widening their scope.
+fn queryString(self: *Highlighter, value_id: u32) []const u8 {
+    var len: u32 = 0;
+    const ptr = ts.ts_query_string_value_for_id(self.query, value_id, &len);
+    return ptr[0..len];
+}
 
-        ts.ts_query_cursor_exec(self.query_cursor, self.query, ts.ts_tree_root_node(self.tree.?));
-        var match: ts.TSQueryMatch = undefined;
-        while (ts.ts_query_cursor_next_match(self.query_cursor, &match)) {
-            for (match.captures[0..match.capture_count]) |cap| {
-                var name_len: u32 = 0;
-                const name_ptr = ts.ts_query_capture_name_for_id(self.query, cap.index, &name_len);
-                const kind = kindForCapture(name_ptr[0..name_len]) orelse continue;
-                const start: usize = ts.ts_node_start_byte(cap.node);
-                const end: usize = ts.ts_node_end_byte(cap.node);
-                if (end > start) try spans.append(self.allocator, .{ .start = start, .end = end, .kind = kind });
+fn captureText(self: *Highlighter, match: *const ts.TSQueryMatch, capture_id: u32) ?[]const u8 {
+    if (match.capture_count == 0 or match.captures == null) return null;
+    for (match.captures[0..match.capture_count]) |capture| {
+        if (capture.index != capture_id) continue;
+        const start: usize = ts.ts_node_start_byte(capture.node);
+        const end: usize = ts.ts_node_end_byte(capture.node);
+        if (end <= self.source.items.len) return self.source.items[start..end];
+        return null;
+    }
+    return null;
+}
+
+fn predicatesMatch(self: *Highlighter, match: *const ts.TSQueryMatch) bool {
+    var step_count: u32 = 0;
+    const steps = ts.ts_query_predicates_for_pattern(self.query, match.pattern_index, &step_count) orelse return true;
+    var index: usize = 0;
+    while (index < step_count) {
+        if (steps[index].type == ts.TSQueryPredicateStepTypeDone) {
+            index += 1;
+            continue;
+        }
+        if (steps[index].type != ts.TSQueryPredicateStepTypeString) return false;
+        const operator = self.queryString(steps[index].value_id);
+        index += 1;
+
+        var capture_id: ?u32 = null;
+        var values: [16][]const u8 = undefined;
+        var value_count: usize = 0;
+        while (index < step_count and steps[index].type != ts.TSQueryPredicateStepTypeDone) : (index += 1) {
+            switch (steps[index].type) {
+                ts.TSQueryPredicateStepTypeCapture => {
+                    if (capture_id == null) capture_id = steps[index].value_id;
+                },
+                ts.TSQueryPredicateStepTypeString => {
+                    if (value_count == values.len) return false;
+                    values[value_count] = self.queryString(steps[index].value_id);
+                    value_count += 1;
+                },
+                ts.TSQueryPredicateStepTypeDone => unreachable,
+                else => return false,
             }
         }
-
-        const out = try spans.toOwnedSlice(self.allocator);
-        std.mem.sort(TokenSpan, out, {}, tokenLessThan);
-        return out;
+        if (index < step_count) index += 1;
+        const text = (if (capture_id) |id| self.captureText(match, id) else null) orelse return false;
+        if (std.mem.eql(u8, operator, "eq?")) {
+            if (value_count != 1 or !std.mem.eql(u8, text, values[0])) return false;
+        } else if (std.mem.eql(u8, operator, "any-of?")) {
+            var found = false;
+            for (values[0..value_count]) |value| {
+                if (std.mem.eql(u8, text, value)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        } else {
+            return false;
+        }
     }
+    return true;
+}
+
+/// Runs the highlights query over the current tree and returns the captured
+/// spans sorted ascending by start (equal starts: longer span first, so the
+/// more specific shorter span wins the overlap in `lineKinds`).
+fn collectCaptures(self: *Highlighter) ![]TokenSpan {
+    var spans: std.ArrayList(TokenSpan) = .empty;
+    errdefer spans.deinit(self.allocator);
+
+    ts.ts_query_cursor_exec(self.query_cursor, self.query, ts.ts_tree_root_node(self.tree.?));
+    var match: ts.TSQueryMatch = undefined;
+    while (ts.ts_query_cursor_next_match(self.query_cursor, &match)) {
+        if (!self.predicatesMatch(&match)) continue;
+        for (match.captures[0..match.capture_count]) |cap| {
+            var name_len: u32 = 0;
+            const name_ptr = ts.ts_query_capture_name_for_id(self.query, cap.index, &name_len);
+            const kind = kindForCapture(name_ptr[0..name_len]) orelse continue;
+            const start: usize = ts.ts_node_start_byte(cap.node);
+            const end: usize = ts.ts_node_end_byte(cap.node);
+            if (end > start) try spans.append(self.allocator, .{ .start = start, .end = end, .kind = kind });
+        }
+    }
+
+    const out = try spans.toOwnedSlice(self.allocator);
+    std.mem.sort(TokenSpan, out, {}, tokenLessThan);
+    return out;
+}
 };
 
 var query_error_type: c_uint = ts.TSQueryErrorNone;
@@ -724,15 +797,16 @@ fn reparseTokens(allocator: std.mem.Allocator, generation: u64, content: []const
     return allocator.dupe(TokenSpan, tokens);
 }
 
-test "kindForCapture maps the query's capture names" {
-    try testing.expectEqual(TokenKind.keyword, kindForCapture("keyword").?);
-    try testing.expectEqual(TokenKind.type, kindForCapture("type").?);
-    try testing.expectEqual(TokenKind.string, kindForCapture("string").?);
-    try testing.expectEqual(TokenKind.number, kindForCapture("number").?);
-    try testing.expectEqual(TokenKind.comment, kindForCapture("comment").?);
-    try testing.expectEqual(TokenKind.function, kindForCapture("function").?);
-    try testing.expectEqual(TokenKind.function, kindForCapture("function.special").?);
-    try testing.expectEqual(TokenKind.constant, kindForCapture("constant").?);
+test "kindForCapture maps standard query capture families" {
+    try testing.expectEqual(TokenKind.keyword, kindForCapture("keyword.return").?);
+    try testing.expectEqual(TokenKind.type, kindForCapture("type.builtin").?);
+    try testing.expectEqual(TokenKind.type, kindForCapture("module").?);
+    try testing.expectEqual(TokenKind.string, kindForCapture("string.escape").?);
+    try testing.expectEqual(TokenKind.number, kindForCapture("float").?);
+    try testing.expectEqual(TokenKind.comment, kindForCapture("comment.documentation").?);
+    try testing.expectEqual(TokenKind.function, kindForCapture("function.method.call").?);
+    try testing.expectEqual(TokenKind.function, kindForCapture("constructor").?);
+    try testing.expectEqual(TokenKind.constant, kindForCapture("boolean").?);
     try testing.expectEqual(@as(?TokenKind, null), kindForCapture("variable"));
     try testing.expectEqual(@as(?TokenKind, null), kindForCapture("nonsense"));
 }
@@ -741,6 +815,23 @@ test "the vendored C grammar and highlights query initialize" {
     var h = try Highlighter.create(testing.allocator, false);
     defer h.destroy();
     try testing.expect(ts.ts_parser_language(h.parser) != null);
+}
+
+test "highlight predicates keep identifier captures narrow" {
+    const query =
+        \\((identifier) @constant
+        \\  (#eq? @constant "main"))
+    ;
+    var st = state_mod.EditorState.init(testing.allocator);
+    defer st.deinit();
+    const source = "int main(void) { int value = 0; return value; }\n";
+    try st.insertText(source);
+    var h = try Highlighter.createGrammar(testing.allocator, false, .{ .query = query });
+    defer h.destroy();
+    try seedSync(h, &st, source);
+    const tokens = h.tokens() orelse return error.NoTokens;
+    try expectSpan(tokens, offsetOf(source, "main"), "main".len, .constant);
+    try expectUnpainted(tokens, offsetOf(source, "value"), "value".len);
 }
 
 test "highlights a fixed C snippet" {

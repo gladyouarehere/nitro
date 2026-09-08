@@ -141,6 +141,42 @@ pub const Response = struct {
 // Encoding
 // ---------------------------------------------------------------------------
 
+/// What this client actually implements. Servers gate features on this:
+/// an empty object is why several of them published no diagnostics at all.
+pub const client_capabilities = .{
+    .general = .{ .positionEncodings = [_][]const u8{"utf-16"} },
+    .workspace = .{
+        .configuration = true,
+        .workspaceFolders = false,
+        .didChangeConfiguration = .{ .dynamicRegistration = false },
+    },
+    .textDocument = .{
+        .synchronization = .{
+            .dynamicRegistration = false,
+            .willSave = false,
+            .willSaveWaitUntil = false,
+            .didSave = false,
+        },
+        .publishDiagnostics = .{
+            .relatedInformation = false,
+            .versionSupport = true,
+        },
+        .hover = .{
+            .dynamicRegistration = false,
+            .contentFormat = [_][]const u8{ "plaintext", "markdown" },
+        },
+        .completion = .{
+            .dynamicRegistration = false,
+            .contextSupport = false,
+            .completionItem = .{
+                .snippetSupport = false,
+                .documentationFormat = [_][]const u8{"plaintext"},
+            },
+        },
+    },
+    .window = .{ .workDoneProgress = true },
+};
+
 /// Renders a JSON-RPC request envelope (`id` present).
 pub fn encodeRequest(gpa: Allocator, id: i64, method: []const u8, params: anytype) Allocator.Error![]u8 {
     return std.json.Stringify.valueAlloc(gpa, .{

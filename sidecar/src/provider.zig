@@ -1,25 +1,15 @@
 //! provider — endpoint, request body, headers, and delta decoding per provider.
 //!
-//! Four providers, two wire dialects:
-//! - OpenAI-compatible (`openai`, `openrouter`, `llama_cpp`):
-//!   `POST {base}/v1/chat/completions`, SSE frames whose `data:` payload is
-//!   a chunk object with `choices[0].delta.content`, terminated by the
-//!   literal `data: [DONE]` sentinel.
-//! - Anthropic Messages (`anthropic`): `POST {base}/v1/messages`, SSE frames
-//!   carrying `event:` names — `message_start`, `content_block_delta`
-//!   (`delta.text`), `message_delta` (`delta.stop_reason`, output token
-//!   usage), `message_stop`, `ping`, `error`.
+//! Five providers, three wire dialects:
+//! - OpenAI chat completions (`openai`, `openrouter`, `llama_cpp`).
+//! - Anthropic Messages (`anthropic`), with API-key or Claude OAuth headers.
+//! - OpenAI Codex Responses (`chatgpt`) for ChatGPT subscription login.
 //!
-//! Provider, model and base URL always come from the request; the defaults
-//! here are only used when the request omits `base_url`. Credentials are
-//! injected as headers and never appear in the body or in any decoded value.
-//!
-//! Frame decoding is stateful because finish reason and usage arrive in
-//! different frames than the text. `StreamDecoder.frame` returns text that
-//! borrows the caller's arena, so the caller emits it before the next frame.
-//! A `data:` payload that is not parsable JSON is IGNORED rather than fatal
-//! (gateways inject junk and heartbeats); the stream still terminates through
-//! exactly one terminal message.
+//! Provider, model and base URL always come from the request; defaults apply
+//! only when `base_url` is absent. Credentials are injected only into headers.
+//! Frame decoding is stateful because finish reason and usage arrive separately.
+//! Unparsable SSE payloads are ignored; every request still produces one
+//! terminal sidecar message.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -36,12 +26,15 @@ pub const default_anthropic_max_tokens: u32 = 4096;
 
 /// Anthropic's dated API version header value.
 pub const anthropic_version = "2023-06-01";
+/// OpenAI Codex wire version used by the ChatGPT subscription backend.
+pub const codex_client_version = "0.153.0";
 
 pub fn defaultBaseUrl(provider: Provider) []const u8 {
     return switch (provider) {
         .openai => "https://api.openai.com",
         .anthropic => "https://api.anthropic.com",
         .openrouter => "https://openrouter.ai/api",
+        .chatgpt => "https://chatgpt.com/backend-api",
         .llama_cpp => "http://127.0.0.1:8080",
     };
 }
@@ -49,6 +42,7 @@ pub fn defaultBaseUrl(provider: Provider) []const u8 {
 pub fn endpointPath(provider: Provider) []const u8 {
     return switch (provider) {
         .anthropic => "/v1/messages",
+        .chatgpt => "/codex/responses",
         .openai, .openrouter, .llama_cpp => "/v1/chat/completions",
     };
 }
@@ -78,39 +72,67 @@ pub fn buildUrl(gpa: Allocator, provider: Provider, base_url: ?[]const u8) UrlEr
 // Headers
 // ---------------------------------------------------------------------------
 
-/// Longest supported `Authorization: Bearer <key>` value.
-pub const max_auth_bytes = 512;
+/// Longest supported bearer value. ChatGPT access tokens are JWTs and are
+/// substantially larger than API keys.
+pub const max_auth_bytes = 8192;
 
-/// Request headers for one provider call. Owns the storage the header values
-/// point at, so it must outlive the request. Credentials live here and
-/// nowhere else.
+/// Request headers for one provider call. Owns backing storage for formatted
+/// values, so it must outlive the request.
 pub const Headers = struct {
     auth_buf: [max_auth_bytes]u8 = undefined,
-    storage: [4]std.http.Header = undefined,
+    routing_buf: [512]u8 = undefined,
+    storage: [12]std.http.Header = undefined,
     len: usize = 0,
 
     pub const BuildError = error{KeyTooLong};
 
-    /// `api_key` is null for unauthenticated providers (local llama.cpp).
-    pub fn build(self: *Headers, provider: Provider, api_key: ?[]const u8) BuildError!void {
+    pub fn build(
+        self: *Headers,
+        provider: Provider,
+        credential: ?[]const u8,
+        oauth: bool,
+        account_id: ?[]const u8,
+        model: []const u8,
+    ) BuildError!void {
         self.len = 0;
         self.push(.{ .name = "content-type", .value = "application/json" });
-        self.push(.{ .name = "accept", .value = "text/event-stream" });
+        self.push(.{ .name = "accept", .value = if (provider == .anthropic and oauth) "application/json" else "text/event-stream" });
         switch (provider) {
             .anthropic => {
                 self.push(.{ .name = "anthropic-version", .value = anthropic_version });
-                if (api_key) |key| {
-                    if (key.len > max_auth_bytes) return error.KeyTooLong;
-                    @memcpy(self.auth_buf[0..key.len], key);
-                    self.push(.{ .name = "x-api-key", .value = self.auth_buf[0..key.len] });
+                if (oauth) {
+                    self.push(.{ .name = "anthropic-beta", .value = "oauth-2025-04-20" });
+                    self.push(.{ .name = "anthropic-dangerous-direct-browser-access", .value = "true" });
+                    self.push(.{ .name = "x-app", .value = "cli" });
+                    self.push(.{ .name = "user-agent", .value = "claude-cli/2.1.257 (external, cli)" });
+                }
+                if (credential) |token| {
+                    if (oauth) {
+                        const value = std.fmt.bufPrint(&self.auth_buf, "Bearer {s}", .{token}) catch return error.KeyTooLong;
+                        self.push(.{ .name = "authorization", .value = value });
+                    } else {
+                        if (token.len > max_auth_bytes) return error.KeyTooLong;
+                        @memcpy(self.auth_buf[0..token.len], token);
+                        self.push(.{ .name = "x-api-key", .value = self.auth_buf[0..token.len] });
+                    }
                 }
             },
-            .openai, .openrouter, .llama_cpp => {
-                if (api_key) |key| {
-                    const value = std.fmt.bufPrint(&self.auth_buf, "Bearer {s}", .{key}) catch
-                        return error.KeyTooLong;
+            .chatgpt => {
+                if (credential) |token| {
+                    const value = std.fmt.bufPrint(&self.auth_buf, "Bearer {s}", .{token}) catch return error.KeyTooLong;
                     self.push(.{ .name = "authorization", .value = value });
                 }
+                if (account_id) |account| self.push(.{ .name = "chatgpt-account-id", .value = account });
+                self.push(.{ .name = "openai-beta", .value = "responses=experimental" });
+                self.push(.{ .name = "originator", .value = "omp" });
+                self.push(.{ .name = "version", .value = codex_client_version });
+                self.push(.{ .name = "user-agent", .value = "nitro/" ++ codex_client_version });
+                const route = std.fmt.bufPrint(&self.routing_buf, "model={s}", .{model}) catch return error.KeyTooLong;
+                self.push(.{ .name = "x-codex-routing-hint", .value = route });
+            },
+            .openai, .openrouter, .llama_cpp => if (credential) |key| {
+                const value = std.fmt.bufPrint(&self.auth_buf, "Bearer {s}", .{key}) catch return error.KeyTooLong;
+                self.push(.{ .name = "authorization", .value = value });
             },
         }
     }
@@ -124,9 +146,9 @@ pub const Headers = struct {
         return self.storage[0..self.len];
     }
 
-    /// Wipes credential bytes once the request is over.
     pub fn deinit(self: *Headers) void {
         @memset(&self.auth_buf, 0);
+        @memset(&self.routing_buf, 0);
         self.len = 0;
     }
 };
@@ -136,17 +158,17 @@ pub const Headers = struct {
 // ---------------------------------------------------------------------------
 
 /// Renders the provider request body for `request`. Caller owns the result.
-pub fn buildBody(gpa: Allocator, request: *const Generate) Allocator.Error![]u8 {
+pub fn buildBody(gpa: Allocator, request: *const Generate, oauth: bool) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     // The only way an Allocating writer fails is allocation.
-    writeBody(&out.writer, request) catch |err| switch (err) {
+    writeBody(&out.writer, request, oauth) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
 }
 
-fn writeBody(w: *std.Io.Writer, request: *const Generate) std.Io.Writer.Error!void {
+fn writeBody(w: *std.Io.Writer, request: *const Generate, oauth: bool) std.Io.Writer.Error!void {
     var js: std.json.Stringify = .{ .writer = w, .options = .{ .emit_null_optional_fields = false } };
     try js.beginObject();
     try js.objectField("model");
@@ -160,19 +182,23 @@ fn writeBody(w: *std.Io.Writer, request: *const Generate) std.Io.Writer.Error!vo
             try js.objectField("max_tokens");
             try js.write(request.params.max_tokens orelse default_anthropic_max_tokens);
 
-            var system_count: usize = 0;
-            for (request.messages) |m| {
-                if (m.role == .system) system_count += 1;
+            var system_count: usize = if (oauth) 1 else 0;
+            for (request.messages) |message| {
+                if (message.role == .system) system_count += 1;
             }
             if (system_count > 0) {
                 try js.objectField("system");
                 try js.beginWriteRaw();
                 try w.writeByte('"');
                 var written: usize = 0;
-                for (request.messages) |m| {
-                    if (m.role != .system) continue;
+                if (oauth) {
+                    try std.json.Stringify.encodeJsonStringChars("You are Claude Code, Anthropic's official CLI for Claude.", .{}, w);
+                    written = 1;
+                }
+                for (request.messages) |message| {
+                    if (message.role != .system) continue;
                     if (written > 0) try std.json.Stringify.encodeJsonStringChars("\n\n", .{}, w);
-                    try std.json.Stringify.encodeJsonStringChars(m.content, .{}, w);
+                    try std.json.Stringify.encodeJsonStringChars(message.content, .{}, w);
                     written += 1;
                 }
                 try w.writeByte('"');
@@ -195,29 +221,54 @@ fn writeBody(w: *std.Io.Writer, request: *const Generate) std.Io.Writer.Error!vo
                 try writeStringArray(&js, request.params.stop);
             }
         },
-        .openai, .openrouter, .llama_cpp => {
-            try js.objectField("messages");
+        .chatgpt => {
+            try js.objectField("store");
+            try js.write(false);
+            try js.objectField("input");
             try js.beginArray();
-            for (request.messages) |m| {
+            for (request.messages) |message| {
                 try js.beginObject();
+                try js.objectField("type");
+                try js.write("message");
                 try js.objectField("role");
-                try js.write(m.role);
+                try js.write(if (message.role == .system) "developer" else @tagName(message.role));
                 try js.objectField("content");
-                try js.write(m.content);
+                try js.beginArray();
+                try js.beginObject();
+                try js.objectField("type");
+                try js.write(if (message.role == .assistant) "output_text" else "input_text");
+                try js.objectField("text");
+                try js.write(message.content);
+                try js.endObject();
+                try js.endArray();
                 try js.endObject();
             }
             try js.endArray();
-            if (request.params.max_tokens) |v| {
+            try js.objectField("include");
+            try js.beginArray();
+            try js.write("reasoning.encrypted_content");
+            try js.endArray();
+        },
+        .openai, .openrouter, .llama_cpp => {
+            try js.objectField("messages");
+            try js.beginArray();
+            for (request.messages) |message| {
+                try js.beginObject();
+                try js.objectField("role");
+                try js.write(message.role);
+                try js.objectField("content");
+                try js.write(message.content);
+                try js.endObject();
+            }
+            try js.endArray();
+            if (request.params.max_tokens) |value| {
                 try js.objectField("max_tokens");
-                try js.write(v);
+                try js.write(value);
             }
             if (request.params.stop.len > 0) {
                 try js.objectField("stop");
                 try writeStringArray(&js, request.params.stop);
             }
-            // `stream_options` is an OpenAI/OpenRouter extension; a local
-            // llama.cpp build may reject unknown fields, so it is omitted
-            // there.
             if (request.stream and request.provider != .llama_cpp) {
                 try js.objectField("stream_options");
                 try js.beginObject();
@@ -226,15 +277,17 @@ fn writeBody(w: *std.Io.Writer, request: *const Generate) std.Io.Writer.Error!vo
                 try js.endObject();
             }
         },
-    }
 
-    if (request.params.temperature) |v| {
-        try js.objectField("temperature");
-        try js.write(v);
     }
-    if (request.params.top_p) |v| {
-        try js.objectField("top_p");
-        try js.write(v);
+    if (request.provider != .chatgpt) {
+        if (request.params.temperature) |value| {
+            try js.objectField("temperature");
+            try js.write(value);
+        }
+        if (request.params.top_p) |value| {
+            try js.objectField("top_p");
+            try js.write(value);
+        }
     }
     try js.endObject();
 }
@@ -282,6 +335,7 @@ pub const StreamDecoder = struct {
         switch (self.provider) {
             .openai, .openrouter, .llama_cpp => return self.openaiFrame(arena, data),
             .anthropic => return self.anthropicFrame(arena, event, data),
+            .chatgpt => return self.chatgptFrame(arena, data),
         }
     }
 
@@ -308,6 +362,28 @@ pub const StreamDecoder = struct {
         const content = getString(delta.object.get("content")) orelse return .none;
         if (content.len == 0) return .none;
         return .{ .text = content };
+    }
+
+    fn chatgptFrame(self: *StreamDecoder, arena: Allocator, data: []const u8) Allocator.Error!Frame {
+        const trimmed = std.mem.trim(u8, data, " \t\r");
+        if (std.mem.eql(u8, trimmed, "[DONE]")) return .end;
+        const root = parseObject(arena, trimmed) orelse return .none;
+        const kind = getString(root.get("type")) orelse return .none;
+        if (std.mem.eql(u8, kind, "response.output_text.delta")) {
+            const text = getString(root.get("delta")) orelse return .none;
+            return if (text.len == 0) .none else .{ .text = text };
+        }
+        if (std.mem.eql(u8, kind, "response.completed")) {
+            if (root.get("response")) |response| {
+                if (response == .object) self.readUsage(response.object.get("usage"), "input_tokens", "output_tokens");
+            }
+            self.finish_reason = .stop;
+            return .end;
+        }
+        if (std.mem.eql(u8, kind, "response.failed") or std.mem.eql(u8, kind, "error")) {
+            return .{ .provider_error = errorMessage(root.get("error") orelse .null) };
+        }
+        return .none;
     }
 
     fn anthropicFrame(
@@ -400,10 +476,7 @@ pub fn parseCompletion(arena: Allocator, provider: Provider, body: []const u8) P
             const text = getString(message.object.get("content")) orelse return error.MalformedResponse;
             return .{
                 .text = text,
-                .finish_reason = if (getString(choice.object.get("finish_reason"))) |r|
-                    openaiFinishReason(r)
-                else
-                    .stop,
+                .finish_reason = if (getString(choice.object.get("finish_reason"))) |reason| openaiFinishReason(reason) else .stop,
                 .usage = decoder.reportedUsage(),
             };
         },
@@ -420,12 +493,27 @@ pub fn parseCompletion(arena: Allocator, provider: Provider, body: []const u8) P
             }
             return .{
                 .text = text.items,
-                .finish_reason = if (getString(root.get("stop_reason"))) |r|
-                    anthropicFinishReason(r)
-                else
-                    .stop,
+                .finish_reason = if (getString(root.get("stop_reason"))) |reason| anthropicFinishReason(reason) else .stop,
                 .usage = decoder.reportedUsage(),
             };
+        },
+        .chatgpt => {
+            decoder.readUsage(root.get("usage"), "input_tokens", "output_tokens");
+            const output = root.get("output") orelse return error.MalformedResponse;
+            if (output != .array) return error.MalformedResponse;
+            var text: std.ArrayList(u8) = .empty;
+            for (output.array.items) |item| {
+                if (item != .object) continue;
+                const content = item.object.get("content") orelse continue;
+                if (content != .array) continue;
+                for (content.array.items) |part| {
+                    if (part != .object) continue;
+                    if (!std.mem.eql(u8, getString(part.object.get("type")) orelse "", "output_text")) continue;
+                    try text.appendSlice(arena, getString(part.object.get("text")) orelse continue);
+                }
+            }
+            if (text.items.len == 0) return error.MalformedResponse;
+            return .{ .text = text.items, .finish_reason = .stop, .usage = decoder.reportedUsage() };
         },
     }
 }
@@ -493,6 +581,7 @@ test "url building: defaults, overrides, verbatim endpoints, rejects junk" {
         .{ .provider = .openai, .base = null, .want = "https://api.openai.com/v1/chat/completions" },
         .{ .provider = .anthropic, .base = null, .want = "https://api.anthropic.com/v1/messages" },
         .{ .provider = .openrouter, .base = null, .want = "https://openrouter.ai/api/v1/chat/completions" },
+        .{ .provider = .chatgpt, .base = null, .want = "https://chatgpt.com/backend-api/codex/responses" },
         .{ .provider = .llama_cpp, .base = null, .want = "http://127.0.0.1:8080/v1/chat/completions" },
         .{ .provider = .openai, .base = "http://127.0.0.1:9/", .want = "http://127.0.0.1:9/v1/chat/completions" },
         .{ .provider = .openai, .base = "http://h/v1/chat/completions", .want = "http://h/v1/chat/completions" },
@@ -513,32 +602,40 @@ test "headers carry the credential in the provider's own scheme, nowhere else" {
     var headers: Headers = .{};
     defer headers.deinit();
 
-    try headers.build(.openai, "sk-abc");
+    try headers.build(.openai, "sk-abc", false, null, "gpt");
     try testing.expectEqualStrings("authorization", headers.slice()[2].name);
     try testing.expectEqualStrings("Bearer sk-abc", headers.slice()[2].value);
 
-    try headers.build(.anthropic, "sk-ant");
+    try headers.build(.anthropic, "sk-ant", false, null, "claude");
     var saw_x_api_key = false;
-    for (headers.slice()) |h| {
-        if (std.mem.eql(u8, h.name, "x-api-key")) {
+    for (headers.slice()) |header| {
+        if (std.mem.eql(u8, header.name, "x-api-key")) {
             saw_x_api_key = true;
-            try testing.expectEqualStrings("sk-ant", h.value);
+            try testing.expectEqualStrings("sk-ant", header.value);
         }
-        try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "authorization"));
+        try testing.expect(!std.ascii.eqlIgnoreCase(header.name, "authorization"));
     }
     try testing.expect(saw_x_api_key);
 
-    // Unauthenticated provider sends no credential header at all.
-    try headers.build(.llama_cpp, null);
-    for (headers.slice()) |h| {
-        try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "authorization"));
-        try testing.expect(!std.ascii.eqlIgnoreCase(h.name, "x-api-key"));
+    try headers.build(.anthropic, "sk-ant-oat-test", true, null, "claude");
+    try testing.expect(std.mem.indexOf(u8, headers.slice()[headers.slice().len - 1].value, "sk-ant-oat-test") != null);
+    try headers.build(.chatgpt, "jwt", true, "acct", "gpt-5");
+    var saw_account = false;
+    for (headers.slice()) |header| {
+        if (std.mem.eql(u8, header.name, "chatgpt-account-id")) saw_account = true;
     }
-    try testing.expectError(error.KeyTooLong, headers.build(.openai, "x" ** 600));
+    try testing.expect(saw_account);
+
+    try headers.build(.llama_cpp, null, false, null, "local");
+    for (headers.slice()) |header| {
+        try testing.expect(!std.ascii.eqlIgnoreCase(header.name, "authorization"));
+        try testing.expect(!std.ascii.eqlIgnoreCase(header.name, "x-api-key"));
+    }
+    try testing.expectError(error.KeyTooLong, headers.build(.openai, "x" ** 9000, false, null, "gpt"));
 }
 
-fn expectBody(request: *const Generate, want: []const u8) !void {
-    const body = try buildBody(testing.allocator, request);
+fn expectBody(request: *const Generate, oauth: bool, want: []const u8) !void {
+    const body = try buildBody(testing.allocator, request, oauth);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings(want, body);
 }
@@ -554,14 +651,14 @@ test "openai body carries the chat shape; params appear only when set" {
         .model = @constCast("gpt-4o-mini"),
         .messages = &messages,
     };
-    try expectBody(&request,
+    try expectBody(&request, false,
         \\{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"stream_options":{"include_usage":true}}
     );
 
     var stop = [_][]u8{@constCast("STOP")};
     request.params = .{ .max_tokens = 32, .temperature = 0.5, .stop = &stop };
     request.stream = false;
-    try expectBody(&request,
+    try expectBody(&request, false,
         \\{"model":"gpt-4o-mini","stream":false,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}],"max_tokens":32,"stop":["STOP"],"temperature":0.5}
     );
 
@@ -569,7 +666,7 @@ test "openai body carries the chat shape; params appear only when set" {
     request.provider = .llama_cpp;
     request.params = .{};
     request.stream = true;
-    try expectBody(&request,
+    try expectBody(&request, false,
         \\{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}
     );
 }
@@ -587,14 +684,31 @@ test "anthropic body hoists system messages and always sets max_tokens" {
         .model = @constCast("claude-sonnet-4"),
         .messages = &messages,
     };
-    try expectBody(&request,
+    try expectBody(&request, false,
         \\{"model":"claude-sonnet-4","stream":true,"max_tokens":4096,"system":"first \"rule\"\n\nsecond\nrule","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]}
     );
 
     var stop = [_][]u8{@constCast("END")};
     request.params = .{ .max_tokens = 7, .stop = &stop, .top_p = 0.25 };
-    try expectBody(&request,
+    try expectBody(&request, false,
         \\{"model":"claude-sonnet-4","stream":true,"max_tokens":7,"system":"first \"rule\"\n\nsecond\nrule","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}],"stop_sequences":["END"],"top_p":0.25}
+    );
+}
+
+test "ChatGPT body uses Codex Responses input and ignores rejected sampling params" {
+    var messages = [_]protocol.Message{
+        .{ .role = .system, .content = @constCast("edit only") },
+        .{ .role = .user, .content = @constCast("hello") },
+    };
+    var request: Generate = .{
+        .id = 1,
+        .provider = .chatgpt,
+        .model = @constCast("gpt-5"),
+        .messages = &messages,
+        .params = .{ .temperature = 0.2, .top_p = 0.5 },
+    };
+    try expectBody(&request, true,
+        \\{"model":"gpt-5","stream":true,"store":false,"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"edit only"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}],"include":["reasoning.encrypted_content"]}
     );
 }
 
@@ -641,6 +755,22 @@ test "openai deltas concatenate in order; usage and finish reason are captured" 
     try testing.expectEqual(FinishReason.length, decoder.finish_reason.?);
     try testing.expectEqual(@as(?u64, 5), decoder.reportedUsage().?.prompt_tokens);
     try testing.expectEqual(@as(?u64, 9), decoder.reportedUsage().?.completion_tokens);
+}
+
+test "ChatGPT Responses deltas and completion usage decode" {
+    var decoder = StreamDecoder.init(.chatgpt);
+    var saw_end = false;
+    const text = try decodeStream(&.{
+        .{ "", "{\"type\":\"response.created\"}" },
+        .{ "", "{\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}" },
+        .{ "", "{\"type\":\"response.output_text.delta\",\"delta\":\" Codex\"}" },
+        .{ "", "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":2}}}" },
+    }, &decoder, &saw_end);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("Hello Codex", text);
+    try testing.expect(saw_end);
+    try testing.expectEqual(@as(?u64, 8), decoder.reportedUsage().?.prompt_tokens);
+    try testing.expectEqual(@as(?u64, 2), decoder.reportedUsage().?.completion_tokens);
 }
 
 test "anthropic event stream: text deltas only, stop reason and usage captured" {
@@ -708,6 +838,12 @@ test "non-streamed responses parse for both dialects" {
     try testing.expectEqualStrings("ab", anthropic.text);
     try testing.expectEqual(FinishReason.stop, anthropic.finish_reason);
     try testing.expectEqual(@as(?u64, 1), anthropic.usage.?.prompt_tokens);
+
+    const chatgpt = try parseCompletion(arena, .chatgpt,
+        \\{"output":[{"type":"message","content":[{"type":"output_text","text":"Codex answer"}]}],"usage":{"input_tokens":4,"output_tokens":2}}
+    );
+    try testing.expectEqualStrings("Codex answer", chatgpt.text);
+    try testing.expectEqual(@as(?u64, 2), chatgpt.usage.?.completion_tokens);
 
     for ([_][]const u8{ "nope", "{}", "{\"choices\":[]}", "{\"choices\":[{}]}" }) |bad| {
         try testing.expectError(error.MalformedResponse, parseCompletion(arena, .openai, bad));

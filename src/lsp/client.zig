@@ -340,9 +340,7 @@ pub const Worker = struct {
                     const body = try protocol.encodeRequest(self.gpa, p.id, "initialize", .{
                         .processId = null,
                         .rootUri = p.root_uri,
-                        // `.{}` alone would be a zero-field TUPLE and
-                        // stringify as []; LSP wants an object.
-                        .capabilities = @as(struct {}, .{}),
+                        .capabilities = protocol.client_capabilities,
                     });
                     // Tracked like any request so its response correlates.
                     if (!self.trackPending(.{
@@ -533,6 +531,27 @@ pub const Worker = struct {
                 // every one of them gets MethodNotFound (-32601).
                 switch (req_id) {
                     .integer => |id| {
+                        if (std.mem.eql(u8, method.string, "workspace/configuration")) {
+                            const params = obj.get("params") orelse return;
+                            if (params != .object) return;
+                            const items = params.object.get("items") orelse return;
+                            if (items != .array) return;
+                            // An empty object per item, never null: nitro carries
+                            // no per-language server settings, and `null` makes
+                            // servers that index into the result crash instead of
+                            // falling back to their defaults.
+                            const values = try self.gpa.alloc(struct {}, items.array.items.len);
+                            defer self.gpa.free(values);
+                            @memset(values, .{});
+                            const reply = try std.json.Stringify.valueAlloc(self.gpa, .{ .jsonrpc = "2.0", .id = id, .result = values }, .{});
+                            try self.send(reply);
+                            return;
+                        }
+                        if (std.mem.eql(u8, method.string, "window/workDoneProgress/create")) {
+                            const reply = try std.json.Stringify.valueAlloc(self.gpa, .{ .jsonrpc = "2.0", .id = id, .result = @as(?u8, null) }, .{});
+                            try self.send(reply);
+                            return;
+                        }
                         const err_body = protocol.encodeErrorResponse(
                             self.gpa,
                             id,
@@ -606,6 +625,12 @@ pub const Client = struct {
     doc: []u8 = &.{},
     index: LineIndex,
     doc_version: i64 = 0,
+    /// Whether the server's stderr reaches this process's terminal.
+    server_stderr: bool = false,
+    /// The argv this client was spawned with, BORROWED from the caller (the
+    /// extension runtime's arena). Lets a caller switching files ask whether
+    /// the running server is already the right one instead of respawning.
+    command: []const []const u8 = &.{},
     request_timeout_ms: i64 = 5_000,
     next_request_id: i64 = 1,
     /// Latest issued request id per kind; ids start at 1 so 0 means none.
@@ -656,17 +681,30 @@ pub const Client = struct {
     /// with the worker thread.
     pub fn spawn(self: *Client, argv: []const []const u8) !void {
         std.debug.assert(self.child == null and self.io_threaded == null);
-        self.io_threaded = std.Io.Threaded.init(self.gpa, .{});
+        self.io_threaded = std.Io.Threaded.init(self.gpa, .{
+            .environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } },
+        });
         errdefer {
             if (self.io_threaded) |*io| io.deinit();
             self.io_threaded = null;
         }
 
+        var environment = std.process.Environ.Map.init(self.gpa);
+        defer environment.deinit();
+        var environment_index: usize = 0;
+        while (std.c.environ[environment_index]) |entry| : (environment_index += 1) {
+            const value = std.mem.span(entry);
+            if (std.mem.indexOfScalar(u8, value, '=')) |split| try environment.put(value[0..split], value[split + 1 ..]);
+        }
         var child = try std.process.spawn(self.io_threaded.?.io(), .{
             .argv = argv,
+            .environ_map = &environment,
             .stdin = .pipe,
             .stdout = .pipe,
-            .stderr = .inherit,
+            // Servers log freely to stderr; in the editor that would scribble
+            // over the terminal nitro is drawing in. The check runner turns it
+            // back on, where the log is the whole point.
+            .stderr = if (self.server_stderr) .inherit else .ignore,
         });
         errdefer {
             if (self.io_threaded) |*io| child.kill(io.io());
@@ -701,6 +739,14 @@ pub const Client = struct {
     /// Protocol teardown + thread/child reaping. Safe to call twice; called
     /// by `deinit`. Does NOT free drained results (they stay available).
     pub fn shutdown(self: *Client) void {
+        // Ask the server to stop the way the protocol says to. Killing a live
+        // server instead makes it log a transport error and exit non-zero,
+        // which is indistinguishable from a real crash in the check runner.
+        if (self.thread != null) {
+            self.next_request_id += 1;
+            self.pushSend(.{ .shutdown = .{ .id = self.next_request_id } }) catch {};
+            self.pushSend(.exit) catch {};
+        }
         self.pushSend(.quit) catch {};
         if (self.thread) |t| {
             t.join();
@@ -870,7 +916,8 @@ pub const Client = struct {
     pub fn initialize(self: *Client) !void {
         const id = self.next_request_id;
         self.next_request_id += 1;
-        const root_uri = try self.gpa.dupe(u8, "");
+        const slash = std.mem.lastIndexOfScalar(u8, self.uri, '/') orelse self.uri.len;
+        const root_uri = try self.gpa.dupe(u8, self.uri[0..slash]);
         errdefer self.gpa.free(root_uri);
         try self.pushSend(.{ .initialize = .{ .id = id, .doc_version = self.doc_version, .root_uri = root_uri } });
         self.latest_request[@intFromEnum(Kind.initialize)] = id;
@@ -1585,7 +1632,7 @@ test "server-to-client requests are answered with MethodNotFound" {
     var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(testing.allocator);
     try jsonrpc.encodeFrame(&wire, testing.allocator,
-        \\{"jsonrpc":"2.0","id":42,"method":"workspace/configuration","params":{"items":[]}}
+        \\{"jsonrpc":"2.0","id":42,"method":"nitro/unknown","params":{"items":[]}}
     );
     try mem.serverSend(wire.items);
 

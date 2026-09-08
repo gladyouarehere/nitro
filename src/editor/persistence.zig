@@ -105,6 +105,43 @@ fn makePath(allocator: std.mem.Allocator, path: []const u8, suffix: []const u8) 
     return std.mem.concat(allocator, u8, &.{ path, suffix });
 }
 
+/// Identity of the bytes on disk, cheap enough to re-read on a timer. An
+/// atomic-replace save (which is what nitro and most tools do) swaps the inode,
+/// so inode is part of the stamp, not just mtime and size.
+pub const SourceStamp = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    mtime_ns: i128,
+
+    pub fn eql(self: SourceStamp, other: SourceStamp) bool {
+        return self.inode == other.inode and
+            self.size == other.size and
+            self.mtime_ns == other.mtime_ns;
+    }
+};
+
+/// The current stamp of `path`, or null when it cannot be read at all — a file
+/// that vanished is not an edit to adopt, so callers leave the buffer alone.
+pub fn sourceStamp(io: std.Io, path: []const u8) ?SourceStamp {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null;
+    if (stat.kind != .file) return null;
+    return .{ .inode = stat.inode, .size = stat.size, .mtime_ns = stat.mtime.nanoseconds };
+}
+
+/// The bytes on disk right now, with no WAL involvement. `load` is the
+/// session-opening path and folds in this session's own journal; adopting an
+/// external write wants the file itself and nothing else.
+pub fn readSource(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    limit: std.Io.Limit,
+) ![]u8 {
+    var file = try openRegularFile(io, path);
+    defer file.close(io);
+    return readOpenedSourceAlloc(allocator, io, file, limit);
+}
+
 /// Loads the source and, when safe, exposes the byte-exact payload of its WAL.
 /// Invalid, unsupported, oversized, or conflicting WALs are reported and left
 /// untouched. A valid WAL whose payload is already the source is stale and is
@@ -116,7 +153,7 @@ pub fn load(
     limit: std.Io.Limit,
 ) !LoadResult {
     const cwd = std.Io.Dir.cwd();
-    var source_file = try openRegularFile(io, path);
+    var source_file = try openOrCreateRegularFile(io, path);
     defer source_file.close(io);
     const source = try readOpenedSourceAlloc(allocator, io, source_file, limit);
     errdefer allocator.free(source);
@@ -172,6 +209,10 @@ const CheckpointRequest = struct {
 const Request = union(enum) {
     wal: WalWork,
     checkpoint: CheckpointRequest,
+    /// The source on disk was replaced by something outside this session and
+    /// the buffer adopted it. Later WAL records must describe recovery from
+    /// THAT content, not from what the file held when the session opened.
+    rebase: ContentHash,
     shutdown,
 };
 
@@ -227,6 +268,10 @@ pub const Journal = struct {
     durable_snapshot: ?WalWork = null,
     checkpointed_generation: ?u64 = null,
     checkpoint_inflight: ?CheckpointRequest = null,
+    /// A rebase the owner could not enqueue yet (request ring full); `poll`
+    /// keeps trying. Dropping it would leave the WAL describing a source that
+    /// no longer exists, which is exactly when recovery matters.
+    wanted_base_hash: ?ContentHash = null,
     error_event: ?ErrorEvent = null,
     shutdown_seen: bool = false,
 
@@ -256,7 +301,7 @@ pub const Journal = struct {
         const source_tmp_path = try makeUniquePath(allocator, path, ".nitro-tmp-", &session_hex);
         errdefer allocator.free(source_tmp_path);
 
-        var session_lock = try acquireSessionLock(io, lock_path);
+        var session_lock = acquireSessionLock(io, lock_path) catch |err| return namedLockError(err);
         errdefer session_lock.close(io);
         var source = try openRegularFile(io, path);
         defer source.close(io);
@@ -303,7 +348,21 @@ pub const Journal = struct {
     /// Non-blocking owner-thread progress: drains worker completions and
     /// surfaces one asynchronous error per call. It never submits work and
     /// never touches the filesystem.
+    /// Adopt `source` as the content this session's WAL records recover from.
+    /// Called after the buffer follows an external write of the file.
+    pub fn rebase(self: *Journal, source: []const u8) void {
+        self.wanted_base_hash = contentHash(source);
+        self.pushRebase();
+    }
+
+    fn pushRebase(self: *Journal) void {
+        const base_hash = self.wanted_base_hash orelse return;
+        self.requests.push(.{ .rebase = base_hash }) catch return;
+        self.wanted_base_hash = null;
+    }
+
     pub fn poll(self: *Journal) !void {
+        self.pushRebase();
         _ = self.drainAllCompletions();
         if (self.error_event) |event| {
             self.error_event = null;
@@ -550,6 +609,7 @@ pub const Journal = struct {
                     .err = null,
                 } });
             },
+            .rebase => |base_hash| self.worker_base_hash = base_hash,
             .shutdown => {
                 self.worker_exit = true;
                 self.pushCompletion(.shutdown);
@@ -767,6 +827,26 @@ fn openRegularFile(io: std.Io, path: []const u8) !std.Io.File {
     return file;
 }
 
+fn openOrCreateRegularFile(io: std.Io, path: []const u8) !std.Io.File {
+    return openRegularFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {
+            var file = std.Io.Dir.cwd().createFile(io, path, .{
+                .read = true,
+                .exclusive = true,
+                .permissions = .default_file,
+            }) catch |create_err| switch (create_err) {
+                error.PathAlreadyExists => return openRegularFile(io, path),
+                else => return create_err,
+            };
+            errdefer file.close(io);
+            const stat = try file.stat(io);
+            if (stat.kind != .file) return error.UnsupportedSourceType;
+            return file;
+        },
+        else => return err,
+    };
+}
+
 fn metadataForOpenFile(io: std.Io, file: std.Io.File) !SourceMetadata {
     const stat = try file.stat(io);
     if (stat.kind != .file) return error.UnsupportedSourceType;
@@ -944,6 +1024,12 @@ fn restrictExistingWal(
     defer wal.close(io);
     try wal.setPermissions(io, permissions);
 }
+/// Taken for as long as a session owns a file. Two nitro processes editing one
+/// path would each run the write-ahead protocol against the same WAL, so the
+/// second one is refused — but with a name that says WHY, because the caller's
+/// job is to open the file anyway and disable saving, not to retry.
+pub const SessionLockError = error{AlreadyOpenElsewhere};
+
 fn acquireSessionLock(io: std.Io, lock_path: []const u8) !std.Io.File {
     const cwd = std.Io.Dir.cwd();
     var lock_file = cwd.createFile(io, lock_path, .{
@@ -968,6 +1054,12 @@ fn acquireSessionLock(io: std.Io, lock_path: []const u8) !std.Io.File {
     const stat = try lock_file.stat(io);
     if (stat.kind != .file) return error.UnsupportedLockType;
     return lock_file;
+}
+
+/// `acquireSessionLock` reports a held lock as `WouldBlock`, an errno name that
+/// reads like something to retry. It is not: another editor owns the file.
+fn namedLockError(err: anyerror) anyerror {
+    return if (err == error.WouldBlock) error.AlreadyOpenElsewhere else err;
 }
 
 fn writeSyncedTemp(
@@ -1097,6 +1189,29 @@ fn testWriteRecord(
     try file.sync(std.testing.io);
 }
 
+test "persistence creates and loads an absent source as an empty file" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "missing.txt");
+    defer allocator.free(path);
+
+    const loaded = try load(allocator, std.testing.io, path, .limited(1024 * 1024));
+    defer allocator.free(loaded.bytes);
+    try std.testing.expectEqual(@as(usize, 0), loaded.bytes.len);
+    try std.testing.expectEqual(contentHash(""), loaded.base_hash);
+    try std.testing.expect(!loaded.recovered);
+
+    try std.testing.expect(testExists(path));
+    const stat = try std.Io.Dir.cwd().statFile(std.testing.io, path, .{
+        .follow_symlinks = false,
+    });
+    try std.testing.expectEqual(std.Io.File.Kind.file, stat.kind);
+    const source = try testRead(allocator, path);
+    defer allocator.free(source);
+    try std.testing.expectEqual(@as(usize, 0), source.len);
+}
+
 test "persistence syncs a real parent directory descriptor" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1123,7 +1238,7 @@ test "persistence holds an exclusive per-source session lock" {
         false,
     );
     defer first.destroy();
-    try std.testing.expectError(error.WouldBlock, Journal.create(
+    try std.testing.expectError(error.AlreadyOpenElsewhere, Journal.create(
         allocator,
         std.testing.io,
         path,

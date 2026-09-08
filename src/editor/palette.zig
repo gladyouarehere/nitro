@@ -12,6 +12,7 @@ pub const Action = enum {
     save,
     quit,
     open_file,
+    open_buffers,
     font_increase,
     font_decrease,
     font_reset,
@@ -35,6 +36,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     .{ .name = "save file", .action = .save, .binding = "Ctrl+S" },
     .{ .name = "open file", .action = .open_file, .binding = "Ctrl+P" },
+    .{ .name = "open buffers", .action = .open_buffers, .binding = "Ctrl+Shift+B" },
     .{ .name = "quit", .action = .quit, .binding = "" },
     .{ .name = "increase font size", .action = .font_increase, .binding = "Ctrl+=" },
     .{ .name = "decrease font size", .action = .font_decrease, .binding = "Ctrl+-" },

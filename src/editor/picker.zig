@@ -13,7 +13,7 @@
 const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
 
-pub const Kind = enum { files, commands };
+pub const Kind = enum { files, buffers, commands };
 
 pub const Entry = struct {
     /// Matched and displayed.

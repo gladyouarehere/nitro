@@ -184,6 +184,90 @@ pub const Batcher = struct {
     /// per-frame arena they need no freeing. The batcher is drained by this
     /// call: calling `finish` again immediately yields empty slices until
     /// more quads are emitted or `reset` is called. Emits in draw order.
+    /// How much of each list has been emitted so far. Two marks bracket a
+    /// region of the frame that `fingerprintExcluding` can leave out.
+    pub const Mark = struct {
+        ops: usize,
+        vertices: usize,
+        indices: usize,
+        glyphs: usize,
+    };
+
+    pub fn mark(self: *const Batcher) Mark {
+        return .{
+            .ops = self.ops.items.len,
+            .vertices = self.vertices.items.len,
+            .indices = self.indices.items.len,
+            .glyphs = self.glyphs.items.len,
+        };
+    }
+
+    /// Hashes everything emitted this frame except the `from`..`to` region.
+    /// The caller uses it to ask "would this frame look like the last one",
+    /// excluding a part whose content is derived from drawing itself — a
+    /// live frame-time readout can never match its own previous value, and
+    /// would keep the editor redrawing forever to display that fact.
+    pub fn fingerprintExcluding(self: *const Batcher, from: Mark, to: Mark) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hashSpan(&hasher, DrawOp, self.ops.items, from.ops, to.ops);
+        hashSpan(&hasher, Vertex, self.vertices.items, from.vertices, to.vertices);
+        hashSpan(&hasher, u16, self.indices.items, from.indices, to.indices);
+        hashSpan(&hasher, GlyphJob, self.glyphs.items, from.glyphs, to.glyphs);
+        return hasher.final();
+    }
+
+    fn hashSpan(hasher: *std.hash.Wyhash, comptime T: type, items: []const T, from: usize, to: usize) void {
+        const head = @min(from, items.len);
+        const tail = @min(to, items.len);
+        hashItems(hasher, T, items[0..head]);
+        hashItems(hasher, T, items[tail..]);
+    }
+
+    fn hashItems(hasher: *std.hash.Wyhash, comptime T: type, items: []const T) void {
+        // Bulk-hash only layouts whose bytes are all field bytes. `DrawOp` is
+        // an ordinary struct holding an enum and a `Rect`, so it carries
+        // padding the compiler never writes — hashing that padding reads
+        // whatever the frame arena held there last, which changes whenever an
+        // earlier part of the frame changes SIZE. That produced a redraw about
+        // nine times a second on a completely still screen.
+        if (comptime isTightlyPacked(T)) {
+            hasher.update(std.mem.sliceAsBytes(items));
+        } else {
+            for (items) |item| hashValue(hasher, T, item);
+        }
+    }
+
+    fn isTightlyPacked(comptime T: type) bool {
+        return switch (@typeInfo(T)) {
+            .@"struct" => |info| blk: {
+                if (info.layout == .auto) break :blk false;
+                var total: usize = 0;
+                for (info.fields) |field| {
+                    if (!isTightlyPacked(field.type)) break :blk false;
+                    total += @sizeOf(field.type);
+                }
+                break :blk total == @sizeOf(T);
+            },
+            .array => |info| isTightlyPacked(info.child),
+            .int, .float => true,
+            else => false,
+        };
+    }
+
+    fn hashValue(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
+        switch (@typeInfo(T)) {
+            .@"struct" => |info| inline for (info.fields) |field| {
+                hashValue(hasher, field.type, @field(value, field.name));
+            },
+            .array => |info| for (value) |element| hashValue(hasher, info.child, element),
+            .@"enum" => {
+                const tag = @intFromEnum(value);
+                hasher.update(std.mem.asBytes(&tag));
+            },
+            else => hasher.update(std.mem.asBytes(&value)),
+        }
+    }
+
     pub fn finish(self: *Batcher) !Batch {
         // Flush any coalesced op still open at end of frame.
         self.closeOp();

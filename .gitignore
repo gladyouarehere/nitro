@@ -1,5 +1,6 @@
 zig-out/
 .zig-cache/
+node_modules/
 
 # Editor session artifacts written next to an edited file: the per-source
 # session lock, the write-ahead journal, and its atomic-replace temporaries.

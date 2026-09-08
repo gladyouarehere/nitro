@@ -34,16 +34,19 @@ pub const schema_version: u32 = 1;
 
 /// Providers the sidecar knows how to stream from.
 pub const Provider = enum {
-    /// OpenAI-compatible `/v1/chat/completions`.
+    /// OpenAI API-key `/v1/chat/completions`.
     openai,
-    /// Anthropic `/v1/messages`.
+    /// Anthropic `/v1/messages` with an API key or Claude website login.
     anthropic,
-    /// OpenRouter: OpenAI-compatible, own base URL + attribution headers.
+    /// OpenRouter OpenAI-compatible API, including website login keys.
     openrouter,
+    /// ChatGPT subscription through OpenAI's Codex Responses backend.
+    chatgpt,
     /// Local llama.cpp server: OpenAI-compatible, no credentials.
     llama_cpp,
 
     pub fn fromWire(name: []const u8) ?Provider {
+        if (std.mem.eql(u8, name, "claude")) return .anthropic;
         return std.meta.stringToEnum(Provider, name);
     }
 };

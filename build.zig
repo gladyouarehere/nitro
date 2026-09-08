@@ -105,7 +105,9 @@ fn coreModule(
     mod.addCSourceFile(.{ .file = b.path("vendor/tree-sitter/lib/src/lib.c"), .flags = &.{"-std=gnu11"} });
     mod.addCSourceFile(.{ .file = b.path("vendor/tree-sitter-c/src/parser.c"), .flags = &.{"-std=gnu11"} });
     mod.addCSourceFile(.{ .file = b.path("src/text/stb_impl.c"), .flags = &.{"-std=c11"} });
+    mod.addCSourceFile(.{ .file = b.path("src/editor/lua_budget.c"), .flags = &.{"-std=c11"} });
     mod.linkSystemLibrary("SDL3", .{});
+    mod.linkSystemLibrary("lua5.4", .{});
     mod.linkSystemLibrary("vulkan", .{});
     return mod;
 }

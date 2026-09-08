@@ -300,9 +300,9 @@ pub const Session = struct {
     }
 
     fn emitReady(self: *Session) void {
-        var auth_buf: [4]protocol.Provider = undefined;
+        var auth_buf: [5]protocol.Provider = undefined;
         const authed = self.keys.authenticated(&auth_buf);
-        const all: []const protocol.Provider = &.{ .openai, .anthropic, .openrouter, .llama_cpp };
+        const all: []const protocol.Provider = &.{ .openai, .anthropic, .openrouter, .chatgpt, .llama_cpp };
         self.out.send(.{ .ready = .{
             .protocol_version = protocol.schema_version,
             .providers = all,
@@ -507,9 +507,9 @@ pub const Session = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const key = session.keys.forProvider(request.provider);
-        if (key == null and keys_mod.Keys.required(request.provider)) {
-            return failOwned(gpa, .missing_api_key, "no credential resolved for this provider (env or NITRO_SIDECAR_CONFIG)");
+        const credential = session.keys.forProvider(request.provider);
+        if (credential == null and keys_mod.Keys.required(request.provider)) {
+            return failOwned(gpa, .missing_api_key, "no credential resolved for this provider (run `nitro login openrouter|chatgpt|claude`, or set an API key)");
         }
 
         const url = provider_mod.buildUrl(gpa, request.provider, request.base_url) catch |err| switch (err) {
@@ -520,13 +520,14 @@ pub const Session = struct {
         const uri = std.Uri.parse(url) catch
             return failOwned(gpa, .internal, "internal URL construction failure");
 
-        const body = provider_mod.buildBody(gpa, request) catch
+        const oauth = session.keys.isOauth(request.provider);
+        const body = provider_mod.buildBody(gpa, request, oauth) catch
             return failOwned(gpa, .internal, "allocation failed");
         defer gpa.free(body);
 
         var headers: provider_mod.Headers = .{};
         defer headers.deinit();
-        headers.build(request.provider, key) catch
+        headers.build(request.provider, credential, oauth, session.keys.accountId(request.provider), request.model) catch
             return failOwned(gpa, .internal, "credential exceeded header size");
 
         var req = session.client.request(.POST, uri, .{
@@ -991,7 +992,7 @@ test "handshake: generate before hello refused, ready announces capabilities, du
     defer msg1.deinit(testing.allocator);
     const ready = msg1.ready;
     try testing.expectEqual(protocol.schema_version, ready.protocol_version);
-    try testing.expectEqual(@as(usize, 4), ready.providers.len);
+    try testing.expectEqual(@as(usize, 5), ready.providers.len);
     try testing.expectEqual(@as(u32, max_concurrent_requests), ready.capabilities.max_concurrent_requests);
     try testing.expect(ready.capabilities.streaming and ready.capabilities.cancel);
     // Harness resolves a test Anthropic credential; llama_cpp needs none.

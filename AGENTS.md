@@ -11,6 +11,7 @@ every layer owned by us. Full context: **GOAL.md** (what to build, why, decision
 | `GOAL.md`     | Vision, performance contract, core decisions, phased roadmap. Goals marked `[x]` when done. |
 | `PROGRESS.md` | Living log: everything done/changed/deleted, newest first. Append-only.               |
 | `AGENTS.md`   | This file. Entry point + workflow rules.                                              |
+| `EXTENDING.md`| User-facing extension API: settings, commands, keys, events, languages.               |
 
 ## Rules for every agent session
 
@@ -53,6 +54,7 @@ Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without in
 ./install_arch_packages.sh --check      # report prerequisite state only
 ./install_arch_packages.sh --with-zig   # also install pinned zig 0.16.0 (sha256-verified tarball)
 ./install_arch_packages.sh --with-ime   # also install fcitx5, for IME/CJK verification (risk #9)
+./install_arch_packages.sh --with-languages # also install shipped tree-sitter grammars/queries
 ```
 
 ```sh
@@ -77,6 +79,13 @@ zig build test                   # unit tests (use --summary all — silent on s
 ./zig-out/bin/nitro ghost                        # offline live ghost render/accept
 ./zig-out/bin/nitro stream                       # headless Phase 2 DoD: insert-expand + deletion-collapse invariant lines
 ./zig-out/bin/nitro replay [seed] [events]       # headless deterministic replay
+./zig-out/bin/nitro extensions                   # what ~/.config/nitro/init.lua loaded: settings, commands, keys, languages, and any error
+./zig-out/bin/nitro lsp-check PATH [diagnostics|hover]  # drive one real language server through the editor's own client
+./zig-out/bin/nitro login openrouter|chatgpt|claude    # browser OAuth; stores a mode-0600 credential in ~/.config/nitro/auth.json
+./zig-out/bin/nitro logout openrouter|chatgpt|claude   # remove one browser-login credential
+./zig-out/bin/nitro auth                              # show browser-login status without exposing tokens
+./tools/lsp/install.sh                           # install the pinned npm language servers into ~/.local/share/nitro/lsp
+./tools/lsp/test.sh [--download] [--strict]      # every configured server against a fixture; SKIP for ones not installed
 ./zig-out/bin/sidecar                            # stdio JSON-lines AI daemon, protocol v1 (src/ai) — driven by the editor; probe manually by piping JSON lines
 ```
 
@@ -84,7 +93,8 @@ Note: `--edit-decisions` only injects a decision after a presented frame actuall
 inline controls on screen — an off-screen selected hunk receives no decision until review
 scroll-follow brings it into view.
 
-Keybinds (interactive): arrows move the cursor (Up/Down keep the byte column);
+Keybinds (interactive): arrows move the cursor (Up/Down keep the byte column); Ctrl+Alt+Up/Down add a cursor on the adjacent line at the same byte column, and Ctrl+Alt+Backspace removes the newest secondary cursor. While multiple cursors exist, ordinary typing, deletion, newline, movement and Home/End apply to every cursor; undo/redo remains one transaction.
+Mouse input: left-click places the caret, left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
 Ctrl+= / Ctrl+- / Ctrl+0 scale the font at runtime (exact outlines, no re-upload);
 Ctrl+P opens the fuzzy file picker and Alt+X (M-x) the command palette — inside
 either, Ctrl+P/Ctrl+N and the arrows move the selection, Enter accepts, Escape
@@ -94,6 +104,83 @@ cursor's current line; live sidecar session required — `--ai-provider`/`--ai-m
 as with completions). Once its post-stream hunk review
 appears, Alt+Up selects the previous hunk, Alt+Down selects the next hunk, Alt+Enter accepts the
 selected hunk, and Alt+Backspace rejects it.
+
+Extensions (2026-09-08): `src/editor/extensions.zig` runs one Lua 5.4 state for
+configuration and explicit editor events — never on the frame path, never in
+drawing. `src/editor/extensions.lua` is the whole public API (`editor.settings`,
+`editor.command`, `editor.bind`, `editor.on`, `editor.language`), documented for
+users in `EXTENDING.md`; deliberately none of it is named after vim's autocmd
+vocabulary. Callbacks return a list of requested actions, which the runner
+applies through the command layer like any other mutation, so an extension edit
+is undoable and cannot corrupt UTF-8. Every Lua entry point goes through
+`nitro_lua_call` (`src/editor/lua_budget.c`), which arms a count hook and errors
+out of a runaway callback instead of hanging the editor. Only
+`~/.config/nitro/init.lua` and its `plugins/` directory are loaded — a project
+directory never executes code. Language packages live in `src/extensions/`;
+`src/extensions/languages.lua` carries the 20 shipped language/server entries and
+`src/extensions/c/highlights.scm` the C highlight query the core used to embed.
+
+Buffers (2026-09-08): `src/editor/buffers.zig` holds every file the session has
+opened but is not showing — each with its own `EditorState` (text, undo history,
+cursors), highlighter, journal and modified flag. Opening a file swaps those
+wholesale, so switching away from unsaved work no longer refuses or discards it;
+`Ctrl+Shift+B`, `:buffers`/`:ls`, and `:bn`/`:bp` reach the list, and quitting
+warns while any buffer is modified. A language server is re-pointed with
+didClose/didOpen when the new file uses the same server command (`serverServes`)
+and only restarted when it does not.
+
+Idle cost (2026-09-08): an interactive session draws only when the frame would
+differ from the one already on screen. `Batcher.fingerprintExcluding` hashes
+everything emitted this frame EXCEPT the latency overlay — that readout reports
+the cost of drawing, so it changes every time it is drawn and would keep the
+editor redrawing forever to describe its own redraws. When the fingerprint
+matches the last drawn frame, the loop skips the draw entirely and `pump`
+blocks until the next real deadline instead of spinning: 16ms while async
+responses are likely, a caret phase boundary while it is blinking, or the
+250ms external-file check. The default caret settles solid after 10 seconds;
+`editor.settings.caret_blink = false` keeps it solid from startup. Input returns
+from the wait immediately, so latency is unaffected (measured p99
+input→submit 2.89ms idling vs 3.96ms always-drawing). A resize, a device-loss
+recovery, or the first frame forces one through. Hashing the DRAW INPUT rather
+than tracking which subsystem dirtied what means there is no signal to forget:
+anything visible is in the batch. Scripted and benchmark runs (`--frames N`)
+never idle — their frame count and captures are the measurement — so every
+existing perf number is unchanged. `run` reports `idle_frames=N`. Before this,
+an untouched editor rendered 2720 fps on a 120Hz display, ~96% of it discarded;
+idle CPU went from 16.3% of a core to 1.2%, drawing stops entirely after the
+blink settles, and settled idle rebuilds at the file check's ~4Hz rather than
+the original 62Hz timeout.
+
+Frame pacing (2026-09-08): skipping identical frames fixes idle, not motion.
+MAILBOX never blocks the presenter, so anything animating — a moving caret, a
+blink, an insert expanding — rendered as fast as the GPU allowed: ~2200 fps
+while typing, 18 frames for every one a 120Hz display can show. `paceFrame`
+advances a running target by one refresh period and returns the wait that gets
+there. It has to come off that target and not off the frame just finished: a
+frame's duration already CONTAINS the previous wait, so pacing against it
+alternates a full period with none and settles at twice the refresh rate. A
+frame more than a period late re-bases instead of banking a debt of instant
+frames. The wait itself is a DEADLINE loop in `pump`, not one
+`SDL_WaitEventTimeout`: the compositor posts an event after every present, so a
+single call returns immediately and paces nothing — the loop keeps waiting until
+the deadline unless an event produced an actual editor event, which is what
+keeps input latency at zero cost. Typing went from 2200 fps to 119 (frame p50
+0.45ms → 8.37ms, one 120Hz period) and p99 input→submit IMPROVED to 0.82ms,
+because a submit no longer queues behind frames nobody will see.
+
+Following the file (2026-09-08): the open source's identity (`persistence.SourceStamp` — inode,
+size, mtime, because an atomic-replace save swaps the inode) is re-stat'd every 250ms off the hot
+path. When it moves, `adoptExternalChange` reads the file and applies the difference through the
+command layer as ONE transaction, so an external write is adopted with no prompt and `Ctrl+Z` still
+restores what the user had. `changedRange` narrows the transaction to the bytes that actually
+differ, pulled back to UTF-8 boundaries, so an agent rewriting one function does not rebuild the
+rope. Our own saves re-stamp so they are never mistaken for someone else's; a live staged/reviewed
+AI edit defers adoption (its hunks were computed against the old text) and the stamp is left alone
+so the next check retries. Background buffers carry their stamp and adopt on switch-in.
+`Journal.rebase` moves the WAL's base hash to the adopted content through the worker request ring —
+mutating `worker_base_hash` from the frame thread would be a data race — so crash recovery after a
+reload recovers from what the file actually holds. `run --file` reports `external_reloads=N` when it
+happened.
 
 Modal editing (2026-09-06): `--vim`, or "toggle modal editing" in the palette.
 `src/editor/modal.zig` is a pure state machine — keys in, `Effect`s out — so
@@ -106,6 +193,9 @@ through one unnamed register that knows whether it holds whole lines; the
 insert entries `i a I A o O`; `u`; and `:w`, `:q`, `:wq`/`:x`, `:q!` — which
 reach the same save and close paths the keyboard shortcuts do, never a parallel
 one. `v`/`V` select, motions extend, and `d`/`c`/`y`/`x` act on the selection.
+Added 2026-09-08: text objects (`iw aw i( a{ i" …`, so `ciw`/`daw`/`di(` work)
+with counts that multiply an operator count; `f`/`F`/`t`/`T` with `;`/`,`;
+`r`; `s`/`S`/`X`; `/` and `?` search with `n`/`N` and `*`/`#`; `J`; and `%`.
 
 The selection lives in `EditorState.selection_anchor` — one offset that any
 mutation clears — not in the modal engine, so the view has one place to read

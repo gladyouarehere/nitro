@@ -32,23 +32,26 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
         // Typematic keys: repeats drive deletion and caret movement. Review
         // controls are non-repeating and inactive during IME composition.
         c.SDLK_BACKSPACE => {
+            if (ctrl and alt) return if (!repeat and composition_len == 0) .cursor_remove else null;
             if (alt) return if (!repeat and composition_len == 0) .hunk_reject else null;
             return .backspace;
         },
         c.SDLK_DELETE => return .delete_forward,
-        c.SDLK_LEFT => return .cursor_left,
-        c.SDLK_RIGHT => return .cursor_right,
+        c.SDLK_LEFT => return if (shift) .cursor_left_select else .cursor_left,
+        c.SDLK_RIGHT => return if (shift) .cursor_right_select else .cursor_right,
         c.SDLK_UP => {
+            if (ctrl and alt) return if (!repeat and composition_len == 0) .cursor_add_up else null;
             if (alt) return if (!repeat and composition_len == 0) .hunk_previous else null;
-            return .cursor_up;
+            return if (shift) .cursor_up_select else .cursor_up;
         },
         c.SDLK_DOWN => {
+            if (ctrl and alt) return if (!repeat and composition_len == 0) .cursor_add_down else null;
             if (alt) return if (!repeat and composition_len == 0) .hunk_next else null;
-            return .cursor_down;
+            return if (shift) .cursor_down_select else .cursor_down;
         },
         // Everything below ignores repeats.
-        c.SDLK_HOME => return if (!repeat) .cursor_home else null,
-        c.SDLK_END => return if (!repeat) .cursor_end else null,
+        c.SDLK_HOME => return if (!repeat) (if (shift) .cursor_home_select else .cursor_home) else null,
+        c.SDLK_END => return if (!repeat) (if (shift) .cursor_end_select else .cursor_end) else null,
         c.SDLK_SPACE => {
             if (!ctrl or repeat or composition_len > 0) return null;
             return .completion_request;
@@ -118,6 +121,14 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             if (!ctrl or repeat) return null;
             return .redo;
         },
+        c.SDLK_R => {
+            if (!ctrl or repeat or composition_len > 0) return null;
+            return .redo;
+        },
+        c.SDLK_B => {
+            if (!ctrl or !shift or composition_len > 0) return null;
+            return .picker_buffers;
+        },
         else => return null,
     }
 }
@@ -154,7 +165,10 @@ fn keycodeFor(name: []const u8) ?c.SDL_Keycode {
 /// A scripted key token ("enter", "C-s", "M-x", "C-S-p") resolved through the
 /// SAME `mapKey` table a real keypress uses, so a scripted run exercises the
 /// real binding instead of a parallel one that can drift from it.
-pub fn scriptKey(token: []const u8) ?harness.InputEvent {
+/// A key plus its modifier mask, as written in a `--script` token.
+pub const Chord = struct { key: c.SDL_Keycode, modifiers: c.SDL_Keymod };
+
+pub fn scriptChord(token: []const u8) ?Chord {
     var rest = token;
     var mod: c.SDL_Keymod = 0;
     while (rest.len >= 2 and rest[1] == '-') {
@@ -166,8 +180,12 @@ pub fn scriptKey(token: []const u8) ?harness.InputEvent {
         }
         rest = rest[2..];
     }
-    const key = keycodeFor(rest) orelse return null;
-    return mapKey(key, mod, false, 0);
+    return .{ .key = keycodeFor(rest) orelse return null, .modifiers = mod };
+}
+
+pub fn scriptKey(token: []const u8) ?harness.InputEvent {
+    const chord = scriptChord(token) orelse return null;
+    return mapKey(chord.key, chord.modifiers, false, 0);
 }
 
 /// Pure text-copy helper used by pump's SDL_EVENT_TEXT_INPUT path: appends
@@ -190,10 +208,41 @@ pub fn updateComposition(gpa: std.mem.Allocator, comp: *Composition, text: []con
     comp.cursor = cursor;
 }
 
+/// The event a user binding produces for `chord` in `mode`, or null when none
+/// claims it and the built-in key map should decide. Later bindings win, so a
+/// user config overrides an earlier package.
+pub fn matchBinding(bindings: []const Binding, chord: Chord, mode: []const u8) ?harness.InputEvent {
+    var index = bindings.len;
+    while (index > 0) {
+        index -= 1;
+        const binding = bindings[index];
+        if (binding.key != chord.key or
+            ((chord.modifiers & c.SDL_KMOD_CTRL) != 0) != ((binding.modifiers & c.SDL_KMOD_CTRL) != 0) or
+            ((chord.modifiers & c.SDL_KMOD_ALT) != 0) != ((binding.modifiers & c.SDL_KMOD_ALT) != 0) or
+            ((chord.modifiers & c.SDL_KMOD_SHIFT) != 0) != ((binding.modifiers & c.SDL_KMOD_SHIFT) != 0)) continue;
+        if (!std.mem.eql(u8, binding.mode, "any") and !std.mem.eql(u8, binding.mode, mode)) continue;
+        return binding.event;
+    }
+    return null;
+}
+
+/// One key chord a config asked to mean something. `mode` is a modal mode
+/// name or "any".
+pub const Binding = struct { key: c.SDL_Keycode, modifiers: c.SDL_Keymod, event: harness.InputEvent, mode: []const u8 };
+
 pub const Platform = struct {
+    bindings: []const Binding = &.{},
+    binding_mode: []const u8 = "insert",
+    bindings_enabled: bool = true,
+    /// How long `pump` may block waiting for something to happen, in
+    /// milliseconds. Zero means never block, which is what scripted and
+    /// benchmark runs want; an interactive session sets it whenever the last
+    /// frame produced the same pixels as the one before it.
+    idle_wait_ms: i32 = 0,
     allocator: std.mem.Allocator,
     window_ptr: *c.SDL_Window,
     composition: Composition = .{},
+    mouse_left_down: bool = false,
 
     pub const PumpResult = struct { quit: bool, resized: bool };
 
@@ -243,42 +292,158 @@ pub const Platform = struct {
     /// `events`. Text bytes are copied into `text_buf` and the insert events
     /// borrow slices of it; the only allocation per event is that copy (plus
     /// the owned composition dup).
+    /// One SDL event translated into editor events. Shared by the blocking
+    /// wait and the drain loop so both take exactly the same path.
+    fn handleEvent(
+        self: *Platform,
+        ev: c.SDL_Event,
+        events: *std.ArrayList(harness.InputEvent),
+        text_buf: *std.ArrayList(u8),
+        result: *PumpResult,
+    ) void {
+        switch (ev.type) {
+            c.SDL_EVENT_QUIT, c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => result.quit = true,
+            c.SDL_EVENT_WINDOW_RESIZED, c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => result.resized = true,
+            c.SDL_EVENT_KEY_DOWN => {
+                if (self.bindings_enabled and self.composition.text.len == 0) {
+                    if (matchBinding(self.bindings, .{ .key = ev.key.key, .modifiers = ev.key.mod }, self.binding_mode)) |event| {
+                        events.append(self.allocator, event) catch {};
+                        return;
+                    }
+                }
+                if (mapKey(ev.key.key, ev.key.mod, ev.key.repeat, self.composition.text.len)) |event| {
+                    events.append(self.allocator, event) catch |err| {
+                        std.log.err("dropping key event on allocation failure: {s}", .{@errorName(err)});
+                    };
+                }
+            },
+            c.SDL_EVENT_TEXT_INPUT => {
+                if (ev.text.text) |text| {
+                    const event = insertTextEvent(self.allocator, text_buf, std.mem.span(text)) catch |err| {
+                        std.log.err("dropping text input on allocation failure: {s}", .{@errorName(err)});
+                        return;
+                    };
+                    events.append(self.allocator, event) catch |err| {
+                        std.log.err("dropping text input on allocation failure: {s}", .{@errorName(err)});
+                    };
+                }
+            },
+            c.SDL_EVENT_TEXT_EDITING => {
+                if (ev.edit.text) |text| {
+                    const start: usize = if (ev.edit.start < 0) 0 else @intCast(ev.edit.start);
+                    updateComposition(self.allocator, &self.composition, std.mem.span(text), start) catch |err| {
+                        std.log.err("dropping composition update on allocation failure: {s}", .{@errorName(err)});
+                    };
+                }
+            },
+            c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => {
+                if (ev.button.button == c.SDL_BUTTON_LEFT) {
+                    self.mouse_left_down = ev.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN;
+                    events.append(self.allocator, if (ev.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN)
+                        .{ .mouse_button_down = .{
+                            .x = ev.button.x,
+                            .y = ev.button.y,
+                            .button = ev.button.button,
+                            .clicks = ev.button.clicks,
+                        } }
+                    else
+                        .{ .mouse_button_up = .{
+                            .x = ev.button.x,
+                            .y = ev.button.y,
+                            .button = ev.button.button,
+                            .clicks = ev.button.clicks,
+                        } }) catch |err| {
+                        std.log.err("dropping mouse button event on allocation failure: {s}", .{@errorName(err)});
+                    };
+                }
+            },
+            c.SDL_EVENT_MOUSE_MOTION => {
+                // Hover is not editor input. Keeping only button-held
+                // motion makes a drag cheap and avoids a queue entry for
+                // every idle pointer move.
+                if ((ev.motion.state & c.SDL_BUTTON_LMASK) != 0) {
+                    events.append(self.allocator, .{ .mouse_motion = .{
+                        .x = ev.motion.x,
+                        .y = ev.motion.y,
+                    } }) catch |err| {
+                        std.log.err("dropping mouse motion on allocation failure: {s}", .{@errorName(err)});
+                    };
+                }
+            },
+            c.SDL_EVENT_MOUSE_WHEEL => {
+                var y = ev.wheel.y;
+                if (ev.wheel.direction == c.SDL_MOUSEWHEEL_FLIPPED) y = -y;
+                if (y != 0 or ev.wheel.x != 0) {
+                    events.append(self.allocator, .{ .mouse_wheel = .{
+                        .x = ev.wheel.x,
+                        .y = y,
+                    } }) catch |err| {
+                        std.log.err("dropping mouse wheel event on allocation failure: {s}", .{@errorName(err)});
+                    };
+                }
+            },
+            else => {},
+        }
+    }
+
     pub fn pump(self: *Platform, events: *std.ArrayList(harness.InputEvent), text_buf: *std.ArrayList(u8)) PumpResult {
         var result: PumpResult = .{ .quit = false, .resized = false };
         var ev: c.SDL_Event = undefined;
-        while (c.SDL_PollEvent(&ev)) {
-            switch (ev.type) {
-                c.SDL_EVENT_QUIT, c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => result.quit = true,
-                c.SDL_EVENT_WINDOW_RESIZED, c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => result.resized = true,
-                c.SDL_EVENT_KEY_DOWN => {
-                    if (mapKey(ev.key.key, ev.key.mod, ev.key.repeat, self.composition.text.len)) |event| {
-                        events.append(self.allocator, event) catch |err| {
-                            std.log.err("dropping key event on allocation failure: {s}", .{@errorName(err)});
-                        };
-                    }
-                },
-                c.SDL_EVENT_TEXT_INPUT => {
-                    if (ev.text.text) |text| {
-                        const event = insertTextEvent(self.allocator, text_buf, std.mem.span(text)) catch |err| {
-                            std.log.err("dropping text input on allocation failure: {s}", .{@errorName(err)});
-                            continue;
-                        };
-                        events.append(self.allocator, event) catch |err| {
-                            std.log.err("dropping text input on allocation failure: {s}", .{@errorName(err)});
-                        };
-                    }
-                },
-                c.SDL_EVENT_TEXT_EDITING => {
-                    if (ev.edit.text) |text| {
-                        const start: usize = if (ev.edit.start < 0) 0 else @intCast(ev.edit.start);
-                        updateComposition(self.allocator, &self.composition, std.mem.span(text), start) catch |err| {
-                            std.log.err("dropping composition update on allocation failure: {s}", .{@errorName(err)});
-                        };
-                    }
-                },
-                else => {},
+        // Hold here until the caller's deadline, or until something the editor
+        // actually reacts to arrives. A single SDL_WaitEventTimeout is not
+        // enough: the compositor posts an event after every present, so the
+        // wait would return at once and the loop would render hundreds of
+        // frames per displayed one. Waiting to the deadline costs no input
+        // latency, because real input breaks out of it immediately.
+        if (self.idle_wait_ms > 0) {
+            const deadline = c.SDL_GetTicks() + @as(u64, @intCast(self.idle_wait_ms));
+            while (true) {
+                const now = c.SDL_GetTicks();
+                if (now >= deadline) break;
+                if (!c.SDL_WaitEventTimeout(&ev, @intCast(deadline - now))) break;
+                const before = events.items.len;
+                self.handleEvent(ev, events, text_buf, &result);
+                if (events.items.len != before or result.quit or result.resized) break;
             }
         }
+        while (c.SDL_PollEvent(&ev)) {
+            self.handleEvent(ev, events, text_buf, &result);
+        }
+
+        // Some compositors/backends can coalesce a button transition while
+        // the window is being moved or entering focus. Polling closes that
+        // small hole without replacing SDL's event path: only a transition
+        // absent from the queue is synthesized, while held-button motion is
+        // refreshed once per pump for reliable drag selection.
+        var mouse_x: f32 = 0;
+        var mouse_y: f32 = 0;
+        const mouse_buttons = c.SDL_GetMouseState(&mouse_x, &mouse_y);
+        const polled_left = (mouse_buttons & c.SDL_BUTTON_LMASK) != 0;
+        if (polled_left != self.mouse_left_down) {
+            events.append(self.allocator, if (polled_left)
+                .{ .mouse_button_down = .{
+                    .x = mouse_x,
+                    .y = mouse_y,
+                    .button = c.SDL_BUTTON_LEFT,
+                } }
+            else
+                .{ .mouse_button_up = .{
+                    .x = mouse_x,
+                    .y = mouse_y,
+                    .button = c.SDL_BUTTON_LEFT,
+                } }) catch |err| {
+                std.log.err("dropping polled mouse transition on allocation failure: {s}", .{@errorName(err)});
+            };
+        }
+        if (polled_left) {
+            events.append(self.allocator, .{ .mouse_motion = .{
+                .x = mouse_x,
+                .y = mouse_y,
+            } }) catch |err| {
+                std.log.err("dropping polled mouse motion on allocation failure: {s}", .{@errorName(err)});
+            };
+        }
+        self.mouse_left_down = polled_left;
         return result;
     }
 
@@ -318,14 +483,20 @@ test "key mapping matrix" {
     try expectMap(c.SDLK_DELETE, none, true, 0, .delete_forward);
     try expectMap(c.SDLK_LEFT, none, false, 0, .cursor_left);
     try expectMap(c.SDLK_LEFT, none, true, 0, .cursor_left);
+    try expectMap(c.SDLK_LEFT, shift, false, 0, .cursor_left_select);
     try expectMap(c.SDLK_RIGHT, none, false, 0, .cursor_right);
     try expectMap(c.SDLK_RIGHT, none, true, 0, .cursor_right);
+    try expectMap(c.SDLK_RIGHT, shift, false, 0, .cursor_right_select);
+    try expectMap(c.SDLK_UP, shift, false, 0, .cursor_up_select);
+    try expectMap(c.SDLK_DOWN, shift, false, 0, .cursor_down_select);
 
     // Home/End ignore repeats.
     try expectMap(c.SDLK_HOME, none, false, 0, .cursor_home);
     try expectMap(c.SDLK_HOME, none, true, 0, null);
     try expectMap(c.SDLK_END, none, false, 0, .cursor_end);
     try expectMap(c.SDLK_END, none, true, 0, null);
+    try expectMap(c.SDLK_HOME, shift, false, 0, .cursor_home_select);
+    try expectMap(c.SDLK_END, shift, false, 0, .cursor_end_select);
 
     // Return / keypad Enter produce newline; suppressed by repeat or an
     // active IME composition.
@@ -389,6 +560,30 @@ test "key mapping matrix" {
     try expectMap(c.SDLK_A, none, false, 0, null);
 }
 
+test "multi-cursor key mappings and script tokens" {
+    const ctrl_alt = c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT;
+    const alt = c.SDL_KMOD_ALT;
+
+    try expectMap(c.SDLK_UP, ctrl_alt, false, 0, .cursor_add_up);
+    try expectMap(c.SDLK_DOWN, ctrl_alt, false, 0, .cursor_add_down);
+    try expectMap(c.SDLK_BACKSPACE, ctrl_alt, false, 0, .cursor_remove);
+    try expectMap(c.SDLK_UP, ctrl_alt, true, 0, null);
+    try expectMap(c.SDLK_DOWN, ctrl_alt, true, 0, null);
+    try expectMap(c.SDLK_BACKSPACE, ctrl_alt, true, 0, null);
+    try expectMap(c.SDLK_UP, ctrl_alt, false, 1, null);
+    try expectMap(c.SDLK_DOWN, ctrl_alt, false, 1, null);
+    try expectMap(c.SDLK_BACKSPACE, ctrl_alt, false, 1, null);
+
+    // Ctrl+Alt bindings win over the existing Alt review bindings, while
+    // ordinary Alt controls remain unchanged.
+    try expectMap(c.SDLK_UP, alt, false, 0, .hunk_previous);
+    try expectMap(c.SDLK_DOWN, alt, false, 0, .hunk_next);
+    try expectMap(c.SDLK_BACKSPACE, alt, false, 0, .hunk_reject);
+    try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_UP, ctrl_alt, false, 0).?), std.meta.activeTag(scriptKey("C-M-up").?));
+    try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_DOWN, ctrl_alt, false, 0).?), std.meta.activeTag(scriptKey("C-A-down").?));
+    try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_BACKSPACE, ctrl_alt, false, 0).?), std.meta.activeTag(scriptKey("C-M-backspace").?));
+}
+
 test "updateComposition replaces and clears owned text" {
     var comp: Composition = .{};
     // The deferred free stays correct across every replace/clear below.
@@ -431,4 +626,23 @@ test "insertTextEvent copies text bytes exactly" {
     try testing.expectEqualStrings("é", buf.items[0..e1.insert_text.len]);
     try testing.expectEqual(e1.insert_text.len + e2.insert_text.len, buf.items.len);
     try testing.expect(e1.insert_text.ptr != e2.insert_text.ptr);
+}
+
+test "user bindings win by mode and by later declaration" {
+    const bindings = [_]Binding{
+        .{ .key = c.SDLK_W, .modifiers = c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT, .event = .{ .extension_command = 1 }, .mode = "any" },
+        .{ .key = c.SDLK_W, .modifiers = c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT, .event = .{ .extension_command = 2 }, .mode = "normal" },
+        .{ .key = c.SDLK_G, .modifiers = c.SDL_KMOD_CTRL, .event = .save, .mode = "any" },
+    };
+    const chord = scriptChord("C-M-w").?;
+    // The mode-specific binding is declared later, so it claims normal mode;
+    // insert mode falls through to the "any" one.
+    try testing.expectEqual(@as(usize, 2), matchBinding(&bindings, chord, "normal").?.extension_command);
+    try testing.expectEqual(@as(usize, 1), matchBinding(&bindings, chord, "insert").?.extension_command);
+    // Modifiers must match exactly: a bare "w" is text input, not this bind.
+    try testing.expectEqual(@as(?harness.InputEvent, null), matchBinding(&bindings, scriptChord("w").?, "normal"));
+    try testing.expectEqual(@as(?harness.InputEvent, null), matchBinding(&bindings, scriptChord("C-w").?, "normal"));
+    try testing.expectEqual(harness.InputEvent.save, matchBinding(&bindings, scriptChord("C-g").?, "normal").?);
+    // A chord nothing bound leaves the built-in map to answer.
+    try testing.expectEqual(@as(?harness.InputEvent, null), matchBinding(&.{}, chord, "normal"));
 }

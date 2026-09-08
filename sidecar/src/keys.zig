@@ -1,23 +1,20 @@
-//! keys — API credential resolution for the sidecar.
+//! keys — credential resolution for the sidecar.
 //!
 //! Sources, highest precedence first:
-//! 1. Environment: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-//!    `OPENROUTER_API_KEY`.
-//! 2. A JSON config file whose path comes from `NITRO_SIDECAR_CONFIG`, with
-//!    the keys `openai_api_key`, `anthropic_api_key`, `openrouter_api_key`.
+//! 1. Environment API keys.
+//! 2. `NITRO_SIDECAR_CONFIG` API keys.
+//! 3. Browser-login credentials in `$XDG_CONFIG_HOME/nitro/auth.json`.
 //!
-//! Nothing else. There is no in-repo default, no key written to disk, no key
-//! in any log line, and no key in any emitted protocol message: every
-//! outbound message that can carry provider text passes through `redact`,
-//! which replaces any resolved credential with `<redacted>` so a provider
-//! that echoes the Authorization header in an error body cannot leak it.
-//! The config file's raw bytes are wiped before being freed so the secret
-//! does not linger in reusable heap.
+//! Environment/config API keys cleanly override website logins. OAuth access
+//! tokens are refreshed before expiry through `auth.zig`; failures make only
+//! that provider unavailable. No credential enters protocol output or logs,
+//! and resolved bytes are wiped before their allocations are released.
 //!
 //! `llama_cpp` needs no credential; local servers are unauthenticated.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const auth = @import("auth.zig");
 const ai = @import("ai");
 const Provider = ai.protocol.Provider;
 
@@ -31,27 +28,10 @@ pub const max_config_bytes: usize = 64 * 1024;
 
 pub const redacted = "<redacted>";
 
-/// Environment lookup seam so tests do not mutate process state.
-pub const Env = struct {
-    ctx: ?*anyopaque = null,
-    getFn: *const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8,
-
-    pub fn get(self: Env, name: []const u8) ?[]const u8 {
-        const raw = self.getFn(self.ctx, name) orelse return null;
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        return if (trimmed.len == 0) null else trimmed;
-    }
-};
+pub const Env = auth.Env;
 
 /// Reads from the real process environment.
-pub fn processEnv(environ: *const std.process.Environ) Env {
-    return .{ .ctx = @constCast(environ), .getFn = processGet };
-}
-
-fn processGet(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
-    const environ: *const std.process.Environ = @ptrCast(@alignCast(ctx.?));
-    return environ.getPosix(name);
-}
+pub const processEnv = auth.processEnv;
 
 pub const LoadError = error{
     /// `NITRO_SIDECAR_CONFIG` is set but the file could not be read.
@@ -65,10 +45,13 @@ pub const Keys = struct {
     gpa: Allocator,
     openai: ?[]u8 = null,
     anthropic: ?[]u8 = null,
+    anthropic_oauth: bool = false,
     openrouter: ?[]u8 = null,
+    chatgpt: ?[]u8 = null,
+    chatgpt_account_id: ?[]u8 = null,
 
     pub fn deinit(self: *Keys) void {
-        for ([_]?[]u8{ self.openai, self.anthropic, self.openrouter }) |maybe| {
+        for ([_]?[]u8{ self.openai, self.anthropic, self.openrouter, self.chatgpt, self.chatgpt_account_id }) |maybe| {
             if (maybe) |key| {
                 @memset(key, 0);
                 self.gpa.free(key);
@@ -78,16 +61,38 @@ pub const Keys = struct {
     }
 
     /// Resolves every credential once, at startup.
-    pub fn load(gpa: Allocator, io: std.Io, env: Env) LoadError!Keys {
+    pub fn load(gpa: Allocator, io: std.Io, env: Env) !Keys {
         var self: Keys = .{ .gpa = gpa };
         errdefer self.deinit();
 
+        var store = try auth.Store.load(gpa, io, env);
+        defer store.deinit();
+        var store_changed = false;
+        for ([_]auth.LoginProvider{ .chatgpt, .anthropic }) |provider| {
+            if (auth.refreshIfNeeded(gpa, io, &store, provider)) |changed| {
+                store_changed = store_changed or changed;
+            } else |_| {}
+        }
+        if (store_changed) try store.save(io);
+        if (store.usable(.openrouter)) |credential| try self.set(&self.openrouter, credential.access_token);
+        if (store.usable(.anthropic)) |credential| {
+            try self.set(&self.anthropic, credential.access_token);
+            self.anthropic_oauth = true;
+        }
+        if (store.usable(.chatgpt)) |credential| {
+            try self.set(&self.chatgpt, credential.access_token);
+            if (credential.account_id) |account| try self.set(&self.chatgpt_account_id, account);
+        }
+
         if (env.get(env_config_path)) |path| try self.loadConfigFile(io, path);
 
-        // Environment overrides the file.
-        if (env.get(env_openai)) |v| try self.set(&self.openai, v);
-        if (env.get(env_anthropic)) |v| try self.set(&self.anthropic, v);
-        if (env.get(env_openrouter)) |v| try self.set(&self.openrouter, v);
+        // Environment overrides both files.
+        if (env.get(env_openai)) |value| try self.set(&self.openai, value);
+        if (env.get(env_anthropic)) |value| {
+            try self.set(&self.anthropic, value);
+            self.anthropic_oauth = false;
+        }
+        if (env.get(env_openrouter)) |value| try self.set(&self.openrouter, value);
         return self;
     }
 
@@ -125,6 +130,7 @@ pub const Keys = struct {
             const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
             if (trimmed.len == 0) continue;
             try self.set(field.slot, trimmed);
+            if (field.slot == &self.anthropic) self.anthropic_oauth = false;
         }
     }
 
@@ -134,26 +140,32 @@ pub const Keys = struct {
             .openai => self.openai,
             .anthropic => self.anthropic,
             .openrouter => self.openrouter,
+            .chatgpt => self.chatgpt,
             .llama_cpp => null,
         };
     }
 
+    pub fn isOauth(self: *const Keys, provider: Provider) bool {
+        return provider == .chatgpt or (provider == .anthropic and self.anthropic_oauth);
+    }
+
+    pub fn accountId(self: *const Keys, provider: Provider) ?[]const u8 {
+        return if (provider == .chatgpt) self.chatgpt_account_id else null;
+    }
+
     /// Whether `provider` refuses to serve without a credential.
     pub fn required(provider: Provider) bool {
-        return switch (provider) {
-            .openai, .anthropic, .openrouter => true,
-            .llama_cpp => false,
-        };
+        return provider != .llama_cpp;
     }
 
     /// Providers with a resolved credential, in enum order. Announced in
     /// `ready` so the editor can grey out what cannot work.
-    pub fn authenticated(self: *const Keys, out: *[4]Provider) []const Provider {
+    pub fn authenticated(self: *const Keys, out: *[5]Provider) []const Provider {
         var n: usize = 0;
-        for ([_]Provider{ .openai, .anthropic, .openrouter, .llama_cpp }) |p| {
-            const usable = if (required(p)) self.forProvider(p) != null else true;
+        for ([_]Provider{ .openai, .anthropic, .openrouter, .chatgpt, .llama_cpp }) |provider| {
+            const usable = if (required(provider)) self.forProvider(provider) != null else true;
             if (usable) {
-                out[n] = p;
+                out[n] = provider;
                 n += 1;
             }
         }
@@ -166,7 +178,7 @@ pub const Keys = struct {
     pub fn redact(self: *const Keys, gpa: Allocator, message: []const u8) Allocator.Error![]u8 {
         var current = try gpa.dupe(u8, message);
         errdefer gpa.free(current);
-        for ([_]?[]u8{ self.openai, self.anthropic, self.openrouter }) |maybe| {
+        for ([_]?[]u8{ self.openai, self.anthropic, self.openrouter, self.chatgpt, self.chatgpt_account_id }) |maybe| {
             const key = maybe orelse continue;
             if (key.len == 0) continue;
             if (std.mem.indexOf(u8, current, key) == null) continue;
@@ -220,7 +232,7 @@ test "environment keys resolve, blank and whitespace-only are absent" {
     // Local llama.cpp is usable with no credential at all.
     try testing.expectEqual(false, Keys.required(.llama_cpp));
 
-    var buf: [4]Provider = undefined;
+    var buf: [5]Provider = undefined;
     try testing.expectEqualSlices(Provider, &.{ .openai, .llama_cpp }, keys.authenticated(&buf));
 }
 

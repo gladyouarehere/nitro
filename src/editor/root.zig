@@ -3,7 +3,9 @@
 
 const std = @import("std");
 
+pub const buffers = @import("buffers.zig");
 pub const commands = @import("commands.zig");
+pub const extensions = @import("extensions.zig");
 pub const state = @import("state.zig");
 pub const run = @import("run.zig");
 pub const fuzzy = @import("fuzzy.zig");
@@ -20,7 +22,9 @@ pub const stream = @import("stream.zig");
 pub const streaming = @import("streaming.zig");
 
 test {
+    _ = buffers;
     _ = commands;
+    _ = extensions;
     _ = state;
     _ = run;
     _ = fuzzy;

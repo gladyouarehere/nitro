@@ -53,9 +53,41 @@ fn printUsage() void {
             "             | ghost\n" ++
             "             | morph\n" ++
             "             | replay [seed] [events]\n" ++
+            "             | login openrouter|chatgpt|claude\n" ++
+            "             | logout openrouter|chatgpt|claude\n" ++
+            "             | auth\n" ++
+            "             | extensions\n" ++
+            "             | lsp-check PATH [diagnostics|hover]\n" ++
             "             | version]\n",
         .{},
     );
+}
+
+fn isLoginProvider(name: []const u8) bool {
+    return std.mem.eql(u8, name, "openrouter") or
+        std.mem.eql(u8, name, "chatgpt") or
+        std.mem.eql(u8, name, "claude");
+}
+
+fn runAuthSidecar(init: std.process.Init, command: []const u8, provider: ?[]const u8) !void {
+    const executable_dir = try std.process.executableDirPathAlloc(init.io, init.gpa);
+    defer init.gpa.free(executable_dir);
+    const sidecar_path = try std.fs.path.join(init.gpa, &.{ executable_dir, "sidecar" });
+    defer init.gpa.free(sidecar_path);
+
+    var child_environ = std.process.Environ.Map.init(init.gpa);
+    defer child_environ.deinit();
+    try child_environ.putPosixBlock(init.minimal.environ.block.view());
+    const argv: []const []const u8 = if (provider) |name|
+        &.{ sidecar_path, command, name }
+    else
+        &.{ sidecar_path, command };
+    var child = try std.process.spawn(init.io, .{ .argv = argv, .environ_map = &child_environ });
+    const term = try child.wait(init.io);
+    switch (term) {
+        .exited => |code| if (code != 0) std.process.exit(code),
+        else => std.process.exit(1),
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -65,6 +97,65 @@ pub fn main(init: std.process.Init) !void {
         _ = try editor.run.run(init.gpa, init.io, .{});
         return;
     };
+    if (std.mem.eql(u8, sub, "auth")) {
+        if (args.next() != null) {
+            printUsage();
+            return;
+        }
+        try runAuthSidecar(init, "status", null);
+        return;
+    }
+    if (std.mem.eql(u8, sub, "login") or std.mem.eql(u8, sub, "logout")) {
+        const provider = args.next() orelse {
+            printUsage();
+            return;
+        };
+        if (args.next() != null) {
+            printUsage();
+            return;
+        }
+        if (!isLoginProvider(provider)) {
+            std.debug.print("nitro: unknown login provider `{s}`\n", .{provider});
+            printUsage();
+            return;
+        }
+        try runAuthSidecar(init, sub, provider);
+        return;
+    }
+    if (std.mem.eql(u8, sub, "extensions")) {
+        // What the editor would actually load, so a config can be checked
+        // without opening a window and guessing.
+        var runtime = try editor.extensions.Runtime.init(init.gpa);
+        defer runtime.deinit();
+        std.debug.print("settings: vim={} caret_blink={}", .{ runtime.vim, runtime.caret_blink });
+        if (runtime.font_size) |size| std.debug.print(" font_size={d}", .{size});
+        if (runtime.text_sharpen) |sharpen| std.debug.print(" text_sharpen={d:.2}", .{sharpen});
+        std.debug.print("\ncommands ({d}):\n", .{runtime.names.items.len});
+        for (runtime.names.items) |name| std.debug.print("  {s}\n", .{name});
+        // Resolved the same way the editor resolves them, so a keybind this
+        // listing shows is one that will actually fire.
+        var bindings = try editor.run.resolveBindings(init.gpa, &runtime);
+        defer bindings.deinit(init.gpa);
+        std.debug.print("keys ({d} usable of {d} declared; any rejected ones are named above):\n", .{ bindings.items.len, runtime.bindings.items.len });
+        for (runtime.bindings.items) |binding| {
+            std.debug.print("  {s} -> {s} (in {s} mode)\n", .{ binding.keys, binding.command, binding.mode });
+        }
+        std.debug.print("languages ({d}):\n", .{runtime.languages.items.len});
+        for (runtime.languages.items) |language| {
+            std.debug.print("  {s}:", .{language.name});
+            for (language.extensions) |suffix| std.debug.print(" {s}", .{suffix});
+            if (language.server.len != 0) std.debug.print(" -> {s}", .{language.server[0]});
+            std.debug.print("\n", .{});
+        }
+        if (runtime.notification().len != 0) std.debug.print("last error: {s}\n", .{runtime.notification()});
+        return;
+    }
+    if (std.mem.eql(u8, sub, "lsp-check")) {
+        const path = args.next() orelse return error.ExpectedFixturePath;
+        const feature = args.next() orelse "diagnostics";
+        try @import("lsp/check.zig").run(init.gpa, init.io, path, !std.mem.eql(u8, feature, "hover"));
+        return;
+    }
     if (std.mem.eql(u8, sub, "run")) {
         var options: editor.run.RunOptions = .{};
         var type_demo: ?[]const u8 = null;

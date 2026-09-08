@@ -214,7 +214,7 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - [x] HDR output on Wayland (`VK_EXT_hdr_metadata`) (2026-09-06; scRGB `EXTENDED_SRGB_LINEAR` swapchain + mastering metadata, negotiated and measured on-device — display-side HDR unconfirmed, the reference monitors stayed in SDR mode. HDR10/PQ deliberately not a direct output path — see PROGRESS.md)
 - [x] Bindless descriptor path (2026-09-06; buffer-device-address resource table — zero descriptor sets, pools or set layouts; shaders dereference 64-bit pointers pushed with the screen transform — see PROGRESS.md)
 - [x] 3D capability: depth-tested pipeline + camera; demo 3D codebase-graph view (proof of headroom) (2026-09-06; reverse-Z depth pass as a per-pass toggle, camera math in `core/math.zig`, `nitro graph` renders the scanned source tree with 2D labels composed over it — see PROGRESS.md)
-- [ ] Multi-cursor on rope snapshots
+- [x] Multi-cursor on rope snapshots (2026-09-07; right-gravity rope anchors, one transaction across all cursors, Ctrl+Alt+Up/Down add adjacent-line cursors, Ctrl+Alt+Backspace removes the newest secondary cursor)
 - [ ] Agent workspace view: "what the AI is looking at" live visualization, diff timeline scrubbing
 
 ### Phase 6 — Editor depth (gaps found by using it; none are blocked)
@@ -222,26 +222,44 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 Each of these is something the editor visibly lacks or does at v1 quality, with
 the reason it was left. Ordered roughly by how often a user would hit it.
 
-- [ ] Search and replace (`/`, `?`, `n`, `N`, `:s`) — there is no way to find text at all
-- [ ] Non-modal selection: Shift+arrows, and mouse click/drag. `EditorState.selection_anchor`
-      already exists and is the only thing a selection needs; nothing reads it outside visual mode
+- [ ] Search and replace: `/`, `?`, `n`, `N`, `*` and `#` search in modal mode (2026-09-08); `:s`
+      substitution and a non-modal find bar are still missing
+- [x] Non-modal selection: Shift+arrows, mouse click/drag, replace/delete through one undoable
+      transaction, and spring-driven fractional wheel scrolling (2026-09-07)
 - [ ] Goal column across vertical movement — `moveCursorLine` takes the column from the cursor's
       current position, so down-through-a-short-line-and-back does not restore the original column
 - [ ] Visual block mode (`Ctrl+V`) — needs a rectangular selection, a different shape from the
       single byte range everything (including multi-cursor) is built on
-- [ ] Multiple open buffers: the picker replaces the document in place, so there is no way back to
-      the previous file except opening it again, and no tab/buffer list
-- [ ] Spawn a language server when a file is opened into a session that started without one
-      (opening a .c file from a .zig session gets no diagnostics until restart). Re-pointing a live
-      client already works
+- [x] Multiple open buffers: every opened file keeps its own text, undo history, cursor, journal
+      and modified flag in `editor/buffers.zig`; `Ctrl+Shift+B`, `:buffers`/`:ls` and `:bn`/`:bp`
+      switch between them and unsaved work survives the switch (2026-09-08)
+- [x] Spawn a language server when a file is opened into a session that started without one; a
+      running server is re-pointed when the new file uses the same server command and replaced when
+      it does not (2026-09-08)
+- [ ] Re-take a session lock without restarting — a file another nitro owns opens read-only
+      (2026-09-08), but if that session later exits, this one stays read-only until nitro is
+      restarted. The original objection (retrying the lock means re-reading the file, which could
+      overwrite what the other session wrote) is largely answered now that buffers follow the file
+      automatically; what remains is deciding when to retry
+- [x] Follow external writes: anything that rewrites an open file — another nitro, an agent, a
+      formatter, `git checkout` — is adopted within ~250ms as one undoable transaction, with no
+      prompt, in the foreground buffer and on switch-in for background ones (2026-09-08)
+- [x] Stop rendering when nothing changes — an idle editor drew 2720 fps on a 120Hz display and
+      kept a core and the GPU busy doing it; it now draws only when the frame would differ, and
+      blocks for input in between (2026-09-08)
+- [x] Pace frames to the display — MAILBOX never throttles, so anything animating rendered ~2200 fps
+      while typing; drawn frames are now spaced one refresh period apart, waking early only for real
+      input, and p99 input→submit improved rather than regressed (2026-09-08)
+- [ ] Skip the layout and batch build too when idle — after async work settles and the caret stops
+      blinking, the ~4 external-file checks/second still rebuild before discovering an identical frame
 - [ ] Background file scan for the picker — it is synchronous on first Ctrl+P and capped at
       `picker.max_files` (20000). Instant on this repo, not on a home directory
 - [ ] Incremental `textDocument/didChange` — the client copies the whole document per change (v1)
-- [ ] Answer the server→client LSP requests that matter (`workspace/configuration`); every one is
-      currently MethodNotFound, which is protocol-correct but limits what a server will offer
+- [x] Answer the server→client LSP requests that matter — `workspace/configuration` and
+      `window/workDoneProgress/create`; anything else still gets MethodNotFound (2026-09-08)
 - [ ] Selection survives undo — it is cleared by every transaction today, which is what lets it be
       a plain offset; a surviving selection needs the rope anchors decision #17 already provides
-- [ ] `Ctrl+R` as redo in normal mode (only Ctrl+Shift+Z / Ctrl+Y are bound)
+- [x] `Ctrl+R` as redo in normal mode (2026-09-08)
 - [ ] Grid-fitting or hinting for small text — deliberately absent (exact outlines at fractional
       positions is the point), with `--text-sharpen` as the measured lever. Revisit only if the
       sharpening dial stops being enough
@@ -266,7 +284,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - macOS/Windows ports (renderer seam + SDL3_gpu fallback slot exist for the day this changes)
 - Web/Electron anything
 - A general-purpose widget framework — we own exactly the widgets the editor needs
-- Plugin marketplace — extensibility comes after the core experience is unmatched
+- Plugin marketplace — a local Lua extension API ships (see `EXTENDING.md`, REVISED 2026-09-08 —
+  see PROGRESS.md), but discovery, distribution, sandboxed third-party code and versioning do not
 - Huge-file (GB-scale) lazy loading — sum-tree handles it structurally; mmap/streamed loading is later
 - Accessibility (AT-SPI/screen readers) — tracked as future work, deliberately not silently ignored
 - Multi-window, remote/SSH editing — after v0.1

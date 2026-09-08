@@ -18,13 +18,11 @@ const std = @import("std");
 const rope = @import("../buffer/rope.zig");
 const commands = @import("commands.zig");
 
-/// View model: rope content + undo history + codepoint-aligned byte cursor.
+/// View model: rope content + undo history + codepoint-aligned cursor set.
 pub const EditorState = struct {
-    /// Cursor seam for one history-stack entry: the offsets where undo/redo
-    /// land the cursor in the frame each transition creates. `undo_cursor`
-    /// MUST be a codepoint boundary in the frame `undo` restores and
-    /// `redo_cursor` a boundary in the frame `redo` restores, so the
-    /// cursor-on-boundary invariant survives every transition.
+    /// Cursor seam for one history-stack entry. Kept for compatibility with
+    /// callers that inspect the single-cursor seam; cursor anchors are the
+    /// authoritative state across multi-op undo/redo.
     pub const Seam = struct { undo_cursor: usize, redo_cursor: usize };
     undo_seams: std.ArrayList(Seam) = .empty,
     redo_seams: std.ArrayList(Seam) = .empty,
@@ -34,16 +32,11 @@ pub const EditorState = struct {
     buffer: rope.Rope,
     /// Command history bound to `&buffer` (re-established by `rebind`).
     history: commands.History,
-    /// Byte offset, 0 <= cursor <= buffer.length() after mutations, and
-    /// ALWAYS on a UTF-8 codepoint boundary: movement and the undo/redo
-    /// seam rule (below) all land on boundaries; mutating ops only clamp
-    /// it back into range as defense in depth.
+    /// Active primary cursor cache retained for existing callers.
     cursor: usize = 0,
-    /// Selection anchor: the span between this and the cursor is selected,
-    /// null means nothing is. Any mutation clears it — a visual selection
-    /// does not survive the edit it describes, and a stale byte offset into
-    /// text that has since changed is worse than no selection at all. That
-    /// rule is what lets this be a plain offset instead of a rope anchor.
+    /// Rope-owned cursor handles. Index 0 is always the primary cursor.
+    cursors: std.ArrayList(rope.Rope.Anchor) = .empty,
+    /// Selection anchor: the span between this and the primary cursor.
     selection_anchor: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator) EditorState {
@@ -53,10 +46,13 @@ pub const EditorState = struct {
             .history = undefined,
         };
         self.history = commands.History.init(allocator, &self.buffer);
+        self.cursors.append(allocator, self.buffer.createAnchor(0, .right) catch @panic("out of memory creating primary cursor")) catch @panic("out of memory storing primary cursor");
         return self;
     }
 
     pub fn deinit(self: *EditorState) void {
+        for (self.cursors.items) |anchor| self.buffer.destroyAnchor(anchor);
+        self.cursors.deinit(self.allocator);
         self.history.deinit();
         self.buffer.deinit();
         self.undo_seams.deinit(self.allocator);
@@ -68,21 +64,55 @@ pub const EditorState = struct {
         self.history.buffer = &self.buffer;
     }
 
-    /// Clamps the cursor into the valid byte range and returns it.
+    fn syncCursorCache(self: *EditorState) void {
+        std.debug.assert(self.cursors.items.len != 0);
+        self.cursor = @min(self.buffer.anchorOffset(self.cursors.items[0]), self.buffer.length());
+    }
+
+    pub fn cursorCount(self: *const EditorState) usize {
+        return self.cursors.items.len;
+    }
+
+    pub fn cursorOffset(self: *const EditorState, index: usize) usize {
+        std.debug.assert(index < self.cursors.items.len);
+        return @min(self.buffer.anchorOffset(self.cursors.items[index]), self.buffer.length());
+    }
+
+    /// Returns a copy of all cursor offsets in primary-first order.
+    pub fn cursorOffsets(self: *const EditorState, allocator: std.mem.Allocator) ![]usize {
+        const result = try allocator.alloc(usize, self.cursors.items.len);
+        for (self.cursors.items, 0..) |anchor, i| result[i] = self.buffer.anchorOffset(anchor);
+        return result;
+    }
+
     fn clampedCursor(self: *EditorState) usize {
-        self.cursor = @min(self.cursor, self.buffer.length());
+        self.syncCursorCache();
         return self.cursor;
     }
 
-    /// Applies `tx` atomically through the command layer (decision #15) with
-    /// an explicit cursor seam. Reserving the seam slot first keeps the seam
-    /// stacks exactly parallel to the history stacks even when `apply` fails
-    /// (it mutates nothing then). Does NOT move the cursor — callers do.
-    /// `seam.undo_cursor` MUST be a codepoint boundary in the frame `undo`
-    /// restores and `seam.redo_cursor` a boundary in the frame `redo`
-    /// restores.
-    /// Byte range covered by the selection, normalized, or null when there
-    /// is none (or when it is empty).
+    fn dedupeCursors(self: *EditorState) void {
+        var i: usize = 1;
+        while (i < self.cursors.items.len) : (i += 1) {
+            var j: usize = 0;
+            const off = self.cursorOffset(i);
+            var duplicate = false;
+            while (j < i) : (j += 1) {
+                if (self.cursorOffset(j) == off) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                self.buffer.destroyAnchor(self.cursors.items[i]);
+                _ = self.cursors.orderedRemove(i);
+                i -= 1;
+            }
+        }
+        self.syncCursorCache();
+    }
+
+    /// Byte range covered by the selection, normalized, or null when there is
+    /// none (or when it is empty).
     pub fn selectionRange(self: *const EditorState) ?Range {
         const anchor = self.selection_anchor orelse return null;
         const length = self.buffer.length();
@@ -102,33 +132,23 @@ pub const EditorState = struct {
         self.selection_anchor = null;
     }
 
+    /// Applies a transaction through History; all cursor movement comes from
+    /// rope anchor gravity, including undo and redo.
     pub fn applyTransaction(self: *EditorState, tx: commands.Transaction, seam: Seam) !void {
         self.rebind();
-        // See `selection_anchor`: the selection dies with the text it spanned.
         self.selection_anchor = null;
         try self.undo_seams.ensureUnusedCapacity(self.allocator, 1);
         try self.history.apply(tx);
         self.undo_seams.appendAssumeCapacity(seam);
         self.redo_seams.clearRetainingCapacity();
+        self.dedupeCursors();
     }
 
-    /// Installs a per-op mutation observer on the command layer (see
-    /// `commands.MutationObserver`). Used by the syntax layer to track buffer
-    /// edits for incremental parsing; runs on the caller's thread.
     pub fn setMutationObserver(self: *EditorState, observer: commands.MutationObserver) void {
         self.rebind();
         self.history.observer = observer;
     }
 
-    /// Applies a single-op transaction with the seam derived from the
-    /// FORWARD op:
-    ///   insert -> undo_cursor = at (the restored frame's insertion
-    ///             point, a boundary), redo_cursor = at + text.len;
-    ///   delete -> undo_cursor = del.end (end of the restored text, a
-    ///             boundary once the text is back), redo_cursor =
-    ///             del.start (the deletion point, a boundary).
-    /// All four offsets are codepoint boundaries in the frame where the
-    /// cursor is set, preserving the valid-UTF-8 invariant.
     fn applySingle(self: *EditorState, op: commands.EditOp) !void {
         const seam: Seam = switch (op) {
             .insert => |ins| .{ .undo_cursor = ins.at, .redo_cursor = ins.at + ins.text.len },
@@ -137,56 +157,105 @@ pub const EditorState = struct {
         try self.applyTransaction(.{ .ops = &.{op} }, seam);
     }
 
-    /// Inserts `text` at the cursor; cursor advances past it. An empty text
-    /// is a no-op that does not bump the generation.
+    /// Delete the active primary selection as one command-layer operation.
+    /// Returns true when a non-empty selection was consumed.
+    fn deleteSelection(self: *EditorState) !bool {
+        const range = self.selectionRange() orelse return false;
+        try self.applyTransaction(
+            .{ .ops = &.{.{ .delete = .{ .start = range.start, .end = range.end } }}, .label = "delete selection" },
+            .{ .undo_cursor = range.end, .redo_cursor = range.start },
+        );
+        try self.cursorTo(range.start);
+        return true;
+    }
+
+    /// Inserts `text` at every cursor in one transaction.
     pub fn insertText(self: *EditorState, text: []const u8) !void {
         self.rebind();
         if (text.len == 0) return;
-        const at = self.clampedCursor();
-        try self.applySingle(.{ .insert = .{ .at = at, .text = text } });
-        self.cursor = at + text.len;
+        if (self.cursors.items.len == 1) if (self.selectionRange()) |range| {
+            var ops = [_]commands.EditOp{
+                .{ .delete = .{ .start = range.start, .end = range.end } },
+                .{ .insert = .{ .at = range.start, .text = text } },
+            };
+            try self.applyTransaction(
+                .{ .ops = &ops, .label = "replace selection" },
+                .{ .undo_cursor = range.end, .redo_cursor = range.start + text.len },
+            );
+            try self.cursorTo(range.start + text.len);
+            return;
+        };
+        var offsets: std.ArrayList(usize) = .empty;
+        defer offsets.deinit(self.allocator);
+        for (self.cursors.items) |anchor| try offsets.append(self.allocator, self.buffer.anchorOffset(anchor));
+        std.mem.sort(usize, offsets.items, {}, descendingUsize);
+        var ops: std.ArrayList(commands.EditOp) = .empty;
+        defer ops.deinit(self.allocator);
+        for (offsets.items) |at| try ops.append(self.allocator, .{ .insert = .{ .at = at, .text = text } });
+        const primary = self.cursorOffset(0);
+        try self.applyTransaction(.{ .ops = ops.items }, .{ .undo_cursor = primary, .redo_cursor = primary + text.len });
     }
 
-    /// Deletes the one UTF-8 codepoint before the cursor. A no-op at offset
-    /// 0 (no apply, no generation bump). The cursor is always on a
-    /// codepoint boundary, so this never splits a codepoint; the boundary
-    /// scan back to the preceding lead byte is kept as defense in depth.
-    pub fn backspace(self: *EditorState) !void {
-        self.rebind();
-        const cur = self.clampedCursor();
-        if (cur == 0) return;
-        // Scan back over continuation bytes (10xxxxxx) to the lead byte; a
-        // valid UTF-8 codepoint has at most 3 continuation bytes, so 4
-        // bytes of lookahead always contain the whole codepoint.
+    fn descendingUsize(_: void, a: usize, b: usize) bool {
+        return a > b;
+    }
+
+    fn previousBoundary(self: *EditorState, cur: usize) !usize {
+        if (cur == 0) return 0;
         const window_start = if (cur >= 4) cur - 4 else 0;
         const window = try self.buffer.slice(self.allocator, .{ .start = window_start, .end = cur });
         defer self.allocator.free(window);
         var local = window.len - 1;
         while (local > 0 and (window[local] & 0xC0) == 0x80) local -= 1;
-        const start = window_start + local;
-        try self.applySingle(.{ .delete = .{ .start = start, .end = cur } });
-        self.cursor = start;
+        return window_start + local;
     }
 
-    /// Deletes the one UTF-8 codepoint after the cursor. A no-op at the end
-    /// of the buffer (no apply, no generation bump); cursor unchanged. The
-    /// boundary scan forward past the codepoint's continuation bytes is
-    /// kept as defense in depth.
+    fn nextBoundary(self: *EditorState, cur: usize) !usize {
+        const len = self.buffer.length();
+        if (cur >= len) return len;
+        const window = try self.buffer.slice(self.allocator, .{ .start = cur, .end = @min(len, cur + 4) });
+        defer self.allocator.free(window);
+        var local: usize = 1;
+        while (local < window.len and (window[local] & 0xC0) == 0x80) local += 1;
+        return cur + local;
+    }
+
+    fn applyDeletes(self: *EditorState, backwards: bool) !void {
+        var offsets: std.ArrayList(usize) = .empty;
+        defer offsets.deinit(self.allocator);
+        for (self.cursors.items) |anchor| try offsets.append(self.allocator, self.buffer.anchorOffset(anchor));
+        std.mem.sort(usize, offsets.items, {}, descendingUsize);
+        var ops: std.ArrayList(commands.EditOp) = .empty;
+        defer ops.deinit(self.allocator);
+        const primary = self.cursorOffset(0);
+        var primary_undo = primary;
+        var primary_redo = primary;
+        for (offsets.items) |cur| {
+            const start = if (backwards) try self.previousBoundary(cur) else cur;
+            const end = if (backwards) cur else try self.nextBoundary(cur);
+            if (start == end) continue;
+            if (cur == primary) {
+                primary_undo = end;
+                primary_redo = start;
+            }
+            try ops.append(self.allocator, .{ .delete = .{ .start = start, .end = end } });
+        }
+        if (ops.items.len == 0) return;
+        try self.applyTransaction(.{ .ops = ops.items }, .{ .undo_cursor = primary_undo, .redo_cursor = primary_redo });
+    }
+
+    pub fn backspace(self: *EditorState) !void {
+        self.rebind();
+        if (try self.deleteSelection()) return;
+        try self.applyDeletes(true);
+    }
+
     pub fn deleteForward(self: *EditorState) !void {
         self.rebind();
-        const cur = self.clampedCursor();
-        const len = self.buffer.length();
-        if (cur == len) return;
-        const window_end = @min(len, cur + 4);
-        const window = try self.buffer.slice(self.allocator, .{ .start = cur, .end = window_end });
-        defer self.allocator.free(window);
-        var end_local: usize = 1;
-        while (end_local < window.len and (window[end_local] & 0xC0) == 0x80) end_local += 1;
-        const end = cur + end_local;
-        try self.applySingle(.{ .delete = .{ .start = cur, .end = end } });
+        if (try self.deleteSelection()) return;
+        try self.applyDeletes(false);
     }
 
-    /// Inserts a newline at the cursor.
     pub fn newline(self: *EditorState) !void {
         try self.insertText("\n");
     }
@@ -198,30 +267,29 @@ pub const EditorState = struct {
     /// stays valid UTF-8 after any event sequence.
     pub fn moveCursor(self: *EditorState, delta: isize) !void {
         const len = self.buffer.length();
-        var cur = self.cursor;
-        var steps: usize = @abs(delta);
-        while (steps > 0) : (steps -= 1) {
-            if (delta > 0) {
-                if (cur >= len) break;
-                const window = try self.buffer.slice(self.allocator, .{ .start = cur, .end = @min(len, cur + 4) });
-                defer self.allocator.free(window);
-                // `cur` is a boundary: skip the lead byte plus its
-                // continuation bytes to reach the next boundary.
-                var next: usize = 1;
-                while (next < window.len and (window[next] & 0xC0) == 0x80) next += 1;
-                cur += next;
-            } else {
-                if (cur == 0) break;
-                const window_start = if (cur >= 4) cur - 4 else 0;
-                const window = try self.buffer.slice(self.allocator, .{ .start = window_start, .end = cur });
-                defer self.allocator.free(window);
-                // Scan back over continuation bytes to the lead byte.
-                var local = window.len - 1;
-                while (local > 0 and (window[local] & 0xC0) == 0x80) local -= 1;
-                cur = window_start + local;
+        for (self.cursors.items) |anchor| {
+            var cur = @min(self.buffer.anchorOffset(anchor), len);
+            var steps: usize = @abs(delta);
+            while (steps > 0) : (steps -= 1) {
+                if (delta > 0) {
+                    if (cur >= len) break;
+                    cur = try self.nextBoundary(cur);
+                } else {
+                    if (cur == 0) break;
+                    cur = try self.previousBoundary(cur);
+                }
             }
+            try self.buffer.moveAnchor(anchor, cur);
         }
-        self.cursor = cur;
+        self.dedupeCursors();
+    }
+
+    /// Shift-selection movement keeps the original byte anchor while the
+    /// primary cursor moves. Secondary cursors still move as a normal
+    /// multi-cursor operation; the selection is intentionally primary-only.
+    pub fn moveCursorSelect(self: *EditorState, delta: isize) !void {
+        if (self.selection_anchor == null) self.selection_anchor = self.cursorOffset(0);
+        try self.moveCursor(delta);
     }
 
     /// Window size for the line scans below. Scanning in windows keeps
@@ -266,50 +334,108 @@ pub const EditorState = struct {
     pub fn moveCursorLine(self: *EditorState, delta: isize) !void {
         if (delta == 0) return;
         const len = self.buffer.length();
-        const cur = @min(self.cursor, len);
-        var start = try self.lineStartBefore(cur);
-        const column = cur - start;
-        var steps: usize = @abs(delta);
-        while (steps > 0) : (steps -= 1) {
-            if (delta < 0) {
-                if (start == 0) break;
-                start = try self.lineStartBefore(start - 1);
-            } else {
-                const end = try self.lineEndAfter(start);
-                if (end >= len) break;
-                start = end + 1;
+        for (self.cursors.items) |anchor| {
+            const cur = @min(self.buffer.anchorOffset(anchor), len);
+            var start = try self.lineStartBefore(cur);
+            const column = cur - start;
+            var steps: usize = @abs(delta);
+            while (steps > 0) : (steps -= 1) {
+                if (delta < 0) {
+                    if (start == 0) break;
+                    start = try self.lineStartBefore(start - 1);
+                } else {
+                    const end = try self.lineEndAfter(start);
+                    if (end >= len) break;
+                    start = end + 1;
+                }
+            }
+            const line_end = try self.lineEndAfter(start);
+            try self.buffer.moveAnchor(anchor, @min(start + column, line_end));
+        }
+        self.dedupeCursors();
+    }
+
+    pub fn moveCursorLineSelect(self: *EditorState, delta: isize) !void {
+        if (self.selection_anchor == null) self.selection_anchor = self.cursorOffset(0);
+        try self.moveCursorLine(delta);
+    }
+
+    pub fn moveCursorHome(self: *EditorState) !void {
+        for (self.cursors.items) |anchor| {
+            try self.buffer.moveAnchor(anchor, try self.lineStartBefore(self.buffer.anchorOffset(anchor)));
+        }
+        self.dedupeCursors();
+    }
+
+    pub fn moveCursorHomeSelect(self: *EditorState) !void {
+        if (self.selection_anchor == null) self.selection_anchor = self.cursorOffset(0);
+        try self.moveCursorHome();
+    }
+
+    pub fn moveCursorEnd(self: *EditorState) !void {
+        for (self.cursors.items) |anchor| {
+            try self.buffer.moveAnchor(anchor, try self.lineEndAfter(self.buffer.anchorOffset(anchor)));
+        }
+        self.dedupeCursors();
+    }
+
+    pub fn moveCursorEndSelect(self: *EditorState) !void {
+        if (self.selection_anchor == null) self.selection_anchor = self.cursorOffset(0);
+        try self.moveCursorEnd();
+    }
+
+    /// Programmatic movement intentionally targets only the primary cursor.
+    pub fn cursorTo(self: *EditorState, offset: usize) !void {
+        var target = @min(offset, self.buffer.length());
+        if (target < self.buffer.length()) {
+            const window = try self.buffer.slice(self.allocator, .{ .start = target, .end = @min(self.buffer.length(), target + 4) });
+            defer self.allocator.free(window);
+            if ((window[0] & 0xC0) == 0x80) {
+                var next: usize = 1;
+                while (next < window.len and (window[next] & 0xC0) == 0x80) next += 1;
+                target += next;
             }
         }
-        const line_end = try self.lineEndAfter(start);
-        try self.cursorTo(@min(start + column, line_end));
+        try self.buffer.moveAnchor(self.cursors.items[0], target);
+        self.syncCursorCache();
     }
 
-    /// Moves the cursor to `offset`, clamped to the buffer length. If the
-    /// clamped offset lands mid-codepoint, it snaps FORWARD to the next
-    /// codepoint boundary, so `cursorTo` can never place the cursor
-    /// mid-codepoint (the buffer content stays valid UTF-8).
-    pub fn cursorTo(self: *EditorState, offset: usize) !void {
-        self.cursor = @min(offset, self.buffer.length());
-        const len = self.buffer.length();
-        if (self.cursor == len) return;
-        const window = try self.buffer.slice(self.allocator, .{ .start = self.cursor, .end = @min(len, self.cursor + 4) });
-        defer self.allocator.free(window);
-        if ((window[0] & 0xC0) == 0x80) {
-            // Mid-codepoint: skip the partial byte plus this codepoint's
-            // remaining continuation bytes to reach the next boundary.
-            var next: usize = 1;
-            while (next < window.len and (window[next] & 0xC0) == 0x80) next += 1;
-            self.cursor += next;
-        }
+    fn addCursorAdjacent(self: *EditorState, delta: isize) !void {
+        self.clearSelection();
+        const primary = self.cursorOffset(0);
+        const line_start = try self.lineStartBefore(primary);
+        const column = primary - line_start;
+        const target_start = if (delta < 0) blk: {
+            if (line_start == 0) return;
+            break :blk try self.lineStartBefore(line_start - 1);
+        } else blk: {
+            const end = try self.lineEndAfter(line_start);
+            if (end >= self.buffer.length()) return;
+            break :blk end + 1;
+        };
+        const target = @min(target_start + column, try self.lineEndAfter(target_start));
+        for (self.cursors.items) |anchor| if (self.buffer.anchorOffset(anchor) == target) return;
+        const anchor = try self.buffer.createAnchor(target, .right);
+        try self.cursors.append(self.allocator, anchor);
     }
 
-    /// Undoes one transaction. On success the cursor lands on the
-    /// transaction's seam `undo_cursor`: for an insert{at,text} that is
-    /// `at` (the restored frame's insertion point); for a
-    /// delete{start,end} it is `del.end` (end of the restored text). Both
-    /// are codepoint boundaries in the restored frame, then clamped to the
-    /// buffer length as defense in depth. Returns false if there is
-    /// nothing to undo.
+    pub fn addCursorUp(self: *EditorState) !void {
+        try self.addCursorAdjacent(-1);
+    }
+
+    pub fn addCursorDown(self: *EditorState) !void {
+        try self.addCursorAdjacent(1);
+    }
+
+    pub fn removeCursor(self: *EditorState) void {
+        if (self.cursors.items.len <= 1) return;
+        const anchor = self.cursors.pop().?;
+        self.buffer.destroyAnchor(anchor);
+        self.syncCursorCache();
+    }
+
+    /// Undoes one transaction and resynchronizes every cursor from its rope
+    /// anchor. Anchor gravity makes the restored positions codepoint-safe.
     pub fn undo(self: *EditorState) !bool {
         self.rebind();
         try self.redo_seams.ensureUnusedCapacity(self.allocator, 1);
@@ -317,18 +443,16 @@ pub const EditorState = struct {
         if (undone) {
             const seam = self.undo_seams.pop().?;
             self.redo_seams.appendAssumeCapacity(seam);
-            self.cursor = @min(seam.undo_cursor, self.buffer.length());
+            const primary = self.cursors.items[0];
+            try self.buffer.moveAnchor(primary, @min(seam.undo_cursor, self.buffer.length()));
+            self.syncCursorCache();
+            self.dedupeCursors();
         }
         return undone;
     }
 
-    /// Re-applies the most recently undone transaction. On success the
-    /// cursor lands on the transaction's seam `redo_cursor`: for an
-    /// insert{at,text} it is `at + text.len` (after the re-inserted
-    /// text); for a delete{start,end} it is `del.start` (the deletion
-    /// point). Both are codepoint boundaries in the re-applied frame,
-    /// then clamped to the buffer length as defense in depth. Returns
-    /// false if there is nothing to redo.
+    /// Re-applies one transaction and resynchronizes every cursor from its
+    /// rope anchor.
     pub fn redo(self: *EditorState) !bool {
         self.rebind();
         try self.undo_seams.ensureUnusedCapacity(self.allocator, 1);
@@ -336,7 +460,10 @@ pub const EditorState = struct {
         if (redone) {
             const seam = self.redo_seams.pop().?;
             self.undo_seams.appendAssumeCapacity(seam);
-            self.cursor = @min(seam.redo_cursor, self.buffer.length());
+            const primary = self.cursors.items[0];
+            try self.buffer.moveAnchor(primary, @min(seam.redo_cursor, self.buffer.length()));
+            self.syncCursorCache();
+            self.dedupeCursors();
         }
         return redone;
     }
@@ -521,4 +648,61 @@ test "undo/redo of an insert next to a multi-byte codepoint stays on a boundary"
     // "ax€b", a boundary again.
     try testing.expect(try s.redo());
     try expectState(&s, "ax€b", 2);
+}
+test "multi-cursor lifecycle and one-step UTF-8 edit undo" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("é\nz");
+    try s.cursorTo(0);
+    try s.addCursorDown();
+    try testing.expectEqual(@as(usize, 2), s.cursorCount());
+    try testing.expectEqual(@as(usize, 0), s.cursorOffset(0));
+    try testing.expectEqual(@as(usize, 3), s.cursorOffset(1));
+    try s.insertText("🚀");
+    const bytes = try s.buffer.bytes(testing.allocator);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings("🚀é\n🚀z", bytes);
+    try testing.expect(try s.undo());
+    const restored = try s.buffer.bytes(testing.allocator);
+    defer testing.allocator.free(restored);
+    try testing.expectEqualStrings("é\nz", restored);
+    try testing.expectEqual(@as(usize, 2), s.cursorCount());
+    s.removeCursor();
+    s.removeCursor();
+    try testing.expectEqual(@as(usize, 1), s.cursorCount());
+}
+
+test "shift movement owns a stable selection anchor and plain movement clears it" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("abcd\nef");
+    try s.cursorTo(1);
+    try s.moveCursorSelect(2);
+    try testing.expectEqual(EditorState.Range{ .start = 1, .end = 3 }, s.selectionRange().?);
+    try s.moveCursorSelect(-1);
+    try testing.expectEqual(EditorState.Range{ .start = 1, .end = 2 }, s.selectionRange().?);
+    s.clearSelection();
+    try s.moveCursor(1);
+    try testing.expect(s.selectionRange() == null);
+    try s.cursorTo(1);
+    try s.moveCursorLineSelect(1);
+    try testing.expectEqual(EditorState.Range{ .start = 1, .end = 6 }, s.selectionRange().?);
+    try s.moveCursorHomeSelect();
+    try testing.expectEqual(EditorState.Range{ .start = 1, .end = 5 }, s.selectionRange().?);
+}
+
+test "mouse-style selection replaces and deletes through one transaction" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("hello world");
+    try s.cursorTo(11);
+    s.setSelectionAnchor(0);
+    try s.insertText("hi");
+    try expectState(&s, "hi", 2);
+    _ = try s.undo();
+    try expectState(&s, "hello world", 11);
+    try s.cursorTo(5);
+    s.setSelectionAnchor(0);
+    try s.deleteForward();
+    try expectState(&s, " world", 0);
 }

@@ -17,10 +17,12 @@
 #   vulkan-validation-layers  the debug renderer picks the layer up automatically
 #   vulkan-tools         vulkaninfo, for confirming the ICD/driver matrix
 #
-# Deliberately NOT installed:
-#   vulkan-headers  vendored + hash-pinned in vendor/Vulkan-Headers (VENDOR.md)
-#   stb_truetype    vendored + hash-pinned in vendor/stb
-#   tree-sitter     Phase 3 consumes vendored source, not the system package
+# Optional language packages are installed only with --with-languages below.
+# The editor's C grammar remains vendored; the optional packages provide
+# version-matched dynamic grammars and highlight queries for the other shipped
+# syntax entries.
+# Deliberately NOT installed by the default package set:
+#
 #   base-devel/gcc  zig compiles src/text/stb_impl.c itself and links against
 #                   its own bundled glibc (build.zig pins glibc 2.43 because
 #                   GCC 16's crt1.o breaks zig 0.16.0's ELF linker)
@@ -33,6 +35,8 @@
 #   ./install_arch_packages.sh --check      # report only, install nothing
 #   ./install_arch_packages.sh --with-zig   # also install pinned zig 0.16.0
 #   ./install_arch_packages.sh --with-ime   # also install fcitx5 (CJK/IME work)
+#   ./install_arch_packages.sh --with-lsp   # also install the distro language servers
+#   ./install_arch_packages.sh --with-languages # also install shipped tree-sitter grammars
 #   ./install_arch_packages.sh --no-driver  # skip GPU driver detection
 #   ./install_arch_packages.sh --yes        # non-interactive pacman
 
@@ -50,6 +54,7 @@ readonly FONT_PATH='/usr/share/fonts/TTF/DejaVuSans.ttf'
 # Required to build and run.
 readonly -a PKGS_CORE=(
   sdl3
+  lua54
   vulkan-icd-loader
   pkgconf
   ttf-dejavu
@@ -60,6 +65,31 @@ readonly -a PKGS_DEV=(
   glslang
   vulkan-validation-layers
   vulkan-tools
+)
+
+# Optional: the language servers nitro configures that come from the distro
+# rather than npm (the npm-based set is ./tools/lsp/install.sh, which needs npm
+# from anywhere). shellcheck is what bash-language-server lints through, so
+# without it that server starts but publishes no diagnostics.
+readonly -a PKGS_LSP=(
+  clang
+  shellcheck
+  zls
+  gopls
+  rust-analyzer
+  lua-language-server
+)
+
+# Optional: system tree-sitter grammars and their version-matched highlight
+# queries. C stays vendored; these packages enable the shipped dynamic
+# highlighting entries without growing the editor binary.
+readonly -a PKGS_LANGUAGES=(
+  tree-sitter-bash
+  tree-sitter-javascript
+  tree-sitter-lua
+  tree-sitter-markdown
+  tree-sitter-python
+  tree-sitter-rust
 )
 
 # Optional: risk #9 / IME composition verification.
@@ -73,7 +103,9 @@ readonly -a PKGS_IME=(
 check_only=0
 want_zig=0
 want_ime=0
+want_lsp=0
 want_driver=1
+want_languages=0
 noconfirm=0
 
 for arg in "$@"; do
@@ -81,7 +113,9 @@ for arg in "$@"; do
     --check)      check_only=1 ;;
     --with-zig)   want_zig=1 ;;
     --with-ime)   want_ime=1 ;;
+    --with-lsp)   want_lsp=1 ;;
     --no-driver)  want_driver=0 ;;
+    --with-languages) want_languages=1 ;;
     --yes|-y)     noconfirm=1 ;;
     --help|-h)    sed -n '2,45p' "$0" | sed 's/^#\{0,1\} \{0,1\}//'; exit 0 ;;
     *)            printf 'unknown option: %s (try --help)\n' "$arg" >&2; exit 2 ;;
@@ -129,6 +163,8 @@ if (( want_driver )); then
 fi
 
 (( want_ime )) && pkgs+=("${PKGS_IME[@]}")
+(( want_lsp )) && pkgs+=("${PKGS_LSP[@]}")
+(( want_languages )) && pkgs+=("${PKGS_LANGUAGES[@]}")
 
 # --- report ------------------------------------------------------------------
 missing=()
