@@ -233,8 +233,8 @@ fn string(l: *c.lua_State, index: c_int) []const u8 {
     return ptr[0..length];
 }
 pub fn action(name: []const u8) ?InputEvent {
-    const names = .{ "save file", "open file", "undo", "redo", "request completion", "ai edit line", "increase font size", "decrease font size", "reset font size", "commands", "open buffers" };
-    const values = [_]InputEvent{ .save, .picker_files, .undo, .redo, .completion_request, .edit_request, .font_increase, .font_decrease, .font_reset, .palette, .picker_buffers };
+    const names = .{ "save file", "open file", "undo", "redo", "request completion", "ai edit line", "increase font size", "decrease font size", "reset font size", "commands", "open buffers", "find" };
+    const values = [_]InputEvent{ .save, .picker_files, .undo, .redo, .completion_request, .edit_request, .font_increase, .font_decrease, .font_reset, .palette, .picker_buffers, .find_open };
     inline for (names, values) |n, value| if (std.mem.eql(u8, name, n)) return value;
     return null;
 }

@@ -277,7 +277,6 @@ fn writeBody(w: *std.Io.Writer, request: *const Generate, oauth: bool) std.Io.Wr
                 try js.endObject();
             }
         },
-
     }
     if (request.provider != .chatgpt) {
         if (request.params.temperature) |value| {

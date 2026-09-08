@@ -60,6 +60,8 @@ pub const InputEvent = union(enum) {
     font_reset,
     palette,
     picker_files,
+    /// Ctrl+F: the non-modal find bar. Runner-intercepted like the picker.
+    find_open,
     picker_buffers,
     extension_command: usize,
     picker_next,
@@ -212,6 +214,7 @@ pub const Harness = struct {
             .font_reset,
             .palette,
             .picker_files,
+            .find_open,
             .picker_buffers,
             .extension_command,
             .picker_next,

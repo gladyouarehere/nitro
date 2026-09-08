@@ -194,6 +194,70 @@ pub fn load(
     return .{ .bytes = recovered, .base_hash = source_hash, .recovered = true };
 }
 
+/// Re-take this file's session lock without reopening the session: a buffer
+/// that opened read-only because another nitro owned the file can come back
+/// once that session dies. Whether a retake is possible is decided by
+/// ATTEMPTING the lock, never by stat'ing it — a live owner's `flock` denies
+/// the attempt, while a dead owner's is released by the kernel no matter that
+/// its lock file lingers, so the file's existence means nothing.
+///
+/// On success the returned journal owns the lock from here on, and `bytes`
+/// (the caller owns and frees) is what the file plus its recovery rules say
+/// the buffer must hold — exactly the rules `load` applies at session open:
+///
+///  * no WAL: the source itself;
+///  * a stale WAL whose payload already matches the source: the source, and
+///    the WAL is removed (after a re-read fingerprint check);
+///  * a valid WAL whose payload differs but whose base hash still matches
+///    the source: the dead session's unsaved payload, with `recovered` set —
+///    the WAL stays on disk until the retaking session's first save
+///    atomically replaces it, so a crash of this session in between still
+///    recovers the same bytes;
+///  * an invalid, unsupported, oversized, or conflicting WAL (its base no
+///    longer matches the source): an error, nothing touched — the same
+///    refusal session opening gets, and the caller stays read-only.
+///
+/// A live owner still holding the lock yields `.held`; the caller stays
+/// read-only and says nothing rather than retrying noisily.
+pub const Retake = union(enum) {
+    held,
+    retaken: struct {
+        journal: *Journal,
+        bytes: []u8,
+        recovered: bool,
+    },
+};
+
+pub fn retakeLock(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    limit: std.Io.Limit,
+) !Retake {
+    // Probe before touching anything else, so a still-held file is neither
+    // read nor cleaned. The probe releases its own descriptor; the journal
+    // below takes the lock again, revalidating, for keeps.
+    const lock_path = try makePath(allocator, path, ".nitro-lock");
+    defer allocator.free(lock_path);
+    var probe = acquireSessionLock(io, lock_path) catch |err| switch (namedLockError(err)) {
+        error.AlreadyOpenElsewhere => return .held,
+        else => return err,
+    };
+    probe.close(io);
+
+    const loaded = try load(allocator, io, path, limit);
+    const journal = Journal.create(allocator, io, path, loaded.base_hash, true) catch |err| {
+        allocator.free(loaded.bytes);
+        if (err == error.AlreadyOpenElsewhere) return .held;
+        return err;
+    };
+    return .{ .retaken = .{
+        .journal = journal,
+        .bytes = loaded.bytes,
+        .recovered = loaded.recovered,
+    } };
+}
+
 const WalWork = struct {
     snapshot: Rope,
     generation: u64,
@@ -523,7 +587,7 @@ pub const Journal = struct {
         }
     }
 
-    fn flushWalOnly(self: *Journal) !void {
+    pub fn flushWalOnly(self: *Journal) !void {
         const target = self.latest_generation orelse return;
         self.error_event = null;
         var retried = false;
@@ -1713,4 +1777,129 @@ test "explicit save: destroy writes nothing and preserves a crash WAL" {
     defer allocator.free(recovered.bytes);
     try std.testing.expect(recovered.recovered);
     try std.testing.expectEqualStrings("unsaved typing", recovered.bytes);
+}
+
+test "persistence retakes a released lock and recovers the dead session's WAL" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "retake.txt");
+    defer allocator.free(path);
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
+    try testWrite(path, "base\n");
+
+    // A session that crashed holding the lock: its WAL survives teardown and
+    // its flock died with the process.
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "unsaved \xf0\x9f\x8c\x8d");
+    const dead = try Journal.create(allocator, std.testing.io, path, contentHash("base\n"), false);
+    dead.note(&rope, 1);
+    try dead.flushWalOnly();
+    dead.destroy();
+    try std.testing.expect(testExists(wal_path));
+
+    const retaken = try retakeLock(allocator, std.testing.io, path, .limited(1024 * 1024));
+    switch (retaken) {
+        .held => return error.TestUnexpectedResult,
+        .retaken => |taken| {
+            defer taken.journal.destroy();
+            defer allocator.free(taken.bytes);
+            try std.testing.expect(taken.recovered);
+            try std.testing.expectEqualStrings("unsaved \xf0\x9f\x8c\x8d", taken.bytes);
+            // A recoverable WAL stays on disk: the retaking session's first
+            // save replaces it, so a crash in between still recovers it.
+            try std.testing.expect(testExists(wal_path));
+
+            // The retaken journal's base is the source the WAL recovers from,
+            // so its own first save checkpoints cleanly and clears the WAL.
+            taken.journal.note(&rope, 1);
+            try taken.journal.flush();
+            try std.testing.expect(!testExists(wal_path));
+            const saved = try testRead(allocator, path);
+            defer allocator.free(saved);
+            try std.testing.expectEqualStrings("unsaved \xf0\x9f\x8c\x8d", saved);
+        },
+    }
+}
+
+test "persistence does not retake a lock a live session still holds" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "held.txt");
+    defer allocator.free(path);
+    try testWrite(path, "source");
+
+    const owner = try Journal.create(allocator, std.testing.io, path, contentHash("source"), false);
+    defer owner.destroy();
+
+    switch (try retakeLock(allocator, std.testing.io, path, .limited(1024 * 1024))) {
+        .held => {},
+        .retaken => |taken| {
+            taken.journal.destroy();
+            allocator.free(taken.bytes);
+            return error.TestUnexpectedResult;
+        },
+    }
+    const source = try testRead(allocator, path);
+    defer allocator.free(source);
+    try std.testing.expectEqualStrings("source", source);
+}
+
+test "persistence retake removes a stale WAL and adopts the source" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "stale-retake.txt");
+    defer allocator.free(path);
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
+    try testWrite(path, "before");
+
+    var rope = Rope.init(allocator);
+    defer rope.deinit();
+    try rope.insert(0, "after");
+    const dead = try Journal.create(allocator, std.testing.io, path, contentHash("before"), false);
+    dead.note(&rope, 1);
+    try dead.flushWalOnly();
+    dead.destroy();
+
+    // The source reached the WAL's payload without the WAL being unlinked —
+    // the crash window after a completed checkpoint.
+    try testWrite(path, "after");
+    const retaken = try retakeLock(allocator, std.testing.io, path, .limited(1024 * 1024));
+    switch (retaken) {
+        .held => return error.TestUnexpectedResult,
+        .retaken => |taken| {
+            defer taken.journal.destroy();
+            defer allocator.free(taken.bytes);
+            try std.testing.expect(!taken.recovered);
+            try std.testing.expectEqualStrings("after", taken.bytes);
+            try std.testing.expect(!testExists(wal_path));
+        },
+    }
+}
+
+test "persistence retake refuses a WAL whose base no longer matches the source" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(allocator, &tmp, "conflict-retake.txt");
+    defer allocator.free(path);
+    const wal_path = try makePath(allocator, path, ".nitro-wal");
+    defer allocator.free(wal_path);
+    try testWrite(path, "external edit");
+    try testWriteRecord(wal_path, contentHash("older base"), 1, [_]u8{0} ** 16, "moved");
+
+    try std.testing.expectError(
+        error.SourceConflict,
+        retakeLock(allocator, std.testing.io, path, .limited(1024 * 1024)),
+    );
+    // Nothing touched: the WAL is left for a recovery that matches its base.
+    const preserved = try testRead(allocator, wal_path);
+    defer allocator.free(preserved);
+    const record = try parseRecord(preserved, .limited(max_payload_bytes + 1));
+    try std.testing.expectEqualStrings("moved", record.payload);
 }

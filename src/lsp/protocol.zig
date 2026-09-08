@@ -22,6 +22,26 @@ pub const Range = struct {
     end: Position = .{},
 };
 
+/// `TextDocumentSyncKind` from the server's `textDocumentSync` capability:
+/// how the client must deliver `textDocument/didChange`. The client's own
+/// historical behavior is `.full` (the whole document per notification),
+/// which is also the default whenever the capability is absent or
+/// malformed.
+pub const SyncKind = enum(i64) {
+    none = 0,
+    full = 1,
+    incremental = 2,
+};
+
+/// One `contentChanges` entry the caller hands to the client (and the
+/// client renders on the wire): `range` selects the text to replace,
+/// positions counting UTF-16 code units per line like every LSP position.
+/// Without a `range` the entry replaces the whole document.
+pub const ContentChange = struct {
+    range: ?Range = null,
+    text: []const u8,
+};
+
 /// One published diagnostic. Owns `code`, `source` and `message`.
 pub const Diagnostic = struct {
     range: Range = .{},
@@ -189,11 +209,18 @@ pub fn encodeRequest(gpa: Allocator, id: i64, method: []const u8, params: anytyp
 
 /// Renders a JSON-RPC notification envelope (no `id` member).
 pub fn encodeNotification(gpa: Allocator, method: []const u8, params: anytype) Allocator.Error![]u8 {
+    return encodeNotificationWithOptions(gpa, method, params, .{});
+}
+
+/// `encodeNotification` with stringify options. didChange needs
+/// `emit_null_optional_fields = false`: a change without a range must
+/// omit the member, not send `"range": null`.
+pub fn encodeNotificationWithOptions(gpa: Allocator, method: []const u8, params: anytype, options: std.json.Stringify.Options) Allocator.Error![]u8 {
     return std.json.Stringify.valueAlloc(gpa, .{
         .jsonrpc = "2.0",
         .method = method,
         .params = params,
-    }, .{});
+    }, options);
 }
 
 /// Renders a JSON-RPC error response (e.g. -32601 MethodNotFound for
@@ -225,6 +252,30 @@ fn dupString(gpa: Allocator, value: ?std.json.Value) Allocator.Error!?[]u8 {
     const v = value orelse return null;
     return switch (v) {
         .string => |s| try gpa.dupe(u8, s),
+        else => null,
+    };
+}
+
+/// Reads the negotiated `textDocumentSync` change kind out of a parsed
+/// initialize result. The capability is either a bare `TextDocumentSyncKind`
+/// number or a `TextDocumentSyncOptions` object with a `change` member.
+/// Absent or malformed → null; the client then keeps its historical
+/// full-document sync.
+pub fn serverSyncKind(initialize_result: std.json.Value) ?SyncKind {
+    if (initialize_result != .object) return null;
+    const caps = initialize_result.object.get("capabilities") orelse return null;
+    if (caps != .object) return null;
+    const sync = caps.object.get("textDocumentSync") orelse return null;
+    const raw: ?i64 = switch (sync) {
+        .integer => |i| i,
+        .object => |o| getInt(o.get("change")),
+        else => null,
+    };
+    const kind = raw orelse return null;
+    return switch (kind) {
+        0 => .none,
+        1 => .full,
+        2 => .incremental,
         else => null,
     };
 }

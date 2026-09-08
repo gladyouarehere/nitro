@@ -109,6 +109,12 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             if (!ctrl or composition_len > 0) return null;
             return .picker_files;
         },
+        c.SDLK_F => {
+            // Ctrl+F opens the non-modal find bar; Enter/Up navigate while
+            // it is open. The runner decides which, like the picker.
+            if (!ctrl or composition_len > 0) return null;
+            return .find_open;
+        },
         c.SDLK_N => {
             if (!ctrl or composition_len > 0) return null;
             return .picker_next;

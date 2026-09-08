@@ -522,105 +522,105 @@ pub const Highlighter = struct {
         }
     }
 
-/// The C query API intentionally leaves predicate evaluation to the host.
-/// Standard highlight queries use predicates for identifiers such as Lua's
-/// `self`, built-in names, and constants. Applying their captures without
-/// evaluating the predicate paints every identifier in the match. We support
-/// the exact-name predicates and reject regex/unknown predicates rather than
-/// silently widening their scope.
-fn queryString(self: *Highlighter, value_id: u32) []const u8 {
-    var len: u32 = 0;
-    const ptr = ts.ts_query_string_value_for_id(self.query, value_id, &len);
-    return ptr[0..len];
-}
+    /// The C query API intentionally leaves predicate evaluation to the host.
+    /// Standard highlight queries use predicates for identifiers such as Lua's
+    /// `self`, built-in names, and constants. Applying their captures without
+    /// evaluating the predicate paints every identifier in the match. We support
+    /// the exact-name predicates and reject regex/unknown predicates rather than
+    /// silently widening their scope.
+    fn queryString(self: *Highlighter, value_id: u32) []const u8 {
+        var len: u32 = 0;
+        const ptr = ts.ts_query_string_value_for_id(self.query, value_id, &len);
+        return ptr[0..len];
+    }
 
-fn captureText(self: *Highlighter, match: *const ts.TSQueryMatch, capture_id: u32) ?[]const u8 {
-    if (match.capture_count == 0 or match.captures == null) return null;
-    for (match.captures[0..match.capture_count]) |capture| {
-        if (capture.index != capture_id) continue;
-        const start: usize = ts.ts_node_start_byte(capture.node);
-        const end: usize = ts.ts_node_end_byte(capture.node);
-        if (end <= self.source.items.len) return self.source.items[start..end];
+    fn captureText(self: *Highlighter, match: *const ts.TSQueryMatch, capture_id: u32) ?[]const u8 {
+        if (match.capture_count == 0 or match.captures == null) return null;
+        for (match.captures[0..match.capture_count]) |capture| {
+            if (capture.index != capture_id) continue;
+            const start: usize = ts.ts_node_start_byte(capture.node);
+            const end: usize = ts.ts_node_end_byte(capture.node);
+            if (end <= self.source.items.len) return self.source.items[start..end];
+            return null;
+        }
         return null;
     }
-    return null;
-}
 
-fn predicatesMatch(self: *Highlighter, match: *const ts.TSQueryMatch) bool {
-    var step_count: u32 = 0;
-    const steps = ts.ts_query_predicates_for_pattern(self.query, match.pattern_index, &step_count) orelse return true;
-    var index: usize = 0;
-    while (index < step_count) {
-        if (steps[index].type == ts.TSQueryPredicateStepTypeDone) {
-            index += 1;
-            continue;
-        }
-        if (steps[index].type != ts.TSQueryPredicateStepTypeString) return false;
-        const operator = self.queryString(steps[index].value_id);
-        index += 1;
-
-        var capture_id: ?u32 = null;
-        var values: [16][]const u8 = undefined;
-        var value_count: usize = 0;
-        while (index < step_count and steps[index].type != ts.TSQueryPredicateStepTypeDone) : (index += 1) {
-            switch (steps[index].type) {
-                ts.TSQueryPredicateStepTypeCapture => {
-                    if (capture_id == null) capture_id = steps[index].value_id;
-                },
-                ts.TSQueryPredicateStepTypeString => {
-                    if (value_count == values.len) return false;
-                    values[value_count] = self.queryString(steps[index].value_id);
-                    value_count += 1;
-                },
-                ts.TSQueryPredicateStepTypeDone => unreachable,
-                else => return false,
+    fn predicatesMatch(self: *Highlighter, match: *const ts.TSQueryMatch) bool {
+        var step_count: u32 = 0;
+        const steps = ts.ts_query_predicates_for_pattern(self.query, match.pattern_index, &step_count) orelse return true;
+        var index: usize = 0;
+        while (index < step_count) {
+            if (steps[index].type == ts.TSQueryPredicateStepTypeDone) {
+                index += 1;
+                continue;
             }
-        }
-        if (index < step_count) index += 1;
-        const text = (if (capture_id) |id| self.captureText(match, id) else null) orelse return false;
-        if (std.mem.eql(u8, operator, "eq?")) {
-            if (value_count != 1 or !std.mem.eql(u8, text, values[0])) return false;
-        } else if (std.mem.eql(u8, operator, "any-of?")) {
-            var found = false;
-            for (values[0..value_count]) |value| {
-                if (std.mem.eql(u8, text, value)) {
-                    found = true;
-                    break;
+            if (steps[index].type != ts.TSQueryPredicateStepTypeString) return false;
+            const operator = self.queryString(steps[index].value_id);
+            index += 1;
+
+            var capture_id: ?u32 = null;
+            var values: [16][]const u8 = undefined;
+            var value_count: usize = 0;
+            while (index < step_count and steps[index].type != ts.TSQueryPredicateStepTypeDone) : (index += 1) {
+                switch (steps[index].type) {
+                    ts.TSQueryPredicateStepTypeCapture => {
+                        if (capture_id == null) capture_id = steps[index].value_id;
+                    },
+                    ts.TSQueryPredicateStepTypeString => {
+                        if (value_count == values.len) return false;
+                        values[value_count] = self.queryString(steps[index].value_id);
+                        value_count += 1;
+                    },
+                    ts.TSQueryPredicateStepTypeDone => unreachable,
+                    else => return false,
                 }
             }
-            if (!found) return false;
-        } else {
-            return false;
+            if (index < step_count) index += 1;
+            const text = (if (capture_id) |id| self.captureText(match, id) else null) orelse return false;
+            if (std.mem.eql(u8, operator, "eq?")) {
+                if (value_count != 1 or !std.mem.eql(u8, text, values[0])) return false;
+            } else if (std.mem.eql(u8, operator, "any-of?")) {
+                var found = false;
+                for (values[0..value_count]) |value| {
+                    if (std.mem.eql(u8, text, value)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            } else {
+                return false;
+            }
         }
-    }
-    return true;
-}
-
-/// Runs the highlights query over the current tree and returns the captured
-/// spans sorted ascending by start (equal starts: longer span first, so the
-/// more specific shorter span wins the overlap in `lineKinds`).
-fn collectCaptures(self: *Highlighter) ![]TokenSpan {
-    var spans: std.ArrayList(TokenSpan) = .empty;
-    errdefer spans.deinit(self.allocator);
-
-    ts.ts_query_cursor_exec(self.query_cursor, self.query, ts.ts_tree_root_node(self.tree.?));
-    var match: ts.TSQueryMatch = undefined;
-    while (ts.ts_query_cursor_next_match(self.query_cursor, &match)) {
-        if (!self.predicatesMatch(&match)) continue;
-        for (match.captures[0..match.capture_count]) |cap| {
-            var name_len: u32 = 0;
-            const name_ptr = ts.ts_query_capture_name_for_id(self.query, cap.index, &name_len);
-            const kind = kindForCapture(name_ptr[0..name_len]) orelse continue;
-            const start: usize = ts.ts_node_start_byte(cap.node);
-            const end: usize = ts.ts_node_end_byte(cap.node);
-            if (end > start) try spans.append(self.allocator, .{ .start = start, .end = end, .kind = kind });
-        }
+        return true;
     }
 
-    const out = try spans.toOwnedSlice(self.allocator);
-    std.mem.sort(TokenSpan, out, {}, tokenLessThan);
-    return out;
-}
+    /// Runs the highlights query over the current tree and returns the captured
+    /// spans sorted ascending by start (equal starts: longer span first, so the
+    /// more specific shorter span wins the overlap in `lineKinds`).
+    fn collectCaptures(self: *Highlighter) ![]TokenSpan {
+        var spans: std.ArrayList(TokenSpan) = .empty;
+        errdefer spans.deinit(self.allocator);
+
+        ts.ts_query_cursor_exec(self.query_cursor, self.query, ts.ts_tree_root_node(self.tree.?));
+        var match: ts.TSQueryMatch = undefined;
+        while (ts.ts_query_cursor_next_match(self.query_cursor, &match)) {
+            if (!self.predicatesMatch(&match)) continue;
+            for (match.captures[0..match.capture_count]) |cap| {
+                var name_len: u32 = 0;
+                const name_ptr = ts.ts_query_capture_name_for_id(self.query, cap.index, &name_len);
+                const kind = kindForCapture(name_ptr[0..name_len]) orelse continue;
+                const start: usize = ts.ts_node_start_byte(cap.node);
+                const end: usize = ts.ts_node_end_byte(cap.node);
+                if (end > start) try spans.append(self.allocator, .{ .start = start, .end = end, .kind = kind });
+            }
+        }
+
+        const out = try spans.toOwnedSlice(self.allocator);
+        std.mem.sort(TokenSpan, out, {}, tokenLessThan);
+        return out;
+    }
 };
 
 var query_error_type: c_uint = ts.TSQueryErrorNone;

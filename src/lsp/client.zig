@@ -18,9 +18,11 @@
 //!   worker may block on transport IO only — never on the rings.
 //! - Allocation on the worker (one JSON parse arena per message, one body
 //!   copy per frame) is documented and confined to the worker thread; the
-//!   main thread allocates only when issuing a document change or request
-//!   (full-document sync copies the text once per change — the accepted v1
-//!   cost; incremental sync removes it later). `hover`/`completion` and
+//!   main thread allocates only when issuing a document change or request.
+//!   didChange sends the negotiated granularity: one minimal ranged change
+//!   against the mirror when the server offers incremental sync, the full
+//!   text otherwise (also the fallback whenever a ranged change cannot be
+//!   mapped exactly). `hover`/`completion` and
 //!   `poll` themselves never allocate except when queueing a result.
 //!
 //! Staleness (risk #6): every request carries the document version at issue
@@ -192,7 +194,7 @@ pub const Outbound = union(enum) {
     /// Sent before re-pointing this client at another file, so the server
     /// stops reporting on a document the editor no longer shows.
     did_close,
-    did_change: struct { version: i64, text: []u8 },
+    did_change: struct { version: i64, changes: []WireChange },
     request: struct { id: i64, kind: Kind, doc_version: i64, line: u32, character: u32 },
     cancel: struct { id: i64 },
     shutdown: struct { id: i64 },
@@ -206,10 +208,22 @@ pub const Outbound = union(enum) {
                 gpa.free(p.language_id);
                 gpa.free(p.text);
             },
-            .did_change => |p| gpa.free(p.text),
+            .did_change => |p| {
+                for (p.changes) |wc| gpa.free(wc.text);
+                gpa.free(p.changes);
+            },
             else => {},
         }
     }
+};
+
+/// One entry of a didChange `contentChanges` array as it crosses the ring
+/// to the worker: an optional LSP range (UTF-16 positions) plus an OWNED
+/// replacement text. A null range is a full-document replacement — on the
+/// wire the `range` member is omitted, never `null`.
+pub const WireChange = struct {
+    range: ?protocol.Range = null,
+    text: []u8,
 };
 
 /// Worker → main thread. Every payload is owned by the ring entry and freed
@@ -387,16 +401,21 @@ pub const Worker = struct {
                     self.server_uri = null;
                 },
                 .did_change => |p| {
-                    defer self.gpa.free(p.text);
+                    defer {
+                        for (p.changes) |wc| self.gpa.free(wc.text);
+                        self.gpa.free(p.changes);
+                    }
                     const uri = self.server_uri orelse {
                         // did_change before did_open cannot arise through
                         // Client; drop defensively if a test tries it.
                         continue;
                     };
-                    const body = try protocol.encodeNotification(self.gpa, "textDocument/didChange", .{
+                    // A range-less change omits the member entirely: LSP
+                    // makes it optional and `null` is not the same thing.
+                    const body = try protocol.encodeNotificationWithOptions(self.gpa, "textDocument/didChange", .{
                         .textDocument = .{ .uri = uri, .version = p.version },
-                        .contentChanges = .{.{ .text = p.text }},
-                    });
+                        .contentChanges = p.changes,
+                    }, .{ .emit_null_optional_fields = false });
                     try self.send(body);
                 },
                 .request => |p| try self.sendRequest(p),
@@ -589,6 +608,32 @@ fn getIntMember(value: ?std.json.Value) ?i64 {
     };
 }
 
+/// Maps an LSP position to a byte offset in `text` — the same mapping as
+/// `position.positionToByte` (clamping inside an astral codepoint's
+/// surrogate gap, mapping line end and file end exactly), except that
+/// positions BEYOND the document (line past the end, character past the
+/// line's content width) are rejected instead of clamped: a didChange
+/// range written at a clamped spot would silently corrupt the mirror, so
+/// the caller falls back to one full-document sync instead.
+fn strictPositionToByte(text: []const u8, index: *const LineIndex, pos: Position) ?usize {
+    if (pos.line >= index.starts.len) return null;
+    if (pos.character > index.contentUtf16Length(text, pos.line)) return null;
+    return position_mod.positionToByte(text, index, pos);
+}
+
+/// Reads the negotiated `textDocumentSync` kind from the initialize
+/// result the worker passed through as raw JSON. Handshake-time cost
+/// (once per session, never per frame); anything absent or malformed
+/// keeps the historical full-document behavior.
+fn parseServerSyncKind(gpa: Allocator, result_json: []const u8) protocol.SyncKind {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), result_json, .{
+        .max_value_len = std.math.maxInt(u32),
+    }) catch return .full;
+    return protocol.serverSyncKind(parsed) orelse .full;
+}
+
 // ---------------------------------------------------------------------------
 // Client (main-thread facade)
 // ---------------------------------------------------------------------------
@@ -625,6 +670,13 @@ pub const Client = struct {
     doc: []u8 = &.{},
     index: LineIndex,
     doc_version: i64 = 0,
+    /// Sync kind negotiated with the server: incremental when its
+    /// initialize result offers `textDocumentSync` 2 (bare or under
+    /// `change`), full otherwise — the historical behavior, and the
+    /// default until the handshake completes. Read in `poll` from the
+    /// initialize response; a client re-pointed at a file served by the
+    /// same server keeps it (same server, same negotiation).
+    sync_kind: protocol.SyncKind = .full,
     /// Whether the server's stderr reaches this process's terminal.
     server_stderr: bool = false,
     /// The argv this client was spawned with, BORROWED from the caller (the
@@ -852,28 +904,154 @@ pub const Client = struct {
         return self.uri;
     }
 
-    /// Full-document `textDocument/didChange` sync: replaces the mirror,
-    /// rebuilds the line index, bumps the version. `text` is copied. (v1
-    /// sync granularity; incremental sync is a later optimization.)
+    /// `textDocument/didChange` with the whole new text. When the server
+    /// negotiated incremental sync, the minimal ranged change turning the
+    /// mirror into `text` is computed and sent; otherwise (and as the
+    /// fallback) this is a full-document sync. Either way the mirror is
+    /// replaced, the line index rebuilt and the version bumped; `text` is
+    /// copied.
     pub fn changeDocument(self: *Client, text: []const u8) !void {
-        var index = try position_mod.LineIndex.init(self.gpa, text);
+        if (self.sync_kind == .incremental) {
+            const change = self.minimalReplaceChange(text);
+            return self.changeDocumentChanges(&.{change});
+        }
+        return self.changeDocumentChanges(&.{.{ .text = text }});
+    }
+
+    /// Incremental `textDocument/didChange`: applies `changes` to the
+    /// document mirror strictly in order — each range resolved against the
+    /// text the previous change produced, the LSP rule — then sends the
+    /// notification. Ranged entries go on the wire verbatim when the
+    /// server negotiated incremental sync; otherwise, or whenever any
+    /// change cannot be mapped exactly, the notification downgrades to
+    /// ONE full-document sync carrying the final text (the existing error
+    /// channels are request-scoped, so the downgrade is silent):
+    ///
+    /// - a change without a `range` (it replaces the whole document),
+    /// - a range that fails to map: a line or UTF-16 character beyond the
+    ///   document (the clamping mapping would write at the wrong spot),
+    ///   or a start past its end. That change and everything after it
+    ///   (computed against its result) cannot be applied; the mirror
+    ///   keeps the last good state and the full sync re-states it,
+    /// - changes out of order: a mapped start before the previous
+    ///   change's mapped start. Applied to the mirror, but never sent
+    ///   ranged.
+    ///
+    /// Positions are UTF-16 code-unit counts per line over this UTF-8
+    /// mirror; between the surrogate halves of an astral codepoint they
+    /// snap to the codepoint start like every position in this protocol.
+    /// One notification per call: the version bumps once. An empty
+    /// `changes` array is a no-op.
+    pub fn changeDocumentChanges(self: *Client, changes: []const protocol.ContentChange) !void {
+        if (changes.len == 0) return;
+        var index = try position_mod.LineIndex.init(self.gpa, self.doc);
         errdefer index.deinit();
-        const mirror = try self.gpa.dupe(u8, text);
-        errdefer self.gpa.free(mirror);
-        const text_copy = try self.gpa.dupe(u8, text);
-        errdefer self.gpa.free(text_copy);
+        var text: []u8 = self.doc; // borrows the mirror until the first apply
+        var owned = false;
+        errdefer if (owned) self.gpa.free(text);
+
+        var send_ranged = self.sync_kind == .incremental;
+        var prev_start: usize = 0;
+        for (changes) |change| {
+            const range = change.range orelse {
+                // Full replacement: the document is exactly `change.text`.
+                send_ranged = false;
+                const next = try self.gpa.dupe(u8, change.text);
+                const next_index = position_mod.LineIndex.init(self.gpa, next) catch |err| {
+                    self.gpa.free(next);
+                    return err;
+                };
+                index.deinit();
+                index = next_index;
+                if (owned) self.gpa.free(text);
+                text = next;
+                owned = true;
+                prev_start = 0;
+                continue;
+            };
+            const start = strictPositionToByte(text, &index, range.start) orelse {
+                send_ranged = false;
+                break;
+            };
+            const end = strictPositionToByte(text, &index, range.end) orelse {
+                send_ranged = false;
+                break;
+            };
+            if (start > end) {
+                send_ranged = false;
+                break;
+            }
+            if (start < prev_start) send_ranged = false; // out of order
+            prev_start = start;
+            const next = try std.mem.concat(self.gpa, u8, &.{ text[0..start], change.text, text[end..] });
+            const next_index = position_mod.LineIndex.init(self.gpa, next) catch |err| {
+                self.gpa.free(next);
+                return err;
+            };
+            index.deinit();
+            index = next_index;
+            if (owned) self.gpa.free(text);
+            text = next;
+            owned = true;
+        }
+
+        // Build the wire payload before touching client state: every
+        // fallible step is up front, the commit below cannot fail.
+        const full_wire = !send_ranged;
+        const wire = try self.gpa.alloc(WireChange, if (full_wire) 1 else changes.len);
+        var wire_len: usize = 0;
+        errdefer {
+            for (wire[0..wire_len]) |wc| self.gpa.free(wc.text);
+            self.gpa.free(wire);
+        }
+        if (full_wire) {
+            wire[0] = .{ .text = try self.gpa.dupe(u8, text) };
+            wire_len = 1;
+        } else {
+            for (changes) |change| {
+                wire[wire_len] = .{
+                    .range = change.range,
+                    .text = try self.gpa.dupe(u8, change.text),
+                };
+                wire_len += 1;
+            }
+        }
 
         self.doc_version += 1;
-        try self.pushSend(.{ .did_change = .{
-            .version = self.doc_version,
-            .text = text_copy,
-        } });
-        // Ownership settled: ring entry owns text_copy, client owns
-        // mirror and index. Nothing fallible follows.
-        self.gpa.free(self.doc);
-        self.doc = mirror;
+        try self.pushSend(.{ .did_change = .{ .version = self.doc_version, .changes = wire } });
+        // Ownership settled: the ring entry owns `wire`, the client owns
+        // text and index. Nothing fallible follows.
+        if (owned) {
+            self.gpa.free(self.doc);
+            self.doc = text;
+        }
         self.index.deinit();
         self.index = index;
+    }
+
+    /// The single ranged change turning the mirror into `text`: the common
+    /// prefix and suffix are trimmed and the middle becomes one
+    /// replacement (an empty range at the file end when the texts are
+    /// equal). Both byte boundaries are snapped onto UTF-8 codepoint
+    /// edges — a naive byte diff can otherwise split a multi-byte
+    /// sequence, whose position would then snap into the wrong region.
+    fn minimalReplaceChange(self: *Client, text: []const u8) protocol.ContentChange {
+        const old = self.doc;
+        const min_len = @min(old.len, text.len);
+        var prefix: usize = 0;
+        while (prefix < min_len and old[prefix] == text[prefix]) prefix += 1;
+        while (prefix < old.len and (old[prefix] & 0xC0) == 0x80) prefix -= 1;
+        var suffix: usize = 0;
+        const max_suffix = min_len - prefix;
+        while (suffix < max_suffix and old[old.len - 1 - suffix] == text[text.len - 1 - suffix]) suffix += 1;
+        while (suffix > 0 and (old[old.len - suffix] & 0xC0) == 0x80) suffix -= 1;
+        return .{
+            .range = .{
+                .start = position_mod.byteToPosition(old, &self.index, prefix),
+                .end = position_mod.byteToPosition(old, &self.index, old.len - suffix),
+            },
+            .text = text[prefix .. text.len - suffix],
+        };
     }
 
     // -- requests (main thread; zero allocation) --
@@ -956,7 +1134,11 @@ pub const Client = struct {
                         continue;
                     }
                     if (resp.kind == .initialize) {
-                        // Handshake step 3: announce the client.
+                        // Handshake step 3: announce the client, and read
+                        // the negotiated textDocumentSync kind — the only
+                        // moment main-thread state learns the server's
+                        // capabilities.
+                        self.sync_kind = parseServerSyncKind(self.gpa, resp.payload.initialize);
                         self.pushSend(.initialized) catch {};
                     }
                     self.responses.append(self.gpa, resp) catch {
@@ -1098,9 +1280,14 @@ const FakeServer = struct {
     completion_respond: bool = true,
     diagnostics_on_change: ?[]const u8 = null, // raw diagnostics array
     diagnostics_version_override: ?i64 = null,
+    /// Overrides the whole initialize result; defaults to a capability
+    /// object without textDocumentSync (a full-sync server).
+    initialize_result_json: ?[]const u8 = null,
     // Observation.
     last_hover: ?Position = null,
     last_change_version: ?i64 = null,
+    /// contentChanges of the last didChange, parsed into plain records.
+    last_changes: std.ArrayList(RecordedChange) = .empty,
     last_open_text: ?[]u8 = null,
     last_open_uri: ?[]u8 = null,
     last_open_language: ?[]u8 = null,
@@ -1121,6 +1308,8 @@ const FakeServer = struct {
         if (self.last_open_language) |l| self.gpa.free(l);
         for (self.closed_uris.items) |u| self.gpa.free(u);
         self.closed_uris.deinit(self.gpa);
+        for (self.last_changes.items) |*rc| rc.deinit(self.gpa);
+        self.last_changes.deinit(self.gpa);
         self.cancelled.deinit(self.gpa);
         self.* = undefined;
     }
@@ -1211,7 +1400,7 @@ const FakeServer = struct {
         };
 
         if (std.mem.eql(u8, method.string, "initialize")) {
-            try self.respond(id.?, "{\"capabilities\":{\"hoverProvider\":true}}");
+            try self.respond(id.?, self.initialize_result_json orelse "{\"capabilities\":{\"hoverProvider\":true}}");
         } else if (std.mem.eql(u8, method.string, "initialized")) {
             self.saw_initialized = true;
         } else if (std.mem.eql(u8, method.string, "textDocument/didOpen")) {
@@ -1232,6 +1421,23 @@ const FakeServer = struct {
         } else if (std.mem.eql(u8, method.string, "textDocument/didChange")) {
             const params = obj.get("params").?;
             self.last_change_version = params.object.get("textDocument").?.object.get("version").?.integer;
+            for (self.last_changes.items) |*rc| rc.deinit(self.gpa);
+            self.last_changes.clearRetainingCapacity();
+            for (params.object.get("contentChanges").?.array.items) |entry| {
+                const eo = entry.object;
+                var rc = RecordedChange{ .text = try self.gpa.dupe(u8, eo.get("text").?.string) };
+                errdefer rc.deinit(self.gpa);
+                if (eo.get("range")) |r| {
+                    const ro = r.object;
+                    const s = ro.get("start").?.object;
+                    const e = ro.get("end").?.object;
+                    rc.start_line = s.get("line").?.integer;
+                    rc.start_character = s.get("character").?.integer;
+                    rc.end_line = e.get("line").?.integer;
+                    rc.end_character = e.get("character").?.integer;
+                }
+                try self.last_changes.append(self.gpa, rc);
+            }
             if (self.diagnostics_on_change) |diags| {
                 try self.notifyDiagnosticsParams(params, diags);
             }
@@ -1252,6 +1458,21 @@ const FakeServer = struct {
         } else if (std.mem.eql(u8, method.string, "$/cancelRequest")) {
             try self.cancelled.append(self.gpa, obj.get("params").?.object.get("id").?.integer);
         }
+    }
+};
+
+/// One recorded didChange contentChanges entry. A null `start_line` means
+/// the entry carried no range (full-document replacement).
+const RecordedChange = struct {
+    start_line: ?i64 = null,
+    start_character: ?i64 = null,
+    end_line: ?i64 = null,
+    end_character: ?i64 = null,
+    text: []u8,
+
+    fn deinit(self: *RecordedChange, gpa: Allocator) void {
+        gpa.free(self.text);
+        self.* = undefined;
     }
 };
 
@@ -1671,4 +1892,413 @@ test "spawn /bin/cat: framed echo does not crash, stdin EOF yields server_exited
     try testing.expect(exited);
 
     client.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Incremental textDocument/didChange
+// ---------------------------------------------------------------------------
+
+/// Applies `changes` with the plain position.zig mapping (clamping, no
+/// fallback rules) — the naive oracle the incremental path must match.
+fn naiveApply(gpa: Allocator, initial: []const u8, changes: []const protocol.ContentChange) ![]u8 {
+    var text = try gpa.dupe(u8, initial);
+    errdefer gpa.free(text);
+    for (changes) |change| {
+        var index = try position_mod.LineIndex.init(gpa, text);
+        defer index.deinit();
+        const start = if (change.range) |r| position_mod.positionToByte(text, &index, r.start) else 0;
+        const end = if (change.range) |r| position_mod.positionToByte(text, &index, r.end) else text.len;
+        const next = try std.mem.concat(gpa, u8, &.{ text[0..start], change.text, text[end..] });
+        gpa.free(text);
+        text = next;
+    }
+    return text;
+}
+
+test "incremental didChange maps UTF-16 positions exactly: ASCII, 2-byte, astral, boundaries" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.initialize_result_json = "{\"capabilities\":{\"textDocumentSync\":2}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+    try client.initialize();
+    _ = try client.worker.?.pump();
+    try server.serve();
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try client.openDocument("aé🚀x\n🚀y");
+
+    // Replace the astral codepoint (its own surrogate pair, units 2..4).
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 2 },
+        .end = .{ .line = 0, .character = 4 },
+    }, .text = "XY" }});
+    try testing.expectEqualStrings("aéXYx\n🚀y", client.doc);
+
+    // The 2-byte codepoint spans exactly one UTF-16 unit.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 1 },
+        .end = .{ .line = 0, .character = 2 },
+    }, .text = "e" }});
+    try testing.expectEqualStrings("aeXYx\n🚀y", client.doc);
+
+    // Column 0.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 0 },
+        .end = .{ .line = 0, .character = 0 },
+    }, .text = "> " }});
+    try testing.expectEqualStrings("> aeXYx\n🚀y", client.doc);
+
+    // Line end: character == the line's width maps to the content end.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 7 },
+        .end = .{ .line = 0, .character = 7 },
+    }, .text = "!" }});
+    try testing.expectEqualStrings("> aeXYx!\n🚀y", client.doc);
+
+    // Between the surrogate halves of line 1's 🚀: snaps to the
+    // codepoint start, so the insert lands BEFORE it.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 1, .character = 1 },
+        .end = .{ .line = 1, .character = 1 },
+    }, .text = "Z" }});
+    try testing.expectEqualStrings("> aeXYx!\nZ🚀y", client.doc);
+
+    // File end: last line, character == its width.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 1, .character = 4 },
+        .end = .{ .line = 1, .character = 4 },
+    }, .text = "?" }});
+    try testing.expectEqualStrings("> aeXYx!\nZ🚀y?", client.doc);
+    try testing.expectEqual(@as(i64, 7), client.doc_version);
+}
+
+test "incremental didChange: insert, delete, replace, then two changes in one array" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.initialize_result_json = "{\"capabilities\":{\"textDocumentSync\":2}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+    try client.initialize();
+    _ = try client.worker.?.pump();
+    try server.serve();
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try client.openDocument("hello world\n");
+
+    // Insert in the middle.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 6 },
+        .end = .{ .line = 0, .character = 6 },
+    }, .text = "beautiful " }});
+    try testing.expectEqualStrings("hello beautiful world\n", client.doc);
+
+    // Delete a range.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 5 },
+        .end = .{ .line = 0, .character = 15 },
+    }, .text = "" }});
+    try testing.expectEqualStrings("hello world\n", client.doc);
+
+    // Replace a range.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 6 },
+        .end = .{ .line = 0, .character = 11 },
+    }, .text = "there" }});
+    try testing.expectEqualStrings("hello there\n", client.doc);
+
+    // Two changes in one notification, the second resolved against the
+    // first's result: ">>hello there\n" → ">>hello WORLD\n".
+    const two = [_]protocol.ContentChange{
+        .{ .range = .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = 0, .character = 0 },
+        }, .text = ">>" },
+        .{ .range = .{
+            .start = .{ .line = 0, .character = 8 },
+            .end = .{ .line = 0, .character = 13 },
+        }, .text = "WORLD" },
+    };
+    try client.changeDocumentChanges(&two);
+    try testing.expectEqualStrings(">>hello WORLD\n", client.doc);
+
+    // The end text matches the naive sequential apply.
+    const naive = try naiveApply(testing.allocator, "hello there\n", &two);
+    defer testing.allocator.free(naive);
+    try testing.expectEqualStrings(naive, client.doc);
+
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    // The wire carried the two ranged entries verbatim, one version bump.
+    try testing.expectEqual(@as(usize, 2), server.last_changes.items.len);
+    try testing.expectEqual(@as(?i64, 0), server.last_changes.items[0].start_line);
+    try testing.expectEqual(@as(?i64, 0), server.last_changes.items[0].start_character);
+    try testing.expectEqual(@as(?i64, 8), server.last_changes.items[1].start_character);
+    try testing.expectEqual(@as(?i64, 13), server.last_changes.items[1].end_character);
+    try testing.expectEqualStrings("WORLD", server.last_changes.items[1].text);
+    try testing.expectEqual(@as(?i64, 5), server.last_change_version);
+}
+
+test "incremental didChange: a change without a range falls back to one full sync, client keeps working" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.initialize_result_json = "{\"capabilities\":{\"textDocumentSync\":2}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+    try client.initialize();
+    _ = try client.worker.?.pump();
+    try server.serve();
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try client.openDocument("keep me\n");
+
+    try client.changeDocumentChanges(&.{.{ .text = "replaced entirely\n" }});
+    try testing.expectEqualStrings("replaced entirely\n", client.doc);
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    // One entry, no range, the whole text.
+    try testing.expectEqual(@as(usize, 1), server.last_changes.items.len);
+    try testing.expectEqual(@as(?i64, null), server.last_changes.items[0].start_line);
+    try testing.expectEqualStrings("replaced entirely\n", server.last_changes.items[0].text);
+    try testing.expectEqual(@as(?i64, 2), server.last_change_version);
+
+    // The client keeps working: the next ranged change goes out ranged.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 17 },
+        .end = .{ .line = 0, .character = 17 },
+    }, .text = "!" }});
+    try testing.expectEqualStrings("replaced entirely!\n", client.doc);
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    try testing.expectEqual(@as(usize, 1), server.last_changes.items.len);
+    try testing.expectEqual(@as(?i64, 0), server.last_changes.items[0].start_line.?);
+    try testing.expectEqualStrings("!", server.last_changes.items[0].text);
+}
+
+test "incremental didChange: unmappable ranges fall back to one full sync" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.initialize_result_json = "{\"capabilities\":{\"textDocumentSync\":2}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+    try client.initialize();
+    _ = try client.worker.?.pump();
+    try server.serve();
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try client.openDocument("abc\n");
+
+    // Character past the line's width cannot map: nothing is applied,
+    // the wire gets one full-document sync re-stating the mirror.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 99 },
+        .end = .{ .line = 0, .character = 99 },
+    }, .text = "nope" }});
+    try testing.expectEqualStrings("abc\n", client.doc);
+    _ = try client.worker.?.pump();
+    try server.serve();
+    try testing.expectEqual(@as(usize, 1), server.last_changes.items.len);
+    try testing.expectEqual(@as(?i64, null), server.last_changes.items[0].start_line);
+    try testing.expectEqualStrings("abc\n", server.last_changes.items[0].text);
+
+    // A line past the end fails the same way.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 7, .character = 0 },
+        .end = .{ .line = 7, .character = 0 },
+    }, .text = "y" }});
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    try testing.expectEqualStrings("abc\n", client.doc);
+    try testing.expectEqual(@as(?i64, null), server.last_changes.items[0].start_line);
+
+    // A valid change followed by an unmappable one: the valid change is
+    // applied, the rest dropped, one full sync re-states the mirror.
+    try client.changeDocumentChanges(&.{
+        .{ .range = .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = 0, .character = 0 },
+        }, .text = "X" },
+        .{ .range = .{
+            .start = .{ .line = 7, .character = 0 },
+            .end = .{ .line = 7, .character = 0 },
+        }, .text = "y" },
+    });
+    try testing.expectEqualStrings("Xabc\n", client.doc);
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    try testing.expectEqual(@as(?i64, null), server.last_changes.items[0].start_line);
+    try testing.expectEqualStrings("Xabc\n", server.last_changes.items[0].text);
+}
+
+test "incremental didChange: out-of-order changes apply to the mirror but sync fully" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.initialize_result_json = "{\"capabilities\":{\"textDocumentSync\":2}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+    try client.initialize();
+    _ = try client.worker.?.pump();
+    try server.serve();
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try client.openDocument("abcdef\n");
+
+    try client.changeDocumentChanges(&.{
+        .{ .range = .{
+            .start = .{ .line = 0, .character = 3 },
+            .end = .{ .line = 0, .character = 3 },
+        }, .text = "X" },
+        .{ .range = .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = 0, .character = 0 },
+        }, .text = "Y" },
+    });
+    // Applied sequentially against the evolving text…
+    try testing.expectEqualStrings("YabcXdef\n", client.doc);
+    // …but the wire got one range-less full sync instead.
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    try testing.expectEqual(@as(usize, 1), server.last_changes.items.len);
+    try testing.expectEqual(@as(?i64, null), server.last_changes.items[0].start_line);
+    try testing.expectEqualStrings("YabcXdef\n", server.last_changes.items[0].text);
+}
+
+test "full-sync server: ranged changes still arrive as one full-document change" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    // Numeric full sync: the server offers textDocumentSync 1 explicitly.
+    server.initialize_result_json = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+    try client.initialize();
+    _ = try client.worker.?.pump();
+    try server.serve();
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try client.openDocument("hello world\n");
+
+    // The caller hands over a ranged change; the wire must not.
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 6 },
+        .end = .{ .line = 0, .character = 11 },
+    }, .text = "there" }});
+    try testing.expectEqualStrings("hello there\n", client.doc);
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    try testing.expectEqual(@as(usize, 1), server.last_changes.items.len);
+    try testing.expectEqual(@as(?i64, null), server.last_changes.items[0].start_line);
+    try testing.expectEqualStrings("hello there\n", server.last_changes.items[0].text);
+}
+
+test "textDocumentSync as an options object also negotiates incremental sync" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.initialize_result_json =
+        "{\"capabilities\":{\"textDocumentSync\":{\"change\":2,\"openClose\":true}}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+    try client.initialize();
+    _ = try client.worker.?.pump();
+    try server.serve();
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try client.openDocument("abc\n");
+
+    try client.changeDocumentChanges(&.{.{ .range = .{
+        .start = .{ .line = 0, .character = 3 },
+        .end = .{ .line = 0, .character = 3 },
+    }, .text = "!" }});
+    try testing.expectEqualStrings("abc!\n", client.doc);
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    try testing.expectEqual(@as(?i64, 0), server.last_changes.items[0].start_line.?);
+    try testing.expectEqualStrings("!", server.last_changes.items[0].text);
+}
+
+test "changeDocument sends one minimal ranged change under incremental sync" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.initialize_result_json = "{\"capabilities\":{\"textDocumentSync\":2}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+    try client.initialize();
+    _ = try client.worker.?.pump();
+    try server.serve();
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try client.openDocument("int main(void) {\n    return 0;\n}\n");
+
+    // The editor hands over the whole new text; only the '0' → '1'
+    // difference crosses the wire.
+    try client.changeDocument("int main(void) {\n    return 1;\n}\n");
+    try testing.expectEqualStrings("int main(void) {\n    return 1;\n}\n", client.doc);
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    try testing.expectEqual(@as(usize, 1), server.last_changes.items.len);
+    try testing.expectEqual(@as(?i64, 1), server.last_changes.items[0].start_line);
+    try testing.expectEqual(@as(?i64, 11), server.last_changes.items[0].start_character);
+    try testing.expectEqual(@as(?i64, 12), server.last_changes.items[0].end_character);
+    try testing.expectEqualStrings("1", server.last_changes.items[0].text);
+}
+
+test "changeDocument diff snaps to codepoint boundaries in multi-byte text" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.initialize_result_json = "{\"capabilities\":{\"textDocumentSync\":2}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+    try client.initialize();
+    _ = try client.worker.?.pump();
+    try server.serve();
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try client.openDocument("aé🚀b\n");
+
+    // 🚀 and 🌟 share the F0 9F prefix: a naive byte diff would split
+    // inside the sequence and its position would snap into the wrong
+    // region. The range must cover the whole codepoint (units 2..4).
+    try client.changeDocument("aé🌟b\n");
+    try testing.expectEqualStrings("aé🌟b\n", client.doc);
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    try testing.expectEqual(@as(?i64, 2), server.last_changes.items[0].start_character.?);
+    try testing.expectEqual(@as(?i64, 4), server.last_changes.items[0].end_character.?);
+    try testing.expectEqualStrings("🌟", server.last_changes.items[0].text);
 }

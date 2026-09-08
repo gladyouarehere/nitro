@@ -684,7 +684,8 @@ fn parseTokenResponse(gpa: Allocator, config: OAuthConfig, bytes: []const u8, fa
     const refresh = jsonString(root.object.get("refresh_token")) orelse fallback_refresh;
     const expires_at = if (jsonInteger(root.object.get("expires_in"))) |seconds|
         realTimeMs() + seconds * std.time.ms_per_s - config.expiry_skew_ms
-    else null;
+    else
+        null;
 
     var account: ?[]const u8 = fallback_account;
     if (config.provider == .chatgpt) {
@@ -837,8 +838,7 @@ test "token responses retain refresh tokens and decode ChatGPT account id" {
     const encoded = std.base64.url_safe_no_pad.Encoder.encode(&encoded_buf, payload);
     const jwt = try std.mem.concat(testing.allocator, u8, &.{ "header.", encoded, ".signature" });
     defer testing.allocator.free(jwt);
-    const response = try std.fmt.allocPrint(testing.allocator,
-        "{{\"access_token\":\"{s}\",\"expires_in\":3600}}", .{jwt});
+    const response = try std.fmt.allocPrint(testing.allocator, "{{\"access_token\":\"{s}\",\"expires_in\":3600}}", .{jwt});
     defer testing.allocator.free(response);
     var token = try parseTokenResponse(testing.allocator, configFor(.chatgpt), response, "old-refresh", null);
     defer token.deinit();

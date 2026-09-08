@@ -55,6 +55,17 @@ pub const Effect = union(enum) {
     quit_discard,
     /// A `:` line that is not a known command.
     unknown_command,
+    /// A `:` line that parsed as a command but cannot run (a malformed
+    /// range, an unterminated pattern, a pattern that matched nothing).
+    /// The message goes to the same status feedback as every other
+    /// command-line result.
+    command_failed: []const u8,
+    /// A computed `:s` substitution: replace the affected line span
+    /// `[start, end)` with `text` in one transaction (one undo step), land
+    /// the cursor on `cursor`, and report `count` substitutions spread over
+    /// `lines` lines. `text` is owned by the engine and stays valid until
+    /// the next substitution is submitted.
+    substitute: struct { range: Range, text: []const u8, cursor: usize, count: usize, lines: usize, global: bool },
     /// Start selecting at the cursor.
     select_anchor,
     /// Drop the selection.
@@ -233,6 +244,13 @@ fn lineCount(text: []const u8) usize {
     return std.mem.countScalar(u8, text, '\n') + 1;
 }
 
+/// Lines as `:s` ranges count them: a trailing newline ends the last line
+/// rather than opening an empty one (`"a\nb\n"` is two lines, like vim).
+fn rangeLineCount(text: []const u8) usize {
+    if (text.len == 0) return 1;
+    return std.mem.countScalar(u8, text, '\n') + @intFromBool(text[text.len - 1] != '\n');
+}
+
 pub const Modal = struct {
     allocator: std.mem.Allocator,
     enabled: bool = false,
@@ -256,6 +274,12 @@ pub const Modal = struct {
     /// The unnamed register, and whether it holds whole lines.
     register: std.ArrayList(u8) = .empty,
     register_linewise: bool = false,
+    /// Output of the last parsed substitution: the rewritten line span the
+    /// `substitute` effect's `text` borrows, and formatted feedback such as
+    /// the not-found message. Both stay valid until the next substitution
+    /// is submitted; the runner consumes them before any other key runs.
+    sub_text: std.ArrayList(u8) = .empty,
+    sub_message: std.ArrayList(u8) = .empty,
     /// The `:` line being typed, without the colon.
     command: std.ArrayList(u8) = .empty,
 
@@ -267,6 +291,8 @@ pub const Modal = struct {
         self.register.deinit(self.allocator);
         self.command.deinit(self.allocator);
         self.last_search.deinit(self.allocator);
+        self.sub_text.deinit(self.allocator);
+        self.sub_message.deinit(self.allocator);
     }
 
     /// Name for the status bar. Empty when modal editing is off, so the bar
@@ -349,6 +375,11 @@ pub const Modal = struct {
             .save_and_quit
         else
             .unknown_command;
+        return self.finishCommand(effect);
+    }
+
+    /// Leaves command-line mode with `effect`, the way every `:` line ends.
+    fn finishCommand(self: *Modal, effect: Effect) Effect {
         self.command.clearRetainingCapacity();
         self.mode = .normal;
         return effect;
@@ -366,7 +397,203 @@ pub const Modal = struct {
             self.command.clearRetainingCapacity();
             return self.search(view, direction);
         }
+        if (try self.substituteEffect(view)) |effect| return self.finishCommand(effect);
         return self.commandSubmit();
+    }
+
+    /// One `sep`-terminated section of a substitution command, unfolding
+    /// `\<sep>` into a literal separator. Returns the offset one past the
+    /// terminator, or null when the section never terminates.
+    fn scanSection(
+        line: []const u8,
+        from: usize,
+        sep: u8,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) !?usize {
+        var at = from;
+        while (at < line.len) {
+            if (line[at] == sep) return at + 1;
+            if (line[at] == '\\' and at + 1 < line.len and line[at + 1] == sep) {
+                try out.append(allocator, sep);
+                at += 2;
+                continue;
+            }
+            try out.append(allocator, line[at]);
+            at += 1;
+        }
+        return null;
+    }
+
+    /// One side of a `,` line range: `.` (cursor line), `$` (last line) or a
+    /// 1-based number. Null when there is nothing address-like here.
+    fn parseAddress(text: []const u8, at: *usize, cursor_line: usize, last_line: usize) ?usize {
+        if (at.* >= text.len) return null;
+        switch (text[at.*]) {
+            '.' => {
+                at.* += 1;
+                return cursor_line;
+            },
+            '$' => {
+                at.* += 1;
+                return last_line;
+            },
+            '0'...'9' => {
+                var value: usize = 0;
+                while (at.* < text.len and text[at.*] >= '0' and text[at.*] <= '9') : (at.* += 1) {
+                    value = @min(value * 10 + (text[at.*] - '0'), 100000);
+                }
+                return if (value == 0) 0 else value - 1;
+            },
+            else => return null,
+        }
+    }
+
+    /// `a` or `a,b`, with vim's defaults: no range means the cursor line,
+    /// a missing second address means the first, and a backwards range is
+    /// swapped. Null for anything else (a malformed range).
+    fn parseLineRange(text: []const u8, cursor_line: usize, last_line: usize) ?struct { first: usize, last: usize } {
+        var at: usize = 0;
+        const first = (parseAddress(text, &at, cursor_line, last_line)) orelse cursor_line;
+        var last = first;
+        if (at < text.len) {
+            if (text[at] != ',') return null;
+            at += 1;
+            last = (parseAddress(text, &at, cursor_line, last_line)) orelse cursor_line;
+        }
+        if (at != text.len) return null;
+        if (first > last) return .{ .first = last, .last = first };
+        return .{ .first = first, .last = last };
+    }
+
+    /// Parses `:[range]s[ubstitute]/pat/rep/[flags]` from the submitted
+    /// command line and computes the edit. The pattern matches literally,
+    /// with the same matcher and the same last-pattern storage the `/` and
+    /// `?` search use — an empty pattern reuses the last search pattern.
+    /// Returns null when the line is not a substitution command at all, so
+    /// the plain command words still run.
+    fn substituteEffect(self: *Modal, view: View) !?Effect {
+        const line = std.mem.trim(u8, self.command.items, " \t");
+        const text = view.text;
+        const cursor_line = lineIndexOf(text, view.cursor);
+        const last_line = rangeLineCount(text) - 1;
+
+        // The range prefix is the leading run of address characters (or `%`
+        // for the whole buffer, or `'<,'>` for the visual selection); the
+        // command word starts at the first alphabetic byte after it.
+        var at: usize = 0;
+        var first: usize = cursor_line;
+        var last: usize = cursor_line;
+        if (std.mem.startsWith(u8, line, "%")) {
+            at = 1;
+            first = 0;
+            last = last_line;
+        } else blk: {
+            if (std.mem.startsWith(u8, line, "'<,'>")) {
+                at = 5;
+                const anchor = view.anchor orelse
+                    return .{ .command_failed = "'< without a visual selection" };
+                first = @min(lineIndexOf(text, anchor), cursor_line);
+                last = @max(lineIndexOf(text, anchor), cursor_line);
+                break :blk;
+            }
+            while (at < line.len and std.mem.indexOfScalar(u8, "0123456789.$,", line[at]) != null) at += 1;
+            if (at > 0) {
+                const resolved = parseLineRange(line[0..at], cursor_line, last_line) orelse
+                    return .{ .command_failed = "invalid range" };
+                first = resolved.first;
+                last = resolved.last;
+            }
+        }
+        // Ranges past the end of the buffer clamp, as in vim.
+        first = @min(first, last_line);
+        last = @min(last, last_line);
+
+        // The command word is `s` or any prefix of "substitute".
+        var word_end = at;
+        while (word_end < line.len and std.ascii.isAlphabetic(line[word_end])) word_end += 1;
+        const word = line[at..word_end];
+        if (word.len == 0 or word[0] != 's' or !std.mem.startsWith(u8, "substitute", word)) return null;
+        if (word_end >= line.len) return .{ .command_failed = "unterminated substitution" };
+
+        const sep = line[word_end];
+        var pattern_buf: std.ArrayList(u8) = .empty;
+        defer pattern_buf.deinit(self.allocator);
+        var replacement: std.ArrayList(u8) = .empty;
+        defer replacement.deinit(self.allocator);
+
+        const after_pattern = (try scanSection(line, word_end + 1, sep, &pattern_buf, self.allocator)) orelse
+            return .{ .command_failed = "unterminated pattern" };
+        // A line ending at the pattern's separator terminates an empty
+        // replacement (`:s/a/` deletes); anything longer must carry the
+        // second separator too (`:s/a/b` is unterminated, not a deletion).
+        const after_replacement = if (after_pattern >= line.len)
+            after_pattern
+        else
+            ((try scanSection(line, after_pattern, sep, &replacement, self.allocator)) orelse
+                return .{ .command_failed = "unterminated replacement" });
+        for (line[after_replacement..]) |flag| {
+            if (flag != 'g') return .{ .command_failed = "unsupported substitution flag" };
+        }
+        const global = after_replacement < line.len;
+
+        // An empty pattern reuses the last `/` or `?` search, as in vim.
+        const pattern: []const u8 = if (pattern_buf.items.len != 0)
+            pattern_buf.items
+        else if (self.last_search.items.len != 0)
+            self.last_search.items
+        else
+            return .{ .command_failed = "no previous pattern" };
+
+        // Rewrite the affected lines into `sub_text`. Each line is scanned
+        // with the same literal matcher the `/` search uses, and matches
+        // never see the replacements, so `s/a/aa/g` cannot loop.
+        const span_start = startOfLine(text, first);
+        const span_end = lineEnd(text, startOfLine(text, last));
+        self.sub_text.clearRetainingCapacity();
+        var count: usize = 0;
+        var changed_lines: usize = 0;
+        var last_changed_at: usize = 0; // last changed line's start inside sub_text
+        var index = first;
+        while (true) {
+            const contents = text[startOfLine(text, index)..lineEnd(text, startOfLine(text, index))];
+            const out_start = self.sub_text.items.len;
+            var scan: usize = 0;
+            var found_here: usize = 0;
+            while (std.mem.indexOfPos(u8, contents, scan, pattern)) |found| {
+                try self.sub_text.appendSlice(self.allocator, contents[scan..found]);
+                try self.sub_text.appendSlice(self.allocator, replacement.items);
+                count += 1;
+                found_here += 1;
+                scan = found + pattern.len;
+                if (!global) break;
+            }
+            try self.sub_text.appendSlice(self.allocator, contents[scan..]);
+            if (found_here != 0) {
+                changed_lines += 1;
+                last_changed_at = out_start;
+            }
+            if (index == last) break;
+            try self.sub_text.append(self.allocator, '\n');
+            index += 1;
+        }
+        if (count == 0) {
+            self.sub_message.clearRetainingCapacity();
+            try self.sub_message.appendSlice(self.allocator, "E486: Pattern not found: ");
+            try self.sub_message.appendSlice(self.allocator, pattern);
+            return .{ .command_failed = self.sub_message.items };
+        }
+        return .{
+            .substitute = .{
+                .range = .{ .start = span_start, .end = span_end },
+                .text = self.sub_text.items,
+                // Vim leaves the cursor on the last line a substitution touched.
+                .cursor = span_start + last_changed_at,
+                .count = count,
+                .lines = changed_lines,
+                .global = global,
+            },
+        };
     }
 
     fn search(self: *Modal, view: View, direction: bool) Effect {
@@ -1219,4 +1446,140 @@ test "search wraps and find operators include their target" {
     try testing.expectEqual(@as(usize, 8), (try press(&modal, "one two one", 0, "N")).move);
     _ = try press(&modal, "", 0, ":w!");
     try testing.expectEqual(Effect.save, modal.commandSubmit());
+}
+
+test ":s substitutes the cursor line by default" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "cat a cat\na dog\n";
+    // Cursor on line 2 ("a dog"), which starts at byte 10.
+    _ = try press(&modal, text, 10, ":s/a/b/");
+    try testing.expectEqual(Mode.command_line, modal.mode);
+
+    const effect = try modal.submit(.{ .text = text, .cursor = 10 });
+    try testing.expectEqual(Mode.normal, modal.mode);
+    try testing.expectEqual(@as(usize, 1), effect.substitute.count);
+    try testing.expectEqual(@as(usize, 1), effect.substitute.lines);
+    try testing.expect(!effect.substitute.global);
+    // The range is exactly the cursor line: "a dog" without its newline.
+    try testing.expectEqual(Effect.Range{ .start = 10, .end = 15 }, effect.substitute.range);
+    try testing.expectEqualStrings("b dog", effect.substitute.text);
+    try testing.expectEqual(@as(usize, 10), effect.substitute.cursor);
+}
+
+test ":%s with an empty replacement and the g flag rewrites the whole buffer" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "xax\nx\n";
+    _ = try press(&modal, text, 0, ":%s/x//g");
+
+    const effect = try modal.submit(.{ .text = text, .cursor = 0 });
+    try testing.expect(effect == .substitute);
+    try testing.expect(effect.substitute.global);
+    try testing.expectEqual(Effect.Range{ .start = 0, .end = 5 }, effect.substitute.range);
+    try testing.expectEqualStrings("a\n", effect.substitute.text);
+    try testing.expectEqual(@as(usize, 3), effect.substitute.count);
+    try testing.expectEqual(@as(usize, 2), effect.substitute.lines);
+}
+
+test "an escaped separator matches literally and a range limits the lines" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "a/a\nb/b\nc/c\nd/d\n";
+    _ = try press(&modal, text, 0, ":1,3s/\\//X/");
+
+    const effect = try modal.submit(.{ .text = text, .cursor = 0 });
+    try testing.expectEqualStrings("aXa\nbXb\ncXc", effect.substitute.text);
+    try testing.expectEqual(@as(usize, 3), effect.substitute.count);
+    try testing.expectEqual(@as(usize, 3), effect.substitute.lines);
+    // Lines 1-3 only: the fourth line keeps its slash.
+    try testing.expectEqual(Effect.Range{ .start = 0, .end = 11 }, effect.substitute.range);
+}
+
+test "a pattern that matches nothing reports not found instead of editing" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "nothing here\n";
+    _ = try press(&modal, text, 0, ":s/zzz/b/");
+
+    const effect = try modal.submit(.{ .text = text, .cursor = 0 });
+    try testing.expect(effect == .command_failed);
+    try testing.expectEqualStrings("E486: Pattern not found: zzz", effect.command_failed);
+    try testing.expectEqual(Mode.normal, modal.mode);
+}
+
+test "g replaces every occurrence on a line, without it only the first" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "banana\n";
+
+    _ = try press(&modal, text, 0, ":s/a/-/");
+    const first = try modal.submit(.{ .text = text, .cursor = 0 });
+    try testing.expectEqualStrings("b-nana", first.substitute.text);
+    try testing.expectEqual(@as(usize, 1), first.substitute.count);
+
+    _ = try press(&modal, text, 0, ":s/a/-/g");
+    const all = try modal.submit(.{ .text = text, .cursor = 0 });
+    try testing.expectEqualStrings("b-n-n-", all.substitute.text);
+    try testing.expectEqual(@as(usize, 1), all.substitute.lines);
+}
+
+test "unterminated patterns, bad flags and malformed ranges are rejected" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "abc\n";
+
+    _ = try press(&modal, text, 0, ":s/a/b");
+    try testing.expect((try modal.submit(.{ .text = text, .cursor = 0 })) == .command_failed);
+
+    _ = try press(&modal, text, 0, ":1,,3s/a/b/");
+    try testing.expect((try modal.submit(.{ .text = text, .cursor = 0 })) == .command_failed);
+
+    _ = try press(&modal, text, 0, ":s/a/b/gq");
+    try testing.expect((try modal.submit(.{ .text = text, .cursor = 0 })) == .command_failed);
+}
+
+test "an empty pattern reuses the last search and '$' addresses the last line" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "one two one\nthree\n";
+
+    _ = try press(&modal, text, 0, "/one");
+    _ = try modal.submit(.{ .text = text, .cursor = 0 });
+    _ = try press(&modal, text, 0, ":s//N/g");
+    const effect = try modal.submit(.{ .text = text, .cursor = 0 });
+    try testing.expectEqualStrings("N two N", effect.substitute.text);
+    try testing.expectEqual(@as(usize, 2), effect.substitute.count);
+
+    _ = try press(&modal, text, 0, ":$s/three/four/");
+    const tail = try modal.submit(.{ .text = text, .cursor = 0 });
+    try testing.expectEqualStrings("four", tail.substitute.text);
+    try testing.expectEqual(Effect.Range{ .start = 12, .end = 17 }, tail.substitute.range);
+}
+
+test "'<,'> substitutes the selected lines and needs the selection" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "a a\nb b\nc c\n";
+
+    // V then j selects lines 1-2; the runner keeps holding the anchor while
+    _ = try pressSelecting(&modal, text, 0, "Vj:'<,'>s/b/-/g");
+    const effect = try modal.submit(.{ .text = text, .cursor = 4, .anchor = 0 });
+    try testing.expectEqualStrings("a a\n- -", effect.substitute.text);
+    try testing.expectEqual(@as(usize, 2), effect.substitute.count);
+    try testing.expectEqual(@as(usize, 1), effect.substitute.lines);
+    try testing.expectEqual(@as(usize, 4), effect.substitute.cursor);
+
+    // Without a held anchor the visual range is refused, not guessed.
+    _ = try press(&modal, text, 0, ":'<,'>s/b/-/");
+    const refused = try modal.submit(.{ .text = text, .cursor = 0 });
+    try testing.expect(refused == .command_failed);
 }

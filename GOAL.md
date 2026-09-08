@@ -222,12 +222,12 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 Each of these is something the editor visibly lacks or does at v1 quality, with
 the reason it was left. Ordered roughly by how often a user would hit it.
 
-- [ ] Search and replace: `/`, `?`, `n`, `N`, `*` and `#` search in modal mode (2026-09-08); `:s`
-      substitution and a non-modal find bar are still missing
+- [x] Search and replace: `/`, `?`, `n`, `N`, `*` and `#` search in modal mode; `:s`
+      substitution and a non-modal find bar (2026-09-09)
 - [x] Non-modal selection: Shift+arrows, mouse click/drag, replace/delete through one undoable
       transaction, and spring-driven fractional wheel scrolling (2026-09-07)
-- [ ] Goal column across vertical movement — `moveCursorLine` takes the column from the cursor's
-      current position, so down-through-a-short-line-and-back does not restore the original column
+- [x] Goal column across vertical movement — vertical moves retain the intended byte column
+      across short lines and restore it when a later line permits it (2026-09-09)
 - [ ] Visual block mode (`Ctrl+V`) — needs a rectangular selection, a different shape from the
       single byte range everything (including multi-cursor) is built on
 - [x] Multiple open buffers: every opened file keeps its own text, undo history, cursor, journal
@@ -236,11 +236,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [x] Spawn a language server when a file is opened into a session that started without one; a
       running server is re-pointed when the new file uses the same server command and replaced when
       it does not (2026-09-08)
-- [ ] Re-take a session lock without restarting — a file another nitro owns opens read-only
-      (2026-09-08), but if that session later exits, this one stays read-only until nitro is
-      restarted. The original objection (retrying the lock means re-reading the file, which could
-      overwrite what the other session wrote) is largely answered now that buffers follow the file
-      automatically; what remains is deciding when to retry
+- [x] Re-take a session lock without restarting — read-only buffers retry the kernel-validated
+      flock during file checks and buffer switch-in, adopt changed/recovered bytes safely, and
+      become editable when the prior owner exits (2026-09-09)
 - [x] Follow external writes: anything that rewrites an open file — another nitro, an agent, a
       formatter, `git checkout` — is adopted within ~250ms as one undoable transaction, with no
       prompt, in the foreground buffer and on switch-in for background ones (2026-09-08)
@@ -250,11 +248,12 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [x] Pace frames to the display — MAILBOX never throttles, so anything animating rendered ~2200 fps
       while typing; drawn frames are now spaced one refresh period apart, waking early only for real
       input, and p99 input→submit improved rather than regressed (2026-09-08)
-- [ ] Skip the layout and batch build too when idle — after async work settles and the caret stops
-      blinking, the ~4 external-file checks/second still rebuild before discovering an identical frame
-- [ ] Background file scan for the picker — it is synchronous on first Ctrl+P and capped at
-      `picker.max_files` (20000). Instant on this repo, not on a home directory
-- [ ] Incremental `textDocument/didChange` — the client copies the whole document per change (v1)
+- [x] Skip the layout and batch build too when idle — a pre-layout state fingerprint skips
+      both stages when the displayed state is unchanged (2026-09-09)
+- [x] Background file scan for the picker — Ctrl+P opens immediately while a bounded worker
+      scan streams deterministic chunks into the cached result list (2026-09-09)
+- [x] Incremental `textDocument/didChange` — negotiated incremental sync uses strict UTF-16
+      range mapping and falls back to full text when a change cannot be mapped (2026-09-09)
 - [x] Answer the server→client LSP requests that matter — `workspace/configuration` and
       `window/workDoneProgress/create`; anything else still gets MethodNotFound (2026-09-08)
 - [ ] Selection survives undo — it is cleared by every transaction today, which is what lets it be

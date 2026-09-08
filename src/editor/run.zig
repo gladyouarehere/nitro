@@ -92,6 +92,16 @@
 //!    point; platform.setCaretArea anchors the candidate window every frame
 //!    (window coordinates — scaled from drawable pixels for
 //!    HIGH_PIXEL_DENSITY), even when the content scissor clips the caret.
+//! 8.1 Non-modal find bar (Ctrl+F): an overlay one-liner above the status
+//!    bar, state-owned by `find.zig` in the picker's split (widget here,
+//!    bindings/cursor/drawing in the runner). Typing rescans matches (same
+//!    literal matcher as the modal search, capped at `find.max_matches`),
+//!    jumps the primary cursor to the first match at/after the cursor and
+//!    selects it through the ordinary anchor; Enter/Up walk matches with
+//!    vim `wrapscan`; Escape or Ctrl+F closes and leaves the match
+//!    selected. While open the bar owns the keyboard, one notch below the
+//!    picker, and its open/query/count state rides the frame summary.
+//!
 //! 9. Latency overlay (risk #4 honesty): rolling 120-frame ring of full
 //!    frame times (p50/p99/max) and an input-process->submit window recorded
 //!    ONLY on frames whose pump appended >= 1 event. Its start is taken after
@@ -115,6 +125,7 @@ const capture_mod = @import("../gpu/capture.zig");
 const picker_mod = @import("picker.zig");
 const commands_mod = @import("commands.zig");
 const modal_mod = @import("modal.zig");
+const find_mod = @import("find.zig");
 const palette_mod = @import("palette.zig");
 const buffers_mod = @import("buffers.zig");
 const extensions_mod = @import("extensions.zig");
@@ -376,6 +387,11 @@ pub const RunStats = struct {
     /// identical to the one already on screen. Only interactive sessions idle,
     /// so this is zero for every scripted and benchmark run.
     idle_frames: u64 = 0,
+    /// Loop iterations whose layout+batch build was skipped because the
+    /// pre-layout state fingerprint matched the last drawn frame. Always
+    /// zero for scripted and benchmark runs, keeping their stats lines
+    /// byte-identical; omitted from the report when zero.
+    skipped_builds: u64 = 0,
     hunk_total: u64 = 0,
     hunk_accepted: u64 = 0,
     hunk_rejected: u64 = 0,
@@ -822,6 +838,247 @@ pub fn blinkVisible(elapsed_ms: u64, enabled: bool) bool {
     return (elapsed_ms / blink_period_ms) % 2 == 0;
 }
 
+/// Everything the frame build (layout + batch) consumes, as a flat summary of
+/// fixed-size fields plus a handful of small strings. Pointer identity,
+/// length, and generation counters stand in for content everywhere a cheap
+/// proxy exists (rope, token, diagnostic, scan and staged-edit stores); the
+/// strings are the small bounded buffers the status bar and picker format
+/// from state each frame. `stateFingerprint` hashes this in microseconds.
+/// Bias is deliberately omit-safe: a field missing here costs one extra
+/// build, a false match costs a stale screen — so any state the build starts
+/// consuming MUST be added here.
+pub const FrameStateSummary = struct {
+    // Document + display. Rope content identity rides the display and
+    // history generation counters (never an O(n) content hash); cursor and
+    // selection moves do not bump generations, so they are hashed directly.
+    display_generation: u64 = 0,
+    history_generation: u64 = 0,
+    cursor_line: usize = 0,
+    cursor_col: usize = 0,
+    cursors: []const harness_mod.DisplayCursor = &.{},
+    selection: ?modal_mod.Effect.Range = null,
+    line_count: usize = 0,
+    // Modal state the build renders (mode name, block caret, `:` line).
+    modal_enabled: bool = false,
+    modal_mode: modal_mod.Mode = .insert,
+    modal_count: usize = 0,
+    /// 0 = none, 1 = forward, 2 = backward (`?` vs `/` on the command line).
+    modal_search_direction: u2 = 0,
+    command_text: []const u8 = "",
+    visual_span: ?modal_mod.Effect.Range = null,
+    // Presentation geometry and animation the batch is built from.
+    window_width: u32 = 0,
+    window_height: u32 = 0,
+    layout_font_px: u32 = 0,
+    zoom_bits: u32 = 0,
+    scroll_value_bits: u32 = 0,
+    scroll_target_bits: u32 = 0,
+    cursor_x_value_bits: u32 = 0,
+    cursor_x_target_bits: u32 = 0,
+    cursor_y_value_bits: u32 = 0,
+    cursor_y_target_bits: u32 = 0,
+    blink_visible: bool = true,
+    composition: []const u8 = "",
+    // Scripted-demo insert/delete spans (public pool, at most max_spans).
+    animator_spans: []const anim_mod.Span = &.{},
+    // Ghost completion: request identity + generations + accumulated length
+    // pin the proposal bytes; the opacity spring value is hashed directly.
+    ghost_phase: ghost_mod.Phase = .idle,
+    ghost_request_id: i64 = 0,
+    ghost_base_generation: u64 = 0,
+    ghost_at: usize = 0,
+    ghost_len: usize = 0,
+    ghost_opacity_bits: u32 = 0,
+    // Live streamed edit / staged review. `revisions` bumps on every
+    // retype, so text identity never needs a content hash; hunk geometry
+    // and decisions drive the review composite and its controls.
+    edit_active: bool = false,
+    edit_request_id: i64 = 0,
+    edit_revisions: u64 = 0,
+    edit_in_review: bool = false,
+    edit_selected_hunk: usize = 0,
+    edit_hunks: []const streaming_mod.Hunk = &.{},
+    staged_present: bool = false,
+    stream_revealed: usize = 0,
+    staging_live: []const staging_mod.StagedEdit = &.{},
+    // Syntax tokens and diagnostics: store identity (pointer + length) plus
+    // the generations the build gates them on.
+    tokens_ptr: usize = 0,
+    tokens_len: usize = 0,
+    diag_ptr: usize = 0,
+    diag_len: usize = 0,
+    diag_gen: u64 = 0,
+    lsp_snapshot_version: i64 = 0,
+    // Picker: open/kind/selection/window inputs, query bytes, and the scan
+    // state the panel renders (identity via the scan's own generation).
+    picker_open: bool = false,
+    picker_kind: picker_mod.Kind = .files,
+    picker_selected: usize = 0,
+    picker_scroll: usize = 0,
+    picker_ranked_len: usize = 0,
+    picker_entries_len: usize = 0,
+    picker_query: []const u8 = "",
+    scan_cache_len: usize = 0,
+    scan_cache_generation: u64 = 0,
+    scan_failed: bool = false,
+    scan_capped: bool = false,
+    scan_status: ?[]const u8 = null,
+    // Find bar (Ctrl+F): open flag, query bytes, and the match status the
+    // bar renders. Offsets never change without the query changing, so
+    // identity rides the query hash.
+    find_open: bool = false,
+    find_query: []const u8 = "",
+    find_current: usize = 0,
+    find_total: usize = 0,
+    // Status bar inputs.
+    open_path: []const u8 = "",
+    status_message: []const u8 = "",
+    unsaved: bool = false,
+    read_only: bool = false,
+    journal_present: bool = false,
+    // External file identity as the session last saw it.
+    source_stamp: ?persistence_mod.SourceStamp = null,
+};
+
+fn hashStateField(hasher: *std.hash.Wyhash, value: anytype) void {
+    hasher.update(std.mem.asBytes(&value));
+}
+
+fn hashStateBytes(hasher: *std.hash.Wyhash, bytes: []const u8) void {
+    hashStateField(hasher, bytes.len);
+    hasher.update(bytes);
+}
+
+fn hashStateRange(hasher: *std.hash.Wyhash, range: ?modal_mod.Effect.Range) void {
+    if (range) |r| {
+        hashStateField(hasher, @as(u64, 1));
+        hashStateField(hasher, r.start);
+        hashStateField(hasher, r.end);
+    } else {
+        hashStateField(hasher, @as(u64, 0));
+    }
+}
+
+/// Hashes the complete build-input summary with the same discipline as
+/// `Batcher.fingerprintExcluding` (seed-0 Wyhash over the draw inputs): this
+/// is the cheap pre-layout gate; the batch fingerprint stays the oracle for
+/// actually presenting a frame.
+pub fn stateFingerprint(s: FrameStateSummary) u64 {
+    var h = std.hash.Wyhash.init(0);
+    hashStateField(&h, s.display_generation);
+    hashStateField(&h, s.history_generation);
+    hashStateField(&h, s.cursor_line);
+    hashStateField(&h, s.cursor_col);
+    hashStateField(&h, s.cursors.len);
+    for (s.cursors) |cursor| {
+        hashStateField(&h, cursor.line);
+        hashStateField(&h, cursor.col);
+    }
+    hashStateRange(&h, s.selection);
+    hashStateField(&h, s.line_count);
+    hashStateField(&h, s.modal_enabled);
+    hashStateField(&h, @intFromEnum(s.modal_mode));
+    hashStateField(&h, s.modal_count);
+    hashStateField(&h, s.modal_search_direction);
+    hashStateBytes(&h, s.command_text);
+    hashStateRange(&h, s.visual_span);
+    hashStateField(&h, s.window_width);
+    hashStateField(&h, s.window_height);
+    hashStateField(&h, s.layout_font_px);
+    hashStateField(&h, s.zoom_bits);
+    hashStateField(&h, s.scroll_value_bits);
+    hashStateField(&h, s.scroll_target_bits);
+    hashStateField(&h, s.cursor_x_value_bits);
+    hashStateField(&h, s.cursor_x_target_bits);
+    hashStateField(&h, s.cursor_y_value_bits);
+    hashStateField(&h, s.cursor_y_target_bits);
+    hashStateField(&h, s.blink_visible);
+    hashStateBytes(&h, s.composition);
+    hashStateField(&h, s.animator_spans.len);
+    for (s.animator_spans) |span| {
+        hashStateField(&h, span.id);
+        hashStateField(&h, @intFromEnum(span.kind));
+        hashStateField(&h, span.line);
+        hashStateField(&h, span.first);
+        hashStateField(&h, span.count);
+        hashStateField(&h, @as(u32, @bitCast(span.scale.value)));
+    }
+    hashStateField(&h, @intFromEnum(s.ghost_phase));
+    hashStateField(&h, s.ghost_request_id);
+    hashStateField(&h, s.ghost_base_generation);
+    hashStateField(&h, s.ghost_at);
+    hashStateField(&h, s.ghost_len);
+    hashStateField(&h, s.ghost_opacity_bits);
+    hashStateField(&h, s.edit_active);
+    hashStateField(&h, s.edit_request_id);
+    hashStateField(&h, s.edit_revisions);
+    hashStateField(&h, s.edit_in_review);
+    hashStateField(&h, s.edit_selected_hunk);
+    hashStateField(&h, s.edit_hunks.len);
+    for (s.edit_hunks) |hunk| {
+        hashStateField(&h, hunk.line);
+        hashStateField(&h, hunk.composite_start);
+        hashStateField(&h, hunk.composite_end);
+        hashStateField(&h, @intFromEnum(hunk.decision));
+    }
+    hashStateField(&h, s.staged_present);
+    hashStateField(&h, s.stream_revealed);
+    hashStateField(&h, s.staging_live.len);
+    for (s.staging_live) |edit| {
+        hashStateField(&h, edit.text.items.len);
+        hashStateField(&h, edit.visible);
+    }
+    hashStateField(&h, s.tokens_ptr);
+    hashStateField(&h, s.tokens_len);
+    hashStateField(&h, s.diag_ptr);
+    hashStateField(&h, s.diag_len);
+    hashStateField(&h, s.diag_gen);
+    hashStateField(&h, s.lsp_snapshot_version);
+    hashStateField(&h, s.picker_open);
+    hashStateField(&h, @intFromEnum(s.picker_kind));
+    hashStateField(&h, s.picker_selected);
+    hashStateField(&h, s.picker_scroll);
+    hashStateField(&h, s.picker_ranked_len);
+    hashStateField(&h, s.picker_entries_len);
+    hashStateBytes(&h, s.picker_query);
+    hashStateField(&h, s.scan_cache_len);
+    hashStateField(&h, s.scan_cache_generation);
+    hashStateField(&h, s.scan_failed);
+    hashStateField(&h, s.scan_capped);
+    if (s.scan_status) |text| {
+        hashStateField(&h, @as(u64, 1));
+        hashStateBytes(&h, text);
+    } else {
+        hashStateField(&h, @as(u64, 0));
+    }
+    hashStateField(&h, s.find_open);
+    hashStateBytes(&h, s.find_query);
+    hashStateField(&h, s.find_current);
+    hashStateField(&h, s.find_total);
+    hashStateBytes(&h, s.open_path);
+    hashStateBytes(&h, s.status_message);
+    hashStateField(&h, s.unsaved);
+    hashStateField(&h, s.read_only);
+    hashStateField(&h, s.journal_present);
+    if (s.source_stamp) |stamp| {
+        hashStateField(&h, @as(u64, 1));
+        h.update(std.mem.asBytes(&stamp.inode));
+        hashStateField(&h, stamp.size);
+        h.update(std.mem.asBytes(&stamp.mtime_ns));
+    } else {
+        hashStateField(&h, @as(u64, 0));
+    }
+    return h.final();
+}
+
+/// Startup-only feature flag: set to anything other than "0" (or empty)
+/// enables. Used for the idle-build audit instrument below.
+fn envFlag(name: [:0]const u8) bool {
+    const raw = std.c.getenv(name.ptr) orelse return false;
+    const value = std.mem.span(raw);
+    return value.len != 0 and !std.mem.eql(u8, value, "0");
+}
+
 /// The blink toggle the loop still has to wake for, or null once the caret has
 /// settled solid and there is nothing periodic left to draw.
 pub fn nextBlinkToggleNs(since_input_ns: u64, enabled: bool) ?u64 {
@@ -1040,6 +1297,12 @@ fn drawText(
 /// runner owns them and `:w` / `:q` have to reach the same close and save
 /// paths a keyboard shortcut does — a second, parallel quit path is exactly
 /// how an editor learns to lose work.
+/// Backing store for the status messages `applyModalEffect` formats (a
+/// substitution's counts, a failed command line). The run loop is the only
+/// caller, single-threaded, and shows the message until the next one
+/// replaces it.
+var modal_status_buffer: [192]u8 = undefined;
+
 pub const ModalRequests = struct {
     save: *bool,
     quit: *bool,
@@ -1100,6 +1363,35 @@ pub fn applyModalEffect(
         .unknown_command => {
             requests.status_message.* = "not an editor command";
             return;
+        },
+        .command_failed => |message| {
+            // Copied out of the engine: the status line outlives the effect,
+            // whose buffers the next command line reuses.
+            requests.status_message.* = std.fmt.bufPrint(&modal_status_buffer, "{s}", .{message}) catch "command failed";
+            return;
+        },
+        .substitute => |sub| {
+            // The engine computed the rewritten lines; this is one
+            // transaction, so the whole substitution is one undo step.
+            const ops = [_]commands_mod.EditOp{
+                .{ .delete = .{ .start = sub.range.start, .end = sub.range.end } },
+                .{ .insert = .{ .at = sub.range.start, .text = sub.text } },
+            };
+            try editor.applyTransaction(
+                .{ .ops = &ops },
+                .{ .undo_cursor = editor.cursor, .redo_cursor = sub.range.start },
+            );
+            try editor.cursorTo(sub.cursor);
+            requests.status_message.* = std.fmt.bufPrint(
+                &modal_status_buffer,
+                "{d} substitution{s} on {d} line{s}",
+                .{
+                    sub.count,
+                    if (sub.count == 1) "" else "s",
+                    sub.lines,
+                    if (sub.lines == 1) "" else "s",
+                },
+            ) catch "substitution applied";
         },
         // The selection lives in EditorState, so the engine only says when
         // to start and stop one.
@@ -1286,6 +1578,51 @@ pub fn adoptExternalChange(
     // Later WAL records must recover from what the file holds now.
     if (journal) |j| j.rebase(disk);
     return .reloaded;
+}
+/// Retakes the foreground buffer's session lock after the owning nitro
+/// session died and brings the buffer back onto the file so edits save
+/// again. A foreground buffer is not a `buffers.items` member — the runner
+/// mirrors its fields in session locals around the harness-owned
+/// `EditorState` — so the retake view borrows those; `retakeLock` mutates
+/// the state through one transaction (history rebinds itself after every
+/// value copy) and the mutated fields are written back here. Returns
+/// `recovered` on retake — whether the buffer now holds the dead session's
+/// WAL payload — and null when the lock is still held.
+fn retakeForeground(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    h: *harness_mod.Harness,
+    highlight: *highlight_mod.Highlighter,
+    journal: *?*persistence_mod.Journal,
+    journal_noted_gen: *u64,
+    unsaved: *bool,
+    read_only: *bool,
+    source_stamp: *?persistence_mod.SourceStamp,
+    path: []const u8,
+) !?bool {
+    var foreground = buffers_mod.Buffer{
+        .path = @constCast(path),
+        .state = h.editor_state,
+        .highlight = highlight,
+        .journal = journal.*,
+        .modified = unsaved.*,
+        .read_only = read_only.*,
+        .stamp = source_stamp.*,
+    };
+    switch (try foreground.retakeLock(allocator, io, source_read_limit)) {
+        .held => return null,
+        .retaken => |it| {
+            h.editor_state = foreground.state;
+            journal.* = foreground.journal;
+            read_only.* = foreground.read_only;
+            unsaved.* = foreground.modified;
+            source_stamp.* = foreground.stamp;
+            journal_noted_gen.* = h.editor().history.generation();
+            if (unsaved.*) if (journal.*) |j| j.note(&h.editor().buffer, journal_noted_gen.*);
+            try h.refreshDisplay();
+            return it.recovered;
+        },
+    }
 }
 
 /// Where the language server for the open document stands. `initializing`
@@ -1809,6 +2146,14 @@ pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
         ) catch return buf[0..end];
         end += tail.len;
     }
+    if (stats.skipped_builds != 0) {
+        const tail = std.fmt.bufPrint(
+            buf[end..],
+            " skipped_builds={d}",
+            .{stats.skipped_builds},
+        ) catch return buf[0..end];
+        end += tail.len;
+    }
     return buf[0..end];
 }
 
@@ -2022,6 +2367,38 @@ pub fn resolveBindings(
     return bindings;
 }
 
+/// Parks the primary cursor on a find match with the selection anchor at
+/// the match end, so the ordinary selection highlight (the same field a
+/// mouse drag drives) renders the match. No new rendering machinery.
+fn showFindMatch(h: *harness_mod.Harness, match: usize, match_len: usize) !void {
+    try h.editor().cursorTo(match);
+    h.editor().setSelectionAnchor(match + match_len);
+    try h.refreshDisplay();
+}
+
+/// After a query edit, re-collects matches and jumps like one forward
+/// navigation: the first match at or after the cursor (wrapping to the top
+/// when every match sits before it), selection through `showFindMatch`. A
+/// query with no matches clears the selection and moves nothing — an empty
+/// query never moves the cursor.
+fn findJumpAfterQueryEdit(
+    h: *harness_mod.Harness,
+    allocator: std.mem.Allocator,
+    find: *find_mod.Find,
+) !void {
+    // Re-read the document per key exactly like the modal search does: the
+    // rescan must see the edited query, and this is the key path, not the
+    // per-frame path.
+    const text = try h.editor().buffer.bytes(allocator);
+    defer allocator.free(text);
+    if (try find.rescan(text, @min(h.editor().cursor, text.len))) |match| {
+        try showFindMatch(h, match, find.query().len);
+    } else {
+        h.editor().clearSelection();
+        try h.refreshDisplay();
+    }
+}
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptions) !RunStats {
     var extensions = try extensions_mod.Runtime.init(allocator);
     defer extensions.deinit();
@@ -2055,6 +2432,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         return error.InvalidZoom;
     var layout_font_px = zoomedLayoutFontPx(options.font_px, options.zoom);
     if (layout_font_px == 0) return error.InvalidFont;
+    // Idle-build audit instrument (NITRO_IDLE_AUDIT=1): disables the skip
+    // but still computes the pre-layout fingerprint every frame and reports
+    // any frame where it would have matched while the batch differed — the
+    // signal that the state summary is incomplete. Off by default, zero
+    // cost when off.
+    const idle_audit = envFlag("NITRO_IDLE_AUDIT");
     var font = try outline_mod.Font.init(allocator, font_bytes, options.font_px);
     defer font.deinit();
     // The exact (possibly fractional) size the outlines are scaled to;
@@ -2084,16 +2467,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var batcher = batcher_mod.Batcher.init(frame_arena.allocator());
     defer batcher.deinit();
     var captured_frame: i64 = -1;
-    // Overlay picker (Ctrl+P files, M-x commands) and its file list. The scan
-    // is cached for the session: walking the tree on every keystroke would be
-    // the one slow thing in an otherwise instant interaction.
+    // Overlay picker (Ctrl+P files, M-x commands). Its directory scan runs
+    // on a worker thread for the whole session and streams into the picker
+    // through per-frame `poll` chunks, so Ctrl+P never blocks on a tree
+    // walk; the scan state doubles as the session's file cache.
     var picker = picker_mod.Picker.init(allocator);
     defer picker.deinit();
-    var file_entries: ?[][]const u8 = null;
-    defer if (file_entries) |paths| {
-        for (paths) |path| allocator.free(path);
-        allocator.free(paths);
-    };
+    var scan = try picker_mod.FileScan.create(allocator, io, ".", true);
+    defer scan.destroy();
+    // Non-modal find bar (Ctrl+F). State lives in `find.zig` like the
+    // picker's does; the runner owns bindings, cursor jumps and drawing.
+    var find = find_mod.Find.init(allocator);
+    defer find.deinit();
     // Transient one-line message shown in the status bar (a refused switch, a
     // command that did something invisible). Cleared by the next keystroke.
     var status_message: []const u8 = "";
@@ -2185,8 +2570,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // Pixels the renderer last actually presented, and whether the next frame
     // must go through regardless. `idle_frames` is evidence that it works.
     var last_drawn_fingerprint: ?u64 = null;
+    // Pre-layout state fingerprints of the last DRAWN frame (the skip gate)
+    // and its batch fingerprint (the present gate / audit oracle).
+    var last_drawn_state_fingerprint: ?u64 = null;
+    var last_drawn_batch_fingerprint: ?u64 = null;
     var force_redraw = true;
     var idle_frames: u64 = 0;
+    // Frames whose entire build (layout + batch + fingerprint + finish) was
+    // skipped because the pre-layout state fingerprint matched the last
+    // drawn frame. Zero for every scripted and benchmark run.
+    var skipped_builds: u64 = 0;
     // When the next frame should begin, for display pacing.
     var next_frame_target_ns: u64 = 0;
     // A blinking caret is the only periodic redraw an untouched editor has.
@@ -2454,7 +2847,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 demo_frames += len;
             }
         }
-        platform.bindings_enabled = !picker.open and modal.mode != .command_line;
+        platform.bindings_enabled = !picker.open and !find.isOpen() and modal.mode != .command_line;
         platform.binding_mode = if (modal.enabled) @tagName(modal.mode) else "insert";
         const pumped = platform.pump(&events, &text_buf);
         var quit_requested = pumped.quit;
@@ -2547,7 +2940,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                             lsp_dirty_gen = journal_noted_gen;
                                             diag_gen = 0;
                                             if (read_only) {
-                                                status_message = "opened read-only — another nitro session owns this file";
+                                                if (open_path) |watched| {
+                                                    if (try retakeForeground(allocator, io, &h, highlight, &journal, &journal_noted_gen, &unsaved, &read_only, &source_stamp, watched)) |recovered| {
+                                                        status_message = if (recovered)
+                                                            "recovered unsaved work from the file's previous session"
+                                                        else
+                                                            "lock released — editing enabled";
+                                                    } else {
+                                                        status_message = "opened read-only — another nitro session owns this file";
+                                                    }
+                                                }
                                             }
                                         },
                                         .already_open => {},
@@ -2595,9 +2997,46 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 continue;
             }
+            // An open find bar owns the keyboard the same way, one notch
+            // below the picker (the two are exclusive: opening either
+            // closes the other): text edits the query and the document is
+            // untouched — typing never inserts into the buffer. Enter walks
+            // to the next match and Up to the previous one (Shift+Enter is
+            // not distinguishable through the key map, so Up — vim's k —
+            // stands in), Escape and Ctrl+F close, and nothing reaches the
+            // harness.
+            if (find.isOpen()) {
+                status_message = "";
+                switch (event) {
+                    .insert_text => |text| {
+                        try find.insertText(text);
+                        try findJumpAfterQueryEdit(&h, allocator, &find);
+                    },
+                    .backspace => {
+                        try find.backspace();
+                        try findJumpAfterQueryEdit(&h, allocator, &find);
+                    },
+                    .newline => {
+                        if (find.next(h.editor().cursor)) |match| {
+                            try showFindMatch(&h, match, find.query().len);
+                        }
+                    },
+                    .cursor_up => {
+                        if (find.prev(h.editor().cursor)) |match| {
+                            try showFindMatch(&h, match, find.query().len);
+                        }
+                    },
+                    .completion_dismiss, .palette => find.close(),
+                    .find_open => find.close(),
+                    .mouse_button_down, .mouse_button_up, .mouse_motion, .mouse_wheel => {},
+                    else => {},
+                }
+                continue;
+            }
             // Modal editing owns the keyboard in every mode but insert,
-            // where only Escape is special. The picker above wins over both:
-            // an open overlay is the innermost thing focused.
+            // where only Escape is special. The picker and the find bar
+            // above win over both: an open overlay is the innermost thing
+            // focused.
             if (modal.enabled and (modal.mode != .insert or event == .completion_dismiss)) {
                 const requests: ModalRequests = .{
                     .save = &save_requested,
@@ -2682,7 +3121,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             }
                             const text = try h.editor().buffer.bytes(allocator);
                             defer allocator.free(text);
-                            try applyModalEffect(&h, try modal.submit(.{ .text = text, .cursor = h.editor().cursor }), requests);
+                            try applyModalEffect(&h, try modal.submit(.{ .text = text, .cursor = h.editor().cursor, .anchor = h.editor().selection_anchor }), requests);
                         } else {
                             try h.push(.cursor_down);
                         }
@@ -2773,6 +3212,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     follow_cursor = false;
                 },
                 .palette => {
+                    // Overlays are exclusive: the palette replaces the bar.
+                    find.close();
                     const entries = try allocator.alloc(picker_mod.Entry, palette_mod.commands.len + extensions.names.items.len);
                     defer allocator.free(entries);
                     for (palette_mod.commands, 0..) |command, i| {
@@ -2792,6 +3233,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     }
                 },
                 .picker_buffers => {
+                    find.close();
                     var entries: std.ArrayList(picker_mod.Entry) = .empty;
                     defer entries.deinit(allocator);
                     for (buffers.items.items, 0..) |buffer, i| {
@@ -2803,16 +3245,32 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     try picker.show(.buffers, entries.items);
                 },
                 .picker_files => {
-                    if (file_entries == null)
-                        file_entries = picker_mod.scanFiles(allocator, io, ".") catch null;
-                    if (file_entries) |paths| {
+                    find.close();
+                    // A failed scan retries on the next open; a scan in
+                    // flight or a completed cache is never restarted — the
+                    // old synchronous cache's semantics.
+                    scan.retry();
+                    if (scan.complete()) {
                         // Temporary: `show` copies what it keeps.
+                        const paths = scan.paths();
                         const entries = try allocator.alloc(picker_mod.Entry, paths.len);
                         defer allocator.free(entries);
                         for (paths, 0..) |path, i| entries[i] = .{ .text = path };
                         try picker.show(.files, entries);
                     } else {
-                        status_message = "could not scan this directory";
+                        // Still scanning (or failed): open empty and let the
+                        // count slot carry the scan status while `poll`
+                        // streams the cache in.
+                        try picker.showScanning();
+                    }
+                },
+                .find_open => {
+                    // Toggle, like the picker's Ctrl+P: open with a fresh
+                    // query, or close and keep the current match selected.
+                    if (find.isOpen()) {
+                        find.close();
+                    } else {
+                        find.open();
                     }
                 },
                 .picker_next => {},
@@ -3173,6 +3631,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         .failed => status_message = "the file changed on disk but could not be re-read",
                     }
                 }
+                // A file-backed read-only buffer (another session owned the
+                // lock at open) retakes the lock on this same tick: whether
+                // the lock is free is decided by one cheap attempt — a live
+                // owner denies it, a dead one's flock is gone. On retake the
+                // buffer is back on the file and editing re-enables; the
+                // cleared `read_only` makes the message fire exactly once.
+                if (read_only and !busy) {
+                    if (try retakeForeground(allocator, io, &h, highlight, &journal, &journal_noted_gen, &unsaved, &read_only, &source_stamp, watched)) |recovered| {
+                        visual_span = null;
+                        status_message = if (recovered)
+                            "recovered unsaved work from the file's previous session"
+                        else
+                            "lock released — editing enabled";
+                    }
+                }
             }
         }
 
@@ -3341,6 +3814,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         _ = frame_arena.reset(.retain_capacity);
         const arena = frame_arena.allocator();
         batcher.reset();
+
+        // -- 3.2 background picker scan -------------------------------------
+        // Drain whatever the worker merged this frame and append it to the
+        // picker (harmless while it is closed: `show` rebuilds the list on
+        // open, and an open picker re-ranks around its current query and
+        // re-anchored selection). Every frame, so the cache fills while the
+        // user works.
+        if (try scan.poll()) |fresh| {
+            const entries = try arena.alloc(picker_mod.Entry, fresh.len);
+            for (fresh, 0..) |path, i| entries[i] = .{ .text = path };
+            try picker.appendEntries(entries);
+        }
 
         // Cursor targets are computed from the complete logical cursor line
         // before visible-line culling. X excludes the static content inset;
@@ -3543,6 +4028,125 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             ghost_alpha_last = alpha;
             ghost_alpha_peak = @max(ghost_alpha_peak, alpha);
             ghost_lines = @max(ghost_lines, std.mem.countScalar(u8, ghost.text.items, '\n') + 1);
+        }
+        // One blink evaluation per frame: the summary below and the caret
+        // draw must agree, or the pre-layout fingerprint misses exactly the
+        // frames the caret toggles.
+        const blink_visible_now = blinkVisible(
+            (nowNs(io) -| blink_reset_ns) / std.time.ns_per_ms,
+            caret_blink,
+        );
+        // -- 5.2 pre-layout state fingerprint -------------------------------
+        // Complete, microsecond summary of everything the build below
+        // consumes. Everything it names was stepped or polled ABOVE this
+        // point (input, stream/staging, ghost, file-follow, persistence,
+        // highlight feed, picker scan, LSP sync, springs/animator/ghost
+        // stepping), so skipping the build still lets external work advance.
+        // When it matches the last DRAWN frame the batch would be identical,
+        // and the entire build (layout, batch, fingerprintExcluding, finish)
+        // is skipped. Bias is omit-safe: a missing field costs one build, a
+        // false match costs a stale screen.
+        var state_scan_status_buf: [64]u8 = undefined;
+        const hl_tokens_snapshot = highlight.tokens() orelse &.{};
+        const state_fingerprint = stateFingerprint(.{
+            .display_generation = display.generation,
+            .history_generation = h.editor().history.generation(),
+            .cursor_line = display.cursor_line,
+            .cursor_col = display.cursor_col,
+            .cursors = display.cursors,
+            .selection = if (display.selection) |raw|
+                modal_mod.Effect.Range{ .start = raw.start, .end = raw.end }
+            else
+                null,
+            .line_count = display.lines.len,
+            .modal_enabled = modal.enabled,
+            .modal_mode = modal.mode,
+            .modal_count = modal.count,
+            .modal_search_direction = if (modal.search_direction) |forward|
+                (if (forward) 1 else 2)
+            else
+                0,
+            .command_text = modal.commandText(),
+            .visual_span = visual_span,
+            .window_width = px_size[0],
+            .window_height = px_size[1],
+            .layout_font_px = layout_font_px,
+            .zoom_bits = @bitCast(options.zoom),
+            .scroll_value_bits = @bitCast(scroll_spring.value),
+            .scroll_target_bits = @bitCast(scroll_spring.target),
+            .cursor_x_value_bits = @bitCast(cursor_x_spring.value),
+            .cursor_x_target_bits = @bitCast(cursor_x_spring.target),
+            .cursor_y_value_bits = @bitCast(cursor_y_spring.value),
+            .cursor_y_target_bits = @bitCast(cursor_y_spring.target),
+            .blink_visible = blink_visible_now,
+            .composition = platform.composition.text,
+            .animator_spans = animator.active(),
+            .ghost_phase = ghost.phase,
+            .ghost_request_id = ghost.request_id,
+            .ghost_base_generation = ghost.base_generation,
+            .ghost_at = ghost.at,
+            .ghost_len = ghost.text.items.len,
+            .ghost_opacity_bits = @bitCast(ghost.opacity.value),
+            .edit_active = edit_controller.active(),
+            .edit_request_id = edit_controller.request_id,
+            .edit_revisions = edit_controller.revisions,
+            .edit_in_review = edit_controller.reviewing(),
+            .edit_selected_hunk = edit_controller.selected_hunk,
+            .edit_hunks = edit_controller.hunks[0..edit_controller.hunkCount()],
+            .staged_present = staged_edit != null,
+            .stream_revealed = stream_revealed,
+            .staging_live = staging.live(),
+            .tokens_ptr = @intFromPtr(hl_tokens_snapshot.ptr),
+            .tokens_len = hl_tokens_snapshot.len,
+            .diag_ptr = @intFromPtr(diag_spans.ptr),
+            .diag_len = diag_spans.len,
+            .diag_gen = diag_gen,
+            .lsp_snapshot_version = lsp_snapshot_version,
+            .picker_open = picker.open,
+            .picker_kind = picker.kind,
+            .picker_selected = picker.selected,
+            .picker_scroll = picker.scroll,
+            .picker_ranked_len = picker.ranked.items.len,
+            .picker_entries_len = picker.entries.items.len,
+            .picker_query = picker.query.items,
+            .scan_cache_len = scan.paths().len,
+            .scan_cache_generation = scan.cache_generation,
+            .scan_failed = scan.failed,
+            .scan_capped = scan.capped,
+            .scan_status = scan.statusText(&state_scan_status_buf),
+            .find_open = find.isOpen(),
+            .find_query = find.query(),
+            .find_current = find.currentIndex() orelse 0,
+            .find_total = find.matchCount(),
+            .open_path = open_path orelse "",
+            .status_message = status_message,
+            .unsaved = unsaved,
+            .read_only = read_only,
+            .journal_present = journal != null,
+            .source_stamp = source_stamp,
+        });
+        // While a streamed edit animates, its per-run scale springs step
+        // below the summary's reach; the gate stands down until the
+        // controller settles instead of fingerprinting every run.
+        const edit_animating = edit_controller.active() and !edit_controller.settled();
+        if (!idle_audit and
+            options.max_frames == null and
+            !pumped.resized and
+            !force_redraw and
+            !edit_animating and
+            last_drawn_state_fingerprint != null and
+            last_drawn_state_fingerprint.? == state_fingerprint)
+        {
+            skipped_builds += 1;
+            idle_frames += 1;
+            platform.idle_wait_ms = idleWaitMs(
+                nowNs(io),
+                blink_reset_ns,
+                last_stamp_check_ns,
+                external_check_ns,
+                caret_blink,
+            );
+            continue;
         }
 
         const visible = visibleLineRange(
@@ -3861,8 +4465,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             scroll_spring.value,
             layout_font_px,
         );
-        const elapsed_ms = (nowNs(io) -| blink_reset_ns) / std.time.ns_per_ms;
-        if (blinkVisible(elapsed_ms, caret_blink)) {
+        if (blink_visible_now) {
             batcher.quad(
                 .{ .x = caret.x, .y = caret.y, .w = primary_cursor_width, .h = line_h_px },
                 cursor_color,
@@ -3902,66 +4505,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         );
         batcher.popScissor();
 
-        // -- 9. latency overlay ---------------------------------------------
-        // Bracketed so the idle check can ignore it: this readout reports the
-        // cost of drawing, so it changes every time it is drawn and would keep
-        // the editor awake forever describing its own redraws.
-        const overlay_from = batcher.mark();
-        const last_stats = renderer.stats();
-        const frame_p = ringPercentiles(&frame_ring, &scratch);
-        const input_p = ringPercentiles(&input_ring, &scratch);
-        var title_buf: [64]u8 = undefined;
-        var frame_buf: [96]u8 = undefined;
-        var input_buf: [128]u8 = undefined;
-        const overlay_generation = h.editor().history.generation();
-        const overlay_dirty = journal != null and unsaved;
-        const title_suffix: []const u8 = if (overlay_dirty and close_confirm_gen != null and close_confirm_gen.? == overlay_generation)
-            " [modified - close again discards]"
-        else if (overlay_dirty)
-            " [modified]"
-        else
-            "";
-        const overlay_lines = [3][]const u8{
-            try arena.dupe(u8, formatTitleLine(&title_buf, version, title_suffix)),
-            try arena.dupe(u8, formatFrameLine(&frame_buf, frame_p.p50_ns, frame_p.p99_ns, frame_p.max_ns)),
-            try arena.dupe(u8, formatInputLine(
-                &input_buf,
-                input_p.p99_ns,
-                @intCast(input_ring.len),
-                photonEstimateMs(vsync_hz, last_stats.acquire_wait_ns),
-                vsync_hz,
-            )),
-        };
-        for (overlay_lines, 0..) |line, i| {
-            const cps = try shape.decode(arena, line);
-            const placed = try shape.layoutLine(
-                arena,
-                &font,
-                cps,
-                content_left_px,
-                top_pad_px + @as(f32, @floatFromInt(i)) * lineHeight(layout_font_px) +
-                    baselineOffset(layout_font_px),
-            );
-            for (placed) |p| {
-                if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
-                batcher.glyph(
-                    .{
-                        .x = p.x,
-                        .y = p.y,
-                        .w = p.glyph.width,
-                        .h = p.glyph.height,
-                    },
-                    p.glyph.curve_first,
-                    p.glyph.curve_count,
-                    text_color,
-                );
-            }
-        }
-
-        const overlay_to = batcher.mark();
-
         // -- 9b. status bar --------------------------------------------------
-        // Drawn last of the 2D content so it always wins the bottom strip,
+        // Drawn after the document content so it always wins the bottom strip,
         // and outside the content scissor so a scrolled document cannot clip
         // it. The modified marker is the one thing here that is not
         // decoration: explicit-save persistence means it is the only warning
@@ -4085,10 +4630,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 cursor_color,
             );
             var count_buf: [48]u8 = undefined;
-            const counts = std.fmt.bufPrint(&count_buf, "{d}/{d}", .{
+            var scan_status_buf: [64]u8 = undefined;
+            // While the file scan is the news — scanning, failed, capped —
+            // its status replaces the "{matches}/{entries}" count.
+            const scan_status: ?[]const u8 =
+                if (picker.kind == .files) scan.statusText(&scan_status_buf) else null;
+            const total = if (picker.kind == .files) scan.paths().len else picker.entries.items.len;
+            const counts = scan_status orelse (std.fmt.bufPrint(&count_buf, "{d}/{d}", .{
                 picker.matchCount(),
-                picker.entries.items.len,
-            }) catch "";
+                total,
+            }) catch "");
             const count_cps = try shape.decode(arena, counts);
             const count_w = try shape.runWidth(&font, count_cps, &.{});
             _ = try drawText(
@@ -4138,10 +4689,136 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
 
-        // -- 10. analytic compute + submit ----------------------------------
+        // -- 9c-bis. non-modal find bar (Ctrl+F) ----------------------------
+        // A one-line bar sitting directly on top of the status bar, styled
+        // with the picker's overlay colors and drawn outside the content
+        // scissor so a scrolled document cannot clip it. Query on the left
+        // under a `/` prompt (the modal search's own glyph), the match
+        // status on the right; the caret never blinks, like the picker's.
+        if (find.isOpen()) {
+            const viewport_w: f32 = @floatFromInt(px_size[0]);
+            const bar_height = statusBarHeightPx(layout_font_px);
+            const bar_top = statusBarTopPx(px_size[1], layout_font_px) - bar_height;
+            const bar_pad: f32 = 10;
 
+            batcher.quad(
+                .{ .x = -1, .y = bar_top - 1, .w = viewport_w + 2, .h = bar_height + 2 },
+                picker_border_color,
+            );
+            batcher.quad(
+                .{ .x = 0, .y = bar_top, .w = viewport_w, .h = bar_height },
+                picker_panel_color,
+            );
+
+            const text_x = content_left_px + bar_pad;
+            const baseline = bar_top + baselineOffset(layout_font_px);
+            const prompt_w = try drawText(arena, &batcher, &font, "/ ", text_x, baseline, picker_prompt_color);
+            const query_w = try drawText(arena, &batcher, &font, find.query(), text_x + prompt_w, baseline, text_color);
+            batcher.quad(
+                .{
+                    .x = text_x + prompt_w + query_w + 1,
+                    .y = bar_top + 3,
+                    .w = cursor_width_px,
+                    .h = statusBarHeightPx(layout_font_px) - 6,
+                },
+                cursor_color,
+            );
+            var find_status_buf: [48]u8 = undefined;
+            const find_status = find.statusText(&find_status_buf);
+            if (find_status.len != 0) {
+                const status_cps = try shape.decode(arena, find_status);
+                const status_w = try shape.runWidth(&font, status_cps, &.{});
+                _ = try drawText(
+                    arena,
+                    &batcher,
+                    &font,
+                    find_status,
+                    @max(text_x + prompt_w + query_w + 4 * cursor_width_px, viewport_w - content_left_px - bar_pad - status_w),
+                    baseline,
+                    picker_detail_color,
+                );
+            }
+        }
+
+        // -- 9d. latency overlay (drawn LAST) --------------------------------
+        // Bracketed so the idle check can ignore it: this readout reports the
+        // cost of drawing, so it changes every time it is drawn and would keep
+        // the editor awake forever describing its own redraws. Drawing it
+        // last also means its digit changes cannot shift the curve-table
+        // offsets of any later glyph job — the excluded range is the frame
+        // tail, so those shifts stay inside it instead of desyncing the
+        // batch fingerprint (and the pre-layout state fingerprint) with
+        // changes that alter no visible pixel.
+        const overlay_from = batcher.mark();
+        const last_stats = renderer.stats();
+        const frame_p = ringPercentiles(&frame_ring, &scratch);
+        const input_p = ringPercentiles(&input_ring, &scratch);
+        var title_buf: [64]u8 = undefined;
+        var frame_buf: [96]u8 = undefined;
+        var input_buf: [128]u8 = undefined;
+        const overlay_generation = h.editor().history.generation();
+        const overlay_dirty = journal != null and unsaved;
+        const title_suffix: []const u8 = if (overlay_dirty and close_confirm_gen != null and close_confirm_gen.? == overlay_generation)
+            " [modified - close again discards]"
+        else if (overlay_dirty)
+            " [modified]"
+        else
+            "";
+        const overlay_lines = [3][]const u8{
+            try arena.dupe(u8, formatTitleLine(&title_buf, version, title_suffix)),
+            try arena.dupe(u8, formatFrameLine(&frame_buf, frame_p.p50_ns, frame_p.p99_ns, frame_p.max_ns)),
+            try arena.dupe(u8, formatInputLine(
+                &input_buf,
+                input_p.p99_ns,
+                @intCast(input_ring.len),
+                photonEstimateMs(vsync_hz, last_stats.acquire_wait_ns),
+                vsync_hz,
+            )),
+        };
+        for (overlay_lines, 0..) |line, i| {
+            const cps = try shape.decode(arena, line);
+            const placed = try shape.layoutLine(
+                arena,
+                &font,
+                cps,
+                content_left_px,
+                top_pad_px + @as(f32, @floatFromInt(i)) * lineHeight(layout_font_px) +
+                    baselineOffset(layout_font_px),
+            );
+            for (placed) |p| {
+                if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
+                batcher.glyph(
+                    .{
+                        .x = p.x,
+                        .y = p.y,
+                        .w = p.glyph.width,
+                        .h = p.glyph.height,
+                    },
+                    p.glyph.curve_first,
+                    p.glyph.curve_count,
+                    text_color,
+                );
+            }
+        }
+
+        const overlay_to = batcher.mark();
+        // -- 10. analytic compute + submit ----------------------------------
         const fingerprint = batcher.fingerprintExcluding(overlay_from, overlay_to);
         const batch = try batcher.finish();
+        // Idle-build audit: the summary matched the last drawn frame yet the
+        // batch differs, so the state fingerprint is missing an input the
+        // build consumes. Loud, once per offending frame; off by default.
+        if (idle_audit and
+            last_drawn_state_fingerprint != null and
+            last_drawn_state_fingerprint.? == state_fingerprint and
+            last_drawn_batch_fingerprint != null and
+            last_drawn_batch_fingerprint.? != fingerprint)
+        {
+            std.debug.print(
+                "idle audit: pre-fp match but batch differs — incomplete state fingerprint (frame {d}) ops={d} glyphs={d} verts={d}\n",
+                .{ frames, batch.ops.len, batch.glyphs.len, batch.vertices.len },
+            );
+        }
         // Honest review-arena evidence: compare the post-finish capacity
         // against the watermark captured before this frame's reset, so
         // growth caused by the FIRST review/control frame counts too (the
@@ -4177,6 +4854,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
         platform.idle_wait_ms = 0;
         last_drawn_fingerprint = fingerprint;
+        last_drawn_state_fingerprint = state_fingerprint;
+        last_drawn_batch_fingerprint = fingerprint;
         if (renderer.draw(batch, clear_color)) |_| {} else |err| {
             meter.onDrop();
             switch (err) {
@@ -4287,6 +4966,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         .explicit_saves = explicit_saves,
         .external_reloads = external_reloads,
         .idle_frames = idle_frames,
+        .skipped_builds = skipped_builds,
         .unsaved_close_discards = unsaved_close_discards,
         .analytic_curves = font.curves.len,
         .analytic_zoom = options.zoom,
@@ -4703,6 +5383,135 @@ test "the status bar names a read-only buffer and still flags its edits" {
         "[scratch]",
         formatStatusLeft(&buf, .{}),
     );
+}
+
+test "state fingerprint is stable across identical summaries and field-sensitive" {
+    const base = FrameStateSummary{
+        .display_generation = 7,
+        .history_generation = 9,
+        .cursor_line = 3,
+        .cursor_col = 12,
+        .selection = .{ .start = 4, .end = 40 },
+        .command_text = "wq",
+        .layout_font_px = 14,
+        .zoom_bits = @bitCast(@as(f32, 1.5)),
+        .scroll_target_bits = @bitCast(@as(f32, 42.0)),
+        .modal_mode = .visual,
+        .ghost_len = 11,
+        .ghost_opacity_bits = @bitCast(@as(f32, 0.5)),
+        .edit_in_review = true,
+        .picker_open = true,
+        .picker_selected = 2,
+        .picker_query = "mai",
+        .find_open = true,
+        .find_query = "fn",
+        .find_current = 1,
+        .find_total = 4,
+        .status_message = "saved",
+        .open_path = "main.py",
+        .unsaved = true,
+    };
+    // Two identical summaries hash identically: a settled frame must skip.
+    try testing.expectEqual(stateFingerprint(base), stateFingerprint(base));
+
+    // Representative fields from every build input group: changing any one
+    // of them must change the fingerprint, or a real change could be
+    // mistaken for an idle frame and leave a stale screen.
+    const variants = [_]FrameStateSummary{
+        blk: {
+            var s = base;
+            s.display_generation = 8; // rope content via generation
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.cursor_col = 13; // cursor moves do not bump generations
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.selection = null;
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.command_text = "w";
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.zoom_bits = @bitCast(@as(f32, 2.0));
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.scroll_target_bits = @bitCast(@as(f32, 84.0));
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.modal_mode = .insert;
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.ghost_len = 12;
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.ghost_opacity_bits = @bitCast(@as(f32, 0.75));
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.edit_in_review = false;
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.picker_selected = 3;
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.picker_query = "ma";
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.find_query = "fu"; // query bytes drive the bar and the jump
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.find_current = 2; // navigation moves the bar's counter
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.find_open = false; // closing the bar redraws
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.status_message = "";
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.open_path = "other.py";
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.unsaved = false;
+            break :blk s;
+        },
+    };
+    for (variants) |variant| {
+        try testing.expect(stateFingerprint(base) != stateFingerprint(variant));
+    }
 }
 
 test "buffer switching retains dirty text cursor undo history and disk contents" {

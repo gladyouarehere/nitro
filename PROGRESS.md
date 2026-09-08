@@ -2,22 +2,16 @@
 
 ## Current Status
 
-- **Phase:** 5 — Frontier plus an unplanned Phase 5.5 of editor essentials
-  (2026-09-08), requested directly: the blurry-text fix, a status bar, runtime
-  font scaling, a fuzzy file picker, a command palette and vim-style modal
-  editing all landed, the three deferred essentials were closed, multi-cursor
-  editing now runs on rope anchors, missing file paths open as empty regular
-  files, and Vim normal/visual modes render a character-width block caret.
-  The editor is now extensible: one Lua file in `~/.config/nitro` declares
-  settings, commands, keybinds, events and languages (`EXTENDING.md`), every
-  opened file keeps its own buffer with undo history and unsaved changes, and
-  20 language entries are configured and checked against real fixtures. C plus
-  optional system tree-sitter grammars provide syntax highlighting without
-  growing the binary. Browser OAuth login now covers OpenRouter, ChatGPT Codex,
-  and Claude website credentials with a mode-0600 auth store.
-- **Remaining roadmap items:** `:s` substitution and a non-modal find bar, and the agent workspace
-  view. Search motions, non-modal mouse selection, spring-driven wheel scrolling and a real buffer
-  list are implemented.
+- **Phase:** 6 — Editor depth (2026-09-09). Search/replace, cursor
+  navigation, file/session resilience, incremental LSP sync, and idle work
+  elimination are now implemented and verified on-device.
+- **Completed this session:** modal `:s` substitution and non-modal `Ctrl+F`
+  find bar; sticky goal-column vertical movement; kernel-validated session-lock
+  re-take; background picker scanning; incremental `textDocument/didChange`;
+  and pre-layout skipping of idle layout/batch work.
+- **Remaining roadmap items:** the agent workspace view, visual block mode, and
+  selection surviving undo. Grid-fitting remains deliberately absent; the
+  verification-debt items remain host/display dependent.
 - **Working code:** `text/outline.zig` pre-extracts every font line,
   quadratic, and cubic segment once into a flat immutable curve table.
   Shaping returns exact fractional metrics at any scale. The editor emits a
@@ -139,24 +133,61 @@
 - **Persistence model:** unchanged: file-backed sessions write only on
   explicit Ctrl+S / --save-frame (plus documented scripted batch-driver exit
   flush); staged AI bytes never enter the journal before commit.
-- **Blockers:** none. Open work is enumerated in GOAL.md — "Phase 6 — Editor
-  depth" for the gaps a user would hit (no search/replace, no non-modal
-  selection, no goal column, no visual block, one buffer at a time, no
-  spawn-on-open for a language server, synchronous picker scan, full-document
-  didChange, MethodNotFound for server→client requests, selection cleared by
-  undo, no Ctrl+R) and "Verification debt" for the claims not yet proven on
-  this host (RADV half of the risk-#5 matrix, display-side HDR, X11
-  presentation timing, a live IME daemon, Ctrl+E against a real model backend,
-  and a golden-frame visual regression test now that `--capture` exists).
-  Closed since the last entry: the DebugAllocator leak on `run --file`, and
-  LSP diagnostics for relatively-named files, which a NUL in the document URI
-  had silently broken since Phase 3. One repo-hygiene wart survives:
+- **Blockers:** none. Open work is enumerated in GOAL.md: the agent workspace
+  view, visual block mode, and selection surviving undo; grid-fitting remains
+  deliberately out of scope unless exact outlines stop being sufficient.
+  Verification debt remains the RADV half of the risk-#5 matrix, display-side
+  HDR, X11 presentation timing, a live IME daemon, Ctrl+E against a real model
+  backend, and golden-frame visual regression.
+- **Closed this session:** modal substitution and non-modal find, goal-column
+  movement, lock re-take, asynchronous picker scanning, incremental LSP
+  changes, and layout/batch skipping on idle. One repo-hygiene wart survives:
   `src/buffer/gap_oracle.zig` has no trailing newline, so `zig fmt --check
   src/` flags it (pre-existing, commit 22fca23, deliberately left out of
   unrelated diffs).
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-09 — Search, resilience, and idle build elimination
+- Phase: 6 — Goal: editor depth
+- Did: added modal `:s`/`:%s` literal substitution with ranges, escaped
+  separators, global replacement, one-transaction undo, and status feedback;
+  added a non-modal `Ctrl+F` find bar with live match highlighting, count,
+  next/previous navigation, and wraparound; made vertical movement retain a
+  goal byte column across short lines; added kernel-validated session-lock
+  re-take on file checks and buffer switch-in; moved picker scanning to a
+  generation-tagged worker stream; negotiated incremental LSP changes with
+  strict UTF-16 mapping and full-sync fallback; and skipped idle layout/batch
+  builds with a complete pre-layout fingerprint. The idle audit caught and
+  drove a fix for blink read timing and overlay curve-offset churn.
+- Changed/deleted: modified `src/editor/modal.zig`, `src/editor/run.zig`,
+  `src/editor/state.zig`, `src/editor/picker.zig`,
+  `src/editor/persistence.zig`, `src/editor/buffers.zig`,
+  `src/editor/find.zig`, `src/core/harness.zig`, `src/platform/sdl.zig`,
+  `src/editor/extensions.zig`, `src/lsp/client.zig`, `src/lsp/protocol.zig`,
+  `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`; created `src/editor/find.zig`;
+  no repository files deleted. The unrelated untracked `main.py` remains
+  untouched.
+- Verified: `zig build` passed; `zig build test --summary all` passed with
+  **448/448 tests** and zero leaks; changed-file `zig fmt --check` passed
+  (the documented pre-existing `gap_oracle.zig` newline wart was excluded).
+  `./tools/lsp/test.sh` passed 15 configured servers, with the documented
+  rust-analyzer shim failure and 3 unavailable-server skips. A real `:s`
+  smoke saved lines 1–2 only with `explicit_saves=1`; a two-session lock
+  smoke opened the second session read-only, killed the first owner, then
+  saved accepted `XYZ` as `XYZbase`; picker capture showed its overlay and
+  218/218 results; find-bar capture showed `/ aaa`, `1/2`, and the highlighted
+  wrapped match. `NITRO_IDLE_AUDIT=1 ./zig-out/bin/nitro` ran for 10 seconds
+  with zero incomplete-fingerprint warnings; normal idle reported
+  `idle_frames=2174 skipped_builds=2174`, with settled CPU at 1.6–1.8%.
+- Notes/deviations: `Ctrl+F` is exposed as `InputEvent.find_open`, including
+  SDL and Lua binding tables. Up navigates to the previous find match because
+  SDL does not distinguish Shift+Enter in the existing event model. The final
+  idle audit is clean after evaluating blink visibility once per frame and
+  drawing the self-reporting latency overlay last; capture runs still emit
+  the pre-existing Vulkan present-layout validation warning while completing
+  successfully.
 
 ## 2026-09-08 — Language catalog and browser provider login
 - Phase: 5 — Goal: language support and user-friendly AI provider access

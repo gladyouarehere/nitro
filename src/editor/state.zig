@@ -38,6 +38,11 @@ pub const EditorState = struct {
     cursors: std.ArrayList(rope.Rope.Anchor) = .empty,
     /// Selection anchor: the span between this and the primary cursor.
     selection_anchor: ?usize = null,
+    /// Global goal column (byte offset from line start) remembered across
+    /// vertical movement; null when the next vertical motion re-derives it
+    /// from the primary cursor. Cleared on every successful transaction
+    /// and every non-vertical cursor motion.
+    goal_column: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator) EditorState {
         var self: EditorState = .{
@@ -137,6 +142,7 @@ pub const EditorState = struct {
     pub fn applyTransaction(self: *EditorState, tx: commands.Transaction, seam: Seam) !void {
         self.rebind();
         self.selection_anchor = null;
+        self.goal_column = null;
         try self.undo_seams.ensureUnusedCapacity(self.allocator, 1);
         try self.history.apply(tx);
         self.undo_seams.appendAssumeCapacity(seam);
@@ -266,6 +272,8 @@ pub const EditorState = struct {
     /// the cursor is always left on a boundary and the buffer content
     /// stays valid UTF-8 after any event sequence.
     pub fn moveCursor(self: *EditorState, delta: isize) !void {
+        // Horizontal codepoint motion invalidates the vertical goal column.
+        self.goal_column = null;
         const len = self.buffer.length();
         for (self.cursors.items) |anchor| {
             var cur = @min(self.buffer.anchorOffset(anchor), len);
@@ -325,19 +333,24 @@ pub const EditorState = struct {
         return len;
     }
 
-    /// Moves the cursor `delta` lines, keeping the byte column and clamping
-    /// to the end of a shorter target line. The column is taken from the
-    /// cursor's CURRENT position each time rather than remembered across
-    /// presses, so walking down past a short line and back up does not
-    /// restore the original column (a goal column belongs to the view, and
-    /// arrives with the multi-cursor work).
+    /// Moves the cursor `delta` lines, clamping to the end of a shorter
+    /// target line. The byte column is remembered across presses as one
+    /// global goal column: a press that starts a vertical sequence takes
+    /// the primary cursor's current column, and later presses re-use it,
+    /// so walking down past a short line and back restores the original
+    /// column. The goal resets on every successful transaction and every
+    /// non-vertical cursor motion.
     pub fn moveCursorLine(self: *EditorState, delta: isize) !void {
         if (delta == 0) return;
         const len = self.buffer.length();
+        if (self.goal_column == null) {
+            const primary = self.cursorOffset(0);
+            self.goal_column = primary - try self.lineStartBefore(primary);
+        }
+        const goal = self.goal_column.?;
         for (self.cursors.items) |anchor| {
             const cur = @min(self.buffer.anchorOffset(anchor), len);
             var start = try self.lineStartBefore(cur);
-            const column = cur - start;
             var steps: usize = @abs(delta);
             while (steps > 0) : (steps -= 1) {
                 if (delta < 0) {
@@ -350,7 +363,7 @@ pub const EditorState = struct {
                 }
             }
             const line_end = try self.lineEndAfter(start);
-            try self.buffer.moveAnchor(anchor, @min(start + column, line_end));
+            try self.buffer.moveAnchor(anchor, @min(start + goal, line_end));
         }
         self.dedupeCursors();
     }
@@ -361,6 +374,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveCursorHome(self: *EditorState) !void {
+        self.goal_column = null;
         for (self.cursors.items) |anchor| {
             try self.buffer.moveAnchor(anchor, try self.lineStartBefore(self.buffer.anchorOffset(anchor)));
         }
@@ -373,6 +387,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveCursorEnd(self: *EditorState) !void {
+        self.goal_column = null;
         for (self.cursors.items) |anchor| {
             try self.buffer.moveAnchor(anchor, try self.lineEndAfter(self.buffer.anchorOffset(anchor)));
         }
@@ -386,6 +401,7 @@ pub const EditorState = struct {
 
     /// Programmatic movement intentionally targets only the primary cursor.
     pub fn cursorTo(self: *EditorState, offset: usize) !void {
+        self.goal_column = null;
         var target = @min(offset, self.buffer.length());
         if (target < self.buffer.length()) {
             const window = try self.buffer.slice(self.allocator, .{ .start = target, .end = @min(self.buffer.length(), target + 4) });
@@ -446,6 +462,7 @@ pub const EditorState = struct {
             const primary = self.cursors.items[0];
             try self.buffer.moveAnchor(primary, @min(seam.undo_cursor, self.buffer.length()));
             self.syncCursorCache();
+            self.goal_column = null;
             self.dedupeCursors();
         }
         return undone;
@@ -463,6 +480,7 @@ pub const EditorState = struct {
             const primary = self.cursors.items[0];
             try self.buffer.moveAnchor(primary, @min(seam.redo_cursor, self.buffer.length()));
             self.syncCursorCache();
+            self.goal_column = null;
             self.dedupeCursors();
         }
         return redone;
@@ -705,4 +723,60 @@ test "mouse-style selection replaces and deletes through one transaction" {
     s.setSelectionAnchor(0);
     try s.deleteForward();
     try expectState(&s, " world", 0);
+}
+
+test "moveCursorLine keeps a global goal column across short lines, down and up" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("0123456789ABCDEFGHIJ\nabc\n0123456789abcdefghij");
+    try s.cursorTo(10);
+    try s.moveCursorLine(1); // clamps to the end of the 3-byte line
+    try testing.expectEqual(@as(usize, 24), s.cursor);
+    try s.moveCursorLine(1); // restored to column 10, not the clamp
+    try testing.expectEqual(@as(usize, 35), s.cursor);
+    try s.moveCursorLine(-1); // up through the short line again
+    try testing.expectEqual(@as(usize, 24), s.cursor);
+    try s.moveCursorLine(-1);
+    try testing.expectEqual(@as(usize, 10), s.cursor);
+}
+
+test "typing between vertical moves re-derives the goal column" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("0123456789ABCDEFGHIJ\n0123456789abcdefghij\n0123456789ABCDEFGHIJ");
+    try s.cursorTo(5);
+    try s.moveCursorLine(1); // goal column 5 -> offset 26
+    try testing.expectEqual(@as(usize, 26), s.cursor);
+    try s.insertText("X"); // cursor 27 (column 6); the transaction cleared the goal
+    try s.moveCursorLine(1); // re-derives goal 6 -> offset 49, not stale-goal 48
+    try testing.expectEqual(@as(usize, 49), s.cursor);
+    try s.moveCursorLine(-1);
+    try testing.expectEqual(@as(usize, 27), s.cursor);
+}
+
+test "horizontal motion clears the goal column" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("0123456789ABCDEFGHIJ\n0123456789abcdefghij\n0123456789ABCDEFGHIJ");
+    try s.cursorTo(5);
+    try s.moveCursorLine(1); // goal column 5 -> offset 26
+    try s.moveCursor(-2); // horizontal: offset 24 (column 3), goal cleared
+    try s.moveCursorLine(1); // re-derives goal 3 -> offset 45, not 47
+    try testing.expectEqual(@as(usize, 45), s.cursor);
+}
+
+test "multi-cursor vertical movement clamps per cursor and keeps shared intent" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("0123456789ABCDEF\nabc\n0123456789ABCDEF\nabc\n0123456789ABCDEF");
+    try s.cursorTo(25); // primary: line3 column 4
+    try s.addCursorUp(); // secondary: line2 column 4, clamped to the line end (offset 20)
+    try testing.expectEqual(@as(usize, 25), s.cursorOffset(0));
+    try testing.expectEqual(@as(usize, 20), s.cursorOffset(1));
+    try s.moveCursorLine(1); // each cursor clamps to its OWN short line's end
+    try testing.expectEqual(@as(usize, 41), s.cursorOffset(0));
+    try testing.expectEqual(@as(usize, 25), s.cursorOffset(1));
+    try s.moveCursorLine(1); // both restored to the shared goal column 4 where lines allow
+    try testing.expectEqual(@as(usize, 46), s.cursorOffset(0));
+    try testing.expectEqual(@as(usize, 41), s.cursorOffset(1));
 }

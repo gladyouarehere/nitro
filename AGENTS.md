@@ -99,6 +99,9 @@ Ctrl+= / Ctrl+- / Ctrl+0 scale the font at runtime (exact outlines, no re-upload
 Ctrl+P opens the fuzzy file picker and Alt+X (M-x) the command palette — inside
 either, Ctrl+P/Ctrl+N and the arrows move the selection, Enter accepts, Escape
 closes. Ctrl+Space requests a ghost completion, Tab accepts, Escape dismisses;
+Ctrl+F opens the non-modal find bar; typing highlights literal matches and
+shows the current/total count, Enter advances with wraparound, Up moves to the
+previous match, and Escape or Ctrl+F closes it while keeping the current match selected.
 Ctrl+S explicitly saves a file-backed session (Ctrl+E requests a streamed AI edit of the
 cursor's current line; live sidecar session required — `--ai-provider`/`--ai-model`/`--ai-base-url`
 as with completions). Once its post-stream hunk review
