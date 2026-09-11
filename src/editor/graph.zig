@@ -438,7 +438,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
     defer allocator.free(mesh.vertices);
     defer allocator.free(mesh.indices);
 
-    var platform = try platform_mod.Platform.init(allocator);
+    var platform = try platform_mod.Platform.init(allocator, null);
     defer platform.deinit();
     var renderer = try renderer_mod.Renderer.init(allocator, platform.window(), .{ .depth = true });
     defer renderer.deinit();

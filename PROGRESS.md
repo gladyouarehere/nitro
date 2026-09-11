@@ -631,6 +631,49 @@
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
 
+## 2026-09-11 — Landing Phase 6.1, stale-install guard, window pinning, golden-frame regression
+- Phase: 6.1 — Goal: land the uncommitted pile, close the golden-frame debt item
+- Did: re-verified the whole uncommitted Phase 6.1 + UX pile on the existing
+  release binary (547/547 tests in a fresh cache, ReleaseFast build, GUI smokes
+  for M-c search accept, M-]/M-[ word jumps, top-right neutral and red severity
+  toasts, M-U pick-to-edit) and committed it as one Phase 6.1 commit. Then
+  closed the bug class that cost the previous session an hour: build.zig now
+  deletes zig-out/bin/{nitro,sidecar} at configure time, so a Debug<->ReleaseFast
+  switch can never leave the other mode's binary installed while zig's install
+  step trusts its stale manifest (`zig build test` therefore leaves zig-out/bin
+  empty — build before launching). Added `run --window WxH` to pin the logical
+  window size (SDL_CreateWindow width/height, plumbed through RunOptions and
+  Platform.init; graph passes null). Built `tools/visual/regress.sh`: four
+  deterministic scenes (editor, file tree, M-q picker, M-c search) on a
+  self-generated /tmp fixture so repo churn cannot invalidate goldens, routed
+  and size-pinned by a Hyprland rule, cropped to exclude the live performance
+  strip and clocked bottom bar, `magick -strip`ed (PNG tEXt timestamps made
+  byte-identical pixels hash differently), SHA-256-compared against committed
+  goldens in tools/visual/golden/, with `--update`, `--one SCENE`, a dimension
+  guard, and preserved failing bands in /tmp/nitro-visual/fail/.
+- Changed/deleted: modified build.zig, src/main.zig, src/editor/run.zig,
+  src/editor/graph.zig, src/platform/sdl.zig, AGENTS.md, GOAL.md, .gitignore;
+  created tools/visual/regress.sh and four golden bands. Committed 90d2bcd
+  (Phase 6.1 pile, 1598 files) before this work.
+- Verified: zig build test --summary all 547/547 (fresh caches); ReleaseFast
+  build clean; regress.sh: two consecutive full compare runs PASS 4/4, a
+  corrupted golden FAILs (exit 1) and the restored one PASSes; captures are
+  bit-identical across runs after -strip. Hyprland routing: the documented
+  `hl.window_rule` eval form is a SILENT NO-OP on this build (eval returns ok,
+  windows tile on the current workspace) — rewrote the AGENTS.md protocol with
+  the working rule form (float + size, verified by capture dimensions, since
+  `hyprctl clients` stops listing such windows seconds after mapping) and a
+  pid-scoped dispatch fallback. The rule is installed per batch and dropped by
+  `hyprctl reload` (regress.sh traps EXIT); the user's own nitro window was
+  never touched (verified in clients -j before/after).
+- Notes/deviations: the earlier smokes today ran while the rule was believed
+  installed but actually dropped by an immediate `hyprctl reload` — they tiled
+  on workspace 1 next to the user's windows; harmless here but the protocol
+  now says install WITHOUT reload and drop AFTER. `zig fmt --check` flagged 7
+  files (formatted, rebuild green). The M-U pick smoke must not `M-m` first —
+  `M-U` itself opens the picker over the focused pane; with a focused PTY the
+  chords fall through to the shell.
+
 ## 2026-09-11 — Top-right severity toasts, shell pick-to-edit, M-c project search, M-[ / M-] word jumps
 - Phase: 6.1 — Goal: workspace surfaces and language depth
 - Did: moved the transient status toast out of the status-bar strip to a banner

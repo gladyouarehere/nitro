@@ -44,7 +44,7 @@ pub const version = "0.0.0";
 fn printUsage() void {
     std.debug.print(
         "usage: nitro [run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT] [--cps F] [--chunk N] [--chunk-frames N]\n" ++
-            "                  [--zoom FLOAT] [--hdr off|auto|on] [--sdr-white NITS]\n" ++
+            "                  [--zoom FLOAT] [--window WxH] [--hdr off|auto|on] [--sdr-white NITS]\n" ++
             "                  [--ghost TEXT] [--ghost-accept-frame N] [--save-frame N]\n" ++
             "                  [--edit TEXT] [--edit-revise TEXT] [--edit-all] [--edit-decisions ar...]\n" ++
             "                  [--ai-provider NAME] [--ai-model NAME] [--ai-base-url URL] [--sidecar PATH]\n" ++
@@ -208,6 +208,24 @@ pub fn main(init: std.process.Init) !void {
                     printUsage();
                     return;
                 };
+            } else if (std.mem.eql(u8, arg, "--window")) {
+                const v = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                const x_index = std.mem.indexOfScalar(u8, v, 'x') orelse {
+                    std.debug.print("--window must be WxH logical pixels, e.g. --window 1600x1000\n", .{});
+                    printUsage();
+                    return;
+                };
+                const w = std.fmt.parseInt(u32, v[0..x_index], 10) catch 0;
+                const h = std.fmt.parseInt(u32, v[x_index + 1 ..], 10) catch 0;
+                if (w < 320 or h < 240 or w > 16384 or h > 16384) {
+                    std.debug.print("--window must be 320x240..16384x16384 logical pixels\n", .{});
+                    printUsage();
+                    return;
+                }
+                options.window_size = .{ w, h };
             } else if (std.mem.eql(u8, arg, "--type")) {
                 type_demo = args.next() orelse {
                     printUsage();

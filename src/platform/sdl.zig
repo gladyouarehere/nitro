@@ -479,16 +479,20 @@ pub const Platform = struct {
 
     pub const PumpResult = struct { quit: bool, resized: bool };
 
-    /// SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS), a "nitro" 1280x800
-    /// RESIZABLE | HIGH_PIXEL_DENSITY | VULKAN window, and text input
-    /// started. The renderer attaches a Vulkan surface to `window()`.
-    pub fn init(allocator: std.mem.Allocator) !Platform {
+    /// SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS), a "nitro" RESIZABLE |
+    /// HIGH_PIXEL_DENSITY | VULKAN window (logical `window_size`, default
+    /// 1280x800; a tiling compositor may resize either — scripted runs pair
+    /// an explicit size with a floating compositor rule for deterministic
+    /// captures), and text input started. The renderer attaches a Vulkan
+    /// surface to `window()`.
+    pub fn init(allocator: std.mem.Allocator, window_size: ?[2]u32) !Platform {
         if (!c.SDL_Init(c.SDL_INIT_VIDEO | c.SDL_INIT_EVENTS)) {
             std.log.err("SDL_Init failed: {s}", .{std.mem.span(c.SDL_GetError())});
             return error.SdlInit;
         }
         errdefer c.SDL_Quit();
-        const win = c.SDL_CreateWindow("nitro", 1280, 800, c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY | c.SDL_WINDOW_VULKAN) orelse {
+        const logical = window_size orelse .{ 1280, 800 };
+        const win = c.SDL_CreateWindow("nitro", @intCast(logical[0]), @intCast(logical[1]), c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY | c.SDL_WINDOW_VULKAN) orelse {
             std.log.err("SDL_CreateWindow failed: {s}", .{std.mem.span(c.SDL_GetError())});
             return error.SdlWindow;
         };

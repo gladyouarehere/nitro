@@ -520,6 +520,10 @@ pub const RunOptions = struct {
     hdr: renderer_mod.HdrRequest = .off,
     /// Display level for SDR white inside an HDR container (cd/m²).
     sdr_white_nits: f32 = renderer_mod.default_sdr_white_nits,
+    /// Logical window size override for deterministic captures (goldens).
+    /// Null keeps SDL's 1280x800 default, which a tiling compositor then
+    /// resizes; a scripted run pins both dimensions instead.
+    window_size: ?[2]u32 = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -3875,7 +3879,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         if (options.text_sharpen == (RunOptions{}).text_sharpen) options.text_sharpen = sharpen;
     }
     // -- long-lived setup --------------------------------------------------
-    var platform = try platform_mod.Platform.init(allocator);
+    var platform = try platform_mod.Platform.init(allocator, options.window_size);
     defer platform.deinit();
     var bindings = try resolveBindings(allocator, &extensions);
     defer bindings.deinit(allocator);

@@ -60,13 +60,18 @@ Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without in
 ```sh
 zig build                        # build editor (./zig-out/bin/nitro) + sidecar (./zig-out/bin/sidecar)
 zig build -Doptimize=ReleaseFast # release
-zig build test                   # unit tests (use --summary all — silent on success)
+zig build test                   # unit tests (use --summary all — silent on success); NOTE: leaves zig-out/bin empty
+                                 #   (build.zig deletes the install destinations at configure time so a Debug<->ReleaseFast
+                                 #   switch can never leave the other mode's binary installed — build before launching)
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
 ./zig-out/bin/nitro run --vim                    # start in modal (vim-style) editing
 ./zig-out/bin/nitro run --frames N --script "C-p|type:ve.c|enter|wait:20"  # scripted keys, one action per presented frame
 ./zig-out/bin/nitro run --frames N --script "click:80,190|down:470,240|move:390,240|up:390,240" # pointer gestures in logical window coordinates
 ./zig-out/bin/nitro run --frames N --capture out.png [--capture-frame M]   # write a presented frame as a PNG, read back from the swapchain
+./zig-out/bin/nitro run --frames N --window WxH …        # pin the logical window size (goldens; pair with the floating routing rule)
+tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual regression: 4 deterministic scenes on a generated /tmp fixture,
+                                                        #   crops live regions (perf strip, clock) and hashes the band vs tools/visual/golden/*.png
 ./zig-out/bin/nitro run --frames 900 --zoom 2.75 --type "…"  # fractional analytic-outline zoom smoke
 ./zig-out/bin/nitro run --frames 900 --hdr auto --type "…"   # scRGB HDR swapchain when the surface offers one (silently SDR otherwise)
 ./zig-out/bin/nitro run --frames 900 --hdr on --sdr-white 400 --type "…"  # HDR required (errors instead of presenting SDR); SDR white at 400 nits
@@ -332,30 +337,56 @@ explicit save loses that commit (file intact, in-memory work gone — same as an
 editor).
 
 Test-window routing (this host): agent-launched `nitro` smokes open real SDL/Vulkan windows, and
-the routing that keeps them away from the user's foreground is an agent-installed runtime rule —
+the routing that keeps them away from the user's foreground must be installed per smoke batch —
 not persistent config and not app behavior. The editor binary is test-agnostic (no smoke titles,
 no test-only behavior), and `~/.config/hypr/hyprland.lua` carries no nitro rule, so a
-user-launched interactive nitro is an ordinary focusable window on the current workspace. Before
-running GUI smokes, install the rule yourself:
+user-launched interactive nitro is an ordinary focusable window on the current workspace.
+
+REVISED 2026-09-11: the `hl.window_rule` eval form below was the documented mechanism, but on
+today's Hyprland 0.56.2 it is a silent no-op — `hyprctl eval` returns `ok`, yet windows keep
+tiling on the current workspace (measured repeatedly, including a clean `hyprctl reload` before
+the eval). What DOES work is a rule registered once per batch and verified by capture size, not
+by `hyprctl clients` (which reports logical sizes and stops listing a floated, never-focused
+window a couple of seconds after it maps, even though the surface stays alive):
 
 ```sh
-hyprctl eval 'hl.window_rule({ match = { class = "^nitro$" }, workspace = "10 silent", no_focus = true, no_initial_focus = true })'
+# install once per batch (persistent until the next `hyprctl reload`)
+hyprctl eval 'hl.window_rule({ match = { class = "^nitro$" }, workspace = "10 silent", no_focus = true, no_initial_focus = true, float = true, size = "1280 800" })'
 hyprctl reload   # drop the rule again as soon as your smokes are done
 ```
 
-The rule is compositor-global while installed: EVERY nitro window, including one the user
-launches, is routed to workspace 10 and made unfocusable — so install it right before the smoke
-batch and reload immediately after; never leave it in place. Runtime rules vanish on reload (only
-the file config survives), which is the drop mechanism; `hyprctl configerrors` confirms clean.
-Workspace 10 is the slot the user's Super+0 keybind shows: Omarchy's tiling.lua maps Super+0 →
-`hl.dsp.focus(workspace="10")` and the bar labels that slot "0", so the agent's smoke windows
-are one Super+0 away without ever disturbing the current view. Host specifics (Hyprland 0.56.2,
-Lua config): `hyprctl keyword windowrule "workspace 10 silent, class:^nitro$"` FAILS here with
-"keyword can't work with non-legacy parsers. Use eval." — use the `hl.window_rule` eval form
-above. Hyprland 0.56.2 also has no workspace 0 — a rule requesting `"0 silent"` parses cleanly
-but the client is silently placed on workspace 1 and no workspace 0 is ever created (the first
-attempt hit exactly that), hence 10. The rule matches the window class `nitro`; renaming the
-binary changes the class and would bypass it.
+Caveats measured today: rules registered through `hyprctl eval` DO survive past the eval (the
+earlier "vanishes when the eval returns" suspicion was wrong — windows map routed instantly),
+but they must not be trusted blindly; `tools/visual/regress.sh` validates routing by checking
+the capture is exactly 2560x1600 (1280x800 logical at this monitor's 2x scale) and fails loudly
+otherwise. When a rule cannot be used, per-window dispatch does work and can scope by pid so a
+user-launched nitro is never touched:
+
+```sh
+hyprctl repl 'pcall(hl.dispatch,"movetoworkspacesilent","pid:<PID>,class:^nitro$")'
+hyprctl repl 'pcall(hl.dispatch,"setfloating","pid:<PID>,class:^nitro$")'
+hyprctl repl 'pcall(hl.dispatch,"resizewindowpixels","1280,800,pid:<PID>,class:^nitro$")'
+```
+
+NEVER target `class:^nitro$` without a pid scope while a user nitro may be running — the user's
+window is the same class. One scripted-input consequence of routing: an unfocused window does
+not stop `--script` injection (script events are appended to the harness queue directly, not
+squeezed through SDL keyboard focus) — verified with `M-c`/`M-e`/`M-q` scenes in the visual
+regression suite.
+
+The rule is compositor-global while installed: EVERY nitro window mapped while it exists,
+including one the user launches, is routed to workspace 10 and made unfocusable — so install it
+right before the smoke batch and reload immediately after; never leave it in place. Runtime
+rules vanish on reload (only the file config survives), which is the drop mechanism;
+`hyprctl configerrors` confirms clean. Workspace 10 is the slot the user's Super+0 keybind
+shows: Omarchy's tiling.lua maps Super+0 → `hl.dsp.focus(workspace="10")` and the bar labels
+that slot "0", so the agent's smoke windows are one Super+0 away without ever disturbing the
+current view. Host specifics (Hyprland 0.56.2, Lua config):
+`hyprctl keyword windowrule "workspace 10 silent, class:^nitro$"` FAILS here with
+"keyword can't work with non-legacy parsers. Use eval." Hyprland 0.56.2 also has no workspace 0
+— a rule requesting `"0 silent"` parses cleanly but the client is silently placed on workspace 1
+and no workspace 0 is ever created (the first attempt hit exactly that), hence 10. The rule
+matches the window class `nitro`; renaming the binary changes the class and would bypass it.
 
 Device-loss fault injection for the editor binary (risk #5): `NITRO_FAULT_DEVICE_LOST=<frame>` fires
 a real VK_ERROR_DEVICE_LOST on that frame; `NITRO_FAULT_DEVICE_LOST_SITE=fence|acquire|submit|present`

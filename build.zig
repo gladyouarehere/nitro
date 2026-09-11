@@ -25,6 +25,18 @@ const sdl3_sources = @import("build_sdl3_sources.zig");
 // still wins.
 
 pub fn build(b: *std.Build) void {
+    // Stale-install guard (2026-09-11): zig's install step trusts its manifest
+    // ("this artifact digest is already installed"), not what physically sits
+    // in zig-out — so switching Debug <-> ReleaseFast could leave the previous
+    // mode's binary in place while the step believed itself current, and
+    // scripted smokes then exercised old code (cost the 2026-09-10 session an
+    // hour; see PROGRESS.md). Removing the destinations at configure time
+    // makes every build copy fresh; the copy is a few MiB, negligible next to
+    // compilation. Note `zig build test` therefore leaves zig-out/bin empty —
+    // build before launching, which every documented command sequence does.
+    const io = b.graph.io;
+    std.Io.Dir.cwd().deleteFile(io, "zig-out/bin/nitro") catch {};
+    std.Io.Dir.cwd().deleteFile(io, "zig-out/bin/sidecar") catch {};
     // Musl-static was measured and rejected (2026-09-09): Zig's bundled musl
     // compiles dlopen out of static binaries ("Dynamic loading not
     // supported"), and a Vulkan ICD is a dlopened shared object by spec — so

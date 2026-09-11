@@ -343,8 +343,11 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       daemon is not
 - [ ] Ctrl+E streamed AI edit against a real model backend — proven end to end against a local
       fake-SSE provider only
-- [ ] Golden-frame visual regression in the test suite — `--capture` now makes this possible and
-      nothing uses it yet; every visual claim is checked by hand at the time it is made
+- [x] Golden-frame visual regression — `tools/visual/regress.sh` renders four deterministic
+      scenes (editor, file tree, file picker, project search) on a self-generated /tmp fixture,
+      routes and pins the window with a Hyprland rule, crops the live regions (performance strip,
+      clock) and hashes the remaining band against committed goldens; `--update` refreshes them
+      after intended visual changes (2026-09-11)
 
 ## Non-goals (until further notice)
 
