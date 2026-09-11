@@ -13,4 +13,6 @@ test {
     _ = @import("lsp/root.zig");
     _ = @import("ai/root.zig");
     _ = @import("ai/client.zig");
+    _ = @import("scheme/root.zig");
+    _ = @import("clojure/root.zig");
 }

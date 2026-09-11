@@ -13,6 +13,10 @@ pub const Buffer = struct {
     path: ?[]u8,
     state: State,
     highlight: *Highlighter,
+    /// Stable horizontal tab position for this buffer. Inactive buffers are
+    /// kept sorted by this slot; the runner merges the active buffer into the
+    /// same order when drawing and hit-testing.
+    tab_slot: usize = 0,
     /// Null when this buffer cannot be written: it has no path, or another
     /// nitro session holds the file's lock. `read_only` says which.
     journal: ?*Journal,
@@ -20,8 +24,9 @@ pub const Buffer = struct {
     /// The file exists and was loaded, but another session owns writing it;
     /// `retakeLock` clears it once that session dies.
     read_only: bool = false,
-    /// The source's identity when this buffer last matched it. A parked buffer
-    /// whose file moved on is reloaded when it comes back to the foreground.
+    /// The source's identity when this buffer last matched it. A parked
+    /// buffer whose file moved on is reloaded when it comes back to the
+    /// foreground.
     stamp: ?Persistence.SourceStamp = null,
 
     /// Re-takes this buffer's session lock after the owning session died, and
@@ -92,6 +97,24 @@ pub const Buffers = struct {
             if (buffer.path) |name| if (std.mem.eql(u8, name, path)) return i;
         }
         return null;
+    }
+    /// Inserts an inactive buffer into its stable tab order. Callers reserve
+    /// capacity before transferring ownership; this operation never allocates.
+    pub fn insertByTabSlot(self: *Buffers, buffer: Buffer) void {
+        var index: usize = 0;
+        while (index < self.items.items.len and
+            self.items.items[index].tab_slot < buffer.tab_slot)
+        {
+            index += 1;
+        }
+        const old_len = self.items.items.len;
+        self.items.items.len = old_len + 1;
+        std.mem.copyBackwards(
+            Buffer,
+            self.items.items[index + 1 .. old_len + 1],
+            self.items.items[index..old_len],
+        );
+        self.items.items[index] = buffer;
     }
 
     pub fn modified(self: *const Buffers) bool {
@@ -228,14 +251,12 @@ test "buffers retakes a released lock and adopts the file" {
     try std.testing.expectEqualStrings("rewritten by someone else", text);
 }
 
-test "buffers stays read-only while a live session holds the lock" {
+test "buffers retake while another live session has a journal" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try testPath(allocator, &tmp, "held.txt");
     defer allocator.free(path);
-    const wal_path = try std.mem.concat(allocator, u8, &.{ path, ".nitro-wal" });
-    defer allocator.free(wal_path);
     try testWrite(path, "theirs");
     const owner = try Persistence.Journal.create(allocator, std.testing.io, path, testHash("theirs"), false);
     defer owner.destroy();
@@ -245,13 +266,17 @@ test "buffers stays read-only while a live session holds the lock" {
     defer testDestroyBuffer(&buffer, allocator);
 
     const outcome = try buffer.retakeLock(allocator, std.testing.io, .limited(1024 * 1024));
-    try std.testing.expect(outcome == .held);
-    try std.testing.expect(buffer.read_only);
-    try std.testing.expect(buffer.journal == null);
-    try std.testing.expect(!testExists(wal_path));
+    const retaken = switch (outcome) {
+        .held => return error.TestUnexpectedResult,
+        .retaken => |it| it,
+    };
+    try std.testing.expect(retaken.adopted);
+    try std.testing.expect(!retaken.recovered);
+    try std.testing.expect(!buffer.read_only);
+    try std.testing.expect(buffer.journal != null);
     const text = try buffer.state.buffer.bytes(allocator);
     defer allocator.free(text);
-    try std.testing.expectEqualStrings("mine", text);
+    try std.testing.expectEqualStrings("theirs", text);
 }
 
 test "buffers retake recovers the dead session's WAL as modified" {

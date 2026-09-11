@@ -52,6 +52,9 @@ pub const Kind = protocol.Kind;
 pub const Response = protocol.Response;
 pub const Failure = protocol.Failure;
 pub const Diagnostics = protocol.Diagnostics;
+pub const Definition = protocol.Definition;
+pub const Location = protocol.Location;
+pub const LocationLink = protocol.LocationLink;
 pub const FailureReason = protocol.FailureReason;
 
 pub const send_capacity = 64;
@@ -477,6 +480,10 @@ pub const Worker = struct {
                 .textDocument = .{ .uri = uri },
                 .position = .{ .line = p.line, .character = p.character },
             }),
+            .definition => try protocol.encodeRequest(self.gpa, p.id, "textDocument/definition", .{
+                .textDocument = .{ .uri = uri },
+                .position = .{ .line = p.line, .character = p.character },
+            }),
         };
         if (!self.trackPending(.{
             .id = p.id,
@@ -686,7 +693,7 @@ pub const Client = struct {
     request_timeout_ms: i64 = 5_000,
     next_request_id: i64 = 1,
     /// Latest issued request id per kind; ids start at 1 so 0 means none.
-    latest_request: [3]i64 = @splat(0),
+    latest_request: [4]i64 = @splat(0),
     server_alive: bool = true,
 
     // Drained results, owned by the client until taken by the caller.
@@ -1070,6 +1077,13 @@ pub const Client = struct {
         return self.sendRequest(.completion, pos);
     }
 
+    /// Requests definitions at an LSP UTF-16 position. Unlike the
+    /// byte-offset convenience APIs above, this accepts the protocol
+    /// position directly and does no document-index conversion.
+    pub fn definition(self: *Client, pos: Position) !i64 {
+        return self.sendRequest(.definition, pos);
+    }
+
     fn sendRequest(self: *Client, kind: Kind, pos: Position) !i64 {
         const id = self.next_request_id;
         self.next_request_id += 1;
@@ -1129,7 +1143,9 @@ pub const Client = struct {
                 },
                 .response => |r| {
                     var resp = r;
-                    if (resp.id != self.latest_request[@intFromEnum(resp.kind)]) {
+                    if (resp.id != self.latest_request[@intFromEnum(resp.kind)] or
+                        (resp.kind != .initialize and resp.doc_version != self.doc_version))
+                    {
                         resp.deinit(self.gpa);
                         continue;
                     }
@@ -1148,7 +1164,9 @@ pub const Client = struct {
                 },
                 .request_failed => |f| {
                     var failure = f;
-                    if (failure.id != self.latest_request[@intFromEnum(failure.kind)]) {
+                    if (failure.id != self.latest_request[@intFromEnum(failure.kind)] or
+                        (failure.kind != .initialize and failure.doc_version != self.doc_version))
+                    {
                         failure.deinit(self.gpa);
                         continue;
                     }
@@ -1278,6 +1296,8 @@ const FakeServer = struct {
     hover_target_id: ?i64 = null, // answer with THIS id instead of the request's
     completion_result_json: ?[]const u8 = null,
     completion_respond: bool = true,
+    definition_result_json: ?[]const u8 = null,
+    definition_respond: bool = true,
     diagnostics_on_change: ?[]const u8 = null, // raw diagnostics array
     diagnostics_version_override: ?i64 = null,
     /// Overrides the whole initialize result; defaults to a capability
@@ -1285,6 +1305,7 @@ const FakeServer = struct {
     initialize_result_json: ?[]const u8 = null,
     // Observation.
     last_hover: ?Position = null,
+    last_definition: ?Position = null,
     last_change_version: ?i64 = null,
     /// contentChanges of the last didChange, parsed into plain records.
     last_changes: std.ArrayList(RecordedChange) = .empty,
@@ -1455,6 +1476,15 @@ const FakeServer = struct {
             if (self.completion_respond) {
                 try self.respond(id.?, self.completion_result_json orelse "[]");
             }
+        } else if (std.mem.eql(u8, method.string, "textDocument/definition")) {
+            const pos = obj.get("params").?.object.get("position").?.object;
+            self.last_definition = .{
+                .line = @intCast(pos.get("line").?.integer),
+                .character = @intCast(pos.get("character").?.integer),
+            };
+            if (self.definition_respond) {
+                try self.respond(id.?, self.definition_result_json orelse "null");
+            }
         } else if (std.mem.eql(u8, method.string, "$/cancelRequest")) {
             try self.cancelled.append(self.gpa, obj.get("params").?.object.get("id").?.integer);
         }
@@ -1609,6 +1639,55 @@ test "completion: items flow back as typed structures" {
     try testing.expectEqual(@as(usize, 2), response.payload.completion.len);
     try testing.expectEqualStrings("alpha", response.payload.completion[0].label);
     try testing.expectEqual(@as(?u8, 2), response.payload.completion[0].kind);
+}
+
+test "definition: UTF-16 position and owned location flow through poll" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.definition_result_json =
+        "{\"uri\":\"file:///target.zig\",\"range\":{\"start\":{\"line\":4,\"character\":2},\"end\":{\"line\":4,\"character\":8}}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+
+    try client.openDocument("abc");
+    const id = try client.definition(.{ .line = 2, .character = 7 });
+    _ = try client.worker.?.pump();
+    try server.serve();
+    try testing.expectEqual(Position{ .line = 2, .character = 7 }, server.last_definition.?);
+    _ = try client.worker.?.pump();
+    try client.poll();
+
+    var response = client.nextResponse().?;
+    defer response.deinit(testing.allocator);
+    try testing.expectEqual(id, response.id);
+    try testing.expectEqual(Kind.definition, response.kind);
+    try testing.expectEqual(@as(usize, 1), response.payload.definition.locations.len);
+    try testing.expectEqualStrings("file:///target.zig", response.payload.definition.locations[0].uri);
+    try testing.expectEqual(@as(u32, 4), response.payload.definition.locations[0].range.start.line);
+}
+
+test "stale definition response is dropped after document version changes" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.definition_result_json =
+        "{\"uri\":\"file:///old.zig\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}}}";
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+
+    try client.openDocument("old");
+    _ = try client.definition(.{ .line = 0, .character = 0 });
+    _ = try client.worker.?.pump();
+    try server.serve(); // response is queued before the edit
+    try client.changeDocument("new");
+    _ = try client.worker.?.pump(); // drains didChange and the old response
+    try client.poll();
+    try testing.expectEqual(@as(?Response, null), client.nextResponse());
 }
 
 test "stale hover response is dropped when a newer request was issued" {

@@ -1,6 +1,5 @@
-#include <lua5.4/lua.h>
-#include <lua5.4/lauxlib.h>
-
+#include "lua.h"
+#include "lauxlib.h"
 /* The error unwinds only Lua/C frames back to lua_pcall, never a Zig callback. */
 static void budget_hook(lua_State *state, lua_Debug *unused) {
     (void)unused;

@@ -119,6 +119,9 @@
 
 const std = @import("std");
 const platform_mod = @import("../platform/sdl.zig");
+const time_c = @cImport({
+    @cInclude("time.h");
+});
 const renderer_mod = @import("../gpu/vulkan.zig");
 const batcher_mod = @import("../ui/batcher.zig");
 const capture_mod = @import("../gpu/capture.zig");
@@ -143,9 +146,295 @@ const ghost_mod = @import("ghost.zig");
 const state_mod = @import("state.zig");
 const ai_client_mod = @import("../ai/client.zig");
 const ai_protocol = @import("../ai/protocol.zig");
+const panes_mod = @import("panes.zig");
+const file_tree_mod = @import("file_tree.zig");
+const terminal_mod = @import("terminal.zig");
+const terminal_runtime_mod = @import("terminal_runtime.zig");
+const project_context_mod = @import("project_context.zig");
+const python_env_mod = @import("python_env.zig");
+const python_tools_mod = @import("python_tools.zig");
+const remote_workspace_mod = @import("remote_workspace.zig");
+const agent_chat_mod = @import("agent_chat.zig");
 
+const WorkspaceChrome = struct {
+    initialized: bool = false,
+    tree_visible: bool = true,
+    tree_focused: bool = false,
+    terminal_tab: ?usize = null,
+    terminal_visible: bool = false,
+    terminal_focused: bool = false,
+    /// One independent text scale per pane kind. A zero slot means the
+    /// workspace has not been initialized yet and inherits the session base.
+    pane_font_px: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Shared tabs, status, tree chrome, and overlays change only with the
+    /// workspace-wide (Shift+Ctrl) scale, never with a pane-local zoom.
+    chrome_font_px: f32 = 0,
+    /// Width of the file-tree pane in drawable pixels. Zero inherits the
+    /// session's bounded automatic width until the first tree scan completes.
+    tree_width_px: f32 = 0,
+    tree_width_manual: bool = false,
+};
+
+const TreeHistory = struct {
+    allocator: std.mem.Allocator,
+    paths: std.ArrayList([]u8) = .empty,
+    index: usize = 0,
+
+    fn init(allocator: std.mem.Allocator, initial: []const u8) !TreeHistory {
+        var self = TreeHistory{ .allocator = allocator };
+        errdefer self.deinit();
+        const owned = try allocator.dupe(u8, initial);
+        errdefer allocator.free(owned);
+        try self.paths.append(allocator, owned);
+        return self;
+    }
+
+    fn deinit(self: *TreeHistory) void {
+        for (self.paths.items) |path| self.allocator.free(path);
+        self.paths.deinit(self.allocator);
+    }
+
+    fn current(self: *const TreeHistory) []const u8 {
+        return self.paths.items[self.index];
+    }
+
+    fn canForward(self: *const TreeHistory) bool {
+        return self.index + 1 < self.paths.items.len;
+    }
+
+    fn canBack(self: *const TreeHistory) bool {
+        const path = self.current();
+        const parent = std.fs.path.dirname(path) orelse return false;
+        return !std.mem.eql(u8, parent, path);
+    }
+
+    fn push(self: *TreeHistory, path: []const u8) !void {
+        while (self.paths.items.len > self.index + 1) {
+            self.allocator.free(self.paths.pop().?);
+        }
+        const owned = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned);
+        try self.paths.append(self.allocator, owned);
+        self.index = self.paths.items.len - 1;
+    }
+
+    fn back(self: *TreeHistory) bool {
+        const current_path = self.current();
+        const parent = std.fs.path.dirname(current_path) orelse return false;
+        if (std.mem.eql(u8, parent, current_path)) return false;
+        if (self.index > 0 and std.mem.eql(u8, self.paths.items[self.index - 1], parent)) {
+            self.index -= 1;
+            return true;
+        }
+        const owned = self.allocator.dupe(u8, parent) catch return false;
+        self.paths.insert(self.allocator, self.index, owned) catch {
+            self.allocator.free(owned);
+            return false;
+        };
+        return true;
+    }
+
+    fn forward(self: *TreeHistory) bool {
+        if (!self.canForward()) return false;
+        self.index += 1;
+        return true;
+    }
+};
+
+/// The buffer picker is also a history navigator. Slots are stable for the
+/// lifetime of a session, so this remains correct while the visible buffer
+/// array is reordered every time a file is activated.
+const BufferHistory = struct {
+    allocator: std.mem.Allocator,
+    slots: std.ArrayList(usize) = .empty,
+    index: usize = 0,
+
+    fn init(allocator: std.mem.Allocator, initial: usize) !BufferHistory {
+        var self = BufferHistory{ .allocator = allocator };
+        try self.slots.append(allocator, initial);
+        return self;
+    }
+
+    fn deinit(self: *BufferHistory) void {
+        self.slots.deinit(self.allocator);
+    }
+
+    fn visit(self: *BufferHistory, slot: usize) !void {
+        if (self.slots.items[self.index] == slot) return;
+        while (self.slots.items.len > self.index + 1) _ = self.slots.pop();
+        try self.slots.append(self.allocator, slot);
+        self.index = self.slots.items.len - 1;
+    }
+
+    fn previous(self: *BufferHistory) ?usize {
+        if (self.index == 0) return null;
+        self.index -= 1;
+        return self.slots.items[self.index];
+    }
+
+    fn next(self: *BufferHistory) ?usize {
+        if (self.index + 1 >= self.slots.items.len) return null;
+        self.index += 1;
+        return self.slots.items[self.index];
+    }
+
+    fn remove(self: *BufferHistory, slot: usize) void {
+        const old_index = self.index;
+        var new_index: ?usize = null;
+        var write: usize = 0;
+        for (self.slots.items, 0..) |value, old| {
+            if (value == slot) continue;
+            if (old == old_index) new_index = write;
+            self.slots.items[write] = value;
+            write += 1;
+        }
+        self.slots.shrinkRetainingCapacity(write);
+        if (write == 0) {
+            self.slots.append(self.allocator, slot) catch return;
+            self.index = 0;
+        } else if (new_index) |value| {
+            self.index = value;
+        } else {
+            self.index = @min(old_index -| 1, write - 1);
+        }
+    }
+};
+const RemoteConnectPrompt = struct {
+    kind: ?remote_workspace_mod.Kind = null,
+    bytes: [remote_workspace_mod.max_request_path]u8 = undefined,
+    len: usize = 0,
+    failed: bool = false,
+
+    fn open(self: *RemoteConnectPrompt, kind: remote_workspace_mod.Kind, initial: []const u8) void {
+        self.kind = kind;
+        self.len = @min(initial.len, self.bytes.len);
+        @memcpy(self.bytes[0..self.len], initial[0..self.len]);
+        self.failed = false;
+    }
+
+    fn close(self: *RemoteConnectPrompt) void {
+        self.kind = null;
+        self.len = 0;
+        self.failed = false;
+    }
+
+    fn text(self: *const RemoteConnectPrompt) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    fn append(self: *RemoteConnectPrompt, input: []const u8) void {
+        const count = @min(input.len, self.bytes.len - self.len);
+        @memcpy(self.bytes[self.len..][0..count], input[0..count]);
+        self.len += count;
+        self.failed = false;
+    }
+
+    fn backspace(self: *RemoteConnectPrompt) void {
+        if (self.len == 0) return;
+        self.len -= 1;
+        while (self.len > 0 and (self.bytes[self.len] & 0xC0) == 0x80) self.len -= 1;
+        self.failed = false;
+    }
+};
+
+const CreatePromptKind = enum { file, directory };
+
+/// Centered filename/directory prompt used by the file-tree toolbar and its
+/// named commands. It is deliberately byte-cursor based like the terminal
+/// line discipline, with all movement snapping to UTF-8 boundaries.
+const CreatePrompt = struct {
+    kind: ?CreatePromptKind = null,
+    bytes: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+    cursor: usize = 0,
+    failed: bool = false,
+
+    fn open(self: *CreatePrompt, kind: CreatePromptKind) void {
+        self.kind = kind;
+        self.len = 0;
+        self.cursor = 0;
+        self.failed = false;
+    }
+
+    fn close(self: *CreatePrompt) void {
+        self.kind = null;
+        self.len = 0;
+        self.cursor = 0;
+        self.failed = false;
+    }
+
+    fn text(self: *const CreatePrompt) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    fn insert(self: *CreatePrompt, input: []const u8) void {
+        const count = @min(input.len, self.bytes.len - self.len);
+        if (count == 0) return;
+        std.mem.copyBackwards(u8, self.bytes[self.cursor + count .. self.len + count], self.bytes[self.cursor..self.len]);
+        @memcpy(self.bytes[self.cursor .. self.cursor + count], input[0..count]);
+        self.len += count;
+        self.cursor += count;
+        self.failed = false;
+    }
+
+    fn backspace(self: *CreatePrompt) void {
+        if (self.cursor == 0) return;
+        const start = previousUtf8Boundary(self.bytes[0..self.len], self.cursor);
+        std.mem.copyForwards(u8, self.bytes[start..self.len], self.bytes[self.cursor..self.len]);
+        self.len -= self.cursor - start;
+        self.cursor = start;
+        self.failed = false;
+    }
+
+    fn delete(self: *CreatePrompt) void {
+        if (self.cursor >= self.len) return;
+        const delete_end = nextUtf8Boundary(self.bytes[0..self.len], self.cursor);
+        std.mem.copyForwards(u8, self.bytes[self.cursor..self.len], self.bytes[delete_end..self.len]);
+        self.len -= delete_end - self.cursor;
+        self.failed = false;
+    }
+
+    fn left(self: *CreatePrompt) void {
+        self.cursor = previousUtf8Boundary(self.bytes[0..self.len], self.cursor);
+    }
+
+    fn right(self: *CreatePrompt) void {
+        self.cursor = nextUtf8Boundary(self.bytes[0..self.len], self.cursor);
+    }
+
+    fn home(self: *CreatePrompt) void {
+        self.cursor = 0;
+    }
+
+    fn end(self: *CreatePrompt) void {
+        self.cursor = self.len;
+    }
+};
+
+fn previousUtf8Boundary(bytes: []const u8, cursor: usize) usize {
+    var at = @min(cursor, bytes.len);
+    if (at > 0) at -= 1;
+    while (at > 0 and (bytes[at] & 0xc0) == 0x80) at -= 1;
+    return at;
+}
+
+fn nextUtf8Boundary(bytes: []const u8, cursor: usize) usize {
+    var at = @min(cursor, bytes.len);
+    if (at < bytes.len) {
+        at += 1;
+        while (at < bytes.len and (bytes[at] & 0xc0) == 0x80) at += 1;
+    }
+    return at;
+}
+
+const agent_workspace_mod = @import("agent_workspace.zig");
+const remote_runtime_mod = @import("remote_runtime.zig");
 // Version lives in main (the exe root); a file-level import cycle on a
 // comptime const is fine in Zig and keeps the version single-sourced.
+const scheme_mod = @import("../scheme/client.zig");
+const clojure_mod = @import("../clojure/client.zig");
+const formatter_mod = @import("formatter.zig");
+const sexp_mod = @import("sexp.zig");
 const version = @import("../main.zig").version;
 
 // ---------------------------------------------------------------------------
@@ -209,8 +498,8 @@ pub const RunOptions = struct {
     child_environ: ?*const std.process.Environ.Map = null,
     /// Coverage sharpening for analytic text, in [0,1]; 0 is exact area.
     text_sharpen: f32 = renderer_mod.default_text_sharpen,
-    /// Start in vim-style modal editing (also toggled from the palette).
-    modal: bool = false,
+    /// Start in vim-style modal editing by default (also toggled from the palette).
+    modal: bool = true,
     /// Deterministic scripted input, one action per presented frame. Drives
     /// the real key-binding table, so a smoke exercises what a keyboard does.
     script: ?[]const u8 = null,
@@ -273,6 +562,75 @@ pub fn fileUriFor(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     if (absolute or cwd_len == 0) return std.fmt.allocPrint(allocator, "file://{s}", .{path});
     return std.fmt.allocPrint(allocator, "file://{s}/{s}", .{ cwd_buf[0..cwd_len], path });
 }
+/// Decode a local `file://` URI into an owned absolute path. Remote hosts,
+/// query/fragment components, malformed escapes, and NUL bytes are rejected
+/// instead of being treated as local filenames.
+pub fn filePathFromUri(allocator: std.mem.Allocator, uri: []const u8) !?[]u8 {
+    if (!std.mem.startsWith(u8, uri, "file://")) return null;
+    var encoded = uri["file://".len..];
+    if (std.mem.indexOfAny(u8, encoded, "?#")) |_| return null;
+    if (std.mem.startsWith(u8, encoded, "localhost/")) encoded = encoded["localhost".len..];
+    if (encoded.len == 0 or encoded[0] != '/') return null;
+    var path = try allocator.alloc(u8, encoded.len);
+    errdefer allocator.free(path);
+    var out: usize = 0;
+    var i: usize = 0;
+    while (i < encoded.len) : (i += 1) {
+        if (encoded[i] == '%') {
+            if (i + 2 >= encoded.len) return error.InvalidUri;
+            const hi = std.fmt.charToDigit(encoded[i + 1], 16) catch return error.InvalidUri;
+            const lo = std.fmt.charToDigit(encoded[i + 2], 16) catch return error.InvalidUri;
+            path[out] = @intCast(hi * 16 + lo);
+            i += 2;
+        } else {
+            path[out] = encoded[i];
+        }
+        if (path[out] == 0) return error.InvalidUri;
+        out += 1;
+    }
+    return try allocator.realloc(path, out);
+}
+
+fn isPythonPath(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    return std.ascii.eqlIgnoreCase(ext, ".py") or std.ascii.eqlIgnoreCase(ext, ".pyi");
+}
+
+const DefinitionTarget = struct {
+    uri: []const u8,
+    start: lsp_mod.protocol.Position,
+};
+
+fn firstDefinition(definition: *const lsp_mod.protocol.Definition) ?DefinitionTarget {
+    return switch (definition.*) {
+        .none => null,
+        .locations => |items| if (items.len == 0) null else .{
+            .uri = items[0].uri,
+            .start = items[0].range.start,
+        },
+        .links => |items| if (items.len == 0) null else .{
+            .uri = items[0].target_uri,
+            .start = items[0].target_selection_range.start,
+        },
+    };
+}
+
+fn observedProjectEntry(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    project_root: []const u8,
+    name: []const u8,
+) bool {
+    const path = std.fs.path.join(allocator, &.{ project_root, name }) catch return false;
+    defer allocator.free(path);
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+fn executableExists(allocator: std.mem.Allocator, path: []const u8) bool {
+    const owned = std.mem.concatWithSentinel(allocator, u8, &.{path}, 0) catch return false;
+    defer allocator.free(owned);
+    return std.c.access(owned, 1) == 0;
+}
 
 /// Underline color for an LSP severity (1=Error 2=Warning 3=Information 4=Hint).
 pub fn severityColor(severity: u8) [4]u8 {
@@ -308,25 +666,124 @@ pub fn diagnosticSpans(
     index: *const lsp_mod.position.LineIndex,
     items: []const lsp_mod.protocol.Diagnostic,
 ) ![]DiagSpan {
+    return presentedDiagnosticSpans(allocator, text, index, items, false);
+}
+
+/// Python's parser recovery treats `reurn x + y` as separate expressions.
+/// Prefer the undefined statement head over its separator/unused-expression
+/// fallout, and defer a missing-return complaint in that same invalid body.
+/// The client's full diagnostics remain intact; this only chooses underlines.
+fn pythonDiagnosticCascade(text: []const u8, items: []const lsp_mod.protocol.Diagnostic, item: lsp_mod.protocol.Diagnostic) bool {
+    for (items) |primary| {
+        if (!std.mem.eql(u8, primary.code orelse "", "reportUndefinedVariable")) continue;
+        const line = primary.range.start.line;
+        var source_lines = std.mem.splitScalar(u8, text, '\n');
+        var source_row: usize = 0;
+        var statement_head = false;
+        while (source_lines.next()) |source_line| : (source_row += 1) {
+            if (source_row != line) continue;
+            const trimmed = std.mem.trimStart(u8, source_line, " \t");
+            statement_head = primary.range.start.character == source_line.len - trimmed.len;
+            break;
+        }
+        if (!statement_head) continue;
+        var has_separator = false;
+        for (items) |syntax| {
+            if (syntax.range.start.line == line and syntax.range.start.character >= primary.range.end.character and
+                std.mem.eql(u8, syntax.message, "Statements must be separated by newlines or semicolons"))
+            {
+                has_separator = true;
+                break;
+            }
+        }
+        if (!has_separator) continue;
+        if (item.range.start.line == line and
+            (std.mem.eql(u8, item.code orelse "", "reportUnusedExpression") or
+                std.mem.eql(u8, item.message, "Statements must be separated by newlines or semicolons"))) return true;
+        if (!std.mem.eql(u8, item.code orelse "", "reportReturnType") or
+            std.mem.indexOf(u8, item.message, "must return value on all code paths") == null or
+            item.range.start.line >= line) continue;
+        // Restrict suppression to the function whose annotation is flagged.
+        // Stop at a dedent or nested def: unrelated functions keep all errors.
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var row: usize = 0;
+        var body_indent: ?usize = null;
+        while (lines.next()) |source_line| : (row += 1) {
+            if (row < item.range.start.line) continue;
+            const trimmed = std.mem.trimStart(u8, source_line, " \t");
+            const indent = source_line.len - trimmed.len;
+            if (row == item.range.start.line) {
+                if (!std.mem.startsWith(u8, trimmed, "def ") and !std.mem.startsWith(u8, trimmed, "async def ")) break;
+                body_indent = indent;
+                continue;
+            }
+            if (trimmed.len == 0 or trimmed[0] == '#') continue;
+            if (indent <= body_indent.? or std.mem.startsWith(u8, trimmed, "def ") or std.mem.startsWith(u8, trimmed, "async def ")) break;
+            if (row == line) return true;
+            if (row > line) break;
+        }
+    }
+    return false;
+}
+
+fn presentedDiagnosticSpans(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    index: *const lsp_mod.position.LineIndex,
+    items: []const lsp_mod.protocol.Diagnostic,
+    python: bool,
+) ![]DiagSpan {
     const position = lsp_mod.position;
-    const spans = try allocator.alloc(DiagSpan, items.len);
-    errdefer allocator.free(spans);
-    for (items, 0..) |item, i| {
+    var spans: std.ArrayList(DiagSpan) = .empty;
+    errdefer spans.deinit(allocator);
+    for (items) |item| {
+        if (python and pythonDiagnosticCascade(text, items, item)) continue;
         const start = position.positionToByte(text, index, item.range.start);
         const end = position.positionToByte(text, index, item.range.end);
-        spans[i] = .{
+        try spans.append(allocator, .{
             .start = @min(start, end),
             .end = @max(start, end),
             .severity = item.severity orelse 3,
-        };
+        });
     }
-    std.mem.sort(DiagSpan, spans, {}, diagSpanLessThan);
-    return spans;
+    std.mem.sort(DiagSpan, spans.items, {}, diagSpanLessThan);
+    return spans.toOwnedSlice(allocator);
 }
 
 fn diagSpanLessThan(_: void, a: DiagSpan, b: DiagSpan) bool {
     if (a.start != b.start) return a.start < b.start;
     return a.end < b.end;
+}
+
+fn diagnosticPointOnLine(at: usize, line_start: usize, line_len: usize) bool {
+    return at >= line_start and at <= line_start + line_len;
+}
+
+test "missing-token diagnostics belong to line end and empty lines" {
+    try testing.expect(diagnosticPointOnLine(19, 0, 19));
+    try testing.expect(!diagnosticPointOnLine(19, 20, 8));
+    try testing.expect(diagnosticPointOnLine(20, 20, 0));
+}
+
+test "Python indent normalization preserves statement cursor and is undoable" {
+    var editor = state_mod.EditorState.init(testing.allocator);
+    defer editor.deinit();
+    const source = "if x:\n    if y:\n        work()\n";
+    try editor.insertText(source);
+    try editor.cursorTo(29);
+    try normalizePythonIndentation(&editor);
+    const bytes = try editor.buffer.bytes(testing.allocator);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings("if x:\n\tif y:\n\t\twork()\n", bytes);
+    try testing.expectEqual(@as(u8, ')'), bytes[editor.cursor]);
+    _ = try editor.undo();
+    const undone = try editor.buffer.bytes(testing.allocator);
+    defer testing.allocator.free(undone);
+    try testing.expectEqualStrings(source, undone);
+    _ = try editor.redo();
+    const redone = try editor.buffer.bytes(testing.allocator);
+    defer testing.allocator.free(redone);
+    try testing.expectEqual(@as(u8, ')'), redone[editor.cursor]);
 }
 
 pub const RunStats = struct {
@@ -447,6 +904,8 @@ pub const baseline_scale: f32 = 1.15;
 
 pub const top_pad_px: f32 = 8;
 pub const content_left_px: f32 = 8;
+/// Lines the top metrics overlay occupies. Interactive sessions hide it;
+/// scripted runs keep drawing it so captures still show the numbers.
 pub const overlay_row_count: usize = 3;
 pub const cursor_width_px: f32 = 2;
 pub const scroll_margin_lines: usize = 3;
@@ -476,12 +935,315 @@ pub const selection_color: [4]u8 = .{ 0x2D, 0x40, 0x5C, 255 };
 pub const status_bar_color: [4]u8 = .{ 0x18, 0x1B, 0x22, 255 };
 pub const status_text_color: [4]u8 = .{ 0x9A, 0xA6, 0xB8, 255 };
 pub const status_modified_color: [4]u8 = .{ 0xE5, 0xC0, 0x7B, 255 };
-/// Overlay picker (Ctrl+P, M-x): a panel floating over the document.
+/// Overlay picker (M-q, M-x): a panel floating over the document.
 pub const picker_panel_color: [4]u8 = .{ 0x1B, 0x1F, 0x27, 252 };
 pub const picker_border_color: [4]u8 = .{ 0x3A, 0x44, 0x55, 255 };
 pub const picker_selected_color: [4]u8 = .{ 0x2B, 0x3A, 0x52, 255 };
+pub const picker_hover_color: [4]u8 = .{ 0x24, 0x2B, 0x38, 255 };
 pub const picker_prompt_color: [4]u8 = .{ 0x7A, 0xB8, 0xF0, 255 };
 pub const picker_detail_color: [4]u8 = .{ 0x6A, 0x73, 0x7D, 255 };
+pub const file_tree_panel_width_px: f32 = 224;
+const file_tree_min_width_px: f32 = 160;
+const file_tree_max_width_px: f32 = 480;
+const file_tree_divider_hit_px: f32 = 28;
+const top_tab_max_width_px: f32 = 220;
+const top_tab_min_width_px: f32 = 64;
+const top_tab_gap_px: f32 = 8;
+const top_tab_text_inset_px: f32 = 10;
+const python_indent = @import("python_indent.zig");
+
+fn topTabCellPx(font_px: u32) f32 {
+    return @as(f32, @floatFromInt(font_px)) * 0.62;
+}
+
+fn topTabWidthPx(name: []const u8, font_px: u32) f32 {
+    const natural = @as(f32, @floatFromInt(name.len)) * topTabCellPx(font_px) +
+        2 * top_tab_text_inset_px;
+    return @min(top_tab_max_width_px, @max(top_tab_min_width_px, natural));
+}
+
+fn autoFileTreeWidth(tree: *const file_tree_mod.FileTree, font_px: f32) f32 {
+    var widest: f32 = file_tree_min_width_px;
+    for (tree.nodes.items) |node| {
+        const name = std.fs.path.basename(node.path);
+        const depth = @as(f32, @floatFromInt(tree.depth(node.id)));
+        const natural = 40 + depth * 24 + @as(f32, @floatFromInt(name.len)) * font_px * 0.62;
+        widest = @max(widest, natural);
+    }
+    return @min(file_tree_max_width_px, widest);
+}
+
+fn clampFileTreeWidth(width: f32) f32 {
+    return @min(file_tree_max_width_px, @max(file_tree_min_width_px, width));
+}
+
+/// Computes the indentation inserted after a Python newline. The returned
+/// bytes borrow `out`, so callers can queue them until the same frame's
+/// harness run without allocating.
+fn pythonNewlineIndent(text: []const u8, cursor: usize, out: []u8) []const u8 {
+    return python_indent.write(text, cursor, out);
+}
+
+/// Text inserted by normal-mode `o` for a Python buffer. The modal engine
+/// remains language-neutral; the runner enriches its plain newline just
+/// before applying the transaction.
+fn pythonOpenBelowText(text: []const u8, cursor: usize, out: []u8) []const u8 {
+    if (out.len == 0) return out;
+    out[0] = '\n';
+    const indent = pythonNewlineIndent(text, cursor, out[1..]);
+    return out[0 .. 1 + indent.len];
+}
+
+fn pythonStructuredNewline(text: []const u8, cursor: usize, out: []u8, syntax: []const highlight_mod.SyntaxSpan) []const u8 {
+    const leading = python_indent.prefix(text, cursor);
+    // Prefer the grammar's suite node, including multiline signatures and
+    // trailing comments. While the worker is catching up, the lexical state
+    // machine handles incomplete input without parsing on the frame thread.
+    for (syntax) |span| {
+        if (span.kind != .suite_colon or span.start < leading.start or span.end > cursor) continue;
+        const tail = std.mem.trimStart(u8, text[span.end..@min(cursor, text.len)], " \t\r");
+        if (tail.len != 0 and tail[0] != '#') continue;
+        if (out.len == 0) return out;
+        out[0] = '\n';
+        const count = @min((span.indent_columns + 3) / 4, out.len - 1);
+        @memset(out[1..][0..count], '\t');
+        return out[0 .. 1 + count];
+    }
+    return pythonOpenBelowText(text, cursor, out);
+}
+
+fn normalizePythonIndentation(editor: *state_mod.EditorState) !void {
+    const text = try editor.buffer.bytes(editor.allocator);
+    defer editor.allocator.free(text);
+    var prefixes = std.mem.splitScalar(u8, text, '\n');
+    var spaces_found = false;
+    while (prefixes.next()) |line| {
+        const p = python_indent.prefix(line, 0);
+        if (std.mem.indexOfScalar(u8, line[0..p.end], ' ') != null) {
+            spaces_found = true;
+            break;
+        }
+    }
+    if (!spaces_found) return;
+    const normalized = try python_indent.normalize(editor.allocator, text);
+    defer editor.allocator.free(normalized);
+    if (std.mem.eql(u8, text, normalized)) return;
+    // Prefix-only operations preserve rope anchors in statement/literal text.
+    var ops: std.ArrayList(commands_mod.EditOp) = .empty;
+    defer ops.deinit(editor.allocator);
+    var old_lines = std.mem.splitScalar(u8, text, '\n');
+    var new_lines = std.mem.splitScalar(u8, normalized, '\n');
+    var old_start: usize = 0;
+    while (old_lines.next()) |old| {
+        const new = new_lines.next().?;
+        const before = python_indent.prefix(old, 0).end;
+        const after = python_indent.prefix(new, 0).end;
+        if (!std.mem.eql(u8, old[0..before], new[0..after])) {
+            try ops.appendSlice(editor.allocator, &.{
+                .{ .delete = .{ .start = old_start, .end = old_start + before } },
+                .{ .insert = .{ .at = old_start, .text = new[0..after] } },
+            });
+        }
+        old_start += old.len + 1;
+    }
+    var pair: usize = 0;
+    while (pair < ops.items.len / 4) : (pair += 1) {
+        const last = ops.items.len - 2 - pair * 2;
+        std.mem.swap(commands_mod.EditOp, &ops.items[pair * 2], &ops.items[last]);
+        std.mem.swap(commands_mod.EditOp, &ops.items[pair * 2 + 1], &ops.items[last + 1]);
+    }
+    if (ops.items.len != 0) {
+        const had_selection = editor.selection_anchor != null;
+        try editor.applyTransaction(.{ .ops = ops.items, .label = "convert indentation to tabs" }, .{ .undo_cursor = editor.cursor, .redo_cursor = editor.cursor });
+        // Anchor gravity has now mapped the primary cursor through all prefix
+        // replacements; redo must restore this mapped position, not the old byte.
+        editor.undo_seams.items[editor.undo_seams.items.len - 1].redo_cursor = editor.cursor;
+        if (had_selection) editor.setSelectionAnchor(editor.buffer.anchorOffset(editor.selection_anchor_handle));
+    }
+}
+
+fn missingFormatterMessage(path: []const u8) []const u8 {
+    if (isPythonPath(path)) return "Python formatter missing — install ruff or black; saved unformatted";
+    const extension = std.fs.path.extension(path);
+    if (std.ascii.eqlIgnoreCase(extension, ".rs")) return "Rust formatter missing — install rustfmt; saved unformatted";
+    return "C/C++ formatter missing — install clang-format; saved unformatted";
+}
+
+fn failedFormatterMessage(path: []const u8) []const u8 {
+    if (isPythonPath(path)) return "Python formatter failed — check LSP diagnostics; saved unformatted";
+    return "formatter failed — saved unformatted buffer";
+}
+
+/// Geometry of the transient status toast: a banner at the top right, just
+/// under the buffer tabs, floating over the first document rows like the
+/// picker overlays. A diagnostic toast carries a severity stripe on its
+/// left edge; the copy glyph lives in a right-hand zone and the message is
+/// clipped to what remains. The three call sites (draw, click, drag) share
+/// this so hit testing can never disagree with what is on screen.
+pub const ToastRect = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    text_x: f32,
+    text_w: f32,
+    copy_x: f32,
+};
+
+pub fn toastRect(viewport_w: f32, font_px: u32, text_width: f32, top_px: f32) ToastRect {
+    const line_h = lineHeight(font_px);
+    const pad_x: f32 = 14;
+    const accent_w: f32 = 5;
+    const copy_w: f32 = 28;
+    const natural_w = pad_x + accent_w + 8 + @max(@as(f32, 0), text_width) + copy_w;
+    const w = @min(@max(@as(f32, 0), viewport_w - 16), @max(natural_w, 240));
+    const x = @max(8, viewport_w - w - 8);
+    const y = top_px + 8;
+    return .{
+        .x = x,
+        .y = y,
+        .w = w,
+        .h = line_h + 12,
+        .text_x = x + pad_x + accent_w + 8,
+        .text_w = @max(@as(f32, 1), w - (pad_x + accent_w + 8) - copy_w),
+        .copy_x = x + w - copy_w,
+    };
+}
+
+fn statusByteAtX(text: []const u8, x: f32, text_x: f32, text_width: f32) usize {
+    if (text.len == 0 or x <= text_x) return 0;
+    if (x >= text_x + text_width) return text.len;
+    const estimated = @as(usize, @intFromFloat(@max(0, @floor((x - text_x) / @max(@as(f32, 1), text_width) * @as(f32, @floatFromInt(text.len))))));
+    var at = @min(estimated, text.len);
+    while (at > 0 and at < text.len and (text[at] & 0xc0) == 0x80) at -= 1;
+    return at;
+}
+
+const WordRange = struct { start: usize, end: usize };
+
+fn isWordByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// The first maximal word (alnum/underscore) run starting at or after `from`.
+fn wordRunAt(text: []const u8, from: usize) ?WordRange {
+    var start = @min(from, text.len);
+    while (start < text.len and !isWordByte(text[start])) start += 1;
+    if (start == text.len) return null;
+    var end = start;
+    while (end < text.len and isWordByte(text[end])) end += 1;
+    return .{ .start = start, .end = end };
+}
+
+/// The last maximal word run starting before `from`.
+fn wordRunBefore(text: []const u8, from: usize) ?WordRange {
+    var probe = @min(from, text.len);
+    while (probe > 0) {
+        probe -= 1;
+        if (isWordByte(text[probe])) {
+            var start = probe;
+            while (start > 0 and isWordByte(text[start - 1])) start -= 1;
+            return .{ .start = start, .end = probe + 1 };
+        }
+    }
+    return null;
+}
+
+/// The word (alnum/underscore run) containing `cursor`, or the next word
+/// starting at or after it; null when there is none.
+fn wordRangeAt(text: []const u8, cursor: usize) ?WordRange {
+    if (cursor < text.len and isWordByte(text[cursor])) {
+        var start = cursor;
+        while (start > 0 and isWordByte(text[start - 1])) start -= 1;
+        var end = cursor;
+        while (end < text.len and isWordByte(text[end])) end += 1;
+        return .{ .start = start, .end = end };
+    }
+    return wordRunAt(text, cursor);
+}
+
+/// Byte offset where the previous (-1) or next (+1) occurrence of the word
+/// at the cursor starts; matches are whole words (no word character on
+/// either side) and wrap around the document. Null when there is no other
+/// occurrence.
+fn nextWordOccurrence(text: []const u8, cursor: usize, forward: bool) ?usize {
+    const inside = cursor < text.len and isWordByte(text[cursor]);
+    // Reference word: the run containing the cursor, else the nearest word
+    // in the requested direction (the last word of the document when the
+    // forward scan has nothing left ahead of the cursor).
+    var here = wordRangeAt(text, cursor);
+    if (here == null and !forward) here = wordRunBefore(text, cursor);
+    if (here == null and forward) here = wordRunBefore(text, text.len);
+    const anchor = here orelse return null;
+    const word = text[anchor.start..anchor.end];
+    // Inside the anchor, the neighbor starts past its end (or before its
+    // start); outside, the cursor itself is the fence.
+    const threshold = if (inside)
+        (if (forward) anchor.end else anchor.start)
+    else
+        cursor;
+    if (forward) {
+        // First matching run starting at or after the threshold, wrapping
+        // to the document start when the scan falls off the end. The only
+        // match equal to the anchor is the wrap-around dead end.
+        var scan = wordRunAt(text, threshold);
+        var wrapped = false;
+        if (scan == null) {
+            scan = wordRunAt(text, 0);
+            wrapped = true;
+        }
+        while (scan) |candidate| {
+            if (std.mem.eql(u8, text[candidate.start..candidate.end], word)) {
+                if (wrapped and candidate.start == anchor.start and candidate.end == anchor.end) return null;
+                return candidate.start;
+            }
+            scan = wordRunAt(text, candidate.end);
+            if (scan == null and !wrapped) {
+                scan = wordRunAt(text, 0);
+                wrapped = true;
+            }
+        }
+        return null;
+    }
+    // Last matching run starting before the threshold; none wraps to the
+    // document end, where the anchor itself is the only candidate left.
+    var best: ?WordRange = null;
+    var scan = wordRunAt(text, 0);
+    while (scan) |candidate| {
+        if (candidate.start >= threshold) break;
+        if (std.mem.eql(u8, text[candidate.start..candidate.end], word)) best = candidate;
+        scan = wordRunAt(text, candidate.end);
+    }
+    if (best) |found| return found.start;
+    var last: ?WordRange = null;
+    scan = wordRunAt(text, 0);
+    while (scan) |candidate| {
+        if (std.mem.eql(u8, text[candidate.start..candidate.end], word)) last = candidate;
+        scan = wordRunAt(text, candidate.end);
+    }
+    if (last) |found| {
+        if (found.start == anchor.start and found.end == anchor.end) return null;
+        return found.start;
+    }
+    return null;
+}
+
+/// Jump the caret to the previous or next whole-word occurrence of the word
+/// under the cursor. Returns the status message to show when nothing moved;
+/// null when the caret moved. `status_message` is a `run` local, so the
+/// caller displays the message the way `openFileInSession` reports through
+/// its options pointer.
+fn jumpWordOccurrence(h: *harness_mod.Harness, allocator: std.mem.Allocator, direction: i8) !?[]const u8 {
+    const text = try h.editor().buffer.bytes(allocator);
+    defer allocator.free(text);
+    if (wordRangeAt(text, h.editor().cursor) == null) return "no word at cursor";
+    const target = nextWordOccurrence(text, h.editor().cursor, direction > 0) orelse
+        return "no other occurrence";
+    try h.editor().cursorTo(target);
+    h.editor().clearSelection();
+    try h.refreshDisplay();
+    return null;
+}
 
 /// Fixed syntax palette (Phase 3), indexed by `highlight.TokenKind`. `none`
 /// is the default text color; the rest are a small dark-theme set.
@@ -548,10 +1310,26 @@ pub fn lineHeight(font_px: u32) f32 {
 pub fn baselineOffset(font_px: u32) f32 {
     return @round(@as(f32, @floatFromInt(font_px)) * baseline_scale);
 }
-
-/// Content starts below the overlay strip (3 lines) plus one pad gap.
 pub fn contentTopPx(font_px: u32) f32 {
-    return 2 * top_pad_px + @as(f32, @floatFromInt(overlay_row_count)) * lineHeight(font_px);
+    return contentTopPxShown(font_px, true);
+}
+pub fn contentTopPxShown(font_px: u32, metrics_shown: bool) f32 {
+    const metrics_top = if (!metrics_shown)
+        top_pad_px
+    else
+        2 * top_pad_px + @as(f32, @floatFromInt(overlay_row_count)) * lineHeight(font_px);
+    // One stable chrome row keeps tabs/file navigation above every surface.
+    return metrics_top + lineHeight(font_px);
+}
+/// Content top includes one stable chrome row for tabs and file navigation.
+/// Horizontal/vertical padding inside the picker panel.
+pub const picker_pad_px: f32 = 10;
+
+/// Document content starts below the metrics strip. Picker and palette panels
+/// are drawn later over this area, so opening one never reflows the document.
+pub fn documentTopPx(font_px: u32, metrics_shown: bool, picker_open: bool) f32 {
+    _ = picker_open;
+    return contentTopPxShown(font_px, metrics_shown);
 }
 
 /// Height of the bottom status bar. One text line plus a little padding.
@@ -559,66 +1337,71 @@ pub fn statusBarHeightPx(font_px: u32) f32 {
     return lineHeight(font_px) + 4;
 }
 
-/// Drawable height available between the static overlay and the status bar.
-pub fn contentHeightPx(viewport_h: u32, font_px: u32) f32 {
+/// Drawable height between a known content top and the status bar.
+pub fn contentHeightAtTopPx(viewport_h: f32, top_px: f32, font_px: u32) f32 {
+    return @max(0.0, viewport_h - top_px - statusBarHeightPx(font_px));
+}
+
+pub const PickerRect = struct { x: f32, y: f32, w: f32, h: f32 };
+
+/// Geometry of the picker panel: a top band that takes its space out of the
+/// document area. Shared by the input handlers and the draw path, so a click
+/// can never disagree with what is on screen.
+pub fn pickerPanelRect(viewport_w: f32, left_px: f32, font_px: u32, top_px: f32, rows: usize) PickerRect {
+    const inner_left = left_px;
+    const inner_w = @max(0.0, viewport_w - inner_left - content_left_px);
+    const w = @min(inner_w, @max(520.0, inner_w * 0.62));
+    return .{
+        .x = inner_left + @round((inner_w - w) * 0.5),
+        .y = top_px,
+        .w = w,
+        .h = 2 * picker_pad_px + lineHeight(font_px) * (1 + @as(f32, @floatFromInt(rows))),
+    };
+}
+
+/// Ranked-list row under a panel y, or null in the query line / below the list.
+pub fn pickerRowAt(panel: PickerRect, font_px: u32, py: f32) ?usize {
+    const list_top = panel.y + picker_pad_px + lineHeight(font_px);
+    if (py < list_top) return null;
+    return @intFromFloat(@floor((py - list_top) / lineHeight(font_px)));
+}
+pub const ClosePromptChoice = enum { yes, no };
+pub const ClosePromptRect = struct { x: f32, y: f32, w: f32, h: f32 };
+
+pub fn closePromptRect(viewport_w: f32, viewport_h: f32, font_px: u32) ClosePromptRect {
+    const line_h = lineHeight(font_px);
+    const natural_w = @max(420.0, @as(f32, @floatFromInt(font_px)) * 14 * 0.62 + 2 * picker_pad_px);
+    const w: f32 = @max(1, @min(natural_w, viewport_w - 2 * content_left_px));
+    const h = 4 * line_h + 2 * picker_pad_px;
+    return .{
+        .x = @round((viewport_w - w) * 0.5),
+        .y = @round((viewport_h - h) * 0.5),
+        .w = w,
+        .h = h,
+    };
+}
+
+pub fn closePromptChoiceAt(rect: ClosePromptRect, font_px: u32, px: f32, py: f32) ?ClosePromptChoice {
+    const button_y = rect.y + 2 * picker_pad_px + 2 * lineHeight(font_px);
+    if (py < button_y or py > button_y + lineHeight(font_px)) return null;
+    if (px < rect.x or px > rect.x + rect.w) return null;
+    return if (px < rect.x + rect.w * 0.5) .yes else .no;
+}
+
+/// Drawable height available between the content top and the status bar.
+pub fn contentHeightPxShown(viewport_h: u32, font_px: u32, metrics_shown: bool) f32 {
     const available = @as(f32, @floatFromInt(viewport_h)) -
-        contentTopPx(font_px) - statusBarHeightPx(font_px);
+        contentTopPxShown(font_px, metrics_shown) - statusBarHeightPx(font_px);
     return @max(0.0, available);
+}
+
+pub fn contentHeightPx(viewport_h: u32, font_px: u32) f32 {
+    return contentHeightPxShown(viewport_h, font_px, true);
 }
 
 /// Top edge of the status bar in window pixels.
 pub fn statusBarTopPx(viewport_h: u32, font_px: u32) f32 {
     return @max(0.0, @as(f32, @floatFromInt(viewport_h)) - statusBarHeightPx(font_px));
-}
-
-/// What the status bar reports. Everything here is a fact about the session,
-/// so the bar can be formatted (and tested) without a window.
-pub const StatusInfo = struct {
-    /// Backing file, or null for a scratch buffer.
-    path: ?[]const u8 = null,
-    /// Unsaved changes exist. Explicit-save persistence means this is the
-    /// only thing standing between the user and losing work, so it gets a
-    /// colour of its own rather than a quiet glyph.
-    modified: bool = false,
-    /// 1-based, the way every editor and compiler counts.
-    line: usize = 1,
-    column: usize = 1,
-    lines: usize = 1,
-    font_px: u32 = 20,
-    /// Editing mode, e.g. "NORMAL"; empty when modal editing is off.
-    mode: []const u8 = "",
-    /// Another nitro session owns this file's lock, so this one cannot save
-    /// it. Shown continuously: learning it at save time is too late.
-    read_only: bool = false,
-};
-
-/// Left half of the status bar: what is being edited, and whether it is safe.
-pub fn formatStatusLeft(buf: []u8, info: StatusInfo) []const u8 {
-    const name = info.path orelse "[scratch]";
-    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{
-        name,
-        if (info.read_only) "  [read-only: open elsewhere]" else "",
-        if (info.modified) "  [modified]" else "",
-    }) catch buf[0..0];
-}
-
-/// Right half: where the cursor is and how the view is configured.
-pub fn formatStatusRight(buf: []u8, info: StatusInfo) []const u8 {
-    if (info.mode.len == 0) {
-        return std.fmt.bufPrint(buf, "Ln {d}, Col {d}  ({d} lines)  {d}px", .{
-            info.line,
-            info.column,
-            info.lines,
-            info.font_px,
-        }) catch buf[0..0];
-    }
-    return std.fmt.bufPrint(buf, "{s}  Ln {d}, Col {d}  ({d} lines)  {d}px", .{
-        info.mode,
-        info.line,
-        info.column,
-        info.lines,
-        info.font_px,
-    }) catch buf[0..0];
 }
 
 /// Whole logical rows that fit in the content viewport. The logical
@@ -666,11 +1449,16 @@ pub fn visibleLineRange(
     return .{ .first = first, .count = end - first };
 }
 
-/// Screen top y of a document line under animated scroll.
-pub fn lineTopY(line_index: usize, scroll_y_px: f32, font_px: u32) f32 {
-    return contentTopPx(font_px) +
+/// Screen top y of a document line under animated scroll. The metrics
+/// variant shifts the whole document up when the strip is hidden.
+pub fn lineTopYShown(line_index: usize, scroll_y_px: f32, font_px: u32, metrics_shown: bool) f32 {
+    return contentTopPxShown(font_px, metrics_shown) +
         @as(f32, @floatFromInt(line_index)) * lineHeight(font_px) -
         scroll_y_px;
+}
+
+pub fn lineTopY(line_index: usize, scroll_y_px: f32, font_px: u32) f32 {
+    return lineTopYShown(line_index, scroll_y_px, font_px, true);
 }
 
 /// Elapsed animation time from monotonic timestamps, saturated so stalls do
@@ -734,11 +1522,12 @@ pub fn byteOffsetAtX(font: *outline_mod.Font, line: []const u8, x: f32) !usize {
     if (!std.math.isFinite(x) or x <= 0) return 0;
     var byte: usize = 0;
     var pen: f32 = 0;
+    var column: usize = 0;
     while (byte < line.len) {
         const width = std.unicode.utf8ByteSequenceLength(line[byte]) catch 1;
         const end = @min(line.len, byte + width);
         const cp = std.unicode.utf8Decode(line[byte..end]) catch 0xFFFD;
-        const glyph = try font.glyph(cp);
+        const glyph = try shape.nextGlyph(font, cp, &column);
         if (x < pen + glyph.advance * 0.5) return byte;
         pen += glyph.advance;
         byte = end;
@@ -746,13 +1535,24 @@ pub fn byteOffsetAtX(font: *outline_mod.Font, line: []const u8, x: f32) !usize {
     return line.len;
 }
 
-/// Convert drawable-pixel mouse y to a document line. Content chrome and the
-/// status bar are deliberately not editor hit targets.
-pub fn documentLineAtY(y: f32, scroll_y_px: f32, font_px: u32, line_count: usize, content_h_px: f32) ?usize {
-    const top = contentTopPx(font_px);
-    if (!std.math.isFinite(y) or y < top or y >= top + content_h_px or line_count == 0) return null;
-    const row = @as(usize, @intFromFloat(@floor((y - top + @max(0.0, scroll_y_px)) / lineHeight(font_px))));
+/// SDL mouse coordinates are logical pixels; the document origin is already
+/// in drawable pixels. Restore the pane font before measuring (the last draw
+/// may have left the shared font at the status bar or popup size).
+fn documentByteAtMouseX(font: *outline_mod.Font, font_px: f32, line: []const u8, mouse_x: f32, display_scale: f32, left_px: f32) !usize {
+    font.setPixelHeight(font_px);
+    return byteOffsetAtX(font, line, mouse_x * display_scale - left_px);
+}
+
+/// Convert drawable-pixel mouse y to a document line below `top_px`. Content
+/// chrome and the status bar are deliberately not editor hit targets.
+pub fn documentLineAtTop(y: f32, scroll_y_px: f32, font_px: u32, line_count: usize, content_h_px: f32, top_px: f32) ?usize {
+    if (!std.math.isFinite(y) or y < top_px or y >= top_px + content_h_px or line_count == 0) return null;
+    const row = @as(usize, @intFromFloat(@floor((y - top_px + @max(0.0, scroll_y_px)) / lineHeight(font_px))));
     return if (row < line_count) row else line_count - 1;
+}
+
+pub fn documentLineAtY(y: f32, scroll_y_px: f32, font_px: u32, line_count: usize, content_h_px: f32) ?usize {
+    return documentLineAtTop(y, scroll_y_px, font_px, line_count, content_h_px, contentTopPx(font_px));
 }
 
 // ---------------------------------------------------------------------------
@@ -794,6 +1594,19 @@ fn caretWidth(
     block: bool,
 ) f32 {
     if (!block) return cursor_width_px;
+    if (col < line.len and line[col] == '\t') {
+        var column: usize = 0;
+        const width: usize = @max(1, font.tab_columns);
+        for (line[0..col]) |byte| {
+            if (byte == '\t') {
+                column += width - column % width;
+            } else if ((byte & 0xc0) != 0x80) {
+                column += 1;
+            }
+        }
+        const space = font.glyph(' ') catch return cursor_width_px;
+        return space.advance * @as(f32, @floatFromInt(width - column % width));
+    }
     const glyph: ?outline_mod.Glyph = if (caretCodepoint(line, col)) |codepoint|
         font.glyph(codepoint) catch null
     else
@@ -810,18 +1623,24 @@ pub fn blockCaretEnabled(enabled: bool, mode: modal_mod.Mode) bool {
 }
 
 pub const CaretPoint = struct { x: f32, y: f32 };
-
 /// Transform animated document-space cursor coordinates into screen space.
-pub fn renderedCaret(
-    cursor_x_px: f32,
-    cursor_y_px: f32,
-    scroll_y_px: f32,
-    font_px: u32,
-) CaretPoint {
+pub fn renderedCaretAt(cursor_x_px: f32, cursor_y_px: f32, scroll_y_px: f32, left_px: f32, top_px: f32) CaretPoint {
     return .{
-        .x = content_left_px + cursor_x_px,
-        .y = contentTopPx(font_px) + cursor_y_px - scroll_y_px,
+        .x = left_px + cursor_x_px,
+        .y = top_px + cursor_y_px - scroll_y_px,
     };
+}
+
+pub fn renderedCaret(cursor_x_px: f32, cursor_y_px: f32, scroll_y_px: f32, font_px: u32) CaretPoint {
+    return renderedCaretAt(cursor_x_px, cursor_y_px, scroll_y_px, content_left_px, contentTopPx(font_px));
+}
+
+/// Screen top y of a document line when the content top is already known
+/// (metrics overlay hidden, picker reserving space, etc.).
+pub fn lineTopAt(top_px: f32, line_index: usize, scroll_y_px: f32, font_px: u32) f32 {
+    return top_px +
+        @as(f32, @floatFromInt(line_index)) * lineHeight(font_px) -
+        scroll_y_px;
 }
 
 /// How long the caret keeps blinking after the last input before settling
@@ -866,11 +1685,14 @@ pub const FrameStateSummary = struct {
     modal_search_direction: u2 = 0,
     command_text: []const u8 = "",
     visual_span: ?modal_mod.Effect.Range = null,
+    visual_blocks: []const modal_mod.Effect.Range = &.{},
     // Presentation geometry and animation the batch is built from.
     window_width: u32 = 0,
     window_height: u32 = 0,
     layout_font_px: u32 = 0,
     zoom_bits: u32 = 0,
+    pane_font_px: [4]f32 = .{ 0, 0, 0, 0 },
+    chrome_font_px: f32 = 0,
     scroll_value_bits: u32 = 0,
     scroll_target_bits: u32 = 0,
     cursor_x_value_bits: u32 = 0,
@@ -914,6 +1736,7 @@ pub const FrameStateSummary = struct {
     picker_open: bool = false,
     picker_kind: picker_mod.Kind = .files,
     picker_selected: usize = 0,
+    picker_hovered: usize = 0,
     picker_scroll: usize = 0,
     picker_ranked_len: usize = 0,
     picker_entries_len: usize = 0,
@@ -923,6 +1746,13 @@ pub const FrameStateSummary = struct {
     scan_failed: bool = false,
     scan_capped: bool = false,
     scan_status: ?[]const u8 = null,
+    remote_prompt_kind: ?remote_workspace_mod.Kind = null,
+    remote_prompt_text: []const u8 = "",
+    remote_prompt_failed: bool = false,
+    create_prompt_kind: ?CreatePromptKind = null,
+    create_prompt_text: []const u8 = "",
+    create_prompt_cursor: usize = 0,
+    create_prompt_failed: bool = false,
     // Find bar (Ctrl+F): open flag, query bytes, and the match status the
     // bar renders. Offsets never change without the query changing, so
     // identity rides the query hash.
@@ -930,7 +1760,58 @@ pub const FrameStateSummary = struct {
     find_query: []const u8 = "",
     find_current: usize = 0,
     find_total: usize = 0,
-    // Status bar inputs.
+    // Close confirmation overlay: both opening it and moving its selection
+    // change pixels even though neither changes the document.
+    close_prompt_open: bool = false,
+    close_prompt_choice: ClosePromptChoice = .yes,
+    pane_count: usize = 1,
+    pane_active_id: u64 = 1,
+    pane_active_kind: panes_mod.PaneKind = .editor,
+    pane_fullscreen: bool = false,
+    tree_visible: bool = true,
+    tree_selected: usize = 0,
+    tree_hovered: usize = 0,
+    tree_generation: u64 = 0,
+    tree_view_path: []const u8 = "",
+    tree_history_index: usize = 0,
+    tree_history_len: usize = 0,
+    tree_scan_generation: u64 = 0,
+    tree_width_px: f32 = 0,
+    tree_width_manual: bool = false,
+    terminal_visible: bool = false,
+    terminal_focused: bool = false,
+    terminal_active_tab: usize = 0,
+    terminal_tab_count: usize = 0,
+    terminal_scrollback_generation: u64 = 0,
+    active_workspace: usize = 0,
+    agent_phase: agent_chat_mod.Phase = .idle,
+    agent_surface: ?agent_chat_mod.Surface = null,
+    agent_request_id: i64 = 0,
+    agent_stream_len: usize = 0,
+    agent_history_count: usize = 0,
+    agent_history_bytes: usize = 0,
+    workspace_phase: agent_workspace_mod.Phase = .idle,
+    workspace_surface: ?agent_workspace_mod.Surface = null,
+    workspace_request_id: i64 = 0,
+    workspace_timeline_count: usize = 0,
+    workspace_timeline_index: usize = 0,
+    workspace_selected_sequence: u64 = 0,
+    workspace_context_root: u64 = 0,
+    workspace_context_files: usize = 0,
+    workspace_context_bytes: usize = 0,
+    workspace_prompt_len: usize = 0,
+    workspace_stream_len: usize = 0,
+    /// Faded-in scheme result opacity (0 while no result is shown) — the
+    /// pre-layout fingerprint must observe the spring or idle-skip would
+    /// freeze the fade mid-flight.
+    scheme_alpha_bits: u32 = 0,
+    scheme_result_line: usize = 0,
+    scheme_result_ok: bool = false,
+    scheme_result_text: []const u8 = "",
+    clojure_alpha_bits: u32 = 0,
+    clojure_result_line: usize = 0,
+    clojure_result_ok: bool = false,
+    clojure_result_text: []const u8 = "",
     open_path: []const u8 = "",
     status_message: []const u8 = "",
     unsaved: bool = false,
@@ -982,10 +1863,17 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.modal_search_direction);
     hashStateBytes(&h, s.command_text);
     hashStateRange(&h, s.visual_span);
+    hashStateField(&h, s.visual_blocks.len);
+    for (s.visual_blocks) |range| {
+        hashStateField(&h, range.start);
+        hashStateField(&h, range.end);
+    }
     hashStateField(&h, s.window_width);
     hashStateField(&h, s.window_height);
     hashStateField(&h, s.layout_font_px);
     hashStateField(&h, s.zoom_bits);
+    hashStateField(&h, s.pane_font_px);
+    hashStateField(&h, s.chrome_font_px);
     hashStateField(&h, s.scroll_value_bits);
     hashStateField(&h, s.scroll_target_bits);
     hashStateField(&h, s.cursor_x_value_bits);
@@ -1037,6 +1925,7 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.picker_open);
     hashStateField(&h, @intFromEnum(s.picker_kind));
     hashStateField(&h, s.picker_selected);
+    hashStateField(&h, s.picker_hovered);
     hashStateField(&h, s.picker_scroll);
     hashStateField(&h, s.picker_ranked_len);
     hashStateField(&h, s.picker_entries_len);
@@ -1051,10 +1940,75 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     } else {
         hashStateField(&h, @as(u64, 0));
     }
+    if (s.remote_prompt_kind) |kind| {
+        hashStateField(&h, @as(u64, 1));
+        hashStateField(&h, @intFromEnum(kind));
+    } else hashStateField(&h, @as(u64, 0));
+    hashStateBytes(&h, s.remote_prompt_text);
+    hashStateField(&h, s.remote_prompt_failed);
+    if (s.create_prompt_kind) |kind| {
+        hashStateField(&h, @as(u64, 1));
+        hashStateField(&h, @intFromEnum(kind));
+    } else hashStateField(&h, @as(u64, 0));
+    hashStateBytes(&h, s.create_prompt_text);
+    hashStateField(&h, s.create_prompt_cursor);
+    hashStateField(&h, s.create_prompt_failed);
     hashStateField(&h, s.find_open);
     hashStateBytes(&h, s.find_query);
     hashStateField(&h, s.find_current);
     hashStateField(&h, s.find_total);
+    hashStateField(&h, s.close_prompt_open);
+    hashStateField(&h, @intFromEnum(s.close_prompt_choice));
+    hashStateField(&h, s.pane_count);
+    hashStateField(&h, s.pane_active_id);
+    hashStateField(&h, @intFromEnum(s.pane_active_kind));
+    hashStateField(&h, s.pane_fullscreen);
+    hashStateField(&h, s.tree_selected);
+    hashStateField(&h, s.tree_hovered);
+    hashStateField(&h, s.tree_generation);
+    hashStateBytes(&h, s.tree_view_path);
+    hashStateField(&h, s.tree_history_index);
+    hashStateField(&h, s.tree_history_len);
+    hashStateField(&h, s.tree_scan_generation);
+    hashStateField(&h, @as(u32, @bitCast(s.tree_width_px)));
+    hashStateField(&h, s.tree_width_manual);
+    hashStateField(&h, s.terminal_visible);
+    hashStateField(&h, s.terminal_focused);
+    hashStateField(&h, s.terminal_active_tab);
+    hashStateField(&h, s.terminal_tab_count);
+    hashStateField(&h, s.terminal_scrollback_generation);
+    hashStateField(&h, s.active_workspace);
+    hashStateField(&h, @intFromEnum(s.agent_phase));
+    if (s.agent_surface) |surface| {
+        hashStateField(&h, @as(u64, 1));
+        hashStateField(&h, @intFromEnum(surface));
+    } else hashStateField(&h, @as(u64, 0));
+    hashStateField(&h, s.agent_request_id);
+    hashStateField(&h, s.agent_stream_len);
+    hashStateField(&h, s.agent_history_count);
+    hashStateField(&h, s.agent_history_bytes);
+    hashStateField(&h, @intFromEnum(s.workspace_phase));
+    if (s.workspace_surface) |surface| {
+        hashStateField(&h, @as(u64, 1));
+        hashStateField(&h, @intFromEnum(surface));
+    } else hashStateField(&h, @as(u64, 0));
+    hashStateField(&h, s.workspace_request_id);
+    hashStateField(&h, s.workspace_timeline_count);
+    hashStateField(&h, s.workspace_timeline_index);
+    hashStateField(&h, s.workspace_selected_sequence);
+    hashStateField(&h, s.workspace_context_root);
+    hashStateField(&h, s.workspace_context_files);
+    hashStateField(&h, s.workspace_context_bytes);
+    hashStateField(&h, s.workspace_prompt_len);
+    hashStateField(&h, s.workspace_stream_len);
+    hashStateField(&h, s.scheme_alpha_bits);
+    hashStateField(&h, s.scheme_result_line);
+    hashStateField(&h, s.scheme_result_ok);
+    hashStateBytes(&h, s.scheme_result_text);
+    hashStateField(&h, s.clojure_alpha_bits);
+    hashStateField(&h, s.clojure_result_line);
+    hashStateField(&h, s.clojure_result_ok);
+    hashStateBytes(&h, s.clojure_result_text);
     hashStateBytes(&h, s.open_path);
     hashStateBytes(&h, s.status_message);
     hashStateField(&h, s.unsaved);
@@ -1077,6 +2031,29 @@ fn envFlag(name: [:0]const u8) bool {
     const raw = std.c.getenv(name.ptr) orelse return false;
     const value = std.mem.span(raw);
     return value.len != 0 and !std.mem.eql(u8, value, "0");
+}
+
+fn environmentValue(name: [:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name.ptr) orelse return null;
+    const value = std.mem.span(raw);
+    return if (value.len == 0) null else value;
+}
+
+fn projectRootForPath(path: []const u8) []const u8 {
+    if (path.len == 0 or std.mem.eql(u8, path, ".")) return ".";
+    return std.fs.path.dirname(path) orelse ".";
+}
+
+fn remoteWorkerExecute(
+    _: *anyopaque,
+    _: *const remote_workspace_mod.Request,
+    _: []const []const u8,
+    message: []u8,
+) !usize {
+    const text = "remote worker request accepted";
+    if (message.len < text.len) return error.MessageTooLarge;
+    @memcpy(message[0..text.len], text);
+    return text.len;
 }
 
 /// The blink toggle the loop still has to wake for, or null once the caret has
@@ -1247,6 +2224,23 @@ pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8, bindings: []c
             try actions.append(allocator, .wait);
             continue;
         }
+        if (std.mem.startsWith(u8, token, "click:") or std.mem.startsWith(u8, token, "down:") or
+            std.mem.startsWith(u8, token, "up:") or std.mem.startsWith(u8, token, "move:"))
+        {
+            const colon = std.mem.indexOfScalar(u8, token, ':').?;
+            var coords = std.mem.splitScalar(u8, token[colon + 1 ..], ',');
+            const x = std.fmt.parseFloat(f32, coords.next() orelse return error.InvalidScript) catch return error.InvalidScript;
+            const y = std.fmt.parseFloat(f32, coords.next() orelse return error.InvalidScript) catch return error.InvalidScript;
+            if (coords.next() != null or !std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidScript;
+            const mouse: harness_mod.MouseButton = .{ .x = x, .y = y, .button = platform_mod.c.SDL_BUTTON_LEFT };
+            if (std.mem.startsWith(u8, token, "move:")) {
+                try actions.append(allocator, .{ .key = .{ .mouse_motion = .{ .x = x, .y = y } } });
+            } else {
+                if (!std.mem.startsWith(u8, token, "up:")) try actions.append(allocator, .{ .key = .{ .mouse_button_down = mouse } });
+                if (!std.mem.startsWith(u8, token, "down:")) try actions.append(allocator, .{ .key = .{ .mouse_button_up = mouse } });
+            }
+            continue;
+        }
         const chord = platform_mod.scriptChord(token) orelse return error.InvalidScript;
         const event = platform_mod.matchBinding(bindings, chord, "any") orelse
             platform_mod.mapKey(chord.key, chord.modifiers, false, 0) orelse
@@ -1302,6 +2296,10 @@ fn drawText(
 /// caller, single-threaded, and shows the message until the next one
 /// replaces it.
 var modal_status_buffer: [192]u8 = undefined;
+var lsp_status_buffer: [512]u8 = undefined;
+/// Severity (LSP 1=error, 2=warning, else 3) of the diagnostic currently
+/// occupying `lsp_status_buffer`; the draw side colors the toast edge with it.
+var lsp_toast_severity: u8 = 0;
 
 pub const ModalRequests = struct {
     save: *bool,
@@ -1320,6 +2318,33 @@ pub fn applyModalEffect(
     switch (effect) {
         .none, .passthrough => return,
         .move => |target| try editor.cursorTo(target),
+        .select_anchor => editor.setSelectionAnchor(editor.cursor),
+        .select_clear => editor.clearSelection(),
+        .block_operator => |block| {
+            if (block.ranges.len == 0) return;
+            if (block.operator == 'y') {
+                editor.clearSelection();
+                try editor.cursorTo(block.ranges[0].start);
+            } else {
+                var ops: std.ArrayList(commands_mod.EditOp) = .empty;
+                defer ops.deinit(h.allocator);
+                var index = block.ranges.len;
+                while (index > 0) {
+                    index -= 1;
+                    const range = block.ranges[index];
+                    if (range.end > range.start) {
+                        try ops.append(h.allocator, .{ .delete = .{ .start = range.start, .end = range.end } });
+                    }
+                }
+                if (ops.items.len != 0) {
+                    try editor.applyTransaction(
+                        .{ .ops = ops.items, .label = "visual block" },
+                        .{ .undo_cursor = block.ranges[block.ranges.len - 1].end, .redo_cursor = block.ranges[0].start },
+                    );
+                }
+                try editor.cursorTo(block.ranges[0].start);
+            }
+        },
         .delete, .change => |range| {
             if (range.end > range.start) {
                 try editor.applyTransaction(
@@ -1338,6 +2363,10 @@ pub fn applyModalEffect(
             }
             try editor.cursorTo(ins.at + ins.text.len);
         },
+        .indent => |indent| try editor.indentLines(
+            .{ .start = indent.range.start, .end = indent.range.end },
+            indent.direction,
+        ),
         .replace => |replacement| {
             const ops = [_]commands_mod.EditOp{
                 .{ .delete = .{ .start = replacement.range.start, .end = replacement.range.end } },
@@ -1393,16 +2422,6 @@ pub fn applyModalEffect(
                 },
             ) catch "substitution applied";
         },
-        // The selection lives in EditorState, so the engine only says when
-        // to start and stop one.
-        .select_anchor => {
-            editor.setSelectionAnchor(editor.cursor);
-            return;
-        },
-        .select_clear => {
-            editor.clearSelection();
-            return;
-        },
     }
     try h.refreshDisplay();
 }
@@ -1425,6 +2444,11 @@ pub const OpenRequest = struct {
     harness: *harness_mod.Harness,
     highlight: **highlight_mod.Highlighter,
     buffers: *buffers_mod.Buffers,
+    /// Stable slot occupied by the active buffer. Switching only changes
+    /// this value; inactive buffers remain sorted in `buffers`.
+    active_slot: *usize,
+    /// Monotonic owner of slots assigned to newly opened files.
+    next_slot: *usize,
     extensions: *extensions_mod.Runtime,
     journal: *?*persistence_mod.Journal,
     unsaved: *bool,
@@ -1435,6 +2459,10 @@ pub const OpenRequest = struct {
     source_stamp: *?persistence_mod.SourceStamp,
     open_path: *?[]const u8,
     open_path_owned: *?[]u8,
+    project_root: []const u8 = ".",
+    python_environment: ?*const python_env_mod.Environment = null,
+    python_tools: ?*python_tools_mod.Runtime = null,
+    status_message: ?*[]const u8 = null,
 };
 
 /// Replaces the buffer with `path`, rebinds persistence, and re-points the
@@ -1532,6 +2560,47 @@ pub fn changedRange(old: []const u8, new: []const u8) struct { start: usize, old
     return .{ .start = start, .old_end = old_end, .new_end = new_end };
 }
 
+const FormatSaveOutcome = enum { unchanged, formatted, unsupported, unavailable, failed };
+
+fn formatBeforeSave(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    h: *harness_mod.Harness,
+    path: []const u8,
+    child_environ: ?*const std.process.Environ.Map,
+) FormatSaveOutcome {
+    const current = h.editor().buffer.bytes(allocator) catch return .failed;
+    defer allocator.free(current);
+    var result = formatter_mod.run(allocator, io, path, current, child_environ) catch |err| switch (err) {
+        error.UnsupportedLanguage => return .unsupported,
+        error.FormatterNotFound => return .unavailable,
+        else => return .failed,
+    };
+    defer result.deinit(allocator);
+    if (std.mem.eql(u8, current, result.bytes)) return .unchanged;
+
+    const range = changedRange(current, result.bytes);
+    var ops: [2]commands_mod.EditOp = undefined;
+    var count: usize = 0;
+    if (range.old_end > range.start) {
+        ops[count] = .{ .delete = .{ .start = range.start, .end = range.old_end } };
+        count += 1;
+    }
+    if (range.new_end > range.start) {
+        ops[count] = .{ .insert = .{ .at = range.start, .text = result.bytes[range.start..range.new_end] } };
+        count += 1;
+    }
+    const cursor = h.editor().cursor;
+    h.editor().applyTransaction(
+        .{ .ops = ops[0..count], .label = "format before save" },
+        .{ .undo_cursor = cursor, .redo_cursor = @min(cursor, result.bytes.len) },
+    ) catch return .failed;
+    h.editor().cursorTo(@min(cursor, result.bytes.len)) catch return .failed;
+    h.editor().clearSelection();
+    h.refreshDisplay() catch return .failed;
+    return .formatted;
+}
+
 /// Follow the file. Another nitro, an LLM, a formatter or `git checkout` wrote
 /// it, and the buffer adopts that content immediately — no prompt, because a
 /// prompt in this position is a modal dialog between the user and a tool they
@@ -1579,51 +2648,6 @@ pub fn adoptExternalChange(
     if (journal) |j| j.rebase(disk);
     return .reloaded;
 }
-/// Retakes the foreground buffer's session lock after the owning nitro
-/// session died and brings the buffer back onto the file so edits save
-/// again. A foreground buffer is not a `buffers.items` member — the runner
-/// mirrors its fields in session locals around the harness-owned
-/// `EditorState` — so the retake view borrows those; `retakeLock` mutates
-/// the state through one transaction (history rebinds itself after every
-/// value copy) and the mutated fields are written back here. Returns
-/// `recovered` on retake — whether the buffer now holds the dead session's
-/// WAL payload — and null when the lock is still held.
-fn retakeForeground(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    h: *harness_mod.Harness,
-    highlight: *highlight_mod.Highlighter,
-    journal: *?*persistence_mod.Journal,
-    journal_noted_gen: *u64,
-    unsaved: *bool,
-    read_only: *bool,
-    source_stamp: *?persistence_mod.SourceStamp,
-    path: []const u8,
-) !?bool {
-    var foreground = buffers_mod.Buffer{
-        .path = @constCast(path),
-        .state = h.editor_state,
-        .highlight = highlight,
-        .journal = journal.*,
-        .modified = unsaved.*,
-        .read_only = read_only.*,
-        .stamp = source_stamp.*,
-    };
-    switch (try foreground.retakeLock(allocator, io, source_read_limit)) {
-        .held => return null,
-        .retaken => |it| {
-            h.editor_state = foreground.state;
-            journal.* = foreground.journal;
-            read_only.* = foreground.read_only;
-            unsaved.* = foreground.modified;
-            source_stamp.* = foreground.stamp;
-            journal_noted_gen.* = h.editor().history.generation();
-            if (unsaved.*) if (journal.*) |j| j.note(&h.editor().buffer, journal_noted_gen.*);
-            try h.refreshDisplay();
-            return it.recovered;
-        },
-    }
-}
 
 /// Where the language server for the open document stands. `initializing`
 /// until its initialize response lands; a reused server is already `ready`.
@@ -1637,6 +2661,18 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     const cwd = directory[0..directory_len];
     const path = try std.fs.path.resolve(request.allocator, &.{ cwd, request.path });
     defer request.allocator.free(path);
+    if (isPythonPath(path)) {
+        if (request.python_tools) |tools| {
+            tools.ensure();
+            if (request.status_message) |status| {
+                switch (tools.status()) {
+                    .installing => status.* = "installing Python tools…",
+                    .failed => status.* = "Python tools install failed — need uv, npm, and network",
+                    .idle, .ready => {},
+                }
+            }
+        }
+    }
     if (request.buffer_index == null) if (request.open_path.*) |current| {
         const canonical = try std.fs.path.resolve(request.allocator, &.{ cwd, current });
         defer request.allocator.free(canonical);
@@ -1655,6 +2691,7 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     var next: buffers_mod.Buffer = undefined;
     const existing = request.buffer_index orelse request.buffers.find(path);
     const scratch = if (existing) |index| request.buffers.items.items[index].path == null else false;
+    const reload_parked = existing != null and !scratch;
     if (existing) |index| {
         next = request.buffers.items.orderedRemove(index);
     } else {
@@ -1671,26 +2708,24 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         const syntax = try createSyntax(request.allocator, request.io, request.extensions, path);
         errdefer syntax.destroy();
         syntax.provideFullSource(try request.allocator.dupe(u8, loaded.bytes));
-        // Another nitro session holding this file is not a reason to refuse it:
-        // reading is safe, only the write-ahead protocol needs the lock. Open it
-        // without a journal and let the runner disable saving.
-        var read_only = false;
-        const new_journal = persistence_mod.Journal.create(request.allocator, request.io, path, loaded.base_hash, true) catch |err| blk: {
-            if (err != error.AlreadyOpenElsewhere) return err;
-            read_only = true;
-            break :blk null;
-        };
+        // A journal is writable in memory even when another Nitro session is
+        // active. The save-time lock is acquired by `flush`, not by `create`.
+        const new_journal = try persistence_mod.Journal.create(request.allocator, request.io, path, loaded.base_hash, true);
         next = .{
             .path = null,
             .state = state,
             .highlight = syntax,
             .journal = new_journal,
             .modified = loaded.recovered,
-            .read_only = read_only,
+            .read_only = false,
             .stamp = persistence_mod.sourceStamp(request.io, path),
+            .tab_slot = request.next_slot.*,
         };
+        request.next_slot.* += 1;
     }
-    request.buffers.items.appendAssumeCapacity(.{
+    // The active state is parked at its old horizontal position. Inactive
+    // buffers are ordered by slot, so switching never changes tab geometry.
+    request.buffers.insertByTabSlot(.{
         .path = old_path,
         .state = request.harness.editor_state,
         .highlight = request.highlight.*,
@@ -1698,9 +2733,11 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         .modified = request.unsaved.*,
         .read_only = request.read_only.*,
         .stamp = request.source_stamp.*,
+        .tab_slot = request.active_slot.*,
     });
     request.harness.editor_state = next.state;
     transferred = true;
+    request.active_slot.* = next.tab_slot;
     request.highlight.* = next.highlight;
     request.highlight.*.observe(request.harness.editor());
     request.journal.* = next.journal;
@@ -1713,31 +2750,27 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     request.open_path.* = if (scratch) null else owned;
     if (scratch) request.allocator.free(owned);
     try request.harness.refreshDisplay();
-
-    // A parked buffer may have been sitting on stale text while an agent or
-    // another editor rewrote the file. Adopt it on the way in, for the same
-    // reason the foreground buffer does: the file is the shared truth.
-    if (!scratch) {
+    // A parked buffer keeps its local transaction history when the file's
+    // identity is unchanged. Atomic replacement saves swap the inode, so an
+    // actual external rewrite is adopted without prompting.
+    if (reload_parked) {
+        const stored = request.source_stamp.*;
         const current = persistence_mod.sourceStamp(request.io, path);
-        const moved = if (current) |now_stamp|
-            next.stamp == null or !now_stamp.eql(next.stamp.?)
+        const changed = if (current) |after|
+            if (stored) |before| !before.eql(after) else true
         else
             false;
-        if (moved) {
-            _ = adoptExternalChange(
-                request.allocator,
-                request.io,
-                request.harness,
-                request.highlight.*,
-                request.journal.*,
-                path,
-            );
-            request.source_stamp.* = current;
-            request.unsaved.* = false;
-        }
+        if (changed) switch (adoptExternalChange(request.allocator, request.io, request.harness, request.highlight.*, request.journal.*, path)) {
+            .reloaded, .unchanged => request.unsaved.* = false,
+            .failed => {},
+        };
+        request.source_stamp.* = current;
     }
 
     const language = request.extensions.language(path);
+    const python_tools_pending = isPythonPath(path) and
+        request.python_tools != null and
+        request.python_tools.?.status() != .ready;
     reuse: {
         // Re-point a server that already speaks this file's language instead of
         // paying for a fresh index: switching between two C files should not
@@ -1759,7 +2792,10 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         return .opened;
     }
     if (request.lsp.*) |client| deinitClient(client, request.allocator);
-    request.lsp.* = if (scratch) null else startLanguageServer(request.allocator, request.extensions, path);
+    request.lsp.* = if (scratch or python_tools_pending)
+        null
+    else
+        startLanguageServer(request.allocator, request.extensions, path, request.project_root, request.python_environment);
     request.lsp_language.* = if (language) |lang| lang.name else null;
     request.lsp_phase.* = .initializing;
 
@@ -1769,13 +2805,28 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
 fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extensions_mod.Runtime, path: []const u8) !*highlight_mod.Highlighter {
     if (extensions.language(path)) |language| {
         if (language.grammar) |grammar| {
-            const builtin = std.mem.eql(u8, grammar, "builtin:c");
+            const builtin: ?highlight_mod.Builtin = if (std.mem.eql(u8, grammar, "builtin:c"))
+                .c
+            else if (std.mem.eql(u8, grammar, "builtin:python"))
+                .python
+            else if (std.mem.eql(u8, grammar, "builtin:scheme"))
+                .scheme
+            else if (std.mem.eql(u8, grammar, "builtin:clojure"))
+                .clojure
+            else
+                null;
             var owned_query: ?[]u8 = null;
             defer if (owned_query) |query| allocator.free(query);
             const query = if (language.query.len != 0)
                 language.query
-            else if (builtin)
+            else if (builtin == .c)
                 @embedFile("../extensions/c/highlights.scm")
+            else if (builtin == .python)
+                @embedFile("../extensions/python/highlights.scm")
+            else if (builtin == .scheme)
+                @embedFile("../extensions/scheme/highlights.scm")
+            else if (builtin == .clojure)
+                @embedFile("../extensions/clojure/highlights.scm")
             else if (language.query_file) |query_path| blk: {
                 owned_query = std.Io.Dir.cwd().readFileAlloc(io, query_path, allocator, .limited(1024 * 1024)) catch |err| {
                     std.debug.print("nitro: highlighting query unavailable for {s}: {s}\n", .{ language.name, @errorName(err) });
@@ -1785,9 +2836,10 @@ fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extension
             } else null;
             if (query) |source| {
                 return highlight_mod.Highlighter.createGrammar(allocator, true, .{
-                    .library = if (builtin) null else grammar,
+                    .library = if (builtin == null) grammar else null,
                     .symbol = language.symbol,
                     .query = source,
+                    .builtin = builtin orelse .c,
                 }) catch |err| {
                     std.debug.print("nitro: highlighting unavailable for {s}: {s}\n", .{ language.name, @errorName(err) });
                     return highlight_mod.Highlighter.createGrammar(allocator, true, .{ .query = "" });
@@ -1798,39 +2850,184 @@ fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extension
     return highlight_mod.Highlighter.createGrammar(allocator, true, .{ .query = "" });
 }
 
-fn startLanguageServer(allocator: std.mem.Allocator, extensions: *extensions_mod.Runtime, path: []const u8) ?*lsp_mod.client.Client {
+/// Returns the live Chez client, spawning it on first use. Null when the
+/// interpreter is missing or the spawn fails (status explains).
+fn ensureSchemeClient(
+    allocator: std.mem.Allocator,
+    child_environ: ?*const std.process.Environ.Map,
+    slot: *?*scheme_mod.Client,
+    status_message: *[]const u8,
+) ?*scheme_mod.Client {
+    if (slot.*) |client| return client;
+    const client = scheme_mod.Client.spawn(allocator, child_environ) catch |err| {
+        status_message.* = switch (err) {
+            error.InterpreterNotFound => "no scheme interpreter found (install chez)",
+            else => "scheme client failed to start",
+        };
+        return null;
+    };
+    slot.* = client;
+    _ = client.ping() catch 0;
+    status_message.* = "starting scheme repl…";
+    return client;
+}
+
+fn ensureClojureClient(
+    allocator: std.mem.Allocator,
+    child_environ: ?*const std.process.Environ.Map,
+    slot: *?*clojure_mod.Client,
+    status_message: *[]const u8,
+) ?*clojure_mod.Client {
+    if (slot.*) |client| return client;
+    const client = clojure_mod.Client.spawn(allocator, child_environ) catch |err| {
+        status_message.* = switch (err) {
+            error.InterpreterNotFound => "no Babashka/Clojure runtime found (install bb)",
+            else => "Clojure client failed to start",
+        };
+        return null;
+    };
+    slot.* = client;
+    _ = client.ping() catch 0;
+    status_message.* = "starting Clojure repl…";
+    return client;
+}
+
+fn startLanguageServer(
+    allocator: std.mem.Allocator,
+    extensions: *extensions_mod.Runtime,
+    path: []const u8,
+    project_root: []const u8,
+    python_environment: ?*const python_env_mod.Environment,
+) ?*lsp_mod.client.Client {
     const language = extensions.language(path) orelse return null;
     if (language.server.len == 0) return null;
     const uri = fileUriFor(allocator, path) catch return null;
     defer allocator.free(uri);
+    // Client.initialize derives rootUri from the URI it was initialized with.
+    // Point it at a harmless child of the actual project root, then switch to
+    // the document URI when the handshake completes.
+    const root_marker = std.fmt.allocPrint(allocator, "{s}{s}.nitro-lsp-root", .{
+        project_root,
+        if (std.mem.endsWith(u8, project_root, "/")) "" else "/",
+    }) catch return null;
+    defer allocator.free(root_marker);
+    const init_uri = fileUriFor(allocator, root_marker) catch return null;
+    defer allocator.free(init_uri);
     const client = allocator.create(lsp_mod.client.Client) catch return null;
-    client.* = lsp_mod.client.Client.init(allocator, uri, language.name) catch {
+    client.* = lsp_mod.client.Client.init(allocator, init_uri, language.name) catch {
         allocator.destroy(client);
         return null;
     };
-    const argv = allocator.dupe([]const u8, language.server) catch {
+
+    const builtin_python = isPythonPath(path) and language.server.len == 2 and
+        std.mem.eql(u8, language.server[0], "pyright-langserver") and
+        std.mem.eql(u8, language.server[1], "--stdio");
+    var selected: ?*const python_env_mod.LspCommand = null;
+    if (builtin_python) if (python_environment) |environment| {
+        // Discovery order is pyright, then pylsp. The first available command
+        // is preferred, while an environment containing only pylsp remains
+        // fully usable.
+        for (environment.lsp_commands) |*command| {
+            selected = command;
+            break;
+        }
+    };
+    var derived_program: ?[]u8 = null;
+    defer if (derived_program) |program| allocator.free(program);
+    var argv_len = language.server.len;
+    if (selected) |command| argv_len = 1 + command.args.len;
+    var argv = allocator.alloc([]const u8, argv_len) catch {
         deinitClient(client, allocator);
         return null;
     };
     defer allocator.free(argv);
-    const managed = std.mem.concatWithSentinel(allocator, u8, &.{ extensions.server_bin, language.server[0] }, 0) catch {
+    if (selected) |command| {
+        argv[0] = command.program;
+        for (command.args, 1..) |arg, i| argv[i] = arg;
+    } else {
+        @memcpy(argv, language.server);
+        if (builtin_python) {
+            var program: []const u8 = language.server[0];
+            if (environmentValue("NITRO_PYRIGHT")) |override| {
+                program = override;
+            } else if (python_environment) |environment| {
+                if (environment.project_kind != .global) {
+                    derived_program = std.fmt.allocPrint(
+                        allocator,
+                        "{s}/bin/pyright-langserver",
+                        .{environment.python_root},
+                    ) catch null;
+                    if (derived_program) |candidate| {
+                        if (executableExists(allocator, candidate)) {
+                            program = candidate;
+                        } else {
+                            allocator.free(candidate);
+                            derived_program = null;
+                            const pylsp = std.fmt.allocPrint(
+                                allocator,
+                                "{s}/bin/pylsp",
+                                .{environment.python_root},
+                            ) catch null;
+                            if (pylsp) |fallback| {
+                                if (executableExists(allocator, fallback)) {
+                                    derived_program = fallback;
+                                    program = fallback;
+                                } else {
+                                    allocator.free(fallback);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            argv[0] = program;
+        }
+    }
+    var command_name = argv[0];
+    var managed = std.mem.concatWithSentinel(allocator, u8, &.{ extensions.server_bin, command_name }, 0) catch {
         deinitClient(client, allocator);
         return null;
     };
     defer allocator.free(managed);
-    if (std.mem.indexOfScalar(u8, language.server[0], '/') == null) {
-        if (std.c.access(managed, 1) == 0) argv[0] = managed;
+    if (std.mem.indexOfScalar(u8, command_name, '/') == null and std.c.access(managed, 1) == 0) {
+        argv[0] = managed;
+        command_name = managed;
+    } else if (builtin_python and std.mem.eql(u8, command_name, "pyright-langserver")) {
+        allocator.free(managed);
+        managed = std.mem.concatWithSentinel(
+            allocator,
+            u8,
+            &.{ project_root, if (std.mem.endsWith(u8, project_root, "/")) "" else "/", "tools/lsp/node_modules/.bin/pyright-langserver" },
+            0,
+        ) catch {
+            deinitClient(client, allocator);
+            return null;
+        };
+        if (std.c.access(managed, 1) == 0) {
+            argv[0] = managed;
+            command_name = managed;
+        }
     }
     client.spawn(argv) catch |err| {
-        std.debug.print("nitro: {s} language server unavailable ({s}); install {s} or configure editor.language\n", .{ language.name, @errorName(err), language.server[0] });
+        std.debug.print(
+            "nitro: {s} language server unavailable ({s}); install {s} or configure editor.language\n",
+            .{ language.name, @errorName(err), command_name },
+        );
         deinitClient(client, allocator);
         return null;
     };
-    client.initialize() catch {
+    client.initialize() catch |err| {
+        std.debug.print("nitro: {s} language server initialization could not be queued ({s})\n", .{
+            language.name,
+            @errorName(err),
+        });
         deinitClient(client, allocator);
         return null;
     };
+    // Keep the configured language declaration as the reuse identity; the
+    // actual selected executable is deliberately an owned environment detail.
     client.command = language.server;
+    std.debug.print("nitro: {s} language server starting via {s}\n", .{ language.name, command_name });
     return client;
 }
 
@@ -2279,8 +3476,276 @@ fn nowNs(io: std.Io) u64 {
     return @intCast(t.nanoseconds);
 }
 
+fn paneKindIndex(kind: panes_mod.PaneKind) usize {
+    return switch (kind) {
+        .editor => 0,
+        .terminal => 1,
+        .file_tree => 2,
+        .chat => 3,
+    };
+}
+
+fn paneFontPx(slot: *const WorkspaceChrome, kind: panes_mod.PaneKind, base: f32) f32 {
+    const value = slot.pane_font_px[paneKindIndex(kind)];
+    return if (value > 0 and std.math.isFinite(value)) value else base;
+}
+
+fn paneLayoutFontPx(slot: *const WorkspaceChrome, kind: panes_mod.PaneKind, base: f32) u32 {
+    return @max(1, @as(u32, @intFromFloat(@round(paneFontPx(slot, kind, base)))));
+}
+
+fn chromeFontPx(slot: *const WorkspaceChrome, base: f32) f32 {
+    return if (slot.chrome_font_px > 0 and std.math.isFinite(slot.chrome_font_px))
+        slot.chrome_font_px
+    else
+        base;
+}
+
+fn chromeLayoutFontPx(slot: *const WorkspaceChrome, base: f32) u32 {
+    return @max(1, @as(u32, @intFromFloat(@round(chromeFontPx(slot, base)))));
+}
+
+fn currentPaneKind(
+    terminal: *const terminal_mod.Terminal,
+    file_tree: *const file_tree_mod.FileTree,
+    pane_tree: *const panes_mod.PaneTree,
+) panes_mod.PaneKind {
+    if (terminal.focused) return .terminal;
+    if (file_tree.focused) return .file_tree;
+    return pane_tree.activeKind();
+}
+
+fn showBufferPicker(
+    allocator: std.mem.Allocator,
+    picker: *picker_mod.Picker,
+    buffers: *const buffers_mod.Buffers,
+) !void {
+    var entries: std.ArrayList(picker_mod.Entry) = .empty;
+    defer entries.deinit(allocator);
+    for (buffers.items.items, 0..) |buffer, i| {
+        const detail: []const u8 = if (buffer.modified) "[+]" else "open";
+        try entries.append(allocator, .{
+            .text = buffer.path orelse "[untitled]",
+            .detail = detail,
+            .id = @intCast(i),
+        });
+    }
+    try picker.show(.buffers, entries.items);
+}
+
+fn recordShellCommand(allocator: std.mem.Allocator, history: *std.ArrayList([]u8), command: []const u8) !void {
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    if (trimmed.len == 0) return error.EmptyCommand;
+    var index: usize = 0;
+    while (index < history.items.len) : (index += 1) {
+        if (std.mem.eql(u8, history.items[index], trimmed)) {
+            allocator.free(history.orderedRemove(index));
+            break;
+        }
+    }
+    try history.append(allocator, try allocator.dupe(u8, trimmed));
+    if (history.items.len > 128) allocator.free(history.orderedRemove(0));
+}
+
+fn showShellCommandPicker(
+    allocator: std.mem.Allocator,
+    picker: *picker_mod.Picker,
+    history: *const std.ArrayList([]u8),
+) !void {
+    var entries: std.ArrayList(picker_mod.Entry) = .empty;
+    defer entries.deinit(allocator);
+    var index = history.items.len;
+    while (index > 0) {
+        index -= 1;
+        try entries.append(allocator, .{ .text = history.items[index], .detail = "shell" });
+    }
+    try picker.show(.shell_commands, entries.items);
+}
+
+fn startShellCommand(terminal: *terminal_mod.Terminal, command: []const u8, cwd: []const u8) !void {
+    _ = try terminal.openProcessTab(.{
+        .title = "shell command",
+        .command = command,
+        .cwd = cwd,
+        .shell_command = true,
+    });
+    terminal.visible = true;
+    terminal.focused = false;
+}
+
+fn inactiveBufferIndexForSlot(buffers: *const buffers_mod.Buffers, slot: usize) ?usize {
+    for (buffers.items.items, 0..) |buffer, index| {
+        if (buffer.tab_slot == slot) return index;
+    }
+    return null;
+}
+
+fn terminalGlobalEvent(event: harness_mod.InputEvent) bool {
+    return switch (event) {
+        // These commands belong to Nitro, even while the PTY owns ordinary
+        // text. Keeping them outside the terminal is what makes a terminal
+        // an editor pane rather than a keyboard trap.
+        .picker_files,
+        .picker_buffers,
+        .buffer_history_previous,
+        .buffer_history_next,
+        .palette,
+        .file_tree_toggle,
+        .tree_create_file,
+        .tree_create_directory,
+        .tree_navigate_back,
+        .tree_navigate_forward,
+        .tree_open_directory,
+        .workspace_switch,
+        .workspace_picker,
+        .run_shell_command,
+        .run_last_shell_command,
+        .terminal_toggle,
+        .terminal_new_tab,
+        .buffer_close,
+        .font_increase,
+        .font_decrease,
+        .font_reset,
+        .font_increase_all,
+        .font_decrease_all,
+        .font_reset_all,
+        .pane_fullscreen,
+        .pane_split_vertical,
+        .pane_split_horizontal,
+        .pane_close,
+        .pane_focus_left,
+        .pane_focus_down,
+        .pane_focus_up,
+        .pane_focus_right,
+        .pane_swap_left,
+        .pane_swap_down,
+        .pane_swap_up,
+        .pane_swap_right,
+        => true,
+        else => false,
+    };
+}
+
+/// Some global commands need the current terminal identity while they are
+/// handled: zoom must know that the terminal is the active pane, and a direct
+/// workspace switch must save that workspace's terminal focus before loading
+/// the destination slot. Neither command is forwarded to the PTY.
+fn terminalGlobalEventKeepsFocus(event: harness_mod.InputEvent) bool {
+    return switch (event) {
+        .workspace_switch,
+        .font_increase,
+        .font_decrease,
+        .font_reset,
+        .font_increase_all,
+        .font_decrease_all,
+        .font_reset_all,
+        => true,
+        else => false,
+    };
+}
+
+/// A few editor chords have useful shell meanings. They keep their editor
+/// mapping outside a terminal, but a focused PTY gets the corresponding Meta
+/// byte sequence instead.
+fn terminalEventOverridesGlobal(event: harness_mod.InputEvent) bool {
+    return switch (event) {
+        .pane_fullscreen => true, // M-f: readline forward-word
+        else => false,
+    };
+}
+
+fn localClockLabel(buf: []u8) []const u8 {
+    var raw: time_c.time_t = time_c.time(null);
+    var local: time_c.struct_tm = undefined;
+    if (time_c.localtime_r(&raw, &local) == null) return "--:--";
+    return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}", .{
+        @as(u32, @intCast(local.tm_hour)),
+        @as(u32, @intCast(local.tm_min)),
+    }) catch "--:--";
+}
+
 fn sdlWindow(p: *const platform_mod.Platform) *platform_mod.c.SDL_Window {
     return @ptrCast(@alignCast(p.window()));
+}
+fn createTreeEntryNamed(io: std.Io, tree: *file_tree_mod.FileTree, directory: bool, name: []const u8) !void {
+    const selected_id = tree.selectedId() orelse tree.root() orelse return error.NoTreeRoot;
+    const selected = tree.node(selected_id) orelse return error.NoTreeRoot;
+    const parent = if (selected.kind == .directory)
+        selected.path
+    else
+        std.fs.path.dirname(selected.path) orelse ".";
+    const trimmed = std.mem.trim(u8, name, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, ".") or std.mem.eql(u8, trimmed, "..") or
+        std.mem.indexOfScalar(u8, trimmed, '/') != null or std.mem.indexOfScalar(u8, trimmed, '\\') != null)
+        return error.InvalidName;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = if (std.mem.eql(u8, parent, "."))
+        std.fmt.bufPrint(&path_buf, "./{s}", .{trimmed}) catch return error.NameTooLong
+    else
+        std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ parent, trimmed }) catch return error.NameTooLong;
+    if (directory) {
+        try std.Io.Dir.cwd().createDir(io, path, .default_dir);
+    } else {
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+        file.close(io);
+    }
+}
+
+/// Creates the exact non-matching query accepted from the file picker. An
+/// exclusive create makes a concurrent file appearing after the scan safe:
+/// PathAlreadyExists is still a successful open request.
+fn createPickerFile(io: std.Io, path: []const u8) !void {
+    var file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| {
+        if (err == error.PathAlreadyExists) return;
+        return err;
+    };
+    file.close(io);
+}
+
+test "a missing file-picker query creates an empty file" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory_len = try tmp.dir.realPath(testing.io, &directory);
+    const path = try std.mem.concat(a, u8, &.{ directory[0..directory_len], "/created.py" });
+    defer a.free(path);
+
+    try createPickerFile(testing.io, path);
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, path, .{});
+    try testing.expectEqual(std.Io.File.Kind.file, stat.kind);
+    try testing.expectEqual(@as(u64, 0), stat.size);
+
+    // A scan/result race is still an open request, not a creation error.
+    try createPickerFile(testing.io, path);
+    const second_stat = try std.Io.Dir.cwd().statFile(testing.io, path, .{});
+    try testing.expectEqual(@as(u64, 0), second_stat.size);
+}
+
+/// Starts one asynchronous tree refresh for the history's current directory.
+/// The old model stays visible while the new scan arrives, and only the
+/// matching refresh id is allowed to replace it. Picker scanning is separate,
+/// so changing directories never corrupts Ctrl-P's cache.
+fn restartTreeRefresh(
+    tree: *file_tree_mod.FileTree,
+    scan: *picker_mod.FileScan,
+    history: *const TreeHistory,
+    refresh_id: *file_tree_mod.RefreshId,
+    refresh_active: *bool,
+) !void {
+    if (refresh_active.*) {
+        _ = tree.cancelRefresh(refresh_id.*);
+        refresh_active.* = false;
+    }
+    const next_id = try tree.beginRefresh(history.current());
+    errdefer {
+        _ = tree.cancelRefresh(next_id);
+        refresh_active.* = false;
+    }
+    try scan.rescanRoot(history.current());
+    refresh_id.* = next_id;
+    refresh_active.* = true;
 }
 
 /// Display refresh for the photon estimate; falls back to 60 Hz when the
@@ -2441,11 +3906,147 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var font = try outline_mod.Font.init(allocator, font_bytes, options.font_px);
     defer font.deinit();
     // The exact (possibly fractional) size the outlines are scaled to;
-    // `layout_font_px` is its rounded twin, which the line-height and caret
-    // arithmetic uses so rows stay on whole pixels. Ctrl+= / Ctrl+- move both.
+    // `layout_font_px` is the editor pane's rounded twin. Shared chrome has a
+    // workspace-owned scale: pane zoom cannot resize it, while workspace-wide
+    // zoom changes it together with every pane.
     const initial_font_px = @as(f32, @floatFromInt(options.font_px)) * options.zoom;
-    var view_font_px = initial_font_px;
-    font.setPixelHeight(view_font_px);
+    // Every workspace owns a distinct pane tree. The first workspace starts
+    // with the default editor/chat/file layout; later workspaces deep-clone
+    // whichever layout was active on their first visit.
+    var workspace_slots: [panes_mod.max_workspaces]WorkspaceChrome = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    var workspace_layouts = try panes_mod.WorkspaceLayouts.init(allocator);
+    defer workspace_layouts.deinit();
+    var pane_tree = workspace_layouts.current();
+    try pane_tree.split(.vertical, .chat);
+    _ = try pane_tree.focusDirection(.left);
+    try pane_tree.split(.vertical, .file_tree);
+    _ = try pane_tree.focusDirection(.left);
+    // -- live Chez Scheme client -----------------------------------------
+    // Spawned lazily on the first scheme command. One pending request (the
+    // latest wins) and one rendered result anchored to its form's last line;
+    // any document edit drops the result via the generation guard.
+    var scheme_client: ?*scheme_mod.Client = null;
+    const SchemePending = struct { id: i64, line: usize };
+    var scheme_pending: ?SchemePending = null;
+    const SchemeResultState = struct { generation: u64, line: usize, ok: bool, text: []u8 };
+    var scheme_result: ?SchemeResultState = null;
+    var scheme_result_spring = spring_mod.Spring.init(0, .{});
+    var clojure_client: ?*clojure_mod.Client = null;
+    const ClojurePending = struct { id: i64, line: usize };
+    var clojure_pending: ?ClojurePending = null;
+    const ClojureResultState = struct { generation: u64, line: usize, ok: bool, text: []u8 };
+    var clojure_result: ?ClojureResultState = null;
+    var clojure_result_spring = spring_mod.Spring.init(0, .{});
+    defer {
+        if (scheme_client) |sc| sc.deinit();
+        if (scheme_result) |r| allocator.free(r.text);
+        if (clojure_client) |cc| cc.deinit();
+        if (clojure_result) |r| allocator.free(r.text);
+    }
+    var file_tree = file_tree_mod.FileTree.init(allocator);
+    defer file_tree.deinit();
+    const initial_tree_path = try std.fs.path.resolve(allocator, &.{"."});
+    var tree_history = try TreeHistory.init(allocator, initial_tree_path);
+    defer tree_history.deinit();
+    allocator.free(initial_tree_path);
+    var tree_refresh_id = file_tree.beginRefresh(tree_history.current()) catch 0;
+    var tree_refresh_active = tree_refresh_id != 0;
+    var file_tree_width_px: f32 = file_tree_panel_width_px;
+
+    const project_root = projectRootForPath(options.file_path orelse ".");
+    var terminal = try terminal_mod.Terminal.init(allocator, .{});
+    defer terminal.deinit();
+    var terminal_runtime = terminal_runtime_mod.Runtime.init(allocator);
+    defer terminal_runtime.deinit();
+    terminal.setAdapter(terminal_runtime.adapter());
+    _ = terminal.openTab("terminal") catch {};
+    workspace_slots[0] = .{
+        .initialized = true,
+        .tree_visible = file_tree.isVisible(),
+        .tree_focused = file_tree.focused,
+        .terminal_tab = terminal.activeTabId(),
+        .terminal_visible = terminal.isVisible(),
+        .terminal_focused = terminal.isFocused(),
+        .pane_font_px = .{ initial_font_px, initial_font_px, initial_font_px, initial_font_px },
+        .chrome_font_px = initial_font_px,
+        .tree_width_px = file_tree_width_px,
+    };
+    var active_workspace: usize = 0;
+    var chrome_layout_font_px = chromeLayoutFontPx(&workspace_slots[0], initial_font_px);
+    var project_context = try project_context_mod.ProjectContext.init(allocator, project_root, .{});
+    defer project_context.deinit();
+    var context_scan = project_context.beginScan();
+    _ = context_scan.finish();
+
+    var agent = try agent_chat_mod.Interaction.init(allocator);
+    defer agent.deinit();
+    var agent_prompt_open = false;
+    var agent_request_id: i64 = 0;
+    var agent_document_generation: u64 = 0;
+    var agent_prompt_surface: agent_chat_mod.Surface = .@"inline";
+    var agent_workspace_slot: usize = 0;
+    var agent_workspace = agent_workspace_mod.Workspace.init();
+    defer agent_workspace.deinit();
+    var workspace_seen_edit_revision: u64 = 0;
+
+    var remote_workspace: ?remote_workspace_mod.Workspace = null;
+    if (environmentValue("NITRO_REMOTE_TARGET")) |target_text| {
+        if (remote_workspace_mod.parseTarget(allocator, target_text)) |target| {
+            remote_workspace = remote_workspace_mod.Workspace.init(allocator, target);
+        } else |_| {}
+    }
+    defer if (remote_workspace) |*workspace| workspace.deinit();
+    var remote_callback_context: u8 = 0;
+    var remote_runtime: ?remote_runtime_mod.Runtime = null;
+    if (remote_workspace) |*workspace| {
+        remote_runtime = remote_runtime_mod.Runtime.init(allocator, workspace, .{
+            .context = @ptrCast(&remote_callback_context),
+            .executeFn = remoteWorkerExecute,
+        });
+        remote_runtime.?.start() catch {
+            remote_runtime = null;
+        };
+    }
+    defer if (remote_runtime) |*runtime| runtime.deinit();
+    var remote_connect_prompt: RemoteConnectPrompt = .{};
+    var create_prompt: CreatePrompt = .{};
+    var shell_history: std.ArrayList([]u8) = .empty;
+    defer {
+        for (shell_history.items) |command| allocator.free(command);
+        shell_history.deinit(allocator);
+    }
+
+    var python_tooling = python_tools_mod.Runtime.init(allocator, io, options.child_environ);
+    defer python_tooling.deinit();
+    var python_environment: ?python_env_mod.Environment = null;
+    defer if (python_environment) |*environment| environment.deinit();
+    {
+        // Filesystem observations happen once during setup; the frame loop
+        // consumes only the owned discovery result.
+        const has_uv_lock = observedProjectEntry(allocator, io, project_root, "uv.lock");
+        const has_pyproject = observedProjectEntry(allocator, io, project_root, "pyproject.toml");
+        const has_dot_venv = observedProjectEntry(allocator, io, project_root, ".venv");
+        const has_venv = observedProjectEntry(allocator, io, project_root, "venv");
+        var uv_python_path: ?[]u8 = null;
+        defer if (uv_python_path) |path| allocator.free(path);
+        if ((has_uv_lock or has_pyproject) and has_dot_venv) {
+            uv_python_path = std.fs.path.join(allocator, &.{ project_root, ".venv", "bin", "python" }) catch null;
+        }
+        const python_input: python_env_mod.DiscoveryInput = .{
+            .project_root = project_root,
+            .has_uv_lock = has_uv_lock,
+            .has_pyproject = has_pyproject,
+            .has_dot_venv = has_dot_venv,
+            .has_venv = has_venv,
+            .explicit_interpreter = environmentValue("NITRO_PYTHON"),
+            .uv_python = if (uv_python_path) |path| .{ .exit_code = 0, .stdout = path } else null,
+            .global_python = .{ .exit_code = 0, .stdout = "python3" },
+            .pyright_path = environmentValue("NITRO_PYRIGHT"),
+            .pylsp_path = environmentValue("NITRO_PYLSP"),
+        };
+        python_environment = python_env_mod.discover(allocator, python_input) catch null;
+    }
+    font.setPixelHeight(paneFontPx(&workspace_slots[0], .editor, initial_font_px));
     try renderer.uploadOutlines(font.curves);
 
     var h = harness_mod.Harness.init(allocator);
@@ -2467,14 +4068,25 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var batcher = batcher_mod.Batcher.init(frame_arena.allocator());
     defer batcher.deinit();
     var captured_frame: i64 = -1;
-    // Overlay picker (Ctrl+P files, M-x commands). Its directory scan runs
+    // Overlay picker (M-q files, M-x commands). Its directory scan runs
     // on a worker thread for the whole session and streams into the picker
-    // through per-frame `poll` chunks, so Ctrl+P never blocks on a tree
+    // through per-frame `poll` chunks, so M-q never blocks on a tree
     // walk; the scan state doubles as the session's file cache.
     var picker = picker_mod.Picker.init(allocator);
     defer picker.deinit();
     var scan = try picker_mod.FileScan.create(allocator, io, ".", true);
     defer scan.destroy();
+    var tree_scan = try picker_mod.FileScan.create(allocator, io, tree_history.current(), true);
+    defer tree_scan.destroy();
+    // Project-wide text search (M-c). Same worker discipline as `scan`:
+    // the walk and per-file matching run off the frame thread and stream
+    // in through per-frame `poll` chunks.
+    var search_scan = try picker_mod.SearchScan.create(allocator, io, ".", true);
+    defer search_scan.destroy();
+    // Last query the search scan was started with, so a keystroke only
+    // restarts the worker when the query actually changed.
+    var search_seen: std.ArrayList(u8) = .empty;
+    defer search_seen.deinit(allocator);
     // Non-modal find bar (Ctrl+F). State lives in `find.zig` like the
     // picker's does; the runner owns bindings, cursor jumps and drawing.
     var find = find_mod.Find.init(allocator);
@@ -2482,12 +4094,23 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // Transient one-line message shown in the status bar (a refused switch, a
     // command that did something invisible). Cleared by the next keystroke.
     var status_message: []const u8 = "";
+    var status_seen: []const u8 = "";
+    var status_deadline_ns: u64 = 0;
+    var status_select_drag = false;
+    var status_selection_start: usize = 0;
+    var status_selection_end: usize = 0;
     // Path of the document actually in the buffer. Starts as the session's
     // --file and follows a picker-opened file, so the status bar never names
     // a file the buffer no longer holds. Owned when it differs from options.
     var open_path: ?[]const u8 = options.file_path;
     var open_path_owned: ?[]u8 = null;
     defer if (open_path_owned) |owned| allocator.free(owned);
+    // The initial untitled editor sits after real files. Real files receive
+    // monotonic slots; switching only changes which slot is active.
+    var active_tab_slot: usize = if (options.file_path != null) 0 else std.math.maxInt(usize);
+    var next_tab_slot: usize = if (options.file_path != null) 1 else 0;
+    var buffer_history = try BufferHistory.init(allocator, active_tab_slot);
+    defer buffer_history.deinit();
     var picker_accepts: u64 = 0;
     var palette_runs: u64 = 0;
     var files_opened: u64 = 0;
@@ -2500,6 +4123,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // an operator would consume — a selection that draws one span and deletes
     // another is worse than none.
     var visual_span: ?modal_mod.Effect.Range = null;
+    // Visual-block mode keeps independent line ranges; unlike the ordinary
+    // selection span, these are already resolved for the document being shown.
+    var visual_block_anchor: ?modal_mod.Point = null;
+    var visual_blocks: []const modal_mod.Effect.Range = &.{};
     const script_actions: ?[]const ScriptAction = if (options.script) |spec|
         try parseScript(allocator, spec, bindings.items)
     else
@@ -2519,6 +4146,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var mouse_drag_active = false;
     var mouse_drag_moved = false;
     var mouse_anchor_offset: usize = 0;
+    var tree_resize_drag = false;
+    var tree_resize_offset: f32 = 0;
     var cursor_x_spring = spring_mod.Spring.init(0, .{});
     var cursor_y_spring = spring_mod.Spring.init(0, .{});
     // Staging borrows `h`'s editor (a stable pointer into the Harness local),
@@ -2559,8 +4188,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // successful explicit save. This — not a generation comparison — is the
     // dirty signal, so a recovered session is correctly marked modified.
     var unsaved = false;
-    // The open file loaded, but another nitro session owns writing it, so this
-    // session must not run the write-ahead protocol against the same WAL.
+    // `read_only` remains in the runner summary for compatibility, but every
+    // file-backed buffer is writable in memory. Save-time contention is
+    // reported by `Journal.flush` instead of changing this state.
     var read_only = false;
     // Identity of the source as this session last saw it, so a write by anyone
     // else is distinguishable from our own save.
@@ -2585,6 +4215,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // A blinking caret is the only periodic redraw an untouched editor has.
     const caret_blink = extensions.caret_blink;
     var close_confirm_gen: ?u64 = null;
+    var close_prompt_open = false;
+    var close_prompt_choice: ClosePromptChoice = .yes;
+    var close_save_then_quit = false;
     var save_requested = false;
     var explicit_saves: u64 = 0;
     var unsaved_close_discards: u64 = 0;
@@ -2625,22 +4258,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // holds its command-layer copy.
         highlight.provideFullSource(loaded.bytes);
 
-        // A file another nitro already owns still opens; only writing is off.
-        journal = persistence_mod.Journal.create(
+        // Journals are writable in memory even when another Nitro session is
+        // active. The save-time lock is acquired by `flush`, not by `create`.
+        journal = try persistence_mod.Journal.create(
             allocator,
             io,
             path,
             loaded.base_hash,
             true,
-        ) catch |err| blk: {
-            if (err != error.AlreadyOpenElsewhere) return err;
-            read_only = true;
-            std.debug.print(
-                "nitro: {s} is open in another nitro session — opened read-only\n",
-                .{path},
-            );
-            break :blk null;
-        };
+        );
         journal_noted_gen = h.editor().history.generation();
         source_stamp = persistence_mod.sourceStamp(io, path);
         // A recovered buffer differs from the bytes still on disk: pin it so
@@ -2661,9 +4287,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // Live `stream_demo` edit, pre-staged at the user's current cursor so all
     // staging-buffer growth happens before the frame loop.
 
-    // LSP client (Phase 3): attached only for C-family files when a server
-    // binary can be spawned. Everything below runs through the client's
-    // non-blocking API; the frame thread never waits on the server.
+    // LSP client (Phase 3): attached for every configured language when a
+    // server binary can be spawned. Everything below runs through the
+    // client's non-blocking API; the frame thread never waits on the server.
     const lsp_debounce_ns: u64 = 300 * std.time.ns_per_ms;
     // How often the open file's identity is re-checked. Fast enough that an
     // agent's write lands while the user is still looking at it, slow enough
@@ -2682,9 +4308,48 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var diag_spans: []DiagSpan = &.{};
     var diag_gen: u64 = 0;
     var lsp_diag_frames: u64 = 0;
+    var definition_request_id: i64 = 0;
+    var definition_request_generation: u64 = 0;
+    var lsp_restart_requested = false;
     defer allocator.free(diag_spans);
-    defer if (lsp_client) |c| deinitClient(c, allocator);
-    if (open_path) |path| lsp_client = startLanguageServer(allocator, &extensions, path);
+    defer if (lsp_client) |client| deinitClient(client, allocator);
+    if (open_path) |path| {
+        lsp_language = if (extensions.language(path)) |language| language.name else null;
+        if (isPythonPath(path)) {
+            python_tooling.ensure();
+            status_message = "installing Python tools…";
+        } else {
+            lsp_client = startLanguageServer(
+                allocator,
+                &extensions,
+                path,
+                project_root,
+                if (python_environment) |*environment| environment else null,
+            );
+            if (lsp_client == null) lsp_phase = .failed;
+        }
+    }
+    // Lisp-family files prewarm their evaluator before the frame loop.
+    // Process creation never lands in the first M-e input latency sample.
+    if (open_path) |path| {
+        if (extensions.language(path)) |language| {
+            if (std.mem.eql(u8, language.name, "scheme")) {
+                _ = ensureSchemeClient(
+                    allocator,
+                    options.child_environ,
+                    &scheme_client,
+                    &status_message,
+                );
+            } else if (std.mem.eql(u8, language.name, "clojure")) {
+                _ = ensureClojureClient(
+                    allocator,
+                    options.child_environ,
+                    &clojure_client,
+                    &status_message,
+                );
+            }
+        }
+    }
     // AI sidecar (Phase 4): explicit configuration enables real requests.
     // The child pipes are owned by a worker; the frame thread touches only
     // fixed SPSC events. A dead sidecar disables completion for this session.
@@ -2793,12 +4458,35 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var ghost_alpha_peak: f32 = 0;
     var ghost_alpha_last: f32 = 0;
     var ghost_accepted = false;
+    // The top metrics strip is for tests and captures: scripted/benchmark
+    // runs (--frames) draw it, interactive sessions give the rows back to
+    // the document. The same numbers are printed to stderr at exit either way.
+    const metrics_shown = options.max_frames != null;
 
     while (true) {
         if (options.max_frames) |cap| {
             if (frames >= cap) break;
         }
+        chrome_layout_font_px = chromeLayoutFontPx(&workspace_slots[active_workspace], initial_font_px);
+        font.tab_columns = if (open_path) |path| if (extensions.language(path)) |language| language.tab_width else extensions.tab_width else extensions.tab_width;
         const frame_start = nowNs(io);
+        if (status_message.len == 0) {
+            status_seen = "";
+            status_deadline_ns = 0;
+            status_select_drag = false;
+            status_selection_start = 0;
+            status_selection_end = 0;
+        } else if (!std.mem.eql(u8, status_message, status_seen)) {
+            status_seen = status_message;
+            status_deadline_ns = frame_start + 3 * std.time.ns_per_s;
+            status_select_drag = false;
+            status_selection_start = 0;
+            status_selection_end = 0;
+        } else if (status_deadline_ns != 0 and frame_start >= status_deadline_ns) {
+            status_message = "";
+            status_seen = "";
+            status_deadline_ns = 0;
+        }
         const animation_dt = animationDeltaSeconds(previous_animation_ns, frame_start);
         previous_animation_ns = frame_start;
         const pre = events.items.len;
@@ -2847,7 +4535,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 demo_frames += len;
             }
         }
-        platform.bindings_enabled = !picker.open and !find.isOpen() and modal.mode != .command_line;
+        platform.bindings_enabled = !picker.open and !find.isOpen() and remote_connect_prompt.kind == null and create_prompt.kind == null and modal.mode != .command_line;
         platform.binding_mode = if (modal.enabled) @tagName(modal.mode) else "insert";
         const pumped = platform.pump(&events, &text_buf);
         var quit_requested = pumped.quit;
@@ -2864,6 +4552,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         var manual_completion = false;
         var event_index = pre;
         while (event_index < events.items.len) : (event_index += 1) {
+            // A structure-aware edit must see all earlier events from this
+            // SDL batch (e.g. typing a colon and immediately pressing Enter).
+            _ = try h.run();
             const event = events.items[event_index];
             // A wheel gesture intentionally releases cursor-follow until the
             // next real editor action. Otherwise a cursor parked at line 0
@@ -2871,6 +4562,123 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             switch (event) {
                 .mouse_wheel => {},
                 else => follow_cursor = true,
+            }
+            // A connection tile opens a bounded target prompt in the sidebar.
+            // It owns text input until submitted or dismissed, so neither the
+            // modal engine nor the document can consume target bytes.
+            if (remote_connect_prompt.kind) |prompt_kind| {
+                switch (event) {
+                    .insert_text => |text| remote_connect_prompt.append(text),
+                    .backspace => remote_connect_prompt.backspace(),
+                    .completion_dismiss => remote_connect_prompt.close(),
+                    .newline => {
+                        var target = remote_workspace_mod.parseTarget(allocator, remote_connect_prompt.text()) catch {
+                            remote_connect_prompt.failed = true;
+                            continue;
+                        };
+                        if (target.kind() != prompt_kind) {
+                            target.deinit(allocator);
+                            remote_connect_prompt.failed = true;
+                            continue;
+                        }
+                        if (remote_runtime) |*runtime| runtime.deinit();
+                        remote_runtime = null;
+                        if (remote_workspace) |*workspace| workspace.deinit();
+                        remote_workspace = remote_workspace_mod.Workspace.init(allocator, target);
+                        if (remote_workspace) |*workspace| {
+                            remote_runtime = remote_runtime_mod.Runtime.init(allocator, workspace, .{
+                                .context = @ptrCast(&remote_callback_context),
+                                .executeFn = remoteWorkerExecute,
+                            });
+                            remote_runtime.?.start() catch {
+                                remote_runtime.?.deinit();
+                                remote_runtime = null;
+                                remote_connect_prompt.failed = true;
+                                continue;
+                            };
+                            _ = workspace.connect() catch {
+                                remote_connect_prompt.failed = true;
+                                continue;
+                            };
+                        }
+                        remote_connect_prompt.close();
+                    },
+                    else => {},
+                }
+                continue;
+            }
+            if (create_prompt.kind != null) {
+                switch (event) {
+                    .insert_text => |text| create_prompt.insert(text),
+                    .backspace => create_prompt.backspace(),
+                    .delete_forward => create_prompt.delete(),
+                    .cursor_left => create_prompt.left(),
+                    .cursor_right => create_prompt.right(),
+                    .cursor_home => create_prompt.home(),
+                    .cursor_end => create_prompt.end(),
+                    .terminal_control => |control| switch (control) {
+                        1 => create_prompt.home(), // Ctrl-A
+                        2 => create_prompt.left(), // Ctrl-B
+                        4 => create_prompt.delete(), // Ctrl-D
+                        5 => create_prompt.end(), // Ctrl-E
+                        6 => create_prompt.right(), // Ctrl-F
+                        else => {},
+                    },
+                    .completion_dismiss => create_prompt.close(),
+                    .mouse_button_down => |mouse| {
+                        if (mouse.button != platform_mod.c.SDL_BUTTON_LEFT) continue;
+                        const scale = windowScale(&platform);
+                        const px = mouse.x * scale;
+                        const py = mouse.y * scale;
+                        const size = platform.pixelSize();
+                        const rect = closePromptRect(@floatFromInt(size[0]), @floatFromInt(size[1]), chrome_layout_font_px);
+                        if (px < rect.x or px > rect.x + rect.w) continue;
+                        const line_h = lineHeight(chrome_layout_font_px);
+                        const input_y = rect.y + picker_pad_px + line_h;
+                        if (py >= input_y and py < input_y + line_h) {
+                            font.setPixelHeight(@floatFromInt(chrome_layout_font_px));
+                            const cps = try shape.decode(allocator, create_prompt.text()[0..create_prompt.cursor]);
+                            defer allocator.free(cps);
+                            const before_w = try shape.runWidth(&font, cps, &.{});
+                            const scroll = @max(0, before_w - (rect.w - 2 * picker_pad_px) + cursor_width_px);
+                            create_prompt.cursor = try byteOffsetAtX(&font, create_prompt.text(), px - rect.x - picker_pad_px + scroll);
+                        } else if (py >= input_y + line_h and py < input_y + 2 * line_h) {
+                            try events.append(allocator, .newline);
+                        } else if (py >= input_y + 2 * line_h and py < input_y + 3 * line_h) create_prompt.close();
+                    },
+                    .newline => {
+                        const kind = create_prompt.kind.?;
+                        if (create_prompt.text().len == 0) {
+                            create_prompt.failed = true;
+                            status_message = "enter a name";
+                            continue;
+                        }
+                        createTreeEntryNamed(io, &file_tree, kind == .directory, create_prompt.text()) catch |err| {
+                            create_prompt.failed = true;
+                            status_message = if (err == error.PathAlreadyExists)
+                                "name already exists"
+                            else if (err == error.InvalidName)
+                                "use a single filename"
+                            else
+                                "could not create tree entry";
+                            continue;
+                        };
+                        create_prompt.close();
+                        restartTreeRefresh(
+                            &file_tree,
+                            tree_scan,
+                            &tree_history,
+                            &tree_refresh_id,
+                            &tree_refresh_active,
+                        ) catch {
+                            status_message = "entry created; tree refresh failed";
+                            continue;
+                        };
+                        status_message = if (kind == .directory) "directory created" else "file created";
+                    },
+                    else => {},
+                }
+                continue;
             }
             // An open picker owns the keyboard: text edits the query, the
             // document is untouched, and nothing reaches the harness.
@@ -2881,18 +4689,79 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .backspace => try picker.backspace(),
                     .cursor_up, .picker_files => picker.move(-1),
                     .cursor_down, .picker_next => picker.move(1),
+                    .terminal_control => |control| switch (control) {
+                        16 => picker.move(-1), // Ctrl-P / readline previous
+                        14 => picker.move(1), // Ctrl-N / readline next
+                        else => {},
+                    },
+                    .completion_accept => {
+                        if (picker.kind == .shell_commands and picker.selectedEntry() != null) try picker.pick();
+                    },
                     .completion_dismiss, .palette => picker.hide(),
                     .newline => {
-                        const chosen = picker.selectedEntry();
+                        var chosen = picker.selectedEntry();
                         const kind = picker.kind;
+                        if (kind == .shell_commands) {
+                            if (chosen) |entry| {
+                                if (!std.mem.eql(u8, picker.query.items, entry.text)) {
+                                    // Pick, don't run: load the entry for editing. Enter again
+                                    // (the query then equals the entry) submits it.
+                                    try picker.pick();
+                                    continue;
+                                }
+                            }
+                        }
+                        // M-q doubles as a quick-create path: when the user
+                        // typed a non-empty filename that has no picker
+                        // match, keep that exact query and open it through
+                        // the normal file-switch path below.
+                        const create_path = if (chosen == null and (kind == .files or kind == .shell_commands) and picker.query.items.len != 0)
+                            picker.query.items
+                        else
+                            null;
+                        if (create_path) |path| chosen = .{ .text = path };
                         picker.hide();
                         if (chosen) |entry| {
                             picker_accepts += 1;
                             switch (kind) {
+                                .workspaces => {
+                                    const target = @as(usize, entry.id);
+                                    if (target < workspace_slots.len and target != active_workspace) {
+                                        workspace_slots[active_workspace].initialized = true;
+                                        workspace_slots[active_workspace].tree_visible = file_tree.isVisible();
+                                        workspace_slots[active_workspace].tree_focused = file_tree.focused;
+                                        workspace_slots[active_workspace].terminal_tab = terminal.activeTabId();
+                                        workspace_slots[active_workspace].terminal_visible = terminal.isVisible();
+                                        workspace_slots[active_workspace].terminal_focused = terminal.isFocused();
+                                        workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+                                        if (!workspace_slots[target].initialized) {
+                                            workspace_slots[target] = workspace_slots[active_workspace];
+                                        }
+                                        pane_tree = try workspace_layouts.switchTo(target);
+                                        active_workspace = target;
+                                        chrome_layout_font_px = chromeLayoutFontPx(&workspace_slots[active_workspace], initial_font_px);
+                                        const slot = workspace_slots[target];
+                                        file_tree.setVisible(slot.tree_visible);
+                                        file_tree.focused = slot.tree_focused;
+                                        file_tree_width_px = if (slot.tree_width_px > 0) slot.tree_width_px else file_tree_width_px;
+                                        if (slot.terminal_tab) |tab| terminal.selectTab(tab) catch {};
+                                        terminal.visible = slot.terminal_visible;
+                                        terminal.focused = slot.terminal_focused;
+                                        status_message = "workspace switched";
+                                    }
+                                },
                                 .files, .buffers => {
                                     if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
                                         status_message = "finish or dismiss the proposed edit before switching files";
                                         continue;
+                                    }
+                                    if (kind == .files) {
+                                        if (create_path) |path| {
+                                            createPickerFile(io, path) catch {
+                                                status_message = "could not create that file";
+                                                continue;
+                                            };
+                                        }
                                     }
                                     while (try h.step()) {}
                                     unsaved = unsaved or h.editor().history.generation() != journal_noted_gen;
@@ -2917,9 +4786,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .source_stamp = &source_stamp,
                                         .open_path = &open_path,
                                         .open_path_owned = &open_path_owned,
+                                        .active_slot = &active_tab_slot,
+                                        .next_slot = &next_tab_slot,
+                                        .project_root = project_root,
+                                        .python_environment = if (python_environment) |*environment| environment else null,
+                                        .python_tools = &python_tooling,
+                                        .status_message = &status_message,
                                     });
                                     switch (outcome) {
                                         .opened => {
+                                            try buffer_history.visit(active_tab_slot);
                                             files_opened += 1;
                                             lsp_snapshot_version = -1;
                                             try extensions.invoke("file_opened", true, &h, open_path, &events, allocator);
@@ -2939,22 +4815,97 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                             lsp_synced_gen = journal_noted_gen;
                                             lsp_dirty_gen = journal_noted_gen;
                                             diag_gen = 0;
-                                            if (read_only) {
-                                                if (open_path) |watched| {
-                                                    if (try retakeForeground(allocator, io, &h, highlight, &journal, &journal_noted_gen, &unsaved, &read_only, &source_stamp, watched)) |recovered| {
-                                                        status_message = if (recovered)
-                                                            "recovered unsaved work from the file's previous session"
-                                                        else
-                                                            "lock released — editing enabled";
-                                                    } else {
-                                                        status_message = "opened read-only — another nitro session owns this file";
-                                                    }
-                                                }
-                                            }
                                         },
                                         .already_open => {},
                                         .failed => status_message = "could not open that file",
                                     }
+                                },
+                                .shell_commands => {
+                                    recordShellCommand(allocator, &shell_history, entry.text) catch {
+                                        status_message = "shell command is empty or too long";
+                                        continue;
+                                    };
+                                    startShellCommand(&terminal, entry.text, project_root) catch {
+                                        status_message = "could not start shell command";
+                                        continue;
+                                    };
+                                    status_message = "shell command started";
+                                },
+                                .search => {
+                                    // Accepting a search hit opens its file at the matched line; the flow mirrors the files case exactly.
+                                    if (entry.id >= search_scan.hits.items.len) continue;
+                                    if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
+                                        status_message = "finish or dismiss the proposed edit before switching files";
+                                        continue;
+                                    }
+                                    while (try h.step()) {}
+                                    unsaved = unsaved or h.editor().history.generation() != journal_noted_gen;
+                                    if (ghost.cancel()) |id| {
+                                        if (ai_client) |client| client.cancel(id);
+                                    }
+                                    const outcome = try openFileInSession(.{
+                                        .allocator = allocator,
+                                        .io = io,
+                                        .path = search_scan.hits.items[entry.id].path,
+                                        .buffer_index = null,
+                                        .harness = &h,
+                                        .highlight = &highlight,
+                                        .buffers = &buffers,
+                                        .extensions = &extensions,
+                                        .journal = &journal,
+                                        .unsaved = &unsaved,
+                                        .lsp = &lsp_client,
+                                        .lsp_language = &lsp_language,
+                                        .lsp_phase = &lsp_phase,
+                                        .read_only = &read_only,
+                                        .source_stamp = &source_stamp,
+                                        .open_path = &open_path,
+                                        .open_path_owned = &open_path_owned,
+                                        .active_slot = &active_tab_slot,
+                                        .next_slot = &next_tab_slot,
+                                        .project_root = project_root,
+                                        .python_environment = if (python_environment) |*environment| environment else null,
+                                        .python_tools = &python_tooling,
+                                        .status_message = &status_message,
+                                    });
+                                    switch (outcome) {
+                                        .opened => {
+                                            try buffer_history.visit(active_tab_slot);
+                                            files_opened += 1;
+                                            lsp_snapshot_version = -1;
+                                            try extensions.invoke("file_opened", true, &h, open_path, &events, allocator);
+                                            visual_span = null;
+                                            _ = modal.escape(.{ .text = "", .cursor = 0 });
+                                            h.editor().clearSelection();
+                                            close_confirm_gen = null;
+                                            scroll_top = 0;
+                                            scroll_target_px = 0;
+                                            follow_cursor = true;
+                                            scroll_spring.snap(0);
+                                            journal_noted_gen = h.editor().history.generation();
+                                            // The server was just handed the
+                                            // new text, so this generation is
+                                            // synced; the debounce starts
+                                            // clean rather than re-sending it.
+                                            lsp_synced_gen = journal_noted_gen;
+                                            lsp_dirty_gen = journal_noted_gen;
+                                            diag_gen = 0;
+                                        },
+                                        .already_open => {},
+                                        .failed => status_message = "could not open that file",
+                                    }
+                                    const hit = search_scan.hits.items[entry.id];
+                                    const bytes = try h.editor().buffer.bytes(allocator);
+                                    defer allocator.free(bytes);
+                                    var offset: usize = 0;
+                                    var line_seen: usize = 0;
+                                    while (line_seen < hit.line - 1 and offset < bytes.len) : (offset += 1) {
+                                        if (bytes[offset] == '\n') line_seen += 1;
+                                    }
+                                    try h.editor().cursorTo(offset);
+                                    h.editor().clearSelection();
+                                    follow_cursor = true;
+                                    try h.refreshDisplay();
                                 },
                                 .commands => {
                                     palette_runs += 1;
@@ -2973,12 +4924,47 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .undo => try h.push(.undo),
                                         .redo => try h.push(.redo),
                                         .completion_request => manual_completion = true,
+                                        .goto_definition => try events.append(allocator, .goto_definition),
+                                        .lsp_status => try events.append(allocator, .lsp_status),
+                                        .lsp_restart => try events.append(allocator, .lsp_restart),
                                         .ai_edit => edit_requested = true,
+                                        .agent_inline_request => try events.append(allocator, .agent_inline_request),
+                                        .chat_request => try events.append(allocator, .chat_request),
+                                        .file_tree_toggle => try events.append(allocator, .file_tree_toggle),
+                                        .terminal_toggle => try events.append(allocator, .terminal_toggle),
+                                        .workspace_picker => try events.append(allocator, .workspace_picker),
+                                        .tree_create_file => try events.append(allocator, .tree_create_file),
+                                        .tree_create_directory => try events.append(allocator, .tree_create_directory),
+                                        .scheme_eval_form => try events.append(allocator, .scheme_eval_form),
+                                        .scheme_eval_buffer => try events.append(allocator, .scheme_eval_buffer),
+                                        .scheme_expand_form => try events.append(allocator, .scheme_expand_form),
+                                        .scheme_describe => try events.append(allocator, .scheme_describe),
+                                        .scheme_repl => try events.append(allocator, .scheme_repl),
+                                        .clojure_eval_form => try events.append(allocator, .scheme_eval_form),
+                                        .clojure_eval_buffer => try events.append(allocator, .scheme_eval_buffer),
+                                        .clojure_expand_form => try events.append(allocator, .scheme_expand_form),
+                                        .clojure_describe => try events.append(allocator, .scheme_describe),
+                                        .clojure_repl => try events.append(allocator, .scheme_repl),
+                                        .terminal_new_tab => try events.append(allocator, .terminal_new_tab),
+                                        .pane_fullscreen => try events.append(allocator, .pane_fullscreen),
+                                        .pane_split_vertical => try events.append(allocator, .pane_split_vertical),
+                                        .pane_split_horizontal => try events.append(allocator, .pane_split_horizontal),
+                                        .pane_close => try events.append(allocator, .pane_close),
+                                        .pane_focus_left => try events.append(allocator, .pane_focus_left),
+                                        .pane_focus_down => try events.append(allocator, .pane_focus_down),
+                                        .pane_focus_up => try events.append(allocator, .pane_focus_up),
+                                        .pane_focus_right => try events.append(allocator, .pane_focus_right),
+                                        .pane_swap_left => try events.append(allocator, .pane_swap_left),
+                                        .pane_swap_up => try events.append(allocator, .pane_swap_up),
+                                        .pane_swap_down => try events.append(allocator, .pane_swap_down),
+                                        .pane_swap_right => try events.append(allocator, .pane_swap_right),
                                         .font_increase => try events.append(allocator, .font_increase),
                                         .font_decrease => try events.append(allocator, .font_decrease),
                                         .font_reset => try events.append(allocator, .font_reset),
                                         .open_file => try events.append(allocator, .picker_files),
                                         .open_buffers => try events.append(allocator, .picker_buffers),
+                                        .run_shell_command => try events.append(allocator, .run_shell_command),
+                                        .run_last_shell_command => try events.append(allocator, .run_last_shell_command),
                                         .toggle_modal => {
                                             modal.enabled = !modal.enabled;
                                             modal.mode = .normal;
@@ -2992,10 +4978,273 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             }
                         }
                     },
-                    .mouse_button_down, .mouse_button_up, .mouse_motion, .mouse_wheel => {},
+                    .mouse_button_up => {},
+                    .mouse_button_down => |mouse| {
+                        if (mouse.button == platform_mod.c.SDL_BUTTON_LEFT) {
+                            const scale = windowScale(&platform);
+                            const px = mouse.x * scale;
+                            const py = mouse.y * scale;
+                            const px_size_now = platform.pixelSize();
+                            const doc_left = content_left_px +
+                                (if (file_tree.isVisible()) file_tree_width_px else 0);
+                            const viewport_w_now: f32 = @floatFromInt(px_size_now[0]);
+                            const panel = pickerPanelRect(viewport_w_now, doc_left, chrome_layout_font_px, contentTopPxShown(chrome_layout_font_px, metrics_shown), picker.window().count);
+                            if (px >= panel.x and px <= panel.x + panel.w and py >= panel.y and py <= panel.y + panel.h) {
+                                if (pickerRowAt(panel, chrome_layout_font_px, py)) |row| {
+                                    const view_now = picker.window();
+                                    if (row < view_now.count) {
+                                        picker.selected = view_now.first + row;
+                                        try events.append(allocator, .newline);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .mouse_motion => |mouse| {
+                        const scale = windowScale(&platform);
+                        const px = mouse.x * scale;
+                        const py = mouse.y * scale;
+                        const px_size_now = platform.pixelSize();
+                        const viewport_w_now: f32 = @floatFromInt(px_size_now[0]);
+                        const doc_left = content_left_px +
+                            (if (file_tree.isVisible()) file_tree_width_px else 0);
+                        const panel = pickerPanelRect(viewport_w_now, doc_left, chrome_layout_font_px, contentTopPxShown(chrome_layout_font_px, metrics_shown), picker.window().count);
+                        if (px >= panel.x and px <= panel.x + panel.w and py >= panel.y and py <= panel.y + panel.h) {
+                            picker.hovered = if (pickerRowAt(panel, chrome_layout_font_px, py)) |row|
+                                (if (row < picker.window().count) picker.window().first + row else null)
+                            else
+                                null;
+                        } else picker.hovered = null;
+                    },
+                    .mouse_wheel => {},
+                    else => {},
+                }
+                if (picker.kind == .search and !std.mem.eql(u8, picker.query.items, search_seen.items)) {
+                    search_seen.clearRetainingCapacity();
+                    try search_seen.appendSlice(allocator, picker.query.items);
+                    search_scan.search(picker.query.items);
+                }
+                continue;
+            }
+            if (close_prompt_open) {
+                switch (event) {
+                    .insert_text => |text| for (text) |ch| switch (ch) {
+                        'y', 'Y', 'h', 'H' => close_prompt_choice = .yes,
+                        'n', 'N', 'l', 'L' => close_prompt_choice = .no,
+                        else => {},
+                    },
+                    .cursor_left, .cursor_up => close_prompt_choice = .yes,
+                    .cursor_right, .cursor_down => close_prompt_choice = .no,
+                    .completion_dismiss => close_prompt_open = false,
+                    .newline => {
+                        close_prompt_open = false;
+                        if (close_prompt_choice == .yes) {
+                            if (journal != null) {
+                                save_requested = true;
+                                close_save_then_quit = true;
+                                quit_command = true;
+                            } else {
+                                status_message = "this buffer cannot be saved";
+                            }
+                        } else {
+                            close_save_then_quit = false;
+                            close_confirm_gen = h.editor().history.generation();
+                            quit_command = true;
+                        }
+                    },
+                    .mouse_button_down => |mouse| {
+                        if (mouse.button == platform_mod.c.SDL_BUTTON_LEFT) {
+                            const scale = windowScale(&platform);
+                            const px = mouse.x * scale;
+                            const py = mouse.y * scale;
+                            const rect = closePromptRect(
+                                @floatFromInt(platform.pixelSize()[0]),
+                                @floatFromInt(platform.pixelSize()[1]),
+                                chrome_layout_font_px,
+                            );
+                            if (closePromptChoiceAt(rect, chrome_layout_font_px, px, py)) |choice| {
+                                close_prompt_choice = choice;
+                                close_prompt_open = false;
+                                if (choice == .yes) {
+                                    if (journal != null) {
+                                        save_requested = true;
+                                        close_save_then_quit = true;
+                                        quit_command = true;
+                                    } else {
+                                        status_message = "this buffer cannot be saved";
+                                    }
+                                } else {
+                                    close_save_then_quit = false;
+                                    close_confirm_gen = h.editor().history.generation();
+                                    quit_command = true;
+                                }
+                            }
+                        }
+                    },
                     else => {},
                 }
                 continue;
+            }
+            if (terminal.focused and terminalGlobalEvent(event) and
+                !terminalGlobalEventKeepsFocus(event) and
+                !terminalEventOverridesGlobal(event))
+            {
+                terminal.focused = false;
+            }
+            if (terminal.focused and terminal.activeTabId() != null) {
+                var forwarded = true;
+                switch (event) {
+                    .insert_text => |text| terminal.enqueueInputActive(text) catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .terminal_control => |control| {
+                        const byte = [_]u8{control};
+                        terminal.enqueueInputActive(&byte) catch {
+                            status_message = "terminal input unavailable";
+                        };
+                    },
+                    .backspace => terminal.enqueueInputActive("\x7f") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .delete_forward => terminal.enqueueInputActive("\x1b[3~") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .newline => terminal.enqueueInputActive("\r") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .cursor_left, .cursor_left_select => terminal.enqueueInputActive("\x1b[D") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .cursor_right, .cursor_right_select => terminal.enqueueInputActive("\x1b[C") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .cursor_up, .cursor_up_select => terminal.enqueueInputActive("\x1b[A") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .cursor_down, .cursor_down_select => terminal.enqueueInputActive("\x1b[B") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .cursor_home, .cursor_home_select => terminal.enqueueInputActive("\x1b[H") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .cursor_end, .cursor_end_select => terminal.enqueueInputActive("\x1b[F") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .completion_accept => terminal.enqueueInputActive("\t") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .completion_dismiss => terminal.enqueueInputActive("\x1b") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .completion_request => terminal.enqueueInputActive("\x00") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .undo, .modal_visual_block => terminal.enqueueInputActive("\x1a") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .redo => terminal.enqueueInputActive("\x12") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .save => terminal.enqueueInputActive("\x13") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .edit_request => terminal.enqueueInputActive("\x05") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .agent_inline_request => terminal.enqueueInputActive("\x0b") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .chat_request => terminal.enqueueInputActive("\x0c") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .find_open => terminal.enqueueInputActive("\x06") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .picker_next => terminal.enqueueInputActive("\x0e") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .palette => terminal.enqueueInputActive("\x18") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .picker_files => terminal.enqueueInputActive("\x10") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .picker_buffers, .file_tree_toggle => terminal.enqueueInputActive("\x02") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    // Meta shell editing chords overlap with editor commands;
+                    // these are only reached while the terminal is focused.
+                    .scheme_eval_buffer => terminal.enqueueInputActive("\x1bb") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .scheme_describe => terminal.enqueueInputActive("\x1bd") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    .pane_fullscreen => terminal.enqueueInputActive("\x1bf") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    // Alt+Backspace is hunk rejection in the editor, but a
+                    // focused terminal needs backward-word erase. Send the
+                    // readline control directly: this is understood by bash,
+                    // zsh, fish, and sh-compatible interactive shells, and
+                    // avoids shells that treat an ESC-prefixed DEL as a
+                    // literal Meta sequence when input arrives from a PTY.
+                    .hunk_reject => terminal.enqueueInputActive("\x17") catch {
+                        status_message = "terminal input unavailable";
+                    },
+                    else => forwarded = false,
+                }
+                if (forwarded) continue;
+            }
+            // A visible, focused file tree owns navigation and editing keys.
+            // The document must not keep receiving text behind the sidebar.
+            if (file_tree.isVisible() and file_tree.focused) {
+                switch (event) {
+                    .cursor_up => {
+                        _ = file_tree.handleKey(.up);
+                        continue;
+                    },
+                    .cursor_down => {
+                        _ = file_tree.handleKey(.down);
+                        continue;
+                    },
+                    .cursor_left => {
+                        _ = file_tree.handleKey(.left);
+                        continue;
+                    },
+                    .cursor_right => {
+                        _ = file_tree.handleKey(.right);
+                        continue;
+                    },
+                    .cursor_home => {
+                        _ = file_tree.handleKey(.home);
+                        continue;
+                    },
+                    .cursor_end => {
+                        _ = file_tree.handleKey(.end);
+                        continue;
+                    },
+                    .insert_text => |text| {
+                        for (text) |ch| {
+                            if (ch == 'n' or ch == 'N') {
+                                try events.append(allocator, .tree_create_file);
+                                break;
+                            }
+                            if (ch == 'd' or ch == 'D') {
+                                try events.append(allocator, .tree_create_directory);
+                                break;
+                            }
+                        }
+                        continue;
+                    },
+                    .backspace, .delete_forward, .newline, .cursor_left_select, .cursor_right_select, .cursor_up_select, .cursor_down_select, .cursor_home_select, .cursor_end_select, .cursor_add_up, .cursor_add_down, .cursor_remove => continue,
+                    .file_tree_toggle => {
+                        file_tree.toggleVisibility();
+                        status_message = "file tree hidden";
+                        continue;
+                    },
+                    else => {},
+                }
             }
             // An open find bar owns the keyboard the same way, one notch
             // below the picker (the two are exclusive: opening either
@@ -3033,6 +5282,127 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 continue;
             }
+            // Ctrl-K/Ctrl-L open a bounded prompt owned by the interaction
+            // model. Prompt keystrokes never reach EditorState.
+            if (agent_prompt_open) {
+                switch (event) {
+                    .insert_text => |text| agent.insertPrompt(text) catch |err| {
+                        status_message = if (err == error.PromptTooLarge) "prompt is too large" else "prompt must be valid UTF-8";
+                    },
+                    .backspace => agent.backspacePrompt(),
+                    .cursor_left => agent.movePromptLeft(),
+                    .cursor_right => agent.movePromptRight(),
+                    .completion_dismiss => {
+                        agent_prompt_open = false;
+                        agent.clearPrompt();
+                        status_message = "prompt cancelled";
+                    },
+                    .newline => {
+                        const prompt = agent.prompt();
+                        if (prompt.len == 0) {
+                            status_message = "enter a prompt first";
+                            continue;
+                        }
+                        const document = try h.editor().buffer.bytes(allocator);
+                        defer allocator.free(document);
+                        const line_range = currentLineRange(document, h.editor().cursor);
+                        const is_inline = agent_prompt_surface == .@"inline";
+                        const target = agent_chat_mod.LineTarget.init(
+                            h.display().cursor_line,
+                            line_range.start,
+                            line_range.end,
+                            .replace,
+                        );
+                        if (is_inline) {
+                            agent.beginInline(0, h.editor().history.generation(), target, prompt) catch {
+                                status_message = "inline prompt rejected";
+                                continue;
+                            };
+                        } else {
+                            agent.beginChat(0, h.editor().history.generation(), prompt) catch {
+                                status_message = "chat prompt rejected";
+                                continue;
+                            };
+                        }
+                        const workspace_target = agent_workspace_mod.TargetSummary{
+                            .line = target.line,
+                            .start = target.start,
+                            .end = target.end,
+                        };
+                        const workspace_context = agent_workspace_mod.ContextSummary{
+                            .root = project_context.generationId(),
+                            .cache_files = project_context.cachedFileCount(),
+                            .cache_bytes = project_context.cachedByteCount(),
+                        };
+                        agent_workspace.beginRequest(
+                            0,
+                            if (is_inline) .@"inline" else .chat,
+                            .waiting,
+                            h.editor().history.generation(),
+                            workspace_context.root,
+                            prompt.len,
+                            workspace_target,
+                            workspace_context,
+                        );
+                        agent_prompt_open = false;
+                        if (ai_client) |client| {
+                            if (client.ready and client.server_alive and options.ai_model != null) {
+                                const id = client.requestCompletion(
+                                    options.ai_provider,
+                                    options.ai_model.?,
+                                    options.ai_base_url,
+                                    document,
+                                    h.editor().cursor,
+                                ) catch {
+                                    _ = agent.cancel();
+                                    agent_workspace.setPhase(.failed);
+                                    status_message = "AI request could not be queued";
+                                    continue;
+                                };
+                                agent_request_id = id;
+                                agent_document_generation = h.editor().history.generation();
+                                _ = agent.cancel();
+                                if (is_inline) {
+                                    agent.beginInline(id, agent_document_generation, target, prompt) catch {};
+                                } else {
+                                    agent.beginChat(id, agent_document_generation, prompt) catch {};
+                                }
+                                agent_workspace.beginRequest(
+                                    id,
+                                    if (is_inline) .@"inline" else .chat,
+                                    .streaming,
+                                    agent_document_generation,
+                                    workspace_context.root,
+                                    prompt.len,
+                                    workspace_target,
+                                    workspace_context,
+                                );
+                                status_message = "AI response streaming…";
+                            } else {
+                                _ = agent.cancel();
+                                agent_workspace.setPhase(.failed);
+                                status_message = "AI sidecar is not configured";
+                            }
+                        } else {
+                            _ = agent.cancel();
+                            agent_workspace.setPhase(.failed);
+                            status_message = "AI sidecar is not configured";
+                        }
+                    },
+                    else => {},
+                }
+                continue;
+            }
+            h.editor().tabs_for_indent = true;
+            if (open_path != null and isPythonPath(open_path.?)) {
+                const edits_indent = switch (event) {
+                    .newline, .completion_accept, .backspace, .delete_forward => true,
+                    .insert_text => |bytes| !modal.enabled or modal.mode == .insert or
+                        (modal.mode == .normal and bytes.len == 1 and std.mem.indexOfScalar(u8, "oO><", bytes[0]) != null),
+                    else => false,
+                };
+                if (edits_indent) try normalizePythonIndentation(h.editor());
+            }
             // Modal editing owns the keyboard in every mode but insert,
             // where only Escape is special. The picker and the find bar
             // above win over both: an open overlay is the innermost thing
@@ -3046,6 +5416,44 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 };
                 var consumed = true;
                 switch (event) {
+                    .modal_visual_block => {
+                        const text = try h.editor().buffer.bytes(allocator);
+                        defer allocator.free(text);
+                        if (modal.mode != .visual_block) {
+                            const display_now = h.display();
+                            visual_block_anchor = .{
+                                .line = display_now.cursor_line,
+                                .column = display_now.cursor_col,
+                            };
+                        }
+                        const effect = try modal.key(
+                            .{
+                                .text = text,
+                                .cursor = h.editor().cursor,
+                                .anchor = h.editor().selection_anchor,
+                                .block_anchor = visual_block_anchor,
+                            },
+                            0x16,
+                        );
+                        try applyModalEffect(&h, effect, requests);
+                        visual_span = modal.highlightRange(.{
+                            .text = text,
+                            .cursor = h.editor().cursor,
+                            .anchor = h.editor().selection_anchor,
+                            .block_anchor = visual_block_anchor,
+                        });
+                        if (modal.mode == .visual_block) {
+                            visual_blocks = modal.blockRanges(.{
+                                .text = text,
+                                .cursor = h.editor().cursor,
+                                .anchor = h.editor().selection_anchor,
+                                .block_anchor = visual_block_anchor,
+                            });
+                        } else {
+                            visual_blocks = &.{};
+                            visual_block_anchor = null;
+                        }
+                    },
                     .insert_text => |bytes| {
                         // Re-read the document per key: a motion does not
                         // change it, but an operator does, and the next key
@@ -3053,20 +5461,56 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         for (bytes) |ch| {
                             const text = try h.editor().buffer.bytes(allocator);
                             defer allocator.free(text);
-                            const effect = try modal.key(
+                            var effect = try modal.key(
                                 .{
                                     .text = text,
                                     .cursor = h.editor().cursor,
                                     .anchor = h.editor().selection_anchor,
+                                    .block_anchor = visual_block_anchor,
                                 },
                                 ch,
                             );
+                            // `o` is language-neutral in the modal state
+                            // machine. For Python, enrich its newline with
+                            // the same indentation Enter uses before applying
+                            // the one open-line transaction.
+                            var open_buf: [257]u8 = undefined;
+                            if (effect == .open and open_path != null and isPythonPath(open_path.?) and
+                                effect.open.at == modal_mod.lineEnd(text, h.editor().cursor) and
+                                std.mem.eql(u8, effect.open.text, "\n"))
+                            {
+                                effect.open.text = pythonStructuredNewline(text, effect.open.at, &open_buf, highlight.syntax(h.editor().history.generation()));
+                            } else if (effect == .open and std.mem.eql(u8, effect.open.text, "\n")) {
+                                const p = python_indent.prefix(text, h.editor().cursor);
+                                const count = @min((p.columns + 3) / 4, open_buf.len - 1);
+                                if (ch == 'O') {
+                                    @memset(open_buf[0..count], '\t');
+                                    open_buf[count] = '\n';
+                                } else {
+                                    open_buf[0] = '\n';
+                                    @memset(open_buf[1..][0..count], '\t');
+                                }
+                                effect.open.text = open_buf[0 .. count + 1];
+                            }
                             try applyModalEffect(&h, effect, requests);
+                            if (effect == .open and ch == 'O') try h.editor().cursorTo(effect.open.at + effect.open.text.len - 1);
                             visual_span = modal.highlightRange(.{
                                 .text = text,
                                 .cursor = h.editor().cursor,
                                 .anchor = h.editor().selection_anchor,
+                                .block_anchor = visual_block_anchor,
                             });
+                            if (modal.mode == .visual_block) {
+                                visual_blocks = modal.blockRanges(.{
+                                    .text = text,
+                                    .cursor = h.editor().cursor,
+                                    .anchor = h.editor().selection_anchor,
+                                    .block_anchor = visual_block_anchor,
+                                });
+                            } else {
+                                visual_blocks = &.{};
+                                visual_block_anchor = null;
+                            }
                         }
                     },
                     .completion_dismiss => {
@@ -3076,9 +5520,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .text = text,
                             .cursor = h.editor().cursor,
                             .anchor = h.editor().selection_anchor,
+                            .block_anchor = visual_block_anchor,
                         });
                         try applyModalEffect(&h, effect, requests);
                         visual_span = null;
+                        visual_blocks = &.{};
+                        visual_block_anchor = null;
                     },
                     .backspace => {
                         if (!modal.commandBackspace()) {
@@ -3121,7 +5568,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             }
                             const text = try h.editor().buffer.bytes(allocator);
                             defer allocator.free(text);
-                            try applyModalEffect(&h, try modal.submit(.{ .text = text, .cursor = h.editor().cursor, .anchor = h.editor().selection_anchor }), requests);
+                            try applyModalEffect(&h, try modal.submit(.{
+                                .text = text,
+                                .cursor = h.editor().cursor,
+                                .anchor = h.editor().selection_anchor,
+                                .block_anchor = visual_block_anchor,
+                            }), requests);
                         } else {
                             try h.push(.cursor_down);
                         }
@@ -3132,25 +5584,164 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
             switch (event) {
                 .mouse_button_down => |mouse| {
-                    if (mouse.button != platform_mod.c.SDL_BUTTON_LEFT or
-                        modal.mode == .command_line or
-                        edit_controller.active() or edit_controller.reviewing() or
-                        ghost.visible() or staging.live().len != 0) continue;
+                    if (mouse.button != platform_mod.c.SDL_BUTTON_LEFT) continue;
                     const scale = windowScale(&platform);
                     const px = mouse.x * scale;
                     const py = mouse.y * scale;
+                    if (status_message.len != 0 and !picker.open and !close_prompt_open) {
+                        const viewport_w_now: f32 = @floatFromInt(platform.pixelSize()[0]);
+                        const estimated_text_width = @as(f32, @floatFromInt(status_message.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62;
+                        const rect = toastRect(viewport_w_now, chrome_layout_font_px, estimated_text_width, contentTopPxShown(chrome_layout_font_px, metrics_shown));
+                        if (px >= rect.x and px <= rect.x + rect.w and
+                            py >= rect.y and py <= rect.y + rect.h)
+                        {
+                            if (px >= rect.copy_x) {
+                                _ = platform.setClipboardText(status_message);
+                            } else {
+                                status_select_drag = true;
+                                status_selection_start = statusByteAtX(status_message, px, rect.text_x, rect.text_w);
+                                status_selection_end = status_selection_start;
+                            }
+                            continue;
+                        }
+                    }
+                    const terminal_top = statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px) - 184;
+                    if (terminal.isVisible() and py >= terminal_top and
+                        py < statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px))
+                    {
+                        terminal.focused = true;
+                        file_tree.focused = false;
+                        continue;
+                    }
+                    // A click anywhere above the terminal returns keyboard
+                    // focus to Nitro. The PTY remains visible, but no longer
+                    // captures editor shortcuts or document typing.
+                    terminal.focused = false;
+                    if (modal.mode == .command_line or
+                        edit_controller.active() or edit_controller.reviewing() or
+                        ghost.visible() or staging.live().len != 0) continue;
+                    const tree_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
+                    const tree_bottom = statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px) -
+                        if (terminal.isVisible()) @as(f32, 184) else 0;
+                    const tree_divider_x = content_left_px + file_tree_width_px;
+                    if (file_tree.isVisible() and
+                        px >= tree_divider_x - file_tree_divider_hit_px and
+                        px <= tree_divider_x + file_tree_divider_hit_px and
+                        py >= tree_top and py < tree_bottom)
+                    {
+                        tree_resize_drag = true;
+                        tree_resize_offset = px - tree_divider_x;
+                        file_tree.focused = false;
+                        continue;
+                    }
+                    const tabs_doc_left = content_left_px + (if (file_tree.isVisible()) file_tree_width_px else 0);
+                    if (py >= tree_top - lineHeight(chrome_layout_font_px) and py < tree_top and px >= tabs_doc_left) {
+                        var tab_x = tabs_doc_left + top_tab_gap_px;
+                        const active_name = if (open_path) |path| std.fs.path.basename(path) else "[scratch]";
+                        var inactive_index: usize = 0;
+                        var drawn_tabs: usize = 0;
+                        var active_drawn = false;
+                        const total_tabs = buffers.items.items.len + 1;
+                        while (drawn_tabs < total_tabs) : (drawn_tabs += 1) {
+                            const draw_active = !active_drawn and
+                                (inactive_index >= buffers.items.items.len or
+                                    active_tab_slot < buffers.items.items[inactive_index].tab_slot);
+                            const name = if (draw_active)
+                                active_name
+                            else if (buffers.items.items[inactive_index].path) |path|
+                                std.fs.path.basename(path)
+                            else
+                                "[scratch]";
+                            const width = topTabWidthPx(name, chrome_layout_font_px);
+                            if (px >= tab_x and px < tab_x + width) {
+                                if (!draw_active) {
+                                    try events.append(allocator, .picker_buffers);
+                                    for (0..inactive_index) |_| try events.append(allocator, .cursor_down);
+                                    try events.append(allocator, .newline);
+                                }
+                                break;
+                            }
+                            tab_x += width + top_tab_gap_px;
+                            if (draw_active) {
+                                active_drawn = true;
+                            } else {
+                                inactive_index += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    if (file_tree.isVisible() and px < content_left_px + file_tree_width_px and py >= documentTopPx(chrome_layout_font_px, metrics_shown, picker.open)) {
+                        file_tree.focused = true;
+                        const tree_top_now = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
+                        const tree_list_bottom = statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px) -
+                            if (terminal.isVisible()) @as(f32, 184) else 0;
+                        if (py >= tree_list_bottom) continue;
+                        const tree_layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
+                        const tree_line_height = lineHeight(tree_layout_font_px);
+                        const tile_top = tree_top_now + tree_line_height;
+                        if (py >= tile_top and py < tile_top + tree_line_height) {
+                            const kind: remote_workspace_mod.Kind = if (px < content_left_px + file_tree_width_px * 0.5) .ssh else .docker;
+                            var initial_buf: [remote_workspace_mod.max_request_path]u8 = undefined;
+                            const initial = if (remote_workspace) |*workspace|
+                                if (workspace.target.kind() == kind)
+                                    workspace.displayName(&initial_buf) catch if (kind == .ssh) "ssh://" else "docker://"
+                                else if (kind == .ssh) "ssh://" else "docker://"
+                            else if (kind == .ssh) "ssh://" else "docker://";
+                            remote_connect_prompt.open(kind, initial);
+                            continue;
+                        }
+                        const toolbar_top = tree_top_now + 2 * tree_line_height;
+                        const navigation_top = tree_top_now + 3 * tree_line_height;
+                        if (remote_connect_prompt.kind == null and py >= toolbar_top and py < navigation_top) {
+                            try events.append(allocator, if (px < content_left_px + file_tree_width_px * 0.5)
+                                .tree_create_file
+                            else
+                                .tree_create_directory);
+                            continue;
+                        }
+                        if (remote_connect_prompt.kind == null and py >= navigation_top and py < navigation_top + tree_line_height) {
+                            try events.append(allocator, if (px < content_left_px + file_tree_width_px * 0.5)
+                                .tree_navigate_back
+                            else
+                                .tree_navigate_forward);
+                            continue;
+                        }
+                        if (py >= tree_bottom - tree_line_height) continue;
+                        const list_top = tree_top_now + 4 * tree_line_height;
+                        if (py < list_top) continue;
+                        const row = @as(usize, @intFromFloat(@floor((py - list_top) / tree_line_height)));
+                        if (file_tree.visibleChildAt(row)) |node_id| {
+                            if (file_tree.node(node_id)) |node| {
+                                file_tree.selected = node_id;
+                                if (node.kind == .directory) {
+                                    _ = file_tree.toggleExpanded(node_id);
+                                    if (mouse.clicks > 1) try events.append(allocator, .tree_open_directory);
+                                } else {
+                                    const entry = picker_mod.Entry{ .text = node.path };
+                                    try picker.show(.files, &[_]picker_mod.Entry{entry});
+                                    try events.append(allocator, .newline);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    file_tree.focused = false;
                     const current_display = h.display();
                     const current_px = platform.pixelSize();
-                    const current_content_h = contentHeightPx(current_px[1], layout_font_px);
-                    const line = documentLineAtY(
+                    const current_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
+                    const doc_left = content_left_px +
+                        (if (file_tree.isVisible()) file_tree_width_px else 0);
+                    const current_content_h = contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
+                    const line = documentLineAtTop(
                         py,
                         scroll_spring.value,
                         layout_font_px,
                         current_display.lines.len,
                         current_content_h,
+                        current_top,
                     ) orelse continue;
                     const offset = current_display.line_offsets[line] +
-                        try byteOffsetAtX(&font, current_display.lines[line], px - content_left_px * scale);
+                        try documentByteAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line], mouse.x, scale, doc_left);
                     try h.editor().cursorTo(offset);
                     h.editor().clearSelection();
                     try h.refreshDisplay();
@@ -3160,22 +5751,60 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     visual_span = null;
                 },
                 .mouse_motion => |mouse| {
+                    if (status_select_drag) {
+                        const scale = windowScale(&platform);
+                        const px = mouse.x * scale;
+                        const viewport_w_now: f32 = @floatFromInt(platform.pixelSize()[0]);
+                        const estimated_text_width = @as(f32, @floatFromInt(status_message.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62;
+                        const rect = toastRect(viewport_w_now, chrome_layout_font_px, estimated_text_width, contentTopPxShown(chrome_layout_font_px, metrics_shown));
+                        status_selection_end = statusByteAtX(status_message, px, rect.text_x, rect.text_w);
+                        continue;
+                    }
+                    if (tree_resize_drag) {
+                        const scale = windowScale(&platform);
+                        const px = mouse.x * scale;
+                        file_tree_width_px = clampFileTreeWidth(px - tree_resize_offset - content_left_px);
+                        workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+                        workspace_slots[active_workspace].tree_width_manual = true;
+                        continue;
+                    }
+                    {
+                        const scale = windowScale(&platform);
+                        const px = mouse.x * scale;
+                        const py = mouse.y * scale;
+                        const tree_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
+                        const tree_bottom = statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px) -
+                            if (terminal.isVisible()) @as(f32, 184) else 0;
+                        const tree_layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
+                        const tree_line_height = lineHeight(tree_layout_font_px);
+                        const list_top = tree_top + 4 * tree_line_height;
+                        const list_bottom = tree_bottom - tree_line_height;
+                        if (file_tree.isVisible() and px < content_left_px + file_tree_width_px and
+                            py >= list_top and py < list_bottom)
+                        {
+                            const row = @as(usize, @intFromFloat(@floor((py - list_top) / tree_line_height)));
+                            file_tree.hovered_row = if (file_tree.visibleChildAt(row)) |_| row else null;
+                        } else file_tree.hovered_row = null;
+                    }
                     if (!mouse_drag_active) continue;
                     const scale = windowScale(&platform);
-                    const px = mouse.x * scale;
                     const py = mouse.y * scale;
                     const current_display = h.display();
                     const current_px = platform.pixelSize();
-                    const current_content_h = contentHeightPx(current_px[1], layout_font_px);
-                    const line = documentLineAtY(
+                    const current_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
+                    const current_content_h = contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
+                    const doc_left = content_left_px +
+                        (if (file_tree.isVisible()) file_tree_width_px else 0);
+                    const line = documentLineAtTop(
                         py,
                         scroll_spring.value,
                         layout_font_px,
                         current_display.lines.len,
                         current_content_h,
+                        current_top,
                     ) orelse continue;
                     const offset = current_display.line_offsets[line] +
-                        try byteOffsetAtX(&font, current_display.lines[line], px - content_left_px * scale);
+                        try documentByteAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line], mouse.x, scale, doc_left);
                     if (offset != h.editor().cursor) {
                         if (!mouse_drag_moved) {
                             h.editor().setSelectionAnchor(mouse_anchor_offset);
@@ -3188,12 +5817,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     }
                 },
                 .mouse_button_up => |mouse| {
-                    if (mouse.button == platform_mod.c.SDL_BUTTON_LEFT) mouse_drag_active = false;
+                    if (mouse.button == platform_mod.c.SDL_BUTTON_LEFT) {
+                        mouse_drag_active = false;
+                        tree_resize_drag = false;
+                        if (status_select_drag) {
+                            const start = @min(status_selection_start, status_selection_end);
+                            const end = @max(status_selection_start, status_selection_end);
+                            if (end > start) _ = platform.setClipboardText(status_message[start..end]);
+                            status_select_drag = false;
+                        }
+                    }
                 },
                 .mouse_wheel => |wheel| {
                     const current_px = platform.pixelSize();
                     const current_line_h = lineHeight(layout_font_px);
-                    const current_content_h = contentHeightPx(current_px[1], layout_font_px);
+                    const current_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
+                    const current_content_h = contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
                     const line_count = h.display().lines.len;
                     // SDL's positive y means away from the user, i.e. scroll
                     // the document toward its beginning. Three rows per wheel
@@ -3234,15 +5873,31 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 },
                 .picker_buffers => {
                     find.close();
-                    var entries: std.ArrayList(picker_mod.Entry) = .empty;
-                    defer entries.deinit(allocator);
-                    for (buffers.items.items, 0..) |buffer, i| {
-                        const detail: []const u8 = if (buffer.read_only)
-                            (if (buffer.modified) "[+] read-only" else "read-only")
-                        else if (buffer.modified) "[+]" else "open";
-                        try entries.append(allocator, .{ .text = buffer.path orelse "[untitled]", .detail = detail, .id = @intCast(i) });
+                    try showBufferPicker(allocator, &picker, &buffers);
+                },
+                .buffer_history_previous, .buffer_history_next => {
+                    find.close();
+                    const is_previous = event == .buffer_history_previous;
+                    const target_slot = if (is_previous)
+                        buffer_history.previous()
+                    else
+                        buffer_history.next();
+                    const slot = target_slot orelse {
+                        status_message = if (is_previous) "no previous buffer" else "no next buffer";
+                        continue;
+                    };
+                    const target_index = inactiveBufferIndexForSlot(&buffers, slot) orelse {
+                        status_message = "buffer history entry is no longer open";
+                        continue;
+                    };
+                    try showBufferPicker(allocator, &picker, &buffers);
+                    if (!picker.selectId(@intCast(target_index))) {
+                        status_message = "buffer history entry is unavailable";
+                        continue;
                     }
-                    try picker.show(.buffers, entries.items);
+                    // Accept on the next pass through the same picker branch;
+                    // this keeps M-o/M-i behavior identical to M-w + Enter.
+                    try events.append(allocator, .newline);
                 },
                 .picker_files => {
                     find.close();
@@ -3264,8 +5919,30 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         try picker.showScanning();
                     }
                 },
+                .run_shell_command => {
+                    find.close();
+                    try showShellCommandPicker(allocator, &picker, &shell_history);
+                },
+                .run_last_shell_command => {
+                    if (shell_history.items.len == 0) {
+                        status_message = "no previous shell command";
+                        continue;
+                    }
+                    const command = shell_history.items[shell_history.items.len - 1];
+                    startShellCommand(&terminal, command, project_root) catch {
+                        status_message = "could not start shell command";
+                        continue;
+                    };
+                    status_message = "last shell command started";
+                },
+                .search_open => {
+                    find.close();
+                    try picker.show(.search, &.{});
+                    search_seen.clearRetainingCapacity();
+                    search_scan.search("");
+                },
                 .find_open => {
-                    // Toggle, like the picker's Ctrl+P: open with a fresh
+                    // Toggle, like the picker's M-q: open with a fresh
                     // query, or close and keep the current match selected.
                     if (find.isOpen()) {
                         find.close();
@@ -3273,39 +5950,605 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         find.open();
                     }
                 },
+                .agent_inline_request => {
+                    agent_workspace_slot = active_workspace;
+                    agent_prompt_surface = .@"inline";
+                    agent_prompt_open = true;
+                    agent.clearPrompt();
+                    status_message = "inline prompt (Enter submits, Escape cancels)";
+                },
+                .chat_request => {
+                    agent_workspace_slot = active_workspace;
+                    agent_prompt_surface = .chat;
+                    agent_prompt_open = true;
+                    agent.clearPrompt();
+                    status_message = "chat prompt (Enter submits, Escape cancels)";
+                },
+                .file_tree_toggle => {
+                    file_tree.toggleVisibility();
+                    status_message = if (file_tree.isVisible()) "file tree shown" else "file tree hidden";
+                },
+                .tree_navigate_back => {
+                    if (!tree_history.back()) continue;
+                    restartTreeRefresh(
+                        &file_tree,
+                        tree_scan,
+                        &tree_history,
+                        &tree_refresh_id,
+                        &tree_refresh_active,
+                    ) catch {
+                        status_message = "could not open parent directory";
+                        continue;
+                    };
+                    status_message = "opened parent directory";
+                },
+                .tree_navigate_forward => {
+                    if (!tree_history.forward()) continue;
+                    restartTreeRefresh(
+                        &file_tree,
+                        tree_scan,
+                        &tree_history,
+                        &tree_refresh_id,
+                        &tree_refresh_active,
+                    ) catch {
+                        status_message = "could not reopen directory";
+                        continue;
+                    };
+                    status_message = "reopened directory";
+                },
+                .tree_open_directory => {
+                    const selected_id = file_tree.selectedId() orelse continue;
+                    const selected = file_tree.node(selected_id) orelse continue;
+                    if (selected.kind != .directory) continue;
+                    try tree_history.push(selected.path);
+                    restartTreeRefresh(
+                        &file_tree,
+                        tree_scan,
+                        &tree_history,
+                        &tree_refresh_id,
+                        &tree_refresh_active,
+                    ) catch {
+                        status_message = "could not open directory";
+                        continue;
+                    };
+                    status_message = "opened directory";
+                },
+                .tree_create_file, .tree_create_directory => {
+                    const directory = event == .tree_create_directory;
+                    create_prompt.open(if (directory) .directory else .file);
+                },
+                .terminal_toggle => {
+                    const terminal_ready = blk: {
+                        if (terminal.activeTab()) |tab| {
+                            if (tab.process == null) {
+                                const tab_id = tab.id;
+                                const adapter = terminal.adapter orelse {
+                                    status_message = "terminal adapter unavailable";
+                                    break :blk false;
+                                };
+                                const process = adapter.spawnFn(adapter.ctx, .{
+                                    .title = tab.title(),
+                                    .cwd = project_root,
+                                }) catch |err| {
+                                    status_message = if (err == error.TooManyProcesses)
+                                        "terminal process limit reached"
+                                    else
+                                        "could not start terminal";
+                                    break :blk false;
+                                };
+                                terminal.attachProcess(tab_id, process) catch {
+                                    adapter.closeFn(adapter.ctx, process);
+                                    status_message = "could not attach terminal";
+                                    break :blk false;
+                                };
+                            }
+                        }
+                        break :blk true;
+                    };
+                    if (terminal_ready) terminal.toggleVisibility();
+                },
+                .terminal_new_tab => {
+                    _ = terminal.openProcessTab(.{ .title = "terminal", .cwd = project_root }) catch terminal.openTab("terminal") catch |err| {
+                        status_message = if (err == error.TooManyTabs) "terminal tab limit reached" else "could not open terminal tab";
+                    };
+                    terminal.visible = true;
+                    terminal.focused = true;
+                },
+                .terminal_select_tab => |ordinal| {
+                    terminal.selectTabOrdinal(ordinal) catch {
+                        status_message = "terminal tab does not exist";
+                    };
+                },
+                .workspace_switch => |target| {
+                    if (target >= workspace_slots.len or target == active_workspace) continue;
+                    workspace_slots[active_workspace].initialized = true;
+                    workspace_slots[active_workspace].tree_visible = file_tree.isVisible();
+                    workspace_slots[active_workspace].tree_focused = file_tree.focused;
+                    workspace_slots[active_workspace].terminal_tab = terminal.activeTabId();
+                    workspace_slots[active_workspace].terminal_visible = terminal.isVisible();
+                    workspace_slots[active_workspace].terminal_focused = terminal.isFocused();
+                    workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+                    if (!workspace_slots[target].initialized) {
+                        workspace_slots[target] = workspace_slots[active_workspace];
+                    }
+                    pane_tree = try workspace_layouts.switchTo(target);
+                    active_workspace = target;
+                    chrome_layout_font_px = chromeLayoutFontPx(&workspace_slots[active_workspace], initial_font_px);
+                    const slot = workspace_slots[target];
+                    file_tree.setVisible(slot.tree_visible);
+                    file_tree.focused = slot.tree_focused;
+                    file_tree_width_px = if (slot.tree_width_px > 0) slot.tree_width_px else file_tree_width_px;
+                    if (slot.terminal_tab) |tab| terminal.selectTab(tab) catch {};
+                    terminal.visible = slot.terminal_visible;
+                    terminal.focused = slot.terminal_focused;
+                    status_message = "workspace switched";
+                },
+                .workspace_picker => {
+                    var entries: [9]picker_mod.Entry = undefined;
+                    for (&entries, 0..) |*entry, i| {
+                        var name: [16]u8 = undefined;
+                        const text = std.fmt.bufPrint(&name, "workspace {d}", .{i + 1}) catch "workspace";
+                        entry.* = .{ .text = text, .detail = if (i == active_workspace) "current" else "", .id = @intCast(i) };
+                    }
+                    try picker.show(.workspaces, &entries);
+                },
+                .buffer_close => {
+                    if (terminal.focused or terminal.visible) {
+                        if (terminal.activeTabId()) |tab| {
+                            terminal.closeTab(tab) catch {
+                                status_message = "cannot close terminal tab";
+                            };
+                        }
+                    } else if (unsaved) {
+                        status_message = "save the buffer before closing its tab";
+                    } else if (buffers.items.items.len == 0) {
+                        status_message = "cannot close the last buffer";
+                    } else {
+                        const target = buffers.items.items[0].path orelse {
+                            status_message = "cannot activate an untitled buffer";
+                            continue;
+                        };
+                        const closing_slot = active_tab_slot;
+                        const outcome = try openFileInSession(.{
+                            .allocator = allocator,
+                            .io = io,
+                            .path = target,
+                            .buffer_index = 0,
+                            .harness = &h,
+                            .highlight = &highlight,
+                            .buffers = &buffers,
+                            .extensions = &extensions,
+                            .journal = &journal,
+                            .unsaved = &unsaved,
+                            .lsp = &lsp_client,
+                            .lsp_language = &lsp_language,
+                            .lsp_phase = &lsp_phase,
+                            .read_only = &read_only,
+                            .source_stamp = &source_stamp,
+                            .open_path = &open_path,
+                            .open_path_owned = &open_path_owned,
+                            .active_slot = &active_tab_slot,
+                            .next_slot = &next_tab_slot,
+                            .project_root = project_root,
+                            .python_environment = if (python_environment) |*environment| environment else null,
+                            .python_tools = &python_tooling,
+                            .status_message = &status_message,
+                        });
+                        if (outcome == .opened) {
+                            var closed_index: usize = 0;
+                            while (closed_index < buffers.items.items.len and
+                                buffers.items.items[closed_index].tab_slot != closing_slot)
+                            {
+                                closed_index += 1;
+                            }
+                            if (closed_index >= buffers.items.items.len) return error.InvalidBufferState;
+                            var closed = buffers.items.orderedRemove(closed_index);
+                            if (closed.journal) |old_journal| old_journal.destroy();
+                            closed.highlight.destroy();
+                            closed.state.deinit();
+                            if (closed.path) |path| allocator.free(path);
+                            buffer_history.remove(closing_slot);
+                            try buffer_history.visit(active_tab_slot);
+                            journal_noted_gen = h.editor().history.generation();
+                            lsp_snapshot_version = -1;
+                            status_message = "buffer closed";
+                        } else {
+                            status_message = "could not close buffer";
+                        }
+                    }
+                },
+                .scheme_eval_form, .scheme_eval_buffer, .scheme_expand_form, .scheme_describe => {
+                    const clojure_mode = if (open_path) |path|
+                        if (extensions.language(path)) |language|
+                            std.mem.eql(u8, language.name, "clojure")
+                        else
+                            false
+                    else
+                        false;
+                    const document = try h.editor().buffer.bytes(allocator);
+                    defer allocator.free(document);
+                    if (clojure_mode) {
+                        const client = ensureClojureClient(allocator, options.child_environ, &clojure_client, &status_message) orelse continue;
+                        switch (event) {
+                            .scheme_eval_buffer => {
+                                const id = client.eval(document) catch {
+                                    status_message = "Clojure request failed";
+                                    continue;
+                                };
+                                clojure_pending = .{
+                                    .id = id,
+                                    .line = if (document.len == 0) 0 else std.mem.countScalar(u8, document, '\n'),
+                                };
+                                status_message = "Clojure: evaluating buffer…";
+                            },
+                            .scheme_describe => {
+                                const symbol = sexp_mod.symbolRangeAt(document, h.editor().cursor) orelse {
+                                    status_message = "no Clojure symbol at cursor";
+                                    continue;
+                                };
+                                const id = client.describe(document[symbol.start..symbol.end]) catch {
+                                    status_message = "Clojure request failed";
+                                    continue;
+                                };
+                                clojure_pending = .{
+                                    .id = id,
+                                    .line = std.mem.countScalar(u8, document[0..symbol.start], '\n'),
+                                };
+                                status_message = "Clojure: describing…";
+                            },
+                            .scheme_eval_form, .scheme_expand_form => {
+                                const range = sexp_mod.formRangeAt(document, h.editor().cursor) orelse {
+                                    status_message = "no Clojure form at cursor";
+                                    continue;
+                                };
+                                const id = (if (event == .scheme_expand_form)
+                                    client.expand(document[range.start..range.end])
+                                else
+                                    client.eval(document[range.start..range.end])) catch {
+                                    status_message = "Clojure request failed";
+                                    continue;
+                                };
+                                clojure_pending = .{
+                                    .id = id,
+                                    .line = std.mem.countScalar(u8, document[0..range.end], '\n'),
+                                };
+                                status_message = if (event == .scheme_expand_form)
+                                    "Clojure: expanding form…"
+                                else
+                                    "Clojure: evaluating form…";
+                            },
+                            else => unreachable,
+                        }
+                    } else {
+                        const client = ensureSchemeClient(allocator, options.child_environ, &scheme_client, &status_message) orelse continue;
+                        switch (event) {
+                            .scheme_eval_buffer => {
+                                const id = client.eval(document) catch {
+                                    status_message = "scheme request failed";
+                                    continue;
+                                };
+                                scheme_pending = .{
+                                    .id = id,
+                                    .line = if (document.len == 0) 0 else std.mem.countScalar(u8, document, '\n'),
+                                };
+                                status_message = "scheme: evaluating buffer…";
+                            },
+                            .scheme_describe => {
+                                const symbol = sexp_mod.symbolRangeAt(document, h.editor().cursor) orelse {
+                                    status_message = "no symbol at cursor";
+                                    continue;
+                                };
+                                const id = client.describe(document[symbol.start..symbol.end]) catch {
+                                    status_message = "scheme request failed";
+                                    continue;
+                                };
+                                scheme_pending = .{
+                                    .id = id,
+                                    .line = std.mem.countScalar(u8, document[0..symbol.start], '\n'),
+                                };
+                                status_message = "scheme: describing…";
+                            },
+                            .scheme_eval_form, .scheme_expand_form => {
+                                const range = sexp_mod.formRangeAt(document, h.editor().cursor) orelse {
+                                    status_message = "no scheme form at cursor";
+                                    continue;
+                                };
+                                const id = (if (event == .scheme_expand_form)
+                                    client.expand(document[range.start..range.end])
+                                else
+                                    client.eval(document[range.start..range.end])) catch {
+                                    status_message = "scheme request failed";
+                                    continue;
+                                };
+                                scheme_pending = .{
+                                    .id = id,
+                                    .line = std.mem.countScalar(u8, document[0..range.end], '\n'),
+                                };
+                                status_message = if (event == .scheme_expand_form)
+                                    "scheme: expanding form…"
+                                else
+                                    "scheme: evaluating form…";
+                            },
+                            else => unreachable,
+                        }
+                    }
+                },
+                .scheme_repl => {
+                    const clojure_mode = if (open_path) |path|
+                        if (extensions.language(path)) |language|
+                            std.mem.eql(u8, language.name, "clojure")
+                        else
+                            false
+                    else
+                        false;
+                    const title = if (clojure_mode) "Clojure REPL" else "scheme REPL";
+                    const interpreter = (if (clojure_mode)
+                        clojure_mod.findInterpreter(allocator)
+                    else
+                        scheme_mod.findInterpreter(allocator)) catch {
+                        status_message = if (clojure_mode) "no Babashka runtime found" else "no Chez Scheme runtime found";
+                        continue;
+                    };
+                    defer allocator.free(interpreter);
+                    const command = (if (clojure_mode)
+                        std.fmt.allocPrint(allocator, "\"{s}\" repl", .{interpreter})
+                    else
+                        std.fmt.allocPrint(allocator, "\"{s}\"", .{interpreter})) catch {
+                        status_message = "could not open Lisp REPL";
+                        continue;
+                    };
+                    defer allocator.free(command);
+                    _ = terminal.openProcessTab(.{ .title = title, .command = command, .cwd = project_root }) catch terminal.openTab(title) catch |err| {
+                        status_message = if (err == error.TooManyTabs) "terminal tab limit reached" else "could not open Lisp REPL";
+                        continue;
+                    };
+                    terminal.visible = true;
+                    terminal.focused = true;
+                },
+                .pane_fullscreen => {
+                    pane_tree.toggleFullscreen() catch {
+                        status_message = "pane layout unavailable";
+                    };
+                },
+                .pane_split_vertical => {
+                    pane_tree.split(.vertical, .editor) catch {
+                        status_message = "pane limit reached";
+                    };
+                },
+                .pane_split_horizontal => {
+                    pane_tree.split(.horizontal, .editor) catch {
+                        status_message = "pane limit reached";
+                    };
+                },
+                .pane_close => {
+                    pane_tree.close() catch {
+                        status_message = "cannot close the last pane";
+                    };
+                },
+                .pane_focus_left => {
+                    _ = pane_tree.focusDirection(.left) catch {
+                        status_message = "pane focus unavailable";
+                    };
+                },
+                .pane_focus_down => {
+                    _ = pane_tree.focusDirection(.down) catch {
+                        status_message = "pane focus unavailable";
+                    };
+                },
+                .pane_focus_up => {
+                    _ = pane_tree.focusDirection(.up) catch {
+                        status_message = "pane focus unavailable";
+                    };
+                },
+                .pane_focus_right => {
+                    _ = pane_tree.focusDirection(.right) catch {
+                        status_message = "pane focus unavailable";
+                    };
+                },
+                .pane_swap_left => {
+                    _ = pane_tree.swapDirection(.left) catch {
+                        status_message = "pane swap unavailable";
+                    };
+                },
+                .pane_swap_down => {
+                    _ = pane_tree.swapDirection(.down) catch {
+                        status_message = "pane swap unavailable";
+                    };
+                },
+                .pane_swap_up => {
+                    _ = pane_tree.swapDirection(.up) catch {
+                        status_message = "pane swap unavailable";
+                    };
+                },
+                .pane_swap_right => {
+                    _ = pane_tree.swapDirection(.right) catch {
+                        status_message = "pane swap unavailable";
+                    };
+                },
                 .picker_next => {},
+                .backspace => {
+                    if (open_path) |path| {
+                        if (isPythonPath(path) and (!modal.enabled or modal.mode == .insert) and
+                            try h.editor().deleteIndentUnit()) continue;
+                    }
+                    try h.push(.backspace);
+                },
+                .terminal_control => |control| if (control == 23 and (!modal.enabled or modal.mode == .insert)) {
+                    try h.editor().deletePreviousWord();
+                },
                 .completion_request => manual_completion = true,
+                .goto_definition => {
+                    if (lsp_client) |client| {
+                        if (lsp_phase == .ready and client.server_alive) {
+                            const position = lsp_mod.position.byteToPosition(
+                                client.doc,
+                                &client.index,
+                                h.editor().cursor,
+                            );
+                            definition_request_id = client.definition(position) catch {
+                                status_message = "definition request unavailable";
+                                continue;
+                            };
+                            definition_request_generation = h.editor().history.generation();
+                            status_message = "looking up definition…";
+                        } else {
+                            status_message = "language server is not ready";
+                        }
+                    } else {
+                        status_message = "no language server for this file";
+                    }
+                },
+                .lsp_status => {
+                    status_message = if (lsp_client) |client|
+                        if (!client.server_alive)
+                            "LSP stopped"
+                        else switch (lsp_phase) {
+                            .initializing => "LSP starting",
+                            .ready => "LSP ready",
+                            .failed => "LSP failed",
+                        }
+                    else if (lsp_language != null)
+                        "LSP server unavailable — run “lsp restart” after installing it"
+                    else
+                        "No LSP configured for this file";
+                },
+                .lsp_restart => {
+                    lsp_restart_requested = true;
+                    status_message = if (lsp_language != null)
+                        "LSP restarting"
+                    else
+                        "No LSP configured for this file";
+                },
+                .newline => {
+                    if (ghost.cancel()) |id| {
+                        if (ai_client) |client| client.cancel(id);
+                    }
+                    const text = try h.editor().buffer.bytes(allocator);
+                    defer allocator.free(text);
+                    if (open_path) |path| {
+                        if (extensions.language(path)) |language| {
+                            if (std.mem.eql(u8, language.name, "python")) {
+                                const leading = python_indent.prefix(text, h.editor().cursor);
+                                if (h.editor().cursor < leading.end) {
+                                    // Split before the whole prefix; never strand part of an
+                                    // indent on either line when Enter is pressed inside it.
+                                    const ops = [_]commands_mod.EditOp{.{ .insert = .{ .at = leading.start, .text = "\n" } }};
+                                    try h.editor().applyTransaction(.{ .ops = &ops, .label = "newline" }, .{ .undo_cursor = h.editor().cursor, .redo_cursor = leading.end + 1 });
+                                    try h.editor().cursorTo(leading.end + 1);
+                                    continue;
+                                }
+                                var newline_buf: [257]u8 = undefined;
+                                try h.editor().insertText(pythonStructuredNewline(
+                                    text,
+                                    h.editor().cursor,
+                                    &newline_buf,
+                                    highlight.syntax(h.editor().history.generation()),
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                    try h.editor().newline();
+                },
                 .completion_accept => {
+                    if (agent.hasApply()) {
+                        const apply = agent.applyAction().?;
+                        if (apply.context.document_generation == h.editor().history.generation()) {
+                            const ops = [_]commands_mod.EditOp{
+                                .{ .delete = .{ .start = apply.target.start, .end = apply.target.end } },
+                                .{ .insert = .{ .at = apply.target.start, .text = apply.text } },
+                            };
+                            try h.editor().applyTransaction(
+                                .{ .ops = &ops, .label = "inline AI edit" },
+                                .{ .undo_cursor = h.editor().cursor, .redo_cursor = @intCast(apply.target.start) },
+                            );
+                            try h.editor().cursorTo(apply.target.start + apply.text.len);
+                            agent.acknowledgeApply();
+                            try h.refreshDisplay();
+                            status_message = "inline AI edit applied";
+                        } else {
+                            status_message = "inline AI result is stale";
+                            agent.acknowledgeApply();
+                        }
+                        continue;
+                    }
                     const request = ghost.activeRequest();
                     if (try ghost.accept(h.editor())) {
                         ghost_accepted = true;
                         if (request) |id| if (ai_client) |client| client.cancel(id);
                         try h.refreshDisplay();
+                    } else if (!modal.enabled or modal.mode == .insert) {
+                        try h.push(.{ .insert_text = "\t" });
                     }
                 },
                 .completion_dismiss => {
+                    if (agent_prompt_open) {
+                        agent_prompt_open = false;
+                        agent.clearPrompt();
+                    } else if (agent.activeRequestId() != null) {
+                        agent_workspace.setPhase(.cancelled);
+                        if (agent.cancel()) |id| if (ai_client) |client| client.cancel(id);
+                    }
                     if (ghost.cancel()) |id| {
                         if (ai_client) |client| client.cancel(id);
                     }
-                    // Escape also dismisses a live streamed edit.
                     if (edit_controller.active()) {
                         if (ai_client) |client| client.cancel(edit_controller.request_id);
                         edit_controller.cancel();
+                        agent_workspace.setPhase(.cancelled);
+                    }
+                },
+                .word_previous => {
+                    if (agent_workspace.request == null) {
+                        // No live request: M-[ walks word occurrences
+                        // instead of scrubbing the (empty) timeline.
+                        if (try jumpWordOccurrence(&h, allocator, -1)) |message| status_message = message;
+                    } else {
+                        _ = agent_workspace.scrub(-1);
+                    }
+                },
+                .word_next => {
+                    if (agent_workspace.request == null) {
+                        if (try jumpWordOccurrence(&h, allocator, 1)) |message| status_message = message;
+                    } else {
+                        _ = agent_workspace.scrub(1);
                     }
                 },
                 .edit_request => edit_requested = true,
                 .save => save_requested = true,
-                // View-level zoom. The analytic path scales exact outlines on
+                // Pane-local zoom. The analytic path scales exact outlines on
                 // the GPU, so this is a scale change and nothing else: no
                 // atlas rebake, no re-upload, no glyph cache to invalidate.
-                .font_increase, .font_decrease, .font_reset => {
-                    view_font_px = switch (event) {
-                        .font_increase => steppedFontPx(view_font_px, 1),
-                        .font_decrease => steppedFontPx(view_font_px, -1),
-                        else => initial_font_px,
+                .font_increase, .font_decrease, .font_reset, .font_increase_all, .font_decrease_all, .font_reset_all => {
+                    const all = switch (event) {
+                        .font_increase_all, .font_decrease_all, .font_reset_all => true,
+                        else => false,
                     };
-                    font.setPixelHeight(view_font_px);
-                    layout_font_px = @max(1, @as(u32, @intFromFloat(@round(view_font_px))));
+                    const direction: i32 = switch (event) {
+                        .font_increase, .font_increase_all => 1,
+                        .font_decrease, .font_decrease_all => -1,
+                        else => 0,
+                    };
+                    if (all) {
+                        for (&workspace_slots[active_workspace].pane_font_px) |*value| {
+                            const current = if (value.* > 0 and std.math.isFinite(value.*)) value.* else initial_font_px;
+                            value.* = if (direction == 0) initial_font_px else steppedFontPx(current, direction);
+                        }
+                        const current_chrome = chromeFontPx(&workspace_slots[active_workspace], initial_font_px);
+                        workspace_slots[active_workspace].chrome_font_px = if (direction == 0)
+                            initial_font_px
+                        else
+                            steppedFontPx(current_chrome, direction);
+                        chrome_layout_font_px = chromeLayoutFontPx(&workspace_slots[active_workspace], initial_font_px);
+                    } else {
+                        const kind = currentPaneKind(&terminal, &file_tree, pane_tree);
+                        const index = paneKindIndex(kind);
+                        const current = paneFontPx(&workspace_slots[active_workspace], kind, initial_font_px);
+                        workspace_slots[active_workspace].pane_font_px[index] = if (direction == 0)
+                            initial_font_px
+                        else
+                            steppedFontPx(current, direction);
+                    }
                 },
                 .hunk_previous => edit_controller.navigate(-1),
                 .hunk_next => edit_controller.navigate(1),
@@ -3322,6 +6565,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .unchanged => try h.refreshDisplay(),
                             .pending, .discarded => {},
                         }
+                        agent_workspace.recordReview(
+                            edit_controller.hunkCount(),
+                            edit_controller.acceptedCount(),
+                            edit_controller.rejectedCount(),
+                        );
+                        agent_workspace.setPhase(if (edit_controller.active()) .review else .complete);
+                    } else if (event == .hunk_reject and (!modal.enabled or modal.mode == .insert)) {
+                        try h.editor().deletePreviousWord();
                     }
                 },
                 else => {
@@ -3336,6 +6587,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         _ = try h.run();
+        if (terminal.activeTabId()) |terminal_id| {
+            // A shell can emit several chunks for one input event. Read a
+            // bounded burst, then discard the raw transport copy: rendering
+            // uses the sanitized scrollback and leaving this queue full would
+            // stall the PTY permanently after 16 KiB.
+            var terminal_drain: [terminal_mod.pump_bytes]u8 = undefined;
+            var terminal_reads: usize = 0;
+            while (terminal_reads < 8) : (terminal_reads += 1) {
+                const pumped_terminal = terminal.pump(terminal_id) catch break;
+                while (true) {
+                    const drained = terminal.drainOutput(terminal_id, &terminal_drain) catch 0;
+                    if (drained == 0) break;
+                }
+                if (pumped_terminal.read != .bytes) break;
+            }
+        }
+        if (remote_runtime != null) {
+            if (remote_workspace) |*workspace| {
+                while (workspace.pollResponse() catch null) |response| {
+                    status_message = if (response.kind == .failed) "remote worker request failed" else "remote worker request complete";
+                }
+            }
+        }
         // Insert events borrow text_buf bytes only until applied; the queue
         // is drained now, so the buffer can be recycled.
         events.clearRetainingCapacity();
@@ -3431,6 +6705,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // Same currency guards as ghost: any ordinary edit (generation bump)
         // or cursor move invalidates the active streamed edit and cancels the
         // upstream request — compare, never assume (risk #6).
+        if (agent.invalidate(completion_generation)) |id| {
+            if (ai_client) |client| client.cancel(id);
+        }
         if (edit_controller.active() and
             (edit_observed_generation != completion_generation or
                 edit_observed_cursor != completion_cursor))
@@ -3438,8 +6715,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (ai_client) |client| client.cancel(edit_controller.request_id);
             edit_controller.cancel();
         }
-        edit_observed_generation = completion_generation;
         edit_observed_cursor = completion_cursor;
+        edit_observed_generation = completion_generation;
 
         // Ctrl+E trigger: one live AI edit for the cursor's current line.
         // Needs a configured, ready sidecar; the scripted --stream demo and
@@ -3453,6 +6730,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     !edit_controller.active())
                 {
                     if (issueEdit(allocator, client, &edit_controller, &ghost, h.editor(), options)) |_| {
+                        agent_workspace.beginRequest(
+                            edit_controller.request_id,
+                            .@"inline",
+                            .streaming,
+                            h.editor().history.generation(),
+                            project_context.generationId(),
+                            0,
+                            .{ .line = h.display().cursor_line, .start = h.editor().cursor, .end = h.editor().cursor },
+                            .{
+                                .root = project_context.generationId(),
+                                .cache_files = project_context.cachedFileCount(),
+                                .cache_bytes = project_context.cachedByteCount(),
+                            },
+                        );
+                        workspace_seen_edit_revision = edit_controller.revisions;
                         // The issue frame's currencies are the fresh edit's
                         // baseline; do not let this frame's comparison cancel it.
                         edit_observed_generation = h.editor().history.generation();
@@ -3469,6 +6761,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 switch (event) {
                     .ready => {},
                     .chunk => |chunk| {
+                        if (agent.activeRequestId()) |request_id| {
+                            if (request_id == chunk.id and agent_document_generation == completion_generation) {
+                                _ = agent.appendChunk(chunk.id, chunk.seq, completion_generation, chunk.text()) catch false;
+                                agent_workspace.setPhase(.streaming);
+                                agent_workspace.setStreamLength(agent.streamedText().len);
+                                continue;
+                            }
+                        }
                         // Route by request id: an active streamed edit owns
                         // its request's chunks; everything else is ghost's.
                         if (edit_controller.active() and chunk.id == edit_controller.request_id) {
@@ -3489,6 +6789,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         }
                     },
                     .done => |done| {
+                        if (agent.activeRequestId()) |request_id| {
+                            if (request_id == done.id and agent_document_generation == completion_generation) {
+                                _ = agent.complete(done.id, completion_generation) catch {};
+                                status_message = if (agent.isChat()) "chat response complete" else "inline response ready — press Tab to apply";
+                                agent_workspace.setPhase(.complete);
+                                continue;
+                            }
+                        }
                         if (edit_controller.active() and done.id == edit_controller.request_id) {
                             if (done.finish_reason == .cancelled) {
                                 edit_controller.cancel();
@@ -3504,10 +6812,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         }
                     },
                     .failure, .sidecar_exited => {
-                        if (edit_controller.active()) edit_controller.cancel();
+                        if (agent.activeRequestId() != null) {
+                            _ = agent.cancel();
+                            agent_workspace.setPhase(.failed);
+                        }
+                        if (edit_controller.active()) {
+                            edit_controller.cancel();
+                            agent_workspace.setPhase(.failed);
+                        }
                         _ = ghost.cancel();
+                        status_message = "AI response failed";
                     },
                 }
+            }
+            if (edit_controller.active() and edit_controller.revisions != workspace_seen_edit_revision) {
+                agent_workspace.recordRevision(
+                    workspace_seen_edit_revision,
+                    edit_controller.revisions,
+                    edit_controller.hunkCount(),
+                );
+                workspace_seen_edit_revision = edit_controller.revisions;
+                agent_workspace.setPhase(if (edit_controller.reviewing()) .review else .streaming);
             }
             const may_request = options.stream_demo == null and
                 !edit_controller.active() and client.ready and client.server_alive;
@@ -3535,6 +6860,80 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
             }
         }
+        if (scheme_client) |sc| scheme_events: while (sc.nextEvent()) |event| {
+            switch (event) {
+                .ready => status_message = "scheme repl ready",
+                .exited => {
+                    status_message = "scheme interpreter exited";
+                    sc.deinit();
+                    scheme_client = null;
+                    scheme_pending = null;
+                    break :scheme_events;
+                },
+                .result => |res| {
+                    if (scheme_pending) |pending| {
+                        if (pending.id == res.id) {
+                            if (scheme_result) |old| allocator.free(old.text);
+                            scheme_result = .{
+                                .generation = h.editor().history.generation(),
+                                .line = pending.line,
+                                .ok = res.ok,
+                                .text = res.value,
+                            };
+                            scheme_result_spring.snap(0);
+                            scheme_result_spring.retarget(1);
+                            status_message = if (res.output.len > 0)
+                                "scheme output captured"
+                            else if (res.ok)
+                                "scheme evaluation complete"
+                            else
+                                "scheme evaluation failed";
+                            if (res.output.len > 0) allocator.free(res.output);
+                            scheme_pending = null;
+                            continue;
+                        }
+                    }
+                    scheme_mod.freeResult(allocator, &res);
+                },
+            }
+        };
+        if (clojure_client) |cc| clojure_events: while (cc.nextEvent()) |event| {
+            switch (event) {
+                .ready => status_message = "Clojure repl ready",
+                .exited => {
+                    status_message = "Clojure interpreter exited";
+                    cc.deinit();
+                    clojure_client = null;
+                    clojure_pending = null;
+                    break :clojure_events;
+                },
+                .result => |res| {
+                    if (clojure_pending) |pending| {
+                        if (pending.id == res.id) {
+                            if (clojure_result) |old| allocator.free(old.text);
+                            clojure_result = .{
+                                .generation = h.editor().history.generation(),
+                                .line = pending.line,
+                                .ok = res.ok,
+                                .text = res.value,
+                            };
+                            clojure_result_spring.snap(0);
+                            clojure_result_spring.retarget(1);
+                            status_message = if (res.output.len > 0)
+                                "Clojure output captured"
+                            else if (res.ok)
+                                "Clojure evaluation complete"
+                            else
+                                "Clojure evaluation failed";
+                            if (res.output.len > 0) allocator.free(res.output);
+                            clojure_pending = null;
+                            continue;
+                        }
+                    }
+                    clojure_mod.freeResult(allocator, &res);
+                },
+            }
+        };
         if (options.ghost_accept_frame) |accept_frame| {
             if (frames == accept_frame and try ghost.accept(h.editor())) {
                 ghost_accepted = true;
@@ -3618,32 +7017,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     }
                     switch (adoptExternalChange(allocator, io, &h, highlight, journal, watched)) {
                         .reloaded => {
-                            external_reloads += 1;
                             visual_span = null;
-                            close_confirm_gen = null;
                             journal_noted_gen = h.editor().history.generation();
-                            // The buffer now IS the file: nothing to save, and
-                            // the server needs the new text like any other edit.
                             unsaved = false;
                             status_message = "file changed on disk — reloaded (Ctrl+Z restores your version)";
+                            external_reloads += 1;
                         },
                         .unchanged => {},
                         .failed => status_message = "the file changed on disk but could not be re-read",
-                    }
-                }
-                // A file-backed read-only buffer (another session owned the
-                // lock at open) retakes the lock on this same tick: whether
-                // the lock is free is decided by one cheap attempt — a live
-                // owner denies it, a dead one's flock is gone. On retake the
-                // buffer is back on the file and editing re-enables; the
-                // cleared `read_only` makes the message fire exactly once.
-                if (read_only and !busy) {
-                    if (try retakeForeground(allocator, io, &h, highlight, &journal, &journal_noted_gen, &unsaved, &read_only, &source_stamp, watched)) |recovered| {
-                        visual_span = null;
-                        status_message = if (recovered)
-                            "recovered unsaved work from the file's previous session"
-                        else
-                            "lock released — editing enabled";
                     }
                 }
             }
@@ -3661,6 +7042,23 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         save_requested = false;
         quit_requested = quit_requested or quit_command;
         quit_command = false;
+        if (do_save and journal != null) {
+            if (open_path) |path| switch (formatBeforeSave(allocator, io, &h, path, options.child_environ)) {
+                .formatted => status_message = "formatted before save",
+                .unavailable => status_message = missingFormatterMessage(path),
+                .failed => status_message = failedFormatterMessage(path),
+                .unchanged, .unsupported => {},
+            };
+        }
+        if (quit_requested and options.max_frames == null and
+            (unsaved or buffers.modified()) and !close_save_then_quit and
+            close_confirm_gen == null)
+        {
+            quit_requested = false;
+            close_prompt_open = true;
+            close_prompt_choice = .yes;
+            close_confirm_gen = null;
+        }
         const active_generation = h.editor().history.generation();
         if (active_generation != journal_noted_gen) {
             if (journal) |j| j.note(&h.editor().buffer, active_generation);
@@ -3669,10 +7067,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
         if (do_save and journal == null) {
             quit_requested = false;
-            status_message = if (read_only)
-                "another nitro session owns this file — close it there to save here"
-            else
-                "this buffer has no file path";
+            status_message = "this buffer has no file path";
         }
         if (journal) |j| {
             const generation = h.editor().history.generation();
@@ -3691,7 +7086,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     try extensions.invoke("file_saved", true, &h, open_path, &events, allocator);
                 } else |err| {
                     quit_requested = false;
-                    status_message = "save failed — buffer remains open";
+                    close_save_then_quit = false;
+                    status_message = if (err == error.AlreadyOpenElsewhere)
+                        "save conflict — another nitro session is saving; try again"
+                    else
+                        "save failed — buffer remains open";
                     if (!save_warning_reported) {
                         std.debug.print("nitro: save failed ({s}); the file was not written\n", .{@errorName(err)});
                         save_warning_reported = true;
@@ -3752,8 +7151,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             close_confirm_gen = active_generation;
             status_message = "unsaved buffers — save them or close again to discard";
         }
-        // A save with no journal was already answered above, with the reason
-        // that actually applies: no path, or another session owning the file.
+        // A save with no journal is only possible for a memory-only session
+        // with no file path.
 
         // Schedule persistence before any later platform/render failure can
         // abort this frame after an accepted editor mutation.
@@ -3763,6 +7162,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 else => return err,
             };
         }
+
+        // A pane-local zoom changes only the active document pane's font
+        // metrics for this frame. Shared chrome uses its workspace-wide scale
+        // below and therefore changes only on Shift+Ctrl zoom.
+        const editor_font_px = paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px);
+        font.setPixelHeight(editor_font_px);
+        layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .editor, initial_font_px);
 
         // -- 3.1 highlight worker feed ---------------------------------------
         // Mutations this frame (queued events and any stream commit) were
@@ -3778,9 +7184,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // -- 4. cursor-follow targets ---------------------------------------
         const display = h.display();
         const px_size = platform.pixelSize();
-        const content_h_px = contentHeightPx(px_size[1], layout_font_px);
+        const content_top_px = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
+        // A visible tree takes its column out of the document area instead
+        // of floating over the text; text and caret start right of the panel.
+        const content_left = content_left_px +
+            (if (file_tree.isVisible()) file_tree_width_px else 0);
+        const content_h_px = contentHeightAtTopPx(@floatFromInt(px_size[1]), content_top_px, chrome_layout_font_px);
         const line_h_px = lineHeight(layout_font_px);
-        const visible_rows = linesOnScreen(px_size[1], layout_font_px);
+        const visible_rows: usize = if (line_h_px > 0)
+            @max(1, @as(usize, @intFromFloat(@floor(content_h_px / line_h_px))))
+        else
+            1;
         const max_scroll_px = @max(
             0.0,
             @as(f32, @floatFromInt(display.lines.len)) * line_h_px - content_h_px,
@@ -3822,9 +7236,58 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // re-anchored selection). Every frame, so the cache fills while the
         // user works.
         if (try scan.poll()) |fresh| {
-            const entries = try arena.alloc(picker_mod.Entry, fresh.len);
-            for (fresh, 0..) |path, i| entries[i] = .{ .text = path };
-            try picker.appendEntries(entries);
+            // The scanner owns the file-picker cache. A buffer or command
+            // picker may be open at the same time the worker finishes a
+            // chunk; feeding those paths into it would make M-w display files
+            // and could later treat a file entry id as a buffer index.
+            if (picker.kind == .files) {
+                const entries = try arena.alloc(picker_mod.Entry, fresh.len);
+                for (fresh, 0..) |path, i| {
+                    entries[i] = .{ .text = path };
+                }
+                try picker.appendEntries(entries);
+            }
+        }
+
+        // Same streaming discipline for the search picker: worker chunks
+        // merge into entries while M-c is open.
+        if (picker.open and picker.kind == .search) {
+            if (try search_scan.poll()) |fresh| {
+                const first_index = search_scan.hits.items.len - fresh.len;
+                const entries = try arena.alloc(picker_mod.Entry, fresh.len);
+                for (fresh, 0..) |hit, i| {
+                    entries[i] = .{
+                        .text = try std.fmt.allocPrint(arena, "{s}:{d}: {s}", .{ hit.path, hit.line, hit.text }),
+                        .id = @intCast(first_index + i),
+                    };
+                }
+                try picker.appendEntries(entries);
+            }
+        }
+
+        // The tree has its own root and worker generation. A picker scan is
+        // deliberately not reused here: the picker walks the project root,
+        // while this stream follows the directory shown in the tree.
+        if (try tree_scan.poll()) |fresh| {
+            const tree_entries = try arena.alloc(file_tree_mod.ScanEntry, fresh.len);
+            for (fresh, 0..) |path, i| {
+                tree_entries[i] = .{ .path = path, .kind = .file };
+            }
+            if (tree_refresh_active) _ = file_tree.appendScanBatch(tree_refresh_id, tree_entries) catch {};
+        }
+        if (tree_refresh_active and tree_scan.complete()) {
+            _ = file_tree.finishRefresh(tree_refresh_id) catch {};
+            tree_refresh_active = false;
+            if (!workspace_slots[active_workspace].tree_width_manual) {
+                file_tree_width_px = autoFileTreeWidth(
+                    &file_tree,
+                    paneFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px),
+                );
+                workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+            }
+        } else if (tree_refresh_active and tree_scan.failed) {
+            _ = file_tree.cancelRefresh(tree_refresh_id);
+            tree_refresh_active = false;
         }
 
         // Cursor targets are computed from the complete logical cursor line
@@ -3834,7 +7297,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const prefix = cursor_line_text[0..@min(display.cursor_col, cursor_line_text.len)];
         var cursor_x_target: f32 = 0;
         const prefix_cps = try shape.decode(arena, prefix);
-        for (prefix_cps) |cp| cursor_x_target += (try font.glyph(cp)).advance;
+        cursor_x_target += try shape.runWidth(&font, prefix_cps, &.{});
         const cursor_y_target =
             @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
 
@@ -3940,6 +7403,35 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
         const scroll_y_target = scroll_target_px;
 
+        // Python tooling is provisioned after the file-open event on a worker.
+        // Once it is ready, start the same LSP path used by every other
+        // language; no package-manager work is allowed on this frame thread.
+        if (open_path) |path| if (isPythonPath(path) and lsp_client == null and lsp_phase == .initializing) {
+            switch (python_tooling.status()) {
+                .ready => {
+                    lsp_client = startLanguageServer(
+                        allocator,
+                        &extensions,
+                        path,
+                        project_root,
+                        if (python_environment) |*environment| environment else null,
+                    );
+                    if (lsp_client == null) {
+                        lsp_phase = .failed;
+                        status_message = "Python tools ready, but Pyright could not start";
+                    } else {
+                        lsp_language = if (extensions.language(path)) |language| language.name else null;
+                        status_message = "Python tools ready — Pyright starting";
+                    }
+                },
+                .failed => {
+                    lsp_phase = .failed;
+                    status_message = "Python tools install failed — need uv, npm, and network";
+                },
+                .idle, .installing => {},
+            }
+        };
+
         // -- 5.1 LSP sync + diagnostics --------------------------------------
         // Everything here is non-blocking: poll() drains an SPSC ring,
         // changeDocument only queues a wire copy. The didChange debounce
@@ -3981,18 +7473,109 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     defer resp.deinit(allocator);
                     if (lsp_phase == .initializing and resp.kind == .initialize) {
                         // Handshake complete (poll already queued `initialized`):
-                        // open the document, version = client doc_version.
+                        // point the client back at the real document after
+                        // using the project-root marker for rootUri.
+                        if (open_path) |path| {
+                            const document_uri = fileUriFor(allocator, path) catch null;
+                            if (document_uri) |owned_uri| {
+                                defer allocator.free(owned_uri);
+                                try c.setDocument(owned_uri, c.language_id);
+                            }
+                        }
                         const text = try h.editor().buffer.bytes(allocator);
                         defer allocator.free(text);
                         try c.openDocument(text);
                         lsp_synced_gen = gen;
                         lsp_phase = .ready;
+                    } else if (resp.kind == .definition and
+                        resp.id == definition_request_id and
+                        definition_request_generation == gen)
+                    {
+                        const target = firstDefinition(&resp.payload.definition) orelse {
+                            status_message = "no definition found";
+                            continue;
+                        };
+                        const target_path = filePathFromUri(allocator, target.uri) catch {
+                            status_message = "definition URI is invalid";
+                            continue;
+                        } orelse {
+                            status_message = "definition is not a local file";
+                            continue;
+                        };
+                        defer allocator.free(target_path);
+                        const target_uri = fileUriFor(allocator, target_path) catch {
+                            status_message = "definition path is unavailable";
+                            continue;
+                        };
+                        defer allocator.free(target_uri);
+                        if (std.mem.eql(u8, c.documentUri(), target_uri)) {
+                            const offset = lsp_mod.position.positionToByte(c.doc, &c.index, target.start);
+                            try h.editor().cursorTo(offset);
+                            h.editor().clearSelection();
+                            try h.refreshDisplay();
+                            status_message = "definition found";
+                            definition_request_id = 0;
+                            continue;
+                        }
+                        const outcome = try openFileInSession(.{
+                            .allocator = allocator,
+                            .io = io,
+                            .path = target_path,
+                            .harness = &h,
+                            .highlight = &highlight,
+                            .buffers = &buffers,
+                            .extensions = &extensions,
+                            .journal = &journal,
+                            .unsaved = &unsaved,
+                            .lsp = &lsp_client,
+                            .lsp_language = &lsp_language,
+                            .lsp_phase = &lsp_phase,
+                            .read_only = &read_only,
+                            .source_stamp = &source_stamp,
+                            .open_path = &open_path,
+                            .open_path_owned = &open_path_owned,
+                            .active_slot = &active_tab_slot,
+                            .next_slot = &next_tab_slot,
+                            .project_root = project_root,
+                            .python_environment = if (python_environment) |*environment| environment else null,
+                            .python_tools = &python_tooling,
+                            .status_message = &status_message,
+                        });
+                        switch (outcome) {
+                            .opened, .already_open => {
+                                try buffer_history.visit(active_tab_slot);
+                                const text = try h.editor().buffer.bytes(allocator);
+                                defer allocator.free(text);
+                                var index = try lsp_mod.position.LineIndex.init(allocator, text);
+                                defer index.deinit();
+                                const offset = lsp_mod.position.positionToByte(text, &index, target.start);
+                                try h.editor().cursorTo(offset);
+                                h.editor().clearSelection();
+                                try h.refreshDisplay();
+                                definition_request_id = 0;
+                                status_message = "definition found";
+                            },
+                            .failed => status_message = "definition file could not be opened",
+                        }
                     }
                 }
                 while (c.nextFailure()) |failure_const| {
                     var failure = failure_const;
                     defer failure.deinit(allocator);
-                    if (failure.kind == .initialize) lsp_phase = .failed;
+                    if (failure.kind == .initialize) {
+                        lsp_phase = .failed;
+                    } else if (failure.kind == .definition and
+                        failure.id == definition_request_id and
+                        definition_request_generation == h.editor().history.generation())
+                    {
+                        status_message = switch (failure.reason) {
+                            .timeout => "definition lookup timed out",
+                            .cancelled => "definition lookup cancelled",
+                            .server_error => "language server rejected definition lookup",
+                            .no_document, .overloaded => "definition request unavailable",
+                        };
+                        definition_request_id = 0;
+                    }
                 }
                 // Snapshot new diagnostics into render-ready byte spans over the
                 // client's document mirror. Only versions the client itself
@@ -4003,11 +7586,30 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         d.version.? == c.doc_version and
                         d.version.? != lsp_snapshot_version)
                     {
-                        const spans = try diagnosticSpans(allocator, c.doc, &c.index, d.items);
+                        const spans = try presentedDiagnosticSpans(allocator, c.doc, &c.index, d.items, if (open_path) |path| isPythonPath(path) else false);
                         allocator.free(diag_spans);
                         diag_spans = spans;
                         diag_gen = lsp_synced_gen;
                         lsp_snapshot_version = d.version.?;
+                        if (d.items.len != 0) {
+                            const diagnostic = d.items[0];
+                            const severity = switch (diagnostic.severity orelse 1) {
+                                1 => "error",
+                                2 => "warning",
+                                3 => "info",
+                                else => "hint",
+                            };
+                            status_message = std.fmt.bufPrint(
+                                &lsp_status_buffer,
+                                "LSP {s} line {d}: {s}",
+                                .{ severity, diagnostic.range.start.line + 1, diagnostic.message },
+                            ) catch "LSP diagnostic available";
+                            lsp_toast_severity = switch (diagnostic.severity orelse 1) {
+                                1 => 1,
+                                2 => 2,
+                                else => 3,
+                            };
+                        }
                     }
                 }
             } // server_alive
@@ -4021,6 +7623,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         cursor_y_spring.step(animation_dt);
         animator.step(animation_dt);
         ghost.step(animation_dt);
+        // A scheme result is anchored to the document generation it was
+        // evaluated against; any transaction drops it (compare, never assume).
+        if (scheme_result) |r| {
+            if (r.generation != h.editor().history.generation()) {
+                allocator.free(r.text);
+                scheme_result = null;
+            }
+        }
+        if (clojure_result) |r| {
+            if (r.generation != h.editor().history.generation()) {
+                allocator.free(r.text);
+                clojure_result = null;
+            }
+        }
+        scheme_result_spring.step(animation_dt);
+        clojure_result_spring.step(animation_dt);
         if (ghost.visible()) {
             const alpha = ghost.opacity.value;
             if (ghost_visible_frames == 0) ghost_alpha_first = alpha;
@@ -4046,6 +7664,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // and the entire build (layout, batch, fingerprintExcluding, finish)
         // is skipped. Bias is omit-safe: a missing field costs one build, a
         // false match costs a stale screen.
+        if (modal.mode != .visual_block) {
+            visual_blocks = &.{};
+            visual_block_anchor = null;
+        }
+        const workspace_snapshot = agent_workspace.snapshot();
+        const workspace_selected_sequence = if (workspace_snapshot.selected_entry) |entry| entry.sequence else 0;
         var state_scan_status_buf: [64]u8 = undefined;
         const hl_tokens_snapshot = highlight.tokens() orelse &.{};
         const state_fingerprint = stateFingerprint(.{
@@ -4068,10 +7692,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 0,
             .command_text = modal.commandText(),
             .visual_span = visual_span,
+            .visual_blocks = visual_blocks,
             .window_width = px_size[0],
             .window_height = px_size[1],
             .layout_font_px = layout_font_px,
             .zoom_bits = @bitCast(options.zoom),
+            .pane_font_px = workspace_slots[active_workspace].pane_font_px,
+            .chrome_font_px = workspace_slots[active_workspace].chrome_font_px,
             .scroll_value_bits = @bitCast(scroll_spring.value),
             .scroll_target_bits = @bitCast(scroll_spring.target),
             .cursor_x_value_bits = @bitCast(cursor_x_spring.value),
@@ -4105,6 +7732,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .picker_open = picker.open,
             .picker_kind = picker.kind,
             .picker_selected = picker.selected,
+            .picker_hovered = if (picker.hovered) |hovered| hovered + 1 else 0,
             .picker_scroll = picker.scroll,
             .picker_ranked_len = picker.ranked.items.len,
             .picker_entries_len = picker.entries.items.len,
@@ -4118,6 +7746,59 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .find_query = find.query(),
             .find_current = find.currentIndex() orelse 0,
             .find_total = find.matchCount(),
+            .close_prompt_open = close_prompt_open,
+            .close_prompt_choice = close_prompt_choice,
+            .pane_count = pane_tree.paneCount(),
+            .pane_active_id = pane_tree.activeId(),
+            .pane_active_kind = pane_tree.activeKind(),
+            .pane_fullscreen = pane_tree.isFullscreen(),
+            .tree_selected = file_tree.selectedId() orelse 0,
+            .tree_hovered = if (file_tree.hovered_row) |hovered| hovered + 1 else 0,
+            .tree_generation = if (file_tree.hasRefresh()) tree_refresh_id else 0,
+            .tree_view_path = tree_history.current(),
+            .tree_history_index = tree_history.index,
+            .tree_history_len = tree_history.paths.items.len,
+            .tree_scan_generation = tree_scan.generation,
+            .tree_width_px = file_tree_width_px,
+            .tree_width_manual = workspace_slots[active_workspace].tree_width_manual,
+            .terminal_visible = terminal.isVisible(),
+            .terminal_focused = terminal.isFocused(),
+            .terminal_active_tab = terminal.activeTabId() orelse 0,
+            .terminal_tab_count = terminal.tabCount(),
+            .terminal_scrollback_generation = if (terminal.activeTab()) |tab| tab.scrollbackGeneration() else 0,
+            .active_workspace = active_workspace,
+            .agent_phase = agent.phase(),
+            .agent_surface = agent.surface(),
+            .agent_request_id = agent.activeRequestId() orelse 0,
+            .agent_stream_len = agent.streamedText().len,
+            .agent_history_count = agent.historyCount(),
+            .agent_history_bytes = agent.historyBytes(),
+            .clojure_alpha_bits = if (clojure_result != null) @bitCast(clojure_result_spring.value) else 0,
+            .clojure_result_line = if (clojure_result) |result| result.line else 0,
+            .clojure_result_ok = if (clojure_result) |result| result.ok else false,
+            .clojure_result_text = if (clojure_result) |result| result.text else "",
+            .workspace_phase = if (workspace_snapshot.request) |request| request.phase else .idle,
+            .workspace_surface = if (workspace_snapshot.request) |request| request.surface else null,
+            .workspace_request_id = if (workspace_snapshot.request) |request| request.id else 0,
+            .workspace_timeline_count = workspace_snapshot.timeline_count,
+            .workspace_timeline_index = workspace_snapshot.timeline_index,
+            .workspace_selected_sequence = workspace_selected_sequence,
+            .workspace_context_root = workspace_snapshot.context.root,
+            .workspace_context_files = workspace_snapshot.context.cache_files,
+            .workspace_context_bytes = workspace_snapshot.context.cache_bytes,
+            .workspace_prompt_len = workspace_snapshot.prompt_len,
+            .workspace_stream_len = workspace_snapshot.stream_len,
+            .scheme_alpha_bits = if (scheme_result != null) @bitCast(scheme_result_spring.value) else 0,
+            .scheme_result_line = if (scheme_result) |result| result.line else 0,
+            .scheme_result_ok = if (scheme_result) |result| result.ok else false,
+            .scheme_result_text = if (scheme_result) |result| result.text else "",
+            .remote_prompt_kind = remote_connect_prompt.kind,
+            .remote_prompt_text = remote_connect_prompt.text(),
+            .remote_prompt_failed = remote_connect_prompt.failed,
+            .create_prompt_kind = create_prompt.kind,
+            .create_prompt_text = create_prompt.text(),
+            .create_prompt_cursor = create_prompt.cursor,
+            .create_prompt_failed = create_prompt.failed,
             .open_path = open_path orelse "",
             .status_message = status_message,
             .unsaved = unsaved,
@@ -4155,9 +7836,84 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             content_h_px,
             line_h_px,
         );
+        const chrome_line_h_px = lineHeight(chrome_layout_font_px);
+        const tabs_top = content_top_px - chrome_line_h_px;
+        font.setPixelHeight(@floatFromInt(chrome_layout_font_px));
+        batcher.quad(
+            .{ .x = content_left, .y = tabs_top, .w = @as(f32, @floatFromInt(px_size[0])) - content_left, .h = chrome_line_h_px },
+            status_bar_color,
+        );
+        const viewport_right: f32 = @floatFromInt(px_size[0]);
+        const tab_baseline = tabs_top + baselineOffset(chrome_layout_font_px);
+        var tab_x = content_left + top_tab_gap_px;
+        const cell_px = topTabCellPx(chrome_layout_font_px);
+        const active_tab_name = if (open_path) |path| std.fs.path.basename(path) else "[scratch]";
+        var inactive_index: usize = 0;
+        var drawn_tabs: usize = 0;
+        var active_drawn = false;
+        const total_tabs = buffers.items.items.len + 1;
+        while (drawn_tabs < total_tabs) : (drawn_tabs += 1) {
+            const draw_active = !active_drawn and
+                (inactive_index >= buffers.items.items.len or
+                    active_tab_slot < buffers.items.items[inactive_index].tab_slot);
+            const name = if (draw_active)
+                active_tab_name
+            else if (buffers.items.items[inactive_index].path) |path|
+                std.fs.path.basename(path)
+            else
+                "[scratch]";
+            const width = topTabWidthPx(name, chrome_layout_font_px);
+            const more_after = drawn_tabs + 1 < total_tabs;
+            const right_reserve: f32 = if (more_after) 28 else top_tab_gap_px;
+            if (tab_x + width > viewport_right - right_reserve) {
+                if (viewport_right - 20 > content_left) {
+                    _ = try drawText(arena, &batcher, &font, "…", viewport_right - 20, tab_baseline, picker_detail_color);
+                }
+                break;
+            }
+            const truncated = @as(f32, @floatFromInt(name.len)) * cell_px +
+                2 * top_tab_text_inset_px > top_tab_max_width_px;
+            if (draw_active) {
+                batcher.quad(.{ .x = tab_x, .y = tabs_top + 2, .w = width, .h = chrome_line_h_px - 4 }, picker_selected_color);
+                batcher.quad(.{ .x = tab_x, .y = tabs_top + chrome_line_h_px - 2, .w = width, .h = 2 }, cursor_color);
+            } else {
+                batcher.quad(.{ .x = tab_x, .y = tabs_top + 2, .w = width, .h = chrome_line_h_px - 4 }, picker_panel_color);
+                batcher.quad(.{ .x = tab_x + width - 1, .y = tabs_top + 4, .w = 1, .h = chrome_line_h_px - 8 }, picker_border_color);
+            }
+            const tab_modified = if (draw_active)
+                unsaved
+            else
+                buffers.items.items[inactive_index].modified;
+            const tab_color = if (draw_active)
+                cursor_color
+            else if (tab_modified)
+                status_modified_color
+            else
+                text_color;
+            if (truncated) {
+                batcher.pushScissor(.{
+                    .x = tab_x + top_tab_text_inset_px,
+                    .y = tabs_top,
+                    .w = width - 2 * top_tab_text_inset_px - cell_px,
+                    .h = chrome_line_h_px,
+                });
+                _ = try drawText(arena, &batcher, &font, name, tab_x + top_tab_text_inset_px, tab_baseline, tab_color);
+                batcher.popScissor();
+                _ = try drawText(arena, &batcher, &font, "…", tab_x + width - top_tab_text_inset_px - cell_px, tab_baseline, tab_color);
+            } else {
+                _ = try drawText(arena, &batcher, &font, name, tab_x + top_tab_text_inset_px, tab_baseline, tab_color);
+            }
+            tab_x += width + top_tab_gap_px;
+            if (draw_active) {
+                active_drawn = true;
+            } else {
+                inactive_index += 1;
+            }
+        }
+        font.setPixelHeight(editor_font_px);
         batcher.pushScissor(.{
             .x = 0,
-            .y = contentTopPx(layout_font_px),
+            .y = content_top_px,
             .w = @floatFromInt(px_size[0]),
             .h = content_h_px,
         });
@@ -4179,10 +7935,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         var drew_diag = false;
         var line_spans: [anim_mod.max_spans]anim_mod.Span = undefined;
         var shaped_spans: [anim_mod.max_spans]shape.Span = undefined;
+        var visual_block_index: usize = 0;
+        const syntax_spans = highlight.syntax(display.generation);
+        const server_spans = if (diag_gen == display.generation) diag_spans else &.{};
+        var visible_diagnostics: std.ArrayList(DiagSpan) = .empty;
+        try visible_diagnostics.appendSlice(arena, server_spans);
+        if (open_path != null and isPythonPath(open_path.?)) {
+            for (syntax_spans) |span| {
+                if (span.kind == .suite_colon) continue;
+                try visible_diagnostics.append(arena, .{ .start = span.start, .end = span.end, .severity = 1 });
+            }
+        }
         for (doc_lines[visible.first..][0..visible.count], visible.first..) |line, line_index| {
             const line_start = doc_line_start;
             doc_line_start += line.len + 1;
-            const baseline = lineTopY(
+            const baseline = lineTopAt(
+                content_top_px,
                 line_index,
                 scroll_spring.value,
                 layout_font_px,
@@ -4212,7 +7980,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 &font,
                 cps,
                 shaped_spans[0..span_count],
-                content_left_px,
+                content_left,
                 baseline,
             );
             // Selection highlight, drawn before this line's glyphs so the
@@ -4221,11 +7989,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // with the line, in pen coordinates.
             // The modal engine's range when one is live, otherwise the raw
             // anchor↔cursor span the editor holds.
-            const active_selection: ?modal_mod.Effect.Range = visual_span orelse
-                (if (display.selection) |raw|
-                    modal_mod.Effect.Range{ .start = raw.start, .end = raw.end }
-                else
-                    null);
+            const active_selection: ?modal_mod.Effect.Range = if (visual_blocks.len != 0)
+                null
+            else
+                (visual_span orelse
+                    (if (display.selection) |raw|
+                        modal_mod.Effect.Range{ .start = raw.start, .end = raw.end }
+                    else
+                        null));
             if (active_selection) |selection| {
                 const line_end_byte = line_start + line.len;
                 const from = @max(selection.start, line_start);
@@ -4236,8 +8007,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 if (to > from) {
                     const first_cp = codepointIndexOf(line, from - line_start);
                     const last_cp = codepointIndexOf(line, to - line_start);
-                    const x0 = content_left_px + (shape.runWidth(&font, cps[0..first_cp], &.{}) catch 0);
-                    var x1 = content_left_px + (shape.runWidth(&font, cps[0..last_cp], &.{}) catch 0);
+                    const x0 = content_left + (shape.runWidth(&font, cps[0..first_cp], &.{}) catch 0);
+                    var x1 = content_left + (shape.runWidth(&font, cps[0..last_cp], &.{}) catch 0);
                     if (selection.end > line_end_byte) {
                         if (font.glyph(' ')) |space| {
                             x1 += space.advance;
@@ -4246,7 +8017,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     if (x1 > x0) batcher.quad(
                         .{
                             .x = x0,
-                            .y = lineTopY(line_index, scroll_spring.value, layout_font_px),
+                            .y = lineTopAt(content_top_px, line_index, scroll_spring.value, layout_font_px),
+                            .w = x1 - x0,
+                            .h = line_h_px,
+                        },
+                        selection_color,
+                    );
+                }
+            }
+            if (visual_blocks.len != 0) {
+                while (visual_block_index < visual_blocks.len and
+                    visual_blocks[visual_block_index].end <= line_start) : (visual_block_index += 1)
+                {}
+                if (visual_block_index < visual_blocks.len) {
+                    const selection = visual_blocks[visual_block_index];
+                    const line_end_byte = line_start + line.len;
+                    const first_cp = codepointIndexOf(line, selection.start -| line_start);
+                    const last_cp = codepointIndexOf(line, @min(selection.end, line_end_byte) -| line_start);
+                    const x0 = content_left + (shape.runWidth(&font, cps[0..first_cp], &.{}) catch 0);
+                    const x1 = content_left + (shape.runWidth(&font, cps[0..last_cp], &.{}) catch 0);
+                    if (x1 > x0) batcher.quad(
+                        .{
+                            .x = x0,
+                            .y = lineTopAt(content_top_px, line_index, scroll_spring.value, layout_font_px),
                             .w = x1 - x0,
                             .h = line_h_px,
                         },
@@ -4310,28 +8103,88 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // Diagnostic underlines: severity-colored 2px strips under the
             // covered text of this line, drawn only while the snapshot's
             // generation still matches the document (risk #6, view side).
-            if (staged_window == null and ghost_window == null and diag_gen == display.generation) {
-                for (diag_spans) |span| {
-                    if (span.end <= line_start or span.start >= line_start + line.len) continue;
-                    const local_start = if (span.start > line_start) span.start - line_start else 0;
-                    const local_end = @min(span.end -| line_start, line.len);
-                    const cp0 = cpIndexAtByte(line, local_start);
-                    const cp1 = cpIndexAtByte(line, local_end);
-                    if (cp0 >= placed.len) continue;
-                    const last = @min(@max(cp1, cp0 + 1), placed.len);
-                    const x0 = placed[cp0].x;
-                    const end_glyph = placed[last - 1];
-                    const x1 = end_glyph.x + end_glyph.glyph.advance * end_glyph.scale_x;
-                    batcher.quad(
-                        .{
-                            .x = x0,
-                            .y = lineTopY(line_index, scroll_spring.value, layout_font_px) + line_h_px - 3,
-                            .w = @max(cursor_width_px, x1 - x0),
-                            .h = 2,
-                        },
-                        severityColor(span.severity),
+            if (staged_window == null and ghost_window == null) {
+                // Paint errors last, regardless of the server's publication
+                // order: an overlapping warning must never hide a red error.
+                for ([_]u8{ 3, 2, 1 }) |severity| {
+                    for (visible_diagnostics.items) |span| {
+                        if (@min(@max(span.severity, 1), 3) != severity) continue;
+                        if (span.start == span.end) {
+                            if (!diagnosticPointOnLine(span.start, line_start, line.len)) continue;
+                            const cp = cpIndexAtByte(line, span.start - line_start);
+                            const x = if (cp < placed.len)
+                                placed[cp].x - placed[cp].glyph.bearing_x * placed[cp].scale_x
+                            else if (placed.len > 0) blk: {
+                                const last = placed[placed.len - 1];
+                                break :blk last.x + (last.glyph.advance - last.glyph.bearing_x) * last.scale_x;
+                            } else content_left;
+                            batcher.quad(.{ .x = x, .y = lineTopAt(content_top_px, line_index, scroll_spring.value, layout_font_px) + line_h_px - 3, .w = @max(6, (try font.glyph(' ')).advance), .h = 2 }, severityColor(span.severity));
+                            drew_diag = true;
+                            continue;
+                        }
+                        if (span.end <= line_start or span.start >= line_start + line.len) continue;
+                        const local_start = if (span.start > line_start) span.start - line_start else 0;
+                        const local_end = @min(span.end -| line_start, line.len);
+                        const cp0 = cpIndexAtByte(line, local_start);
+                        const cp1 = cpIndexAtByte(line, local_end);
+                        if (cp0 >= placed.len) continue;
+                        const last = @min(@max(cp1, cp0 + 1), placed.len);
+                        const first_glyph = placed[cp0];
+                        const x0 = first_glyph.x - first_glyph.glyph.bearing_x * first_glyph.scale_x;
+                        const end_glyph = placed[last - 1];
+                        const x1 = end_glyph.x + (end_glyph.glyph.advance - end_glyph.glyph.bearing_x) * end_glyph.scale_x;
+                        batcher.quad(
+                            .{
+                                .x = x0,
+                                .y = lineTopAt(content_top_px, line_index, scroll_spring.value, layout_font_px) + line_h_px - 3,
+                                .w = @max(cursor_width_px, x1 - x0),
+                                .h = 2,
+                            },
+                            severityColor(span.severity),
+                        );
+                        drew_diag = true;
+                    }
+                }
+            }
+            // Stateful Scheme evaluations stay attached to the source line
+            // that produced them. The generation guard above removes stale
+            // values as soon as the document changes.
+            if (scheme_result) |result| {
+                if (result.line == line_index and result.text.len > 0) {
+                    const first_line_end = std.mem.indexOfScalar(u8, result.text, '\n') orelse result.text.len;
+                    const shown = result.text[0..@min(first_line_end, 512)];
+                    const source_width = shape.runWidth(&font, cps, &.{}) catch 0;
+                    _ = try drawText(
+                        arena,
+                        &batcher,
+                        &font,
+                        shown,
+                        content_left + source_width + 12,
+                        baseline,
+                        scaledColor(
+                            if (result.ok) ghost_color else status_modified_color,
+                            scheme_result_spring.value,
+                        ),
                     );
-                    drew_diag = true;
+                }
+            }
+            if (clojure_result) |result| {
+                if (result.line == line_index and result.text.len > 0) {
+                    const first_line_end = std.mem.indexOfScalar(u8, result.text, '\n') orelse result.text.len;
+                    const shown = result.text[0..@min(first_line_end, 512)];
+                    const source_width = shape.runWidth(&font, cps, &.{}) catch 0;
+                    _ = try drawText(
+                        arena,
+                        &batcher,
+                        &font,
+                        shown,
+                        content_left + source_width + 12,
+                        baseline,
+                        scaledColor(
+                            if (result.ok) ghost_color else status_modified_color,
+                            clojure_result_spring.value,
+                        ),
+                    );
                 }
             }
         }
@@ -4342,7 +8195,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // byte columns are intentionally not drawn until the presentation
         // returns to the committed display. The primary caret below retains
         // its spring/blink/IME behavior.
-        if (display.cursors.len > 1 and staged_window == null and
+        if (!terminal.focused and display.cursors.len > 1 and staged_window == null and
             ghost_window == null and !edit_controller.reviewing())
         {
             for (display.cursors[1..]) |cursor| {
@@ -4357,7 +8210,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 while (col > 0 and col < cursor_line.len and
                     (cursor_line[col] & 0xC0) == 0x80) col -= 1;
                 const secondary_prefix_cps = try shape.decode(arena, cursor_line[0..col]);
-                const x = content_left_px + (try shape.runWidth(&font, secondary_prefix_cps, &.{}));
+                const x = content_left + (try shape.runWidth(&font, secondary_prefix_cps, &.{}));
                 const secondary_cursor_width = caretWidth(
                     &font,
                     cursor_line,
@@ -4367,7 +8220,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 batcher.quad(
                     .{
                         .x = x,
-                        .y = lineTopY(cursor.line, scroll_spring.value, layout_font_px),
+                        .y = lineTopAt(content_top_px, cursor.line, scroll_spring.value, layout_font_px),
                         .w = secondary_cursor_width,
                         .h = line_h_px,
                     },
@@ -4410,9 +8263,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     control_line = hunk.line;
                     control_right = @as(f32, @floatFromInt(px_size[0])) - 8;
                 }
-                const x = @max(content_left_px, control_right - label_width);
+                const x = @max(content_left, control_right - label_width);
                 control_right = x - 10;
-                const y = lineTopY(hunk.line, scroll_spring.value, layout_font_px);
+                const y = lineTopAt(content_top_px, hunk.line, scroll_spring.value, layout_font_px);
                 const background: [4]u8 = switch (hunk.decision) {
                     .unresolved => hunk_unresolved_color,
                     .accepted => hunk_accepted_color,
@@ -4459,13 +8312,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
 
         // -- 7. caret --------------------------------------------------------
-        const caret = renderedCaret(
+        const caret = renderedCaretAt(
             cursor_x_spring.value,
             cursor_y_spring.value,
             scroll_spring.value,
-            layout_font_px,
+            content_left,
+            content_top_px,
         );
-        if (blink_visible_now) {
+        if (!terminal.focused and blink_visible_now) {
             batcher.quad(
                 .{ .x = caret.x, .y = caret.y, .w = primary_cursor_width, .h = line_h_px },
                 cursor_color,
@@ -4473,7 +8327,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
 
         // -- 8. IME composition --------------------------------------------
-        if (platform.composition.text.len > 0) {
+        if (!terminal.focused and platform.composition.text.len > 0) {
             const comp_cps = try shape.decode(arena, platform.composition.text);
             const comp_placed = try shape.layoutLine(
                 arena,
@@ -4498,96 +8352,508 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         const scale = windowScale(&platform);
-        platform.setCaretArea(
-            @intFromFloat(caret.x * scale),
-            @intFromFloat(caret.y * scale),
-            @intFromFloat(line_h_px * scale),
-        );
+        if (!terminal.focused) {
+            platform.setCaretArea(
+                @intFromFloat(caret.x * scale),
+                @intFromFloat(caret.y * scale),
+                @intFromFloat(line_h_px * scale),
+            );
+        }
         batcher.popScissor();
 
-        // -- 9b. status bar --------------------------------------------------
-        // Drawn after the document content so it always wins the bottom strip,
-        // and outside the content scissor so a scrolled document cannot clip
-        // it. The modified marker is the one thing here that is not
-        // decoration: explicit-save persistence means it is the only warning
-        // that unsaved work exists.
+        // -- 9b. minimal status bar -----------------------------------------
+        // Stable chrome only: workspace chips grow from the left, local time
+        // is right-aligned, and the basename occupies the true center only
+        // when it cannot collide with either edge group. Modal command input
+        // temporarily occupies that same center slot.
         {
-            const bar_top = statusBarTopPx(px_size[1], layout_font_px);
-            const bar_height = statusBarHeightPx(layout_font_px);
+            font.setPixelHeight(@floatFromInt(chrome_layout_font_px));
+            const bar_top = statusBarTopPx(px_size[1], chrome_layout_font_px);
+            const bar_height = statusBarHeightPx(chrome_layout_font_px);
+            const viewport_width: f32 = @floatFromInt(px_size[0]);
             batcher.quad(
-                .{
-                    .x = 0,
-                    .y = bar_top,
-                    .w = @floatFromInt(px_size[0]),
-                    .h = bar_height,
-                },
+                .{ .x = 0, .y = bar_top, .w = viewport_width, .h = bar_height },
                 status_bar_color,
             );
-            const status: StatusInfo = .{
-                .path = open_path,
-                // A read-only buffer has no journal but its edits are still
-                // real and still unsaved — more urgent to flag, not less.
-                .modified = unsaved and (journal != null or read_only),
-                .read_only = read_only,
-                .line = display.cursor_line + 1,
-                .column = display.cursor_col + 1,
-                .lines = display.lines.len,
-                .font_px = layout_font_px,
-                .mode = modal.modeName(),
-            };
-            var left_buf: [512]u8 = undefined;
-            var right_buf: [128]u8 = undefined;
-            const left = formatStatusLeft(&left_buf, status);
-            const right = formatStatusRight(&right_buf, status);
-            const baseline = bar_top + 2 + baselineOffset(layout_font_px);
-            // Precedence on the left: a `:` line being typed, then a
-            // transient message, then the file name. Each is more urgent than
-            // the one after it.
+            const baseline = bar_top + 2 + baselineOffset(chrome_layout_font_px);
+            const workspace_start: f32 = 8;
+            var clock_buf: [8]u8 = undefined;
+            const clock = localClockLabel(&clock_buf);
+            const clock_cps = try shape.decode(arena, clock);
+            const clock_width = try shape.runWidth(&font, clock_cps, &.{});
+            const full_workspace_step = @max(@as(f32, 24), @as(f32, @floatFromInt(chrome_layout_font_px)) * 1.55);
+            const full_workspace_end = workspace_start + @as(f32, @floatFromInt(workspace_slots.len)) * full_workspace_step;
+            const compact_workspace = full_workspace_end + 12 + clock_width > viewport_width - 12;
+            var workspace_end: f32 = workspace_start;
+            if (compact_workspace) {
+                // At large chrome scales the nine individual chips consume
+                // the clock's space. Keep the first/current/last landmarks
+                // and make the current workspace the only colored chip.
+                const current_number = active_workspace + 1;
+                if (active_workspace == 0 or active_workspace + 1 == workspace_slots.len) {
+                    var one_buf: [2]u8 = undefined;
+                    const one = std.fmt.bufPrint(&one_buf, "{d}", .{current_number}) catch "?";
+                    if (active_workspace == 0) batcher.quad(.{ .x = workspace_start, .y = bar_top + 2, .w = 22, .h = bar_height - 4 }, picker_selected_color);
+                    _ = try drawText(arena, &batcher, &font, one, workspace_start + 5, baseline, cursor_color);
+                    workspace_end += @as(f32, @floatFromInt(one.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62 + 10;
+                } else {
+                    var current_buf: [2]u8 = undefined;
+                    const first = "1..";
+                    const current = std.fmt.bufPrint(&current_buf, "{d}", .{current_number}) catch "?";
+                    const last = "..9";
+                    const first_w = @as(f32, @floatFromInt(first.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62;
+                    const current_w = @as(f32, @floatFromInt(current.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62;
+                    const compact_x = workspace_start + 4;
+                    _ = try drawText(arena, &batcher, &font, first, compact_x, baseline, picker_detail_color);
+                    batcher.quad(.{ .x = compact_x + first_w - 2, .y = bar_top + 2, .w = current_w + 7, .h = bar_height - 4 }, picker_selected_color);
+                    _ = try drawText(arena, &batcher, &font, current, compact_x + first_w + 1, baseline, cursor_color);
+                    _ = try drawText(arena, &batcher, &font, last, compact_x + first_w + current_w + 4, baseline, picker_detail_color);
+                    workspace_end = compact_x + first_w + current_w + 4 + @as(f32, @floatFromInt(last.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62;
+                }
+            } else {
+                var workspace_i: usize = 0;
+                while (workspace_i < workspace_slots.len) : (workspace_i += 1) {
+                    const chip_x = workspace_start + @as(f32, @floatFromInt(workspace_i)) * full_workspace_step;
+                    if (workspace_i == active_workspace) {
+                        batcher.quad(.{ .x = chip_x, .y = bar_top + 2, .w = full_workspace_step - 4, .h = bar_height - 4 }, picker_selected_color);
+                    }
+                    var number_buf: [2]u8 = undefined;
+                    const number = std.fmt.bufPrint(&number_buf, "{d}", .{workspace_i + 1}) catch "?";
+                    _ = try drawText(arena, &batcher, &font, number, chip_x + (full_workspace_step - @as(f32, @floatFromInt(number.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62) * 0.5, baseline, if (workspace_i == active_workspace) cursor_color else picker_detail_color);
+                }
+                workspace_end = full_workspace_end;
+            }
+
+            const clock_x = @max(workspace_end + 12, viewport_width - 10 - clock_width);
+            _ = try drawText(arena, &batcher, &font, clock, clock_x, baseline, status_text_color);
+
             var command_buf: [256]u8 = undefined;
             const command_line: []const u8 = if (modal.mode == .command_line)
-                std.fmt.bufPrint(&command_buf, "{s}{s}", .{ if (modal.search_direction) |forward| (if (forward) "/" else "?") else ":", modal.commandText() }) catch ":"
+                std.fmt.bufPrint(&command_buf, ":{s}", .{modal.commandText()}) catch ":"
             else
                 "";
-            const left_text = if (command_line.len != 0)
-                command_line
-            else if (status_message.len != 0)
-                status_message
+            const basename = if (open_path) |path| std.fs.path.basename(path) else "[scratch]";
+            const center_text = if (command_line.len != 0) command_line else basename;
+            const center_cps = try shape.decode(arena, center_text);
+            const center_width = try shape.runWidth(&font, center_cps, &.{});
+            const center_x = (viewport_width - center_width) * 0.5;
+            if (center_x >= workspace_end + 12 and center_x + center_width <= clock_x - 12) {
+                _ = try drawText(
+                    arena,
+                    &batcher,
+                    &font,
+                    center_text,
+                    center_x,
+                    baseline,
+                    if (command_line.len != 0)
+                        cursor_color
+                    else if (unsaved)
+                        status_modified_color
+                    else
+                        status_text_color,
+                );
+            }
+        }
+        // -- 9b-bis. bounded editor surfaces -------------------------------
+        // Surface drawing is intentionally direct Batcher work: the models
+        // own state, while the runner owns only these few panel rectangles.
+        const viewport_w: f32 = @floatFromInt(px_size[0]);
+        const left_panel_w: f32 = if (file_tree.isVisible()) file_tree_width_px else 0;
+        const workspace_visible = (agent_workspace_slot == active_workspace) and (agent_prompt_open or
+            agent.isChat() or
+            agent_prompt_surface == .chat or
+            pane_tree.activeKind() == .chat or
+            workspace_snapshot.request != null or
+            edit_controller.active() or
+            edit_controller.reviewing());
+        const right_panel_w: f32 = if (workspace_visible) 320 else 0;
+        const panel_top = content_top_px;
+        const terminal_h: f32 = if (terminal.isVisible()) 184 else 0;
+        const panel_bottom = statusBarTopPx(px_size[1], chrome_layout_font_px);
+        if (left_panel_w > 0) {
+            const tree_h = panel_bottom - panel_top - terminal_h;
+            const tree_font_px = paneFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
+            const tree_layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
+            const tree_line_h_px = lineHeight(tree_layout_font_px);
+            font.setPixelHeight(tree_font_px);
+            batcher.pushScissor(.{ .x = 0, .y = panel_top, .w = left_panel_w, .h = tree_h });
+            batcher.quad(.{ .x = 0, .y = panel_top, .w = left_panel_w, .h = tree_h }, picker_panel_color);
+            // A wide grab strip makes the divider discoverable and forgiving
+            // at HiDPI, while the center line keeps the boundary crisp.
+            batcher.quad(.{ .x = left_panel_w - 4, .y = panel_top, .w = 8, .h = tree_h }, status_bar_color);
+            batcher.quad(.{ .x = left_panel_w - 1, .y = panel_top, .w = 2, .h = tree_h }, picker_border_color);
+            const tree_shortcut = "M-e";
+            const tree_shortcut_cps = try shape.decode(arena, tree_shortcut);
+            const tree_shortcut_width = try shape.runWidth(&font, tree_shortcut_cps, &.{});
+            _ = try drawText(arena, &batcher, &font, tree_shortcut, (left_panel_w - tree_shortcut_width) * 0.5, panel_top + baselineOffset(tree_layout_font_px), picker_detail_color);
+
+            var configured_kind: ?remote_workspace_mod.Kind = null;
+            var remote_failed = false;
+            if (remote_workspace) |*workspace| {
+                configured_kind = workspace.target.kind();
+                remote_failed = workspace.state == .failed;
+            }
+            const tile_y = panel_top + tree_line_h_px + 2;
+            const tile_w = (left_panel_w - 12) * 0.5;
+            const ssh_x: f32 = 4;
+            const docker_x = ssh_x + tile_w + 4;
+            const ssh_selected = remote_connect_prompt.kind == .ssh or configured_kind == .ssh;
+            const docker_selected = remote_connect_prompt.kind == .docker or configured_kind == .docker;
+            batcher.quad(
+                .{ .x = ssh_x, .y = tile_y, .w = tile_w, .h = tree_line_h_px - 4 },
+                if (ssh_selected) picker_selected_color else status_bar_color,
+            );
+            batcher.quad(
+                .{ .x = docker_x, .y = tile_y, .w = tile_w, .h = tree_line_h_px - 4 },
+                if (docker_selected) picker_selected_color else status_bar_color,
+            );
+            batcher.quad(.{ .x = ssh_x, .y = tile_y, .w = tile_w, .h = 1 }, picker_border_color);
+            batcher.quad(.{ .x = ssh_x + tile_w - 1, .y = tile_y, .w = 1, .h = tree_line_h_px - 4 }, picker_border_color);
+            batcher.quad(.{ .x = docker_x, .y = tile_y, .w = tile_w, .h = 1 }, picker_border_color);
+            batcher.quad(.{ .x = docker_x + tile_w - 1, .y = tile_y, .w = 1, .h = tree_line_h_px - 4 }, picker_border_color);
+            _ = try drawText(arena, &batcher, &font, "SSH", ssh_x + 8, panel_top + tree_line_h_px + baselineOffset(tree_layout_font_px), if (ssh_selected and !remote_failed) cursor_color else picker_detail_color);
+            _ = try drawText(arena, &batcher, &font, "Docker", docker_x + 8, panel_top + tree_line_h_px + baselineOffset(tree_layout_font_px), if (docker_selected and !remote_failed) cursor_color else picker_detail_color);
+
+            const toolbar_top = panel_top + 2 * tree_line_h_px;
+            const navigation_top = panel_top + 3 * tree_line_h_px;
+            if (remote_connect_prompt.kind != null) {
+                batcher.quad(.{ .x = 4, .y = toolbar_top + 2, .w = left_panel_w - 8, .h = 2 * tree_line_h_px - 4 }, status_bar_color);
+                batcher.pushScissor(.{ .x = 10, .y = toolbar_top, .w = left_panel_w - 20, .h = tree_line_h_px });
+                _ = try drawText(arena, &batcher, &font, remote_connect_prompt.text(), 10, toolbar_top + baselineOffset(tree_layout_font_px), if (remote_connect_prompt.failed) status_modified_color else text_color);
+                batcher.popScissor();
+                _ = try drawText(arena, &batcher, &font, "Enter connect  Esc cancel", 10, toolbar_top + tree_line_h_px + baselineOffset(tree_layout_font_px), picker_detail_color);
+            } else {
+                const split_x = left_panel_w * 0.5;
+                batcher.quad(.{ .x = 0, .y = toolbar_top, .w = left_panel_w, .h = tree_line_h_px }, status_bar_color);
+                batcher.quad(.{ .x = split_x, .y = toolbar_top, .w = 1, .h = tree_line_h_px }, picker_border_color);
+                // New-file icon: a quiet one-pixel page outline with the
+                // plus inside its own breathing room. Keeping both shapes
+                // centered in their half makes the toolbar read as two
+                // deliberate actions instead of a row of loose glyphs.
+                const icon_center_y = toolbar_top + tree_line_h_px * 0.5;
+                const file_x = split_x * 0.5 - 13;
+                const file_y = icon_center_y - 8;
+                batcher.quad(.{ .x = file_x, .y = file_y, .w = 10, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = file_x, .y = file_y, .w = 1, .h = 16 }, picker_detail_color);
+                batcher.quad(.{ .x = file_x, .y = file_y + 15, .w = 13, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = file_x + 12, .y = file_y + 3, .w = 1, .h = 13 }, picker_detail_color);
+                batcher.quad(.{ .x = file_x + 9, .y = file_y, .w = 4, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = file_x + 10, .y = file_y + 1, .w = 3, .h = 1 }, picker_detail_color);
+                const file_plus_x = file_x + 17;
+                batcher.quad(.{ .x = file_plus_x, .y = icon_center_y - 1, .w = 9, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = file_plus_x + 4, .y = icon_center_y - 5, .w = 1, .h = 9 }, picker_detail_color);
+
+                // New-directory icon: the same restrained stroke weight, a
+                // tabbed folder, and a small plus centered in its face.
+                const dir_x = split_x + split_x * 0.5 - 17;
+                const dir_y = icon_center_y - 6;
+                batcher.quad(.{ .x = dir_x + 2, .y = dir_y - 3, .w = 8, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = dir_x, .y = dir_y - 2, .w = 2, .h = 3 }, picker_detail_color);
+                batcher.quad(.{ .x = dir_x, .y = dir_y, .w = 27, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = dir_x, .y = dir_y, .w = 1, .h = 14 }, picker_detail_color);
+                batcher.quad(.{ .x = dir_x, .y = dir_y + 13, .w = 27, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = dir_x + 26, .y = dir_y, .w = 1, .h = 14 }, picker_detail_color);
+                const dir_plus_x = dir_x + 10;
+                const dir_plus_y = dir_y + 5;
+                batcher.quad(.{ .x = dir_plus_x, .y = dir_plus_y, .w = 9, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = dir_plus_x + 4, .y = dir_plus_y - 4, .w = 1, .h = 9 }, picker_detail_color);
+
+                batcher.quad(.{ .x = 0, .y = navigation_top, .w = left_panel_w, .h = tree_line_h_px }, picker_panel_color);
+                batcher.quad(.{ .x = split_x, .y = navigation_top, .w = 1, .h = tree_line_h_px }, picker_border_color);
+                _ = try drawText(arena, &batcher, &font, "←", 14, navigation_top + baselineOffset(tree_layout_font_px), if (tree_history.canBack()) text_color else picker_detail_color);
+                _ = try drawText(arena, &batcher, &font, "→", split_x + 14, navigation_top + baselineOffset(tree_layout_font_px), if (tree_history.canForward()) text_color else picker_detail_color);
+            }
+
+            const footer_top = panel_top + tree_h - tree_line_h_px;
+            var row: usize = 0;
+            while (row < @min(file_tree.visibleChildCount(), 64)) : (row += 1) {
+                const id = file_tree.visibleChildAt(row) orelse break;
+                const path = file_tree.name(id) orelse continue;
+                const row_top = panel_top + @as(f32, @floatFromInt(row + 4)) * tree_line_h_px;
+                if (row_top + tree_line_h_px > footer_top) break;
+                const hovered = file_tree.hovered_row != null and file_tree.hovered_row.? == row and
+                    file_tree.selectedId() != id;
+                if (hovered) batcher.quad(.{ .x = 2, .y = row_top + 2, .w = left_panel_w - 4, .h = tree_line_h_px - 2 }, picker_hover_color);
+                if (file_tree.selectedId() == id) {
+                    batcher.quad(.{ .x = 2, .y = row_top + 2, .w = left_panel_w - 4, .h = tree_line_h_px - 2 }, picker_selected_color);
+                    batcher.quad(.{ .x = 2, .y = row_top + 2, .w = 3, .h = tree_line_h_px - 2 }, cursor_color);
+                }
+                const depth = file_tree.depth(id);
+                const indent = 10 + @as(f32, @floatFromInt(depth)) * 24;
+                var level: usize = 1;
+                while (level < depth) : (level += 1) {
+                    const guide_x = 18 + @as(f32, @floatFromInt(level)) * 24;
+                    batcher.quad(.{ .x = guide_x, .y = row_top, .w = 1, .h = tree_line_h_px }, picker_border_color);
+                }
+                const node = file_tree.node(id).?;
+                if (node.kind == .directory) {
+                    _ = try drawText(arena, &batcher, &font, if (node.expanded) "−" else "+", indent, row_top + baselineOffset(tree_layout_font_px), cursor_color);
+                }
+                _ = try drawText(arena, &batcher, &font, path, indent + 20, row_top + baselineOffset(tree_layout_font_px), if (file_tree.selectedId() == id or node.kind == .directory) cursor_color else text_color);
+            }
+            var tree_footer: [32]u8 = undefined;
+            const footer = std.fmt.bufPrint(&tree_footer, "{d} Files", .{file_tree.visibleChildCount()}) catch "Files";
+            _ = try drawText(arena, &batcher, &font, footer, 10, footer_top + baselineOffset(tree_layout_font_px), picker_detail_color);
+            batcher.popScissor();
+            font.setPixelHeight(editor_font_px);
+        }
+        if (right_panel_w > 0) {
+            const chat_font_px = paneFontPx(&workspace_slots[active_workspace], .chat, initial_font_px);
+            const chat_layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .chat, initial_font_px);
+            const chat_line_h_px = lineHeight(chat_layout_font_px);
+            font.setPixelHeight(chat_font_px);
+            const x = viewport_w - right_panel_w;
+            batcher.quad(.{ .x = x, .y = panel_top, .w = right_panel_w, .h = panel_bottom - panel_top - terminal_h }, picker_panel_color);
+            batcher.quad(.{ .x = x, .y = panel_top, .w = 1, .h = panel_bottom - panel_top - terminal_h }, picker_border_color);
+            const workspace_header = if (workspace_snapshot.request) |request|
+                (if (request.surface == .chat) "AI Workspace  chat" else "AI Workspace  inline")
             else
-                left;
+                "AI Workspace";
+            _ = try drawText(arena, &batcher, &font, workspace_header, x + 10, panel_top + chat_line_h_px + baselineOffset(chat_layout_font_px), cursor_color);
+            var workspace_line_buf: [256]u8 = undefined;
+            const workspace_request_id = if (workspace_snapshot.request) |request| request.id else 0;
+            const workspace_document_generation = if (workspace_snapshot.request) |request| request.document_generation else 0;
+            const workspace_phase = if (workspace_snapshot.request) |request| switch (request.phase) {
+                .idle => "idle",
+                .waiting => "waiting",
+                .streaming => "streaming",
+                .complete => "complete",
+                .failed => "failed",
+                .cancelled => "cancelled",
+                .review => "review",
+            } else "idle";
+            const workspace_line = std.fmt.bufPrint(
+                &workspace_line_buf,
+                "{s}  req:{d}  doc:{d}",
+                .{ workspace_phase, workspace_request_id, workspace_document_generation },
+            ) catch workspace_phase;
+            _ = try drawText(arena, &batcher, &font, workspace_line, x + 10, panel_top + 2 * chat_line_h_px + baselineOffset(chat_layout_font_px), picker_detail_color);
+            const context_line = std.fmt.bufPrint(
+                &workspace_line_buf,
+                "ctx:{d}  cache:{d} files/{d} B",
+                .{ workspace_snapshot.context.root, workspace_snapshot.context.cache_files, workspace_snapshot.context.cache_bytes },
+            ) catch "ctx";
+            _ = try drawText(arena, &batcher, &font, context_line, x + 10, panel_top + 3 * chat_line_h_px + baselineOffset(chat_layout_font_px), picker_detail_color);
+            const target_line = std.fmt.bufPrint(
+                &workspace_line_buf,
+                "target:L{d}  prompt:{d}  stream:{d}",
+                .{ workspace_snapshot.target.line + 1, workspace_snapshot.prompt_len, workspace_snapshot.stream_len },
+            ) catch "target";
+            _ = try drawText(arena, &batcher, &font, target_line, x + 10, panel_top + 4 * chat_line_h_px + baselineOffset(chat_layout_font_px), picker_detail_color);
+            const timeline_line = std.fmt.bufPrint(
+                &workspace_line_buf,
+                "timeline:{d}/{d}  M-[ / M-] scrub",
+                .{ if (workspace_snapshot.timeline_count == 0) 0 else workspace_snapshot.timeline_index + 1, workspace_snapshot.timeline_count },
+            ) catch "timeline";
+            _ = try drawText(arena, &batcher, &font, timeline_line, x + 10, panel_top + 5 * chat_line_h_px + baselineOffset(chat_layout_font_px), picker_detail_color);
+            if (workspace_snapshot.selected_entry) |entry| {
+                const kind = switch (entry.kind) {
+                    .request => "request",
+                    .stream_revision => "revision",
+                    .review => "review",
+                };
+                const selected_line = switch (entry.kind) {
+                    .review => std.fmt.bufPrint(
+                        &workspace_line_buf,
+                        "selected #{d} review  hunks:{d}  accept:{d} reject:{d}",
+                        .{ entry.sequence, entry.hunk_count, entry.accepted, entry.rejected },
+                    ) catch "selected review",
+                    else => std.fmt.bufPrint(
+                        &workspace_line_buf,
+                        "selected #{d} {s}  hunks:{d}  rev:{d}",
+                        .{ entry.sequence, kind, entry.hunk_count, entry.new_bytes },
+                    ) catch "selected",
+                };
+                _ = try drawText(arena, &batcher, &font, selected_line, x + 10, panel_top + 6 * chat_line_h_px + baselineOffset(chat_layout_font_px), cursor_color);
+            }
+            var chat_y = panel_top + 7 * chat_line_h_px;
+            var chat_index: usize = 0;
+            while (chat_index < agent.historyCount() and chat_y < panel_bottom - terminal_h - chat_line_h_px) : (chat_index += 1) {
+                const turn = agent.historyAt(chat_index) orelse break;
+                const role = if (turn.role == .user) "you: " else "ai: ";
+                var line_buf: [512]u8 = undefined;
+                const line = std.fmt.bufPrint(&line_buf, "{s}{s}", .{ role, turn.content }) catch turn.content[0..@min(turn.content.len, line_buf.len)];
+                _ = try drawText(arena, &batcher, &font, line, x + 10, chat_y + baselineOffset(chat_layout_font_px), text_color);
+                chat_y += chat_line_h_px;
+            }
+            if (agent.streamedText().len > 0 and chat_y < panel_bottom - terminal_h) {
+                _ = try drawText(arena, &batcher, &font, agent.streamedText(), x + 10, chat_y + baselineOffset(chat_layout_font_px), ghost_color);
+            }
+            if (agent_prompt_open) {
+                batcher.quad(.{ .x = x + 6, .y = panel_bottom - terminal_h - chat_line_h_px - 4, .w = right_panel_w - 12, .h = chat_line_h_px + 2 }, picker_selected_color);
+                _ = try drawText(arena, &batcher, &font, agent.prompt(), x + 12, panel_bottom - terminal_h - 2, cursor_color);
+            }
+            font.setPixelHeight(editor_font_px);
+        }
+        if (terminal.isVisible()) {
+            const terminal_font_px = paneFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px);
+            const terminal_layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px);
+            font.setPixelHeight(terminal_font_px);
+            const y = panel_bottom - terminal_h;
+            batcher.quad(.{
+                .x = 0,
+                .y = y,
+                .w = viewport_w,
+                .h = terminal_h,
+            }, picker_panel_color);
+            batcher.quad(.{ .x = 0, .y = y, .w = viewport_w, .h = 1 }, picker_border_color);
+            const terminal_line_h = lineHeight(terminal_layout_font_px);
+            const terminal_output_y = y + 8;
+            const terminal_output_h = @max(@as(f32, 0), terminal_h - 8);
+            const terminal_rows = if (terminal_line_h > 0)
+                @as(usize, @intFromFloat(@floor(terminal_output_h / terminal_line_h)))
+            else
+                0;
+            if (terminal.activeTab()) |tab| {
+                if (terminal_rows > 0) {
+                    var output: [4096]u8 = undefined;
+                    const n = tab.copyScrollbackTail(&output);
+                    batcher.pushScissor(.{
+                        .x = 6,
+                        .y = terminal_output_y,
+                        .w = @max(@as(f32, 0), viewport_w - 12),
+                        .h = terminal_output_h,
+                    });
+                    if (n > 0) {
+                        // The copied tail may begin in the middle of a line.
+                        // Keep only complete rows from its newest end so the
+                        // terminal stays compact and never draws a 64 KiB run.
+                        var start: usize = 0;
+                        var line_count: usize = 1;
+                        for (output[0..n], 0..) |byte, index| {
+                            if (byte == '\n') {
+                                line_count += 1;
+                                if (line_count > terminal_rows) start = index + 1;
+                            }
+                        }
+                        var cursor = start;
+                        var row: usize = 0;
+                        while (cursor < n and row < terminal_rows) : (row += 1) {
+                            const line_end = if (std.mem.indexOfScalar(u8, output[cursor..n], '\n')) |offset|
+                                cursor + offset
+                            else
+                                n;
+                            if (line_end > cursor) {
+                                _ = try drawText(
+                                    arena,
+                                    &batcher,
+                                    &font,
+                                    output[cursor..line_end],
+                                    10,
+                                    terminal_output_y + @as(f32, @floatFromInt(row)) * terminal_line_h + baselineOffset(terminal_layout_font_px),
+                                    text_color,
+                                );
+                            }
+                            cursor = if (line_end < n) line_end + 1 else n;
+                        }
+                        if (terminal.focused) {
+                            var cursor_line_start = start;
+                            var cursor_row: usize = 0;
+                            for (output[start..n], 0..) |byte, index| {
+                                if (byte == '\n') {
+                                    cursor_row += 1;
+                                    cursor_line_start = start + index + 1;
+                                }
+                            }
+                            if (cursor_row < terminal_rows) {
+                                const cursor_line = output[cursor_line_start..n];
+                                const cursor_cps = try shape.decode(arena, cursor_line);
+                                const cursor_width = try shape.runWidth(&font, cursor_cps, &.{});
+                                if (blink_visible_now) {
+                                    batcher.quad(.{
+                                        .x = 10 + cursor_width,
+                                        .y = terminal_output_y + @as(f32, @floatFromInt(cursor_row)) * terminal_line_h + 3,
+                                        .w = @max(@as(f32, 2), cursor_width_px),
+                                        .h = @max(@as(f32, 1), terminal_line_h - 6),
+                                    }, cursor_color);
+                                }
+                            }
+                        }
+                    }
+                    batcher.popScissor();
+                }
+            }
+        }
+
+        // Terminal rendering temporarily uses its own text metrics. Restore
+        // the fixed chrome face before global toasts and overlays are shaped.
+        font.setPixelHeight(@floatFromInt(chrome_layout_font_px));
+        if (status_message.len != 0 and !picker.open and !close_prompt_open) {
+            const toast_cps = try shape.decode(arena, status_message);
+            const toast_text_width = try shape.runWidth(&font, toast_cps, &.{});
+            const rect = toastRect(viewport_w, chrome_layout_font_px, toast_text_width, contentTopPxShown(chrome_layout_font_px, metrics_shown));
+            // Pointer identity: a message printed into the LSP buffer is the
+            // diagnostic toast and takes its recorded severity; every other
+            // producer is a neutral string literal.
+            const toast_severity: u8 = if (status_message.ptr == &lsp_status_buffer) lsp_toast_severity else 0;
+            const edge_color = if (toast_severity != 0) severityColor(toast_severity) else picker_border_color;
+            batcher.quad(
+                .{ .x = rect.x - 1, .y = rect.y - 1, .w = rect.w + 2, .h = rect.h + 2 },
+                edge_color,
+            );
+            batcher.quad(
+                .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h },
+                picker_panel_color,
+            );
+            if (toast_severity != 0) {
+                batcher.quad(
+                    .{ .x = rect.x, .y = rect.y, .w = 5, .h = rect.h },
+                    severityColor(toast_severity),
+                );
+            }
+            if (status_selection_start != status_selection_end and status_message.len != 0) {
+                const selected_start = @min(status_selection_start, status_selection_end);
+                const selected_end = @max(status_selection_start, status_selection_end);
+                const selection_x = rect.text_x + toast_text_width * @as(f32, @floatFromInt(selected_start)) / @as(f32, @floatFromInt(status_message.len));
+                const selection_end_x = rect.text_x + toast_text_width * @as(f32, @floatFromInt(selected_end)) / @as(f32, @floatFromInt(status_message.len));
+                batcher.quad(
+                    .{ .x = selection_x, .y = rect.y + 4, .w = @max(@as(f32, 1), selection_end_x - selection_x), .h = rect.h - 8 },
+                    selection_color,
+                );
+            }
+            batcher.pushScissor(.{
+                .x = rect.text_x,
+                .y = rect.y,
+                .w = rect.text_w,
+                .h = rect.h,
+            });
             _ = try drawText(
                 arena,
                 &batcher,
                 &font,
-                left_text,
-                content_left_px,
-                baseline,
-                if (command_line.len != 0)
-                    cursor_color
-                else if (status_message.len != 0 or status.modified)
-                    status_modified_color
-                else
-                    status_text_color,
+                status_message,
+                rect.text_x,
+                rect.y + 6 + baselineOffset(chrome_layout_font_px),
+                status_text_color,
             );
-            const right_cps = try shape.decode(arena, right);
-            const right_width = try shape.runWidth(&font, right_cps, &.{});
-            const right_x = @max(
-                content_left_px,
-                @as(f32, @floatFromInt(px_size[0])) - content_left_px - right_width,
-            );
-            _ = try drawText(arena, &batcher, &font, right, right_x, baseline, status_text_color);
+            batcher.popScissor();
+            // Two overlapping squares form a font-independent copy glyph.
+            // The whole toast is clickable, with this affordance making the
+            // clipboard action discoverable without taking another toolbar row.
+            const copy_x = rect.copy_x + 8;
+            const copy_y = rect.y + (rect.h - 11) * 0.5;
+            batcher.quad(.{ .x = copy_x + 3, .y = copy_y, .w = 9, .h = 1 }, picker_detail_color);
+            batcher.quad(.{ .x = copy_x + 3, .y = copy_y, .w = 1, .h = 10 }, picker_detail_color);
+            batcher.quad(.{ .x = copy_x + 3, .y = copy_y + 9, .w = 9, .h = 1 }, picker_detail_color);
+            batcher.quad(.{ .x = copy_x + 11, .y = copy_y, .w = 1, .h = 10 }, picker_detail_color);
+            batcher.quad(.{ .x = copy_x, .y = copy_y + 3, .w = 9, .h = 1 }, picker_detail_color);
+            batcher.quad(.{ .x = copy_x, .y = copy_y + 3, .w = 1, .h = 10 }, picker_detail_color);
+            batcher.quad(.{ .x = copy_x, .y = copy_y + 12, .w = 9, .h = 1 }, picker_detail_color);
+            batcher.quad(.{ .x = copy_x + 8, .y = copy_y + 3, .w = 1, .h = 10 }, picker_detail_color);
         }
 
-        // -- 9c. overlay picker (Ctrl+P files, M-x commands) -----------------
+        // -- 9c. overlay picker (M-q files, M-x commands) --------------------
+        // A top band that takes its space out of the document area (the
+        // content top above reserves the full row capacity), so text never
+        // flows underneath it. Same geometry as the input handlers.
         if (picker.open) {
-            const viewport_w: f32 = @floatFromInt(px_size[0]);
-            const viewport_h: f32 = @floatFromInt(px_size[1]);
-            const panel_w = @min(viewport_w - 2 * content_left_px, @max(520.0, viewport_w * 0.62));
-            const panel_x = @round((viewport_w - panel_w) * 0.5);
-            const panel_y = @round(viewport_h * 0.10);
-            const pad: f32 = 10;
             const view = picker.window();
-            const rows: f32 = @floatFromInt(view.count);
-            const panel_h = 2 * pad + line_h_px * (1 + rows);
+            const panel = pickerPanelRect(viewport_w, content_left, chrome_layout_font_px, contentTopPxShown(chrome_layout_font_px, metrics_shown), view.count);
+            const panel_w = panel.w;
+            const panel_x = panel.x;
+            const panel_y = panel.y;
+            const panel_h = panel.h;
+            const pad = picker_pad_px;
 
             batcher.quad(
                 .{ .x = panel_x - 1, .y = panel_y - 1, .w = panel_w + 2, .h = panel_h + 2 },
@@ -4599,7 +8865,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             );
 
             const text_x = panel_x + pad;
-            const query_baseline = panel_y + pad + baselineOffset(layout_font_px);
+            const query_baseline = panel_y + pad + baselineOffset(chrome_layout_font_px);
             const prompt: []const u8 = if (picker.kind == .commands) "M-x " else "> ";
             const prompt_w = try drawText(
                 arena,
@@ -4625,7 +8891,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .x = text_x + prompt_w + query_w + 1,
                     .y = panel_y + pad + 3,
                     .w = cursor_width_px,
-                    .h = line_h_px - 6,
+                    .h = chrome_line_h_px - 6,
                 },
                 cursor_color,
             );
@@ -4633,8 +8899,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             var scan_status_buf: [64]u8 = undefined;
             // While the file scan is the news — scanning, failed, capped —
             // its status replaces the "{matches}/{entries}" count.
-            const scan_status: ?[]const u8 =
-                if (picker.kind == .files) scan.statusText(&scan_status_buf) else null;
+            const scan_status: ?[]const u8 = switch (picker.kind) {
+                .files => scan.statusText(&scan_status_buf),
+                .search => search_scan.statusText(&scan_status_buf),
+                else => null,
+            };
             const total = if (picker.kind == .files) scan.paths().len else picker.entries.items.len;
             const counts = scan_status orelse (std.fmt.bufPrint(&count_buf, "{d}/{d}", .{
                 picker.matchCount(),
@@ -4655,15 +8924,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             for (0..view.count) |row| {
                 const ranked = picker.ranked.items[view.first + row];
                 const entry = picker.entries.items[ranked.index];
-                const row_y = panel_y + pad + line_h_px * (1 + @as(f32, @floatFromInt(row)));
+                const row_y = panel_y + pad + chrome_line_h_px * (1 + @as(f32, @floatFromInt(row)));
                 const selected = view.first + row == picker.selected;
+                const hovered = picker.hovered != null and picker.hovered.? == view.first + row and !selected;
+                if (hovered) {
+                    batcher.quad(
+                        .{ .x = panel_x + 2, .y = row_y, .w = panel_w - 4, .h = chrome_line_h_px },
+                        picker_hover_color,
+                    );
+                }
                 if (selected) {
                     batcher.quad(
-                        .{ .x = panel_x + 2, .y = row_y, .w = panel_w - 4, .h = line_h_px },
+                        .{ .x = panel_x + 2, .y = row_y, .w = panel_w - 4, .h = chrome_line_h_px },
                         picker_selected_color,
                     );
                 }
-                const row_baseline = row_y + baselineOffset(layout_font_px);
+                const row_baseline = row_y + baselineOffset(chrome_layout_font_px);
                 _ = try drawText(
                     arena,
                     &batcher,
@@ -4688,6 +8964,78 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
             }
         }
+        if (create_prompt.kind) |kind| {
+            const prompt = closePromptRect(
+                @floatFromInt(px_size[0]),
+                @floatFromInt(px_size[1]),
+                chrome_layout_font_px,
+            );
+            const line_h = chrome_line_h_px;
+            const title = if (kind == .directory) "New Directory" else "New File";
+            const title_color = if (create_prompt.failed) status_modified_color else cursor_color;
+            batcher.quad(
+                .{ .x = prompt.x - 2, .y = prompt.y - 2, .w = prompt.w + 4, .h = prompt.h + 4 },
+                picker_border_color,
+            );
+            batcher.quad(
+                .{ .x = prompt.x, .y = prompt.y, .w = prompt.w, .h = prompt.h },
+                picker_panel_color,
+            );
+            batcher.pushScissor(.{ .x = prompt.x, .y = prompt.y, .w = prompt.w, .h = prompt.h });
+            _ = try drawText(arena, &batcher, &font, title, prompt.x + picker_pad_px, prompt.y + picker_pad_px + baselineOffset(chrome_layout_font_px), title_color);
+            const input_x = prompt.x + picker_pad_px;
+            const input_y = prompt.y + picker_pad_px + line_h;
+            batcher.quad(.{ .x = input_x - 2, .y = input_y - 1, .w = prompt.w - 2 * picker_pad_px + 4, .h = line_h + 2 }, picker_selected_color);
+            const before_cursor = create_prompt.text()[0..create_prompt.cursor];
+            const before_cps = try shape.decode(arena, before_cursor);
+            const before_w = try shape.runWidth(&font, before_cps, &.{});
+            const input_w = prompt.w - 2 * picker_pad_px;
+            const input_scroll = @max(0, before_w - input_w + cursor_width_px);
+            batcher.pushScissor(.{ .x = input_x, .y = input_y, .w = input_w, .h = line_h });
+            _ = try drawText(arena, &batcher, &font, create_prompt.text(), input_x - input_scroll, input_y + baselineOffset(chrome_layout_font_px), text_color);
+            batcher.quad(.{ .x = input_x + before_w - input_scroll, .y = input_y + 3, .w = cursor_width_px, .h = line_h - 6 }, cursor_color);
+            batcher.popScissor();
+            _ = try drawText(arena, &batcher, &font, "Enter create", input_x, input_y + line_h + baselineOffset(chrome_layout_font_px), picker_detail_color);
+            _ = try drawText(arena, &batcher, &font, "Esc cancel", input_x, input_y + 2 * line_h + baselineOffset(chrome_layout_font_px), picker_detail_color);
+            batcher.popScissor();
+        }
+        if (close_prompt_open) {
+            const prompt = closePromptRect(
+                @floatFromInt(px_size[0]),
+                @floatFromInt(px_size[1]),
+                chrome_layout_font_px,
+            );
+            const line_h = chrome_line_h_px;
+            batcher.quad(
+                .{ .x = prompt.x - 2, .y = prompt.y - 2, .w = prompt.w + 4, .h = prompt.h + 4 },
+                picker_border_color,
+            );
+            batcher.quad(
+                .{ .x = prompt.x, .y = prompt.y, .w = prompt.w, .h = prompt.h },
+                picker_panel_color,
+            );
+            _ = try drawText(
+                arena,
+                &batcher,
+                &font,
+                "Save File ?",
+                prompt.x + picker_pad_px,
+                prompt.y + picker_pad_px + baselineOffset(chrome_layout_font_px),
+                cursor_color,
+            );
+            const button_y = prompt.y + 2 * picker_pad_px + 2 * line_h;
+            const button_w = (prompt.w - 3 * picker_pad_px) * 0.5;
+            const yes_x = prompt.x + picker_pad_px;
+            const no_x = yes_x + button_w + picker_pad_px;
+            const selected_x = if (close_prompt_choice == .yes) yes_x else no_x;
+            batcher.quad(
+                .{ .x = selected_x - 2, .y = button_y - 1, .w = button_w + 4, .h = line_h + 2 },
+                picker_selected_color,
+            );
+            _ = try drawText(arena, &batcher, &font, "Yes", yes_x, button_y + baselineOffset(chrome_layout_font_px), if (close_prompt_choice == .yes) cursor_color else text_color);
+            _ = try drawText(arena, &batcher, &font, "No", no_x, button_y + baselineOffset(chrome_layout_font_px), if (close_prompt_choice == .no) cursor_color else text_color);
+            _ = try drawText(arena, &batcher, &font, "h/l or ←/→", prompt.x + picker_pad_px, prompt.y + prompt.h - picker_pad_px, picker_detail_color);
+        }
 
         // -- 9c-bis. non-modal find bar (Ctrl+F) ----------------------------
         // A one-line bar sitting directly on top of the status bar, styled
@@ -4696,9 +9044,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // under a `/` prompt (the modal search's own glyph), the match
         // status on the right; the caret never blinks, like the picker's.
         if (find.isOpen()) {
-            const viewport_w: f32 = @floatFromInt(px_size[0]);
-            const bar_height = statusBarHeightPx(layout_font_px);
-            const bar_top = statusBarTopPx(px_size[1], layout_font_px) - bar_height;
+            const bar_height = statusBarHeightPx(chrome_layout_font_px);
+            const bar_top = statusBarTopPx(px_size[1], chrome_layout_font_px) - bar_height;
             const bar_pad: f32 = 10;
 
             batcher.quad(
@@ -4711,7 +9058,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             );
 
             const text_x = content_left_px + bar_pad;
-            const baseline = bar_top + baselineOffset(layout_font_px);
+            const baseline = bar_top + baselineOffset(chrome_layout_font_px);
             const prompt_w = try drawText(arena, &batcher, &font, "/ ", text_x, baseline, picker_prompt_color);
             const query_w = try drawText(arena, &batcher, &font, find.query(), text_x + prompt_w, baseline, text_color);
             batcher.quad(
@@ -4719,7 +9066,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .x = text_x + prompt_w + query_w + 1,
                     .y = bar_top + 3,
                     .w = cursor_width_px,
-                    .h = statusBarHeightPx(layout_font_px) - 6,
+                    .h = statusBarHeightPx(chrome_layout_font_px) - 6,
                 },
                 cursor_color,
             );
@@ -4750,54 +9097,60 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // batch fingerprint (and the pre-layout state fingerprint) with
         // changes that alter no visible pixel.
         const overlay_from = batcher.mark();
-        const last_stats = renderer.stats();
-        const frame_p = ringPercentiles(&frame_ring, &scratch);
-        const input_p = ringPercentiles(&input_ring, &scratch);
-        var title_buf: [64]u8 = undefined;
-        var frame_buf: [96]u8 = undefined;
-        var input_buf: [128]u8 = undefined;
-        const overlay_generation = h.editor().history.generation();
-        const overlay_dirty = journal != null and unsaved;
-        const title_suffix: []const u8 = if (overlay_dirty and close_confirm_gen != null and close_confirm_gen.? == overlay_generation)
-            " [modified - close again discards]"
-        else if (overlay_dirty)
-            " [modified]"
-        else
-            "";
-        const overlay_lines = [3][]const u8{
-            try arena.dupe(u8, formatTitleLine(&title_buf, version, title_suffix)),
-            try arena.dupe(u8, formatFrameLine(&frame_buf, frame_p.p50_ns, frame_p.p99_ns, frame_p.max_ns)),
-            try arena.dupe(u8, formatInputLine(
-                &input_buf,
-                input_p.p99_ns,
-                @intCast(input_ring.len),
-                photonEstimateMs(vsync_hz, last_stats.acquire_wait_ns),
-                vsync_hz,
-            )),
-        };
-        for (overlay_lines, 0..) |line, i| {
-            const cps = try shape.decode(arena, line);
-            const placed = try shape.layoutLine(
-                arena,
-                &font,
-                cps,
-                content_left_px,
-                top_pad_px + @as(f32, @floatFromInt(i)) * lineHeight(layout_font_px) +
-                    baselineOffset(layout_font_px),
-            );
-            for (placed) |p| {
-                if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
-                batcher.glyph(
-                    .{
-                        .x = p.x,
-                        .y = p.y,
-                        .w = p.glyph.width,
-                        .h = p.glyph.height,
-                    },
-                    p.glyph.curve_first,
-                    p.glyph.curve_count,
-                    text_color,
+        // Interactive sessions skip the strip entirely — the rows above are
+        // document space and the same numbers print to stderr at exit.
+        // Scripted/benchmark runs (--frames) keep drawing it, so captures
+        // and window smokes still show the numbers.
+        if (metrics_shown) {
+            const last_stats = renderer.stats();
+            const frame_p = ringPercentiles(&frame_ring, &scratch);
+            const input_p = ringPercentiles(&input_ring, &scratch);
+            var title_buf: [64]u8 = undefined;
+            var frame_buf: [96]u8 = undefined;
+            var input_buf: [128]u8 = undefined;
+            const overlay_generation = h.editor().history.generation();
+            const overlay_dirty = journal != null and unsaved;
+            const title_suffix: []const u8 = if (overlay_dirty and close_confirm_gen != null and close_confirm_gen.? == overlay_generation)
+                " [modified - close again discards]"
+            else if (overlay_dirty)
+                " [modified]"
+            else
+                "";
+            const overlay_lines = [3][]const u8{
+                try arena.dupe(u8, formatTitleLine(&title_buf, version, title_suffix)),
+                try arena.dupe(u8, formatFrameLine(&frame_buf, frame_p.p50_ns, frame_p.p99_ns, frame_p.max_ns)),
+                try arena.dupe(u8, formatInputLine(
+                    &input_buf,
+                    input_p.p99_ns,
+                    @intCast(input_ring.len),
+                    photonEstimateMs(vsync_hz, last_stats.acquire_wait_ns),
+                    vsync_hz,
+                )),
+            };
+            for (overlay_lines, 0..) |line, i| {
+                const cps = try shape.decode(arena, line);
+                const placed = try shape.layoutLine(
+                    arena,
+                    &font,
+                    cps,
+                    content_left_px,
+                    top_pad_px + @as(f32, @floatFromInt(i)) * chrome_line_h_px +
+                        baselineOffset(chrome_layout_font_px),
                 );
+                for (placed) |p| {
+                    if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
+                    batcher.glyph(
+                        .{
+                            .x = p.x,
+                            .y = p.y,
+                            .w = p.glyph.width,
+                            .h = p.glyph.height,
+                        },
+                        p.glyph.curve_first,
+                        p.glyph.curve_count,
+                        text_color,
+                    );
+                }
             }
         }
 
@@ -4856,6 +9209,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         last_drawn_fingerprint = fingerprint;
         last_drawn_state_fingerprint = state_fingerprint;
         last_drawn_batch_fingerprint = fingerprint;
+        const capture_this_frame = if (options.capture_path != null)
+            frames == (options.capture_frame orelse
+                (if (options.max_frames) |max| max - 1 else 0))
+        else
+            false;
+        if (capture_this_frame) try renderer.armCapture();
         if (renderer.draw(batch, clear_color)) |_| {} else |err| {
             meter.onDrop();
             switch (err) {
@@ -4874,18 +9233,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
 
         // Framebuffer capture: the pixels the GPU produced, not a compositor
         // screenshot, so it works for a window nobody is looking at.
-        if (options.capture_path) |path| {
-            const target = options.capture_frame orelse
-                (if (options.max_frames) |max| max - 1 else 0);
-            if (frames == target) {
-                const pixels = try renderer.captureFrame(allocator);
-                defer allocator.free(pixels);
-                const extent = renderer.captureExtent();
-                const png = try capture_mod.encodePng(allocator, pixels, extent[0], extent[1]);
-                defer allocator.free(png);
-                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
-                captured_frame = @intCast(frames);
-            }
+        if (capture_this_frame) {
+            const path = options.capture_path.?;
+            const pixels = try renderer.captureFrame(allocator);
+            defer allocator.free(pixels);
+            const extent = renderer.captureExtent();
+            const png = try capture_mod.encodePng(allocator, pixels, extent[0], extent[1]);
+            defer allocator.free(png);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
+            captured_frame = @intCast(frames);
         }
 
         // -- 11. measure ----------------------------------------------------
@@ -4894,6 +9250,46 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         frames += 1;
         frame_ring.record(frame_end - frame_start);
         if (meter.onSubmit(submit_end_ns)) |delta| input_ring.record(delta);
+        // Process teardown can join the protocol worker and child. Deferring
+        // restart until after this frame's submit keeps that work outside the
+        // keypress-to-submit latency window while preserving ordered teardown.
+        if (lsp_restart_requested) {
+            lsp_restart_requested = false;
+            if (lsp_client) |client| deinitClient(client, allocator);
+            lsp_client = null;
+            lsp_phase = .initializing;
+            definition_request_id = 0;
+            allocator.free(diag_spans);
+            diag_spans = &.{};
+            diag_gen = 0;
+            lsp_snapshot_version = -1;
+            var wait_for_python_tools = false;
+            if (open_path) |path| {
+                lsp_language = if (extensions.language(path)) |language| language.name else null;
+                wait_for_python_tools = isPythonPath(path) and python_tooling.status() != .ready;
+                lsp_client = if (wait_for_python_tools)
+                    null
+                else
+                    startLanguageServer(
+                        allocator,
+                        &extensions,
+                        path,
+                        project_root,
+                        if (python_environment) |*environment| environment else null,
+                    );
+                if (wait_for_python_tools) lsp_phase = .initializing;
+            } else lsp_language = null;
+            if (lsp_client == null and !wait_for_python_tools) {
+                lsp_phase = .failed;
+                status_message = if (lsp_language != null)
+                    "LSP restart failed — server unavailable"
+                else
+                    "No LSP configured for this file";
+            } else if (wait_for_python_tools) {
+                lsp_phase = .initializing;
+                status_message = "installing Python tools…";
+            }
+        }
 
         // Pace the next frame to the display. MAILBOX never blocks the
         // presenter, so an animation — a moving caret, a blink, an insert
@@ -4915,6 +9311,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // dropped, never auto-persisted.
     if (journal) |j| {
         if (options.max_frames != null and explicit_saves == 0) {
+            if (open_path) |path| {
+                _ = formatBeforeSave(allocator, io, &h, path, options.child_environ);
+            }
             try j.flush();
         } else if (unsaved) {
             j.destroy();
@@ -5000,6 +9399,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+fn atomicTestRewrite(tmp: *testing.TmpDir, temporary: []const u8, target: []const u8, data: []const u8) !void {
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = temporary, .data = data });
+    try tmp.dir.rename(temporary, tmp.dir, target, testing.io);
+}
 
 test "fractional outline zoom keeps a pixel-crisp layout cadence" {
     try testing.expectEqual(@as(u32, 20), zoomedLayoutFontPx(20, 1.0));
@@ -5034,6 +9437,44 @@ test "font size steps geometrically, always moves, and stays legible" {
     try testing.expect(std.math.isNan(steppedFontPx(std.math.nan(f32), 1)));
 }
 
+test "workspace chrome scale is separate from pane scale" {
+    var slot = WorkspaceChrome{ .chrome_font_px = 20 };
+    try testing.expectEqual(@as(f32, 20), chromeFontPx(&slot, 16));
+    try testing.expectEqual(@as(u32, 20), chromeLayoutFontPx(&slot, 16));
+    slot.pane_font_px[paneKindIndex(.editor)] = 32;
+    try testing.expectEqual(@as(f32, 20), chromeFontPx(&slot, 16));
+    slot.chrome_font_px = 32;
+    try testing.expectEqual(@as(u32, 32), chromeLayoutFontPx(&slot, 16));
+    slot.chrome_font_px = 0;
+    try testing.expectEqual(@as(f32, 16), chromeFontPx(&slot, 16));
+}
+
+test "hiding the metrics strip gives its rows back to the document" {
+    // Shown: the classic 3-line strip. Hidden: one top pad only, so the
+    // first document line starts 3 lines + one pad higher.
+    try testing.expectEqual(@as(f32, 136.0), contentTopPxShown(20, true));
+    try testing.expectEqual(@as(f32, 38.0), contentTopPxShown(20, false));
+    try testing.expectEqual(
+        contentHeightPx(800, 20) + 98.0,
+        contentHeightPxShown(800, 20, false),
+    );
+    try testing.expectEqual(@as(f32, 38.0), lineTopAt(contentTopPxShown(20, false), 0, 0, 20));
+}
+
+test "the picker overlays without reflowing document geometry" {
+    const lh = lineHeight(20); // 30
+    const top = documentTopPx(20, false, true);
+    try testing.expectEqual(contentTopPxShown(20, false), top);
+    const rect = pickerPanelRect(800, 0, 20, top, 5);
+    try testing.expectEqual(@as(f32, 136), rect.x);
+    try testing.expectEqual(@as(f32, 520), rect.w);
+    try testing.expectEqual(@as(f32, 38), rect.y);
+    try testing.expectEqual(2 * picker_pad_px + lh * 6, rect.h);
+    try testing.expectEqual(@as(?usize, null), pickerRowAt(rect, 20, rect.y + picker_pad_px + lh - 1));
+    try testing.expectEqual(@as(?usize, 0), pickerRowAt(rect, 20, rect.y + picker_pad_px + lh));
+    try testing.expectEqual(@as(?usize, 2), pickerRowAt(rect, 20, rect.y + picker_pad_px + 3 * lh + 1));
+}
+
 test "content geometry reserves the overlay and floors row capacity" {
     try testing.expectEqual(@as(f32, 30.0), lineHeight(20));
     try testing.expectEqual(@as(f32, 23.0), baselineOffset(20));
@@ -5042,13 +9483,14 @@ test "content geometry reserves the overlay and floors row capacity" {
     try testing.expect(baselineOffset(20) >= 20 * 1.02);
     try testing.expect(lineHeight(20) - baselineOffset(20) >= 20 * 0.30);
     // 2 * top_pad + overlay_row_count * lineHeight(20) = 16 + 3 * 30.
-    try testing.expectEqual(@as(f32, 106.0), contentTopPx(20));
-    // 800 - contentTopPx(106) - statusBarHeightPx(34).
+    // 2 * top_pad + overlay_row_count * lineHeight(20) + tab row = 16 + 4 * 30.
+    try testing.expectEqual(@as(f32, 136.0), contentTopPx(20));
+    // 800 - contentTopPx(136) - statusBarHeightPx(34).
     try testing.expectEqual(@as(f32, 34.0), statusBarHeightPx(20));
-    try testing.expectEqual(@as(f32, 660.0), contentHeightPx(800, 20));
+    try testing.expectEqual(@as(f32, 630.0), contentHeightPx(800, 20));
     try testing.expectEqual(@as(f32, 766.0), statusBarTopPx(800, 20));
     try testing.expectEqual(@as(f32, 0.0), contentHeightPx(99, 20));
-    try testing.expectEqual(@as(usize, 22), linesOnScreen(800, 20));
+    try testing.expectEqual(@as(usize, 21), linesOnScreen(800, 20));
     try testing.expectEqual(@as(usize, 1), linesOnScreen(127, 20));
     try testing.expectEqual(@as(usize, 1), linesOnScreen(0, 20));
 }
@@ -5087,15 +9529,15 @@ test "visibleLineRange intersects animated scroll with the content viewport" {
 }
 
 test "lineTopY transforms document lines through fractional scroll" {
-    try testing.expectEqual(@as(f32, 106), lineTopY(0, 0, 20));
+    try testing.expectEqual(@as(f32, 136), lineTopY(0, 0, 20));
     // Two lines down (2 * 30) minus 14px of animated scroll.
-    try testing.expectEqual(@as(f32, 152), lineTopY(2, 14, 20));
+    try testing.expectEqual(@as(f32, 182), lineTopY(2, 14, 20));
 }
 
 test "mouse document hit testing ignores chrome and clamps lines" {
-    try testing.expectEqual(@as(?usize, null), documentLineAtY(100, 0, 20, 10, 660));
-    try testing.expectEqual(@as(?usize, 0), documentLineAtY(106, 0, 20, 10, 660));
-    try testing.expectEqual(@as(?usize, 2), documentLineAtY(170, 14, 20, 10, 660));
+    try testing.expectEqual(@as(?usize, null), documentLineAtY(130, 0, 20, 10, 660));
+    try testing.expectEqual(@as(?usize, 0), documentLineAtY(136, 0, 20, 10, 660));
+    try testing.expectEqual(@as(?usize, 2), documentLineAtY(200, 14, 20, 10, 660));
     try testing.expectEqual(@as(?usize, 9), documentLineAtY(700, 0, 20, 10, 660));
 }
 
@@ -5220,7 +9662,7 @@ test "an external write is adopted as one transaction that undo can reverse" {
     try testing.expect(stamp != null);
 
     // Someone else rewrites the file.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "watched.txt", .data = "def hello():\n    return 2\n" });
+    try atomicTestRewrite(&tmp, ".watched.txt.nitro-test-tmp", "watched.txt", "def hello():\n    return 2\n");
     try testing.expectEqual(ReloadOutcome.reloaded, adoptExternalChange(a, testing.io, &h, syntax, null, path));
     const adopted = try h.editor().buffer.bytes(a);
     defer a.free(adopted);
@@ -5273,7 +9715,9 @@ test "a parked buffer adopts a file rewritten while it was in the background" {
     var phase: LspPhase = .initializing;
     var read_only = false;
     var stamp: ?persistence_mod.SourceStamp = null;
-    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = first, .harness = &h, .highlight = &syntax, .buffers = &buffers, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned };
+    var active_slot: usize = std.math.maxInt(usize);
+    var next_slot: usize = 0;
+    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = first, .harness = &h, .highlight = &syntax, .buffers = &buffers, .active_slot = &active_slot, .next_slot = &next_slot, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned };
     try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
     // Unsaved local work, then park the buffer by switching away.
     try h.editor().cursorTo(0);
@@ -5286,7 +9730,7 @@ test "a parked buffer adopts a file rewritten while it was in the background" {
 
     // An agent rewrites the parked file. Coming back adopts it rather than
     // showing text that no longer matches what any other tool would read.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.txt", .data = "first, rewritten" });
+    try atomicTestRewrite(&tmp, ".first.txt.nitro-test-tmp", "first.txt", "first, rewritten");
     request.path = first;
     try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
     const shown = try h.editor().buffer.bytes(a);
@@ -5300,7 +9744,73 @@ test "a parked buffer adopts a file rewritten while it was in the background" {
     try testing.expectEqualStrings(local, restored);
 }
 
-test "a file another session locked opens read-only instead of failing the open" {
+test "tree history supplies parent back and forward navigation" {
+    var history = try TreeHistory.init(testing.allocator, "/tmp/project/src");
+    defer history.deinit();
+
+    try history.push("/tmp/project/src/editor");
+    try testing.expectEqualStrings("/tmp/project/src/editor", history.current());
+    try testing.expect(history.canBack());
+    try testing.expect(!history.canForward());
+
+    try testing.expect(history.back());
+    try testing.expectEqualStrings("/tmp/project/src", history.current());
+    try testing.expect(history.canForward());
+    try testing.expect(history.forward());
+    try testing.expectEqualStrings("/tmp/project/src/editor", history.current());
+
+    try testing.expect(history.back());
+    try testing.expect(history.back());
+    try testing.expectEqualStrings("/tmp/project", history.current());
+    try testing.expect(history.canForward());
+    try history.push("/tmp/project/tests");
+    try testing.expect(!history.canForward());
+    try testing.expectEqualStrings("/tmp/project/tests", history.current());
+}
+
+test "buffer history walks backward and forward and truncates on a new visit" {
+    var history = try BufferHistory.init(testing.allocator, 0);
+    defer history.deinit();
+
+    try history.visit(1);
+    try history.visit(2);
+    try testing.expectEqual(@as(?usize, 1), history.previous());
+    try testing.expectEqual(@as(?usize, 2), history.next());
+    try testing.expectEqual(@as(?usize, null), history.next());
+
+    try history.visit(3);
+    try testing.expectEqual(@as(?usize, 2), history.previous());
+    try testing.expectEqual(@as(?usize, 1), history.previous());
+    try testing.expectEqual(@as(?usize, 0), history.previous());
+    try testing.expectEqual(@as(?usize, null), history.previous());
+
+    history.remove(1);
+    try testing.expectEqual(@as(?usize, 2), history.next());
+    try testing.expectEqual(@as(?usize, 3), history.next());
+    try testing.expectEqual(@as(?usize, null), history.next());
+}
+
+test "global editor commands escape terminal input" {
+    try testing.expect(terminalGlobalEvent(.picker_files));
+    try testing.expect(terminalGlobalEvent(.picker_buffers));
+    try testing.expect(terminalGlobalEvent(.buffer_history_previous));
+    try testing.expect(terminalGlobalEvent(.buffer_history_next));
+    try testing.expect(terminalGlobalEvent(.palette));
+    try testing.expect(terminalGlobalEvent(.file_tree_toggle));
+    try testing.expect(terminalGlobalEvent(.{ .workspace_switch = 0 }));
+    try testing.expect(terminalGlobalEvent(.font_increase_all));
+    try testing.expect(terminalGlobalEvent(.pane_focus_right));
+    try testing.expect(terminalGlobalEventKeepsFocus(.font_increase));
+    try testing.expect(terminalGlobalEventKeepsFocus(.{ .workspace_switch = 0 }));
+    try testing.expect(!terminalGlobalEventKeepsFocus(.picker_files));
+    try testing.expect(terminalEventOverridesGlobal(.pane_fullscreen));
+    try testing.expect(!terminalEventOverridesGlobal(.file_tree_toggle));
+    try testing.expect(!terminalGlobalEvent(.{ .insert_text = "" }));
+    try testing.expect(!terminalGlobalEvent(.cursor_left));
+    try testing.expect(!terminalGlobalEvent(.{ .terminal_control = 0 }));
+}
+
+test "concurrent sessions open writable buffers and adopt shared-file changes" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5313,7 +9823,7 @@ test "a file another session locked opens read-only instead of failing the open"
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "own.txt", .data = "own" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "taken.txt", .data = "taken" });
 
-    // Stand in for the other nitro process: hold the session lock on one file.
+    // Stand in for another Nitro process with an active journal.
     const loaded = try persistence_mod.load(a, testing.io, taken, source_read_limit);
     defer a.free(loaded.bytes);
     const other_session = try persistence_mod.Journal.create(a, testing.io, taken, loaded.base_hash, false);
@@ -5338,51 +9848,36 @@ test "a file another session locked opens read-only instead of failing the open"
     var phase: LspPhase = .initializing;
     var read_only = false;
     var stamp: ?persistence_mod.SourceStamp = null;
-    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = own, .harness = &h, .highlight = &syntax, .buffers = &buffers, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned };
+    var active_slot: usize = std.math.maxInt(usize);
+    var next_slot: usize = 0;
+    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = own, .harness = &h, .highlight = &syntax, .buffers = &buffers, .active_slot = &active_slot, .next_slot = &next_slot, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned };
     try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
     try testing.expect(!read_only);
     try testing.expect(journal != null);
 
-    // The locked file still opens, with its real contents, and only saving is off.
+    // The active file opens with its real contents and a writable journal.
     request.path = taken;
     try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
-    try testing.expect(read_only);
-    try testing.expect(journal == null);
+    try testing.expect(!read_only);
+    try testing.expect(journal != null);
     const text = try h.editor().buffer.bytes(a);
     defer a.free(text);
     try testing.expectEqualStrings("taken", text);
 
-    // Switching away parks the flag with its buffer and restores the writable one...
+    // A second writable buffer can follow the same file after an external
+    // write. Switching away and back adopts the new bytes automatically.
+    try atomicTestRewrite(&tmp, ".taken.txt.nitro-test-tmp", "taken.txt", "taken, rewritten");
     request.path = own;
     try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
     try testing.expect(!read_only);
     try testing.expect(journal != null);
-    // ...and coming back finds the buffer still marked read-only.
     request.path = taken;
     try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
-    try testing.expect(read_only);
-    try testing.expect(journal == null);
-}
-
-test "the status bar names a read-only buffer and still flags its edits" {
-    var buf: [256]u8 = undefined;
-    try testing.expectEqualStrings(
-        "main.py",
-        formatStatusLeft(&buf, .{ .path = "main.py" }),
-    );
-    try testing.expectEqualStrings(
-        "main.py  [read-only: open elsewhere]",
-        formatStatusLeft(&buf, .{ .path = "main.py", .read_only = true }),
-    );
-    // Unsavable edits are more urgent to flag, not less: both markers show.
-    try testing.expectEqualStrings(
-        "main.py  [read-only: open elsewhere]  [modified]",
-        formatStatusLeft(&buf, .{ .path = "main.py", .read_only = true, .modified = true }),
-    );
-    try testing.expectEqualStrings(
-        "[scratch]",
-        formatStatusLeft(&buf, .{}),
-    );
+    try testing.expect(!read_only);
+    try testing.expect(journal != null);
+    const reloaded = try h.editor().buffer.bytes(a);
+    defer a.free(reloaded);
+    try testing.expectEqualStrings("taken, rewritten", reloaded);
 }
 
 test "state fingerprint is stable across identical summaries and field-sensitive" {
@@ -5407,6 +9902,10 @@ test "state fingerprint is stable across identical summaries and field-sensitive
         .find_query = "fn",
         .find_current = 1,
         .find_total = 4,
+        .scheme_alpha_bits = @bitCast(@as(f32, 1.0)),
+        .scheme_result_line = 3,
+        .scheme_result_ok = true,
+        .scheme_result_text = "42",
         .status_message = "saved",
         .open_path = "main.py",
         .unsaved = true,
@@ -5441,6 +9940,11 @@ test "state fingerprint is stable across identical summaries and field-sensitive
         blk: {
             var s = base;
             s.zoom_bits = @bitCast(@as(f32, 2.0));
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.chrome_font_px = 22;
             break :blk s;
         },
         blk: {
@@ -5495,6 +9999,26 @@ test "state fingerprint is stable across identical summaries and field-sensitive
         },
         blk: {
             var s = base;
+            s.close_prompt_open = true; // opening the save prompt redraws
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.close_prompt_choice = .no; // moving from Yes to No redraws
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.terminal_scrollback_generation = 1; // PTY output redraws immediately
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.scheme_result_text = "43"; // a new eval must replace a settled result
+            break :blk s;
+        },
+        blk: {
+            var s = base;
             s.status_message = "";
             break :blk s;
         },
@@ -5523,9 +10047,12 @@ test "buffer switching retains dirty text cursor undo history and disk contents"
     const first = try std.mem.concat(a, u8, &.{ directory[0..len], "/first.txt" });
     defer a.free(first);
     const second = try std.mem.concat(a, u8, &.{ directory[0..len], "/second.txt" });
+    const third = try std.mem.concat(a, u8, &.{ directory[0..len], "/third.txt" });
+    defer a.free(third);
     defer a.free(second);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.txt", .data = "first" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "second.txt", .data = "second" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "third.txt", .data = "third" });
     var h = harness_mod.Harness.init(a);
     defer h.deinit();
     var buffers = buffers_mod.Buffers.init(a);
@@ -5545,7 +10072,9 @@ test "buffer switching retains dirty text cursor undo history and disk contents"
     var phase: LspPhase = .initializing;
     var read_only = false;
     var stamp: ?persistence_mod.SourceStamp = null;
-    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = first, .harness = &h, .highlight = &syntax, .buffers = &buffers, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned };
+    var active_slot: usize = std.math.maxInt(usize);
+    var next_slot: usize = 0;
+    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = first, .harness = &h, .highlight = &syntax, .buffers = &buffers, .active_slot = &active_slot, .next_slot = &next_slot, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned };
     try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
     try h.editor().insertText("edited ");
     dirty = true;
@@ -5554,10 +10083,21 @@ test "buffer switching retains dirty text cursor undo history and disk contents"
     try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
     try h.editor().insertText("other ");
     dirty = true;
+    request.path = third;
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    request.path = second;
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
     request.path = first;
     try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    try testing.expectEqual(@as(usize, 0), active_slot);
+    try testing.expectEqual(@as(usize, 3), buffers.items.items.len);
+    try testing.expectEqual(@as(usize, 1), buffers.items.items[0].tab_slot);
+    try testing.expectEqual(@as(usize, 2), buffers.items.items[1].tab_slot);
+    try testing.expectEqual(std.math.maxInt(usize), buffers.items.items[2].tab_slot);
     const text = try h.editor().buffer.bytes(a);
     defer a.free(text);
+    try testing.expectEqualStrings(second, buffers.items.items[0].path.?);
+    try testing.expectEqualStrings(third, buffers.items.items[1].path.?);
     try testing.expectEqualStrings("edited first", text);
     try testing.expectEqual(cursor, h.editor().cursor);
     try testing.expect(dirty);
@@ -5602,7 +10142,7 @@ test "animationDeltaSeconds rejects reversed time and caps stalls" {
 
 test "renderedCaret adds content origin and subtracts animated scroll" {
     try testing.expectEqual(
-        CaretPoint{ .x = 20.5, .y = 175.5 },
+        CaretPoint{ .x = 20.5, .y = 205.5 },
         renderedCaret(12.5, 84, 14.5, 20),
     );
 }
@@ -5778,6 +10318,12 @@ test "close protocol exits clean, warns once per generation, discards on repeat"
     // Any edit bumps the generation and re-arms the warning.
     try testing.expectEqual(.warn, closeDecision(true, 7, 8));
     try testing.expectEqual(.exit, closeDecision(false, 7, 8));
+}
+test "close prompt defaults to save and supports keyboard and mouse choices" {
+    const rect = closePromptRect(800, 600, 20);
+    try testing.expectEqual(ClosePromptChoice.yes, closePromptChoiceAt(rect, 20, rect.x + 20, rect.y + 2 * picker_pad_px + 2 * lineHeight(20) + 1).?);
+    try testing.expectEqual(ClosePromptChoice.no, closePromptChoiceAt(rect, 20, rect.x + rect.w - 20, rect.y + 2 * picker_pad_px + 2 * lineHeight(20) + 1).?);
+    try testing.expectEqual(@as(?ClosePromptChoice, null), closePromptChoiceAt(rect, 20, rect.x, rect.y));
 }
 
 test "the stats line grows the explicit-save segment only for save evidence" {
@@ -6134,6 +10680,88 @@ test "diagnosticSpans maps UTF-16 ranges to sorted byte spans" {
     try testing.expectEqual(@as(u8, 2), spans[1].severity);
 }
 
+test "Python typo presentation keeps the primary error and preserves raw diagnostics" {
+    // Captured Pyright diagnostics for the user's example (LSP wire format).
+    const wire =
+        \\{"uri":"file:///example.py","version":1,"diagnostics":[
+        \\{"range":{"start":{"line":0,"character":17},"end":{"line":0,"character":20}},"severity":1,"code":"reportReturnType","message":"Function with declared return type \"int\" must return value on all code paths"},
+        \\{"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":9}},"severity":1,"code":"reportUndefinedVariable","message":"\"reurn\" is not defined"},
+        \\{"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":9}},"severity":2,"code":"reportUnusedExpression","message":"Expression value is unused"},
+        \\{"range":{"start":{"line":1,"character":10},"end":{"line":1,"character":11}},"severity":1,"message":"Statements must be separated by newlines or semicolons"},
+        \\{"range":{"start":{"line":1,"character":10},"end":{"line":1,"character":15}},"severity":2,"code":"reportUnusedExpression","message":"Expression value is unused"}]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, wire, .{});
+    defer parsed.deinit();
+    var diagnostics = try lsp_mod.protocol.parseDiagnostics(testing.allocator, parsed.value);
+    defer diagnostics.deinit(testing.allocator);
+    const source = "def add(x, y) -> int:\n    reurn x + y\n";
+    var index = try lsp_mod.position.LineIndex.init(testing.allocator, source);
+    defer index.deinit();
+    const spans = try presentedDiagnosticSpans(testing.allocator, source, &index, diagnostics.items, true);
+    defer testing.allocator.free(spans);
+    try testing.expectEqual(@as(usize, 1), spans.len);
+    try testing.expectEqualStrings("reurn", source[spans[0].start..spans[0].end]);
+    try testing.expectEqual(@as(u8, 1), spans[0].severity);
+    const raw = try diagnosticSpans(testing.allocator, source, &index, diagnostics.items);
+    defer testing.allocator.free(raw);
+    try testing.expectEqual(@as(usize, 5), raw.len);
+
+    // No parser error: undefined variables / unused values / missing returns
+    // remain real diagnostics rather than being hidden by a blanket filter.
+    var no_parser = [_]lsp_mod.protocol.Diagnostic{ diagnostics.items[0], diagnostics.items[1], diagnostics.items[2], diagnostics.items[4] };
+    const normal = try presentedDiagnosticSpans(testing.allocator, source, &index, &no_parser, true);
+    defer testing.allocator.free(normal);
+    try testing.expectEqual(@as(usize, 4), normal.len);
+
+    // A genuine incompatible return type isn't the parser's missing-return
+    // cascade, even if this function also contains an invalid statement.
+    var incompatible = diagnostics.items[0];
+    incompatible.message = @constCast("Type str is not assignable to return type int");
+    try testing.expect(!pythonDiagnosticCascade(source, diagnostics.items, incompatible));
+
+    // A missing return in a different function is unrelated to this typo.
+    const unrelated = "def other() -> int:\n    pass\ndef add(x, y) -> int:\n    reurn x + y\n";
+    const elsewhere = diagnostics.items[0];
+    for (diagnostics.items) |*item| {
+        item.range.start.line += 2;
+        item.range.end.line += 2;
+    }
+    try testing.expect(!pythonDiagnosticCascade(unrelated, diagnostics.items, elsewhere));
+}
+
+test "mouse columns match rendered glyph advances across HiDPI and pane zoom" {
+    const bytes = try readFont(testing.allocator, testing.io, null);
+    defer testing.allocator.free(bytes);
+    var font = try outline_mod.Font.init(testing.allocator, bytes, 20);
+    defer font.deinit();
+    const line = "    reurn x + y éλ";
+    const cps = try shape.decode(testing.allocator, line);
+    defer testing.allocator.free(cps);
+    for ([_]f32{ 16, 27, 42.5 }) |pane_px| {
+        for ([_]f32{ 1, 1.5, 2 }) |display_scale| {
+            for ([_]f32{ content_left_px, content_left_px + file_tree_panel_width_px }) |left| {
+                font.setPixelHeight(pane_px);
+                const placed = try shape.layoutLine(testing.allocator, &font, cps, left, 100);
+                defer testing.allocator.free(placed);
+                var byte: usize = 0;
+                for (placed) |p| {
+                    const next = byte + try std.unicode.utf8ByteSequenceLength(line[byte]);
+                    const pen = p.x - p.glyph.bearing_x;
+                    // Simulate drawing chrome after the editor at a different
+                    // size, as the real frame loop does before every click.
+                    font.setPixelHeight(20);
+                    try testing.expectEqual(byte, try documentByteAtMouseX(&font, pane_px, line, (pen + p.glyph.advance * 0.25) / display_scale, display_scale, left));
+                    font.setPixelHeight(20);
+                    try testing.expectEqual(next, try documentByteAtMouseX(&font, pane_px, line, (pen + p.glyph.advance * 0.75) / display_scale, display_scale, left));
+                    byte = next;
+                }
+                try testing.expectEqual(@as(usize, 0), try documentByteAtMouseX(&font, pane_px, line, (left - 1) / display_scale, display_scale, left));
+                try testing.expectEqual(line.len, try documentByteAtMouseX(&font, pane_px, line, (left + 9999) / display_scale, display_scale, left));
+            }
+        }
+    }
+}
+
 test "currentLineRange targets the cursor's line, excluding its newline" {
     const text = "alpha\nbeta gamma\ndelta";
     // Cursor anywhere on line 0.
@@ -6150,4 +10778,161 @@ test "currentLineRange targets the cursor's line, excluding its newline" {
     try testing.expectEqual(ByteRange{ .start = 0, .end = 0 }, currentLineRange("", 0));
     // A cursor sitting exactly on a newline belongs to the line it ends.
     try testing.expectEqual(ByteRange{ .start = 0, .end = 2 }, currentLineRange("ab\ncd", 2));
+}
+
+test "definition file URIs decode only local absolute paths" {
+    const path = try filePathFromUri(testing.allocator, "file:///tmp/a%20b.py");
+    defer testing.allocator.free(path.?);
+    try testing.expectEqualStrings("/tmp/a b.py", path.?);
+    try testing.expectEqual(@as(?[]u8, null), try filePathFromUri(testing.allocator, "https://example.test/a.py"));
+    try testing.expectError(error.InvalidUri, filePathFromUri(testing.allocator, "file:///tmp/%ZZ"));
+}
+
+test "Python newline indentation preserves whitespace and follows colons" {
+    var out: [256]u8 = undefined;
+    try testing.expectEqualStrings("\t", pythonNewlineIndent("if ready:", 9, &out));
+    try testing.expectEqualStrings("\t\t", pythonNewlineIndent("    if ready:", 13, &out));
+    try testing.expectEqualStrings("\t\t", pythonNewlineIndent("    else:", 9, &out));
+    try testing.expectEqualStrings("\t", pythonNewlineIndent("    return value", 17, &out));
+    try testing.expectEqualStrings("", pythonNewlineIndent("if ready:", 3, &out));
+    try testing.expectEqualStrings("\t", pythonNewlineIndent("\treturn value", 13, &out));
+    // A caret mapped from the blank area to the right of the line still sees
+    // the complete indentation and block colon.
+    try testing.expectEqualStrings("\t\t", pythonNewlineIndent("    if ready:", 100, &out));
+    try testing.expectEqualStrings("\t", pythonNewlineIndent("    return value", 100, &out));
+}
+
+test "Python normal-mode open below carries block indentation" {
+    var out: [257]u8 = undefined;
+    try testing.expectEqualStrings("\n\t", pythonOpenBelowText("if ready:", 9, &out));
+    try testing.expectEqualStrings("\n\t\t", pythonOpenBelowText("    def run():\n", 14, &out));
+}
+
+test "formatter feedback names missing tools and toast uses available width" {
+    try testing.expectEqualStrings(
+        "Python formatter missing — install ruff or black; saved unformatted",
+        missingFormatterMessage("main.py"),
+    );
+    // (1374, 20): a 900px-wide message fits the viewport; an 1800px one is
+    // clipped to the available width and the text shrinks accordingly.
+    const fits = toastRect(1374, 20, 900, 100);
+    try testing.expectEqual(@as(f32, 955), fits.w);
+    try testing.expectEqual(@as(f32, 411), fits.x);
+    try testing.expectEqual(@as(f32, 900), fits.text_w);
+    try testing.expectEqual(@as(f32, 1338), fits.copy_x);
+    const clipped = toastRect(1374, 20, 1800, 100);
+    try testing.expectEqual(@as(f32, 1358), clipped.w);
+    try testing.expectEqual(@as(f32, 1303), clipped.text_w);
+    try testing.expectEqualStrings(
+        "Python formatter failed — check LSP diagnostics; saved unformatted",
+        failedFormatterMessage("main.py"),
+    );
+}
+
+test "wordRangeAt spans the run at the cursor or the next word" {
+    // Mid-word: the whole run around the cursor.
+    const mid = wordRangeAt("one two three", 5).?;
+    try testing.expectEqual(@as(usize, 4), mid.start);
+    try testing.expectEqual(@as(usize, 7), mid.end);
+    // Between words: the next word starting at or after the cursor.
+    const between = wordRangeAt("one two", 3).?;
+    try testing.expectEqual(@as(usize, 4), between.start);
+    try testing.expectEqual(@as(usize, 7), between.end);
+    try testing.expect(wordRangeAt("   ", 1) == null);
+    try testing.expect(wordRangeAt("one", 3) == null);
+}
+
+test "nextWordOccurrence steps through occurrences and wraps" {
+    const text = "foo bar foo";
+    // Cursor inside the first occurrence: forward lands on the second.
+    try testing.expectEqual(@as(?usize, 8), nextWordOccurrence(text, 1, true));
+    // Cursor inside the first occurrence: backward has none before, wraps
+    // to the last occurrence.
+    try testing.expectEqual(@as(?usize, 8), nextWordOccurrence(text, 1, false));
+    // Cursor inside the second occurrence: forward wraps to the first,
+    // backward steps to the first.
+    try testing.expectEqual(@as(?usize, 0), nextWordOccurrence(text, 9, true));
+    try testing.expectEqual(@as(?usize, 0), nextWordOccurrence(text, 9, false));
+    // Cursor outside any occurrence: the nearest occurrence starting in
+    // the requested direction; `bar` occurs once, so the gap before it has
+    // nothing behind it to step to.
+    try testing.expectEqual(@as(?usize, 4), nextWordOccurrence(text, 3, true));
+    try testing.expectEqual(@as(?usize, null), nextWordOccurrence(text, 3, false));
+    // A cursor past the last word wraps forward to the first occurrence.
+    try testing.expectEqual(@as(?usize, 0), nextWordOccurrence(text, text.len, true));
+    // A single occurrence has no other occurrence to step to.
+    try testing.expectEqual(@as(?usize, null), nextWordOccurrence("only", 1, true));
+    try testing.expectEqual(@as(?usize, null), nextWordOccurrence("only", 1, false));
+}
+
+test "nextWordOccurrence treats whole words across lines" {
+    const text = "foo\nbar\nfoo bar\n";
+    // Multi-line occurrences: forward from the first `foo` lands on the
+    // second line's; backward from that one steps (and wraps) to it.
+    try testing.expectEqual(@as(?usize, 8), nextWordOccurrence(text, 1, true));
+    try testing.expectEqual(@as(?usize, 8), nextWordOccurrence(text, 1, false));
+    try testing.expectEqual(@as(?usize, 0), nextWordOccurrence(text, 9, true));
+    try testing.expectEqual(@as(?usize, 0), nextWordOccurrence(text, 9, false));
+    try testing.expectEqual(@as(?usize, 4), nextWordOccurrence(text, 13, true));
+    // A cursor past the last word: forward wraps to the first `bar`,
+    // backward stays on the last one.
+    try testing.expectEqual(@as(?usize, 4), nextWordOccurrence(text, 16, true));
+    try testing.expectEqual(@as(?usize, 12), nextWordOccurrence(text, 16, false));
+    // Underscores and digits count as word bytes, so `foo_2` is a word of
+    // its own: no bare `foo` line matches it, but `foo` still steps
+    // between its own occurrences.
+    const underscores = "foo_2 foo\nfoo\n";
+    try testing.expectEqual(@as(?usize, null), nextWordOccurrence(underscores, 1, true));
+    try testing.expectEqual(@as(?usize, 10), nextWordOccurrence(underscores, 7, true));
+}
+
+test "jumpWordOccurrence moves the caret to the next occurrence" {
+    var h = harness_mod.Harness.init(testing.allocator);
+    defer h.deinit();
+    try h.editor().insertText("alpha beta alpha\n");
+    try h.editor().cursorTo(2);
+    const message = try jumpWordOccurrence(&h, testing.allocator, 1);
+    try testing.expect(message == null);
+    try testing.expectEqual(@as(usize, 11), h.editor().cursor);
+    // From the last occurrence, forward wraps back to the first.
+    const wrapped = try jumpWordOccurrence(&h, testing.allocator, 1);
+    try testing.expect(wrapped == null);
+    try testing.expectEqual(@as(usize, 0), h.editor().cursor);
+}
+
+test "jumpWordOccurrence reports a blocked jump without moving" {
+    var h = harness_mod.Harness.init(testing.allocator);
+    defer h.deinit();
+    try h.editor().insertText("only one\n");
+    try h.editor().cursorTo(1);
+    try testing.expectEqualStrings(
+        "no other occurrence",
+        (try jumpWordOccurrence(&h, testing.allocator, 1)).?,
+    );
+    try testing.expectEqual(@as(usize, 1), h.editor().cursor);
+    // A cursor on whitespace with no word has nothing to search for.
+    try h.editor().cursorTo(8);
+    try testing.expectEqualStrings(
+        "no word at cursor",
+        (try jumpWordOccurrence(&h, testing.allocator, -1)).?,
+    );
+    try testing.expectEqual(@as(usize, 8), h.editor().cursor);
+}
+
+test "create prompt supports readline editing and UTF-8 boundaries" {
+    var prompt: CreatePrompt = .{};
+    prompt.open(.file);
+    prompt.insert("café.py");
+    prompt.home();
+    prompt.right();
+    prompt.delete();
+    try testing.expectEqualStrings("cfé.py", prompt.text());
+    prompt.end();
+    prompt.backspace();
+    try testing.expectEqualStrings("cfé.p", prompt.text());
+    prompt.home();
+    prompt.insert("new_");
+    try testing.expectEqualStrings("new_cfé.p", prompt.text());
+    prompt.close();
+    try testing.expect(prompt.kind == null);
 }

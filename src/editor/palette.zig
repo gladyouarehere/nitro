@@ -18,9 +18,44 @@ pub const Action = enum {
     font_reset,
     undo,
     redo,
+    goto_definition,
+    lsp_status,
+    lsp_restart,
     completion_request,
     ai_edit,
+    agent_inline_request,
+    chat_request,
+    file_tree_toggle,
+    terminal_toggle,
+    terminal_new_tab,
+    scheme_eval_form,
+    scheme_eval_buffer,
+    scheme_expand_form,
+    scheme_describe,
+    scheme_repl,
+    clojure_eval_form,
+    clojure_eval_buffer,
+    clojure_expand_form,
+    clojure_describe,
+    clojure_repl,
+    pane_fullscreen,
+    pane_split_vertical,
+    pane_split_horizontal,
+    pane_close,
+    pane_focus_left,
+    pane_focus_down,
+    pane_focus_up,
+    pane_focus_right,
+    pane_swap_left,
+    pane_swap_down,
+    pane_swap_up,
+    pane_swap_right,
     toggle_modal,
+    tree_create_file,
+    tree_create_directory,
+    workspace_picker,
+    run_shell_command,
+    run_last_shell_command,
 };
 
 pub const Command = struct {
@@ -32,11 +67,10 @@ pub const Command = struct {
 };
 
 /// The table. Names are lowercase words separated by spaces: they are matched
-/// fuzzily, so "sav" and "wf" both reach "write file".
 pub const commands = [_]Command{
     .{ .name = "save file", .action = .save, .binding = "Ctrl+S" },
-    .{ .name = "open file", .action = .open_file, .binding = "Ctrl+P" },
-    .{ .name = "open buffers", .action = .open_buffers, .binding = "Ctrl+Shift+B" },
+    .{ .name = "open file", .action = .open_file, .binding = "Meta+Q" },
+    .{ .name = "open buffers", .action = .open_buffers, .binding = "Meta+W" },
     .{ .name = "quit", .action = .quit, .binding = "" },
     .{ .name = "increase font size", .action = .font_increase, .binding = "Ctrl+=" },
     .{ .name = "decrease font size", .action = .font_decrease, .binding = "Ctrl+-" },
@@ -44,8 +78,44 @@ pub const commands = [_]Command{
     .{ .name = "undo", .action = .undo, .binding = "Ctrl+Z" },
     .{ .name = "redo", .action = .redo, .binding = "Ctrl+Shift+Z" },
     .{ .name = "request completion", .action = .completion_request, .binding = "Ctrl+Space" },
+    .{ .name = "lsp goto definition", .action = .goto_definition, .binding = "F12" },
+    .{ .name = "lsp status", .action = .lsp_status },
+    .{ .name = "lsp restart", .action = .lsp_restart },
     .{ .name = "ai edit line", .action = .ai_edit, .binding = "Ctrl+E" },
+    .{ .name = "inline ai request", .action = .agent_inline_request, .binding = "Ctrl+K" },
+    .{ .name = "open chat", .action = .chat_request, .binding = "Ctrl+L" },
+    .{ .name = "toggle file tree", .action = .file_tree_toggle, .binding = "Meta+E" },
+    .{ .name = "toggle terminal", .action = .terminal_toggle, .binding = "Meta+M" },
+    .{ .name = "new terminal tab", .action = .terminal_new_tab, .binding = "Ctrl+T" },
+    .{ .name = "clojure eval form", .action = .clojure_eval_form },
+    .{ .name = "clojure eval buffer", .action = .clojure_eval_buffer, .binding = "Meta+B" },
+    .{ .name = "clojure expand form", .action = .clojure_expand_form, .binding = "Ctrl+." },
+    .{ .name = "clojure describe symbol", .action = .clojure_describe, .binding = "Meta+D" },
+    .{ .name = "clojure repl", .action = .clojure_repl, .binding = "Meta+R" },
+    .{ .name = "scheme eval form", .action = .scheme_eval_form },
+    .{ .name = "scheme eval buffer", .action = .scheme_eval_buffer, .binding = "Meta+B" },
+    .{ .name = "scheme expand form", .action = .scheme_expand_form, .binding = "Ctrl+." },
+    .{ .name = "scheme describe symbol", .action = .scheme_describe, .binding = "Meta+D" },
+    .{ .name = "scheme repl", .action = .scheme_repl, .binding = "Meta+R" },
+    .{ .name = "toggle pane fullscreen", .action = .pane_fullscreen, .binding = "Meta+F" },
+    .{ .name = "split pane vertically", .action = .pane_split_vertical, .binding = "Meta+\\" },
+    .{ .name = "split pane horizontally", .action = .pane_split_horizontal, .binding = "Meta+-" },
+    .{ .name = "close pane", .action = .pane_close, .binding = "" },
+    .{ .name = "focus pane left", .action = .pane_focus_left, .binding = "Meta+H" },
+    .{ .name = "focus pane down", .action = .pane_focus_down, .binding = "Meta+J" },
+    .{ .name = "focus pane up", .action = .pane_focus_up, .binding = "Meta+K" },
+    .{ .name = "focus pane right", .action = .pane_focus_right, .binding = "Meta+L" },
+    .{ .name = "swap pane left", .action = .pane_swap_left, .binding = "Meta+Shift+H" },
+    .{ .name = "swap pane down", .action = .pane_swap_down, .binding = "Meta+Shift+J" },
+    .{ .name = "swap pane up", .action = .pane_swap_up, .binding = "Meta+Shift+K" },
+    .{ .name = "create file", .action = .tree_create_file, .binding = "" },
+    .{ .name = "create directory", .action = .tree_create_directory, .binding = "" },
+    .{ .name = "swap pane right", .action = .pane_swap_right, .binding = "Meta+Shift+L" },
     .{ .name = "toggle modal editing", .action = .toggle_modal, .binding = "" },
+    .{ .name = "toggle vim mode", .action = .toggle_modal, .binding = "" },
+    .{ .name = "switch workspace", .action = .workspace_picker, .binding = "Meta+1…9" },
+    .{ .name = "run-shell-cmd", .action = .run_shell_command, .binding = "Meta+Shift+U" },
+    .{ .name = "run-last-shell-cmd", .action = .run_last_shell_command, .binding = "Meta+U" },
 };
 
 /// Exact lookup, for a `:command` line or a scripted invocation.
@@ -83,6 +153,7 @@ test "every action is reachable by name" {
 
 test "find is exact; fuzzy matching is the picker's job" {
     try testing.expectEqual(Action.save, find("save file").?.action);
+    try testing.expectEqual(Action.toggle_modal, find("toggle vim mode").?.action);
     try testing.expectEqual(@as(?Command, null), find("save"));
     try testing.expectEqual(@as(?Command, null), find(""));
 }

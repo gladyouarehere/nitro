@@ -4,12 +4,13 @@ const Harness = @import("../core/harness.zig").Harness;
 const InputEvent = @import("../core/harness.zig").InputEvent;
 const commands = @import("commands.zig");
 pub const c = @cImport({
-    @cInclude("lua5.4/lua.h");
-    @cInclude("lua5.4/lauxlib.h");
-    @cInclude("lua5.4/lualib.h");
+    @cInclude("lua.h");
+    @cInclude("lauxlib.h");
+    @cInclude("lualib.h");
 });
 extern fn nitro_lua_call(state: *c.lua_State, arguments: c_int, results: c_int) c_int;
 pub const Language = struct {
+    tab_width: u8 = 4,
     name: []const u8,
     extensions: []const []const u8,
     server: []const []const u8,
@@ -19,6 +20,16 @@ pub const Language = struct {
     query_file: ?[]const u8,
 };
 pub const Binding = struct { keys: []const u8, command: []const u8, mode: []const u8 };
+
+test "tab width has global and language defaults independent of tab bytes" {
+    var runtime = try Runtime.initWithConfig(std.testing.allocator, false);
+    defer runtime.deinit();
+    try runtime.evaluate("editor.settings.tab_width = 8; editor.language('custom', {extensions={'.custom'}, tab_width=2})");
+    try runtime.catalog();
+    try std.testing.expectEqual(@as(u8, 8), runtime.tab_width);
+    try std.testing.expectEqual(@as(u8, 8), runtime.language("a.py").?.tab_width);
+    try std.testing.expectEqual(@as(u8, 2), runtime.language("a.custom").?.tab_width);
+}
 pub const Runtime = struct {
     state: *c.lua_State,
     arena: std.heap.ArenaAllocator,
@@ -32,6 +43,7 @@ pub const Runtime = struct {
     /// twice a second forever.
     caret_blink: bool = true,
     font_size: ?u32 = null,
+    tab_width: u8 = 4,
     text_sharpen: ?f32 = null,
     message: [512]u8 = undefined,
     message_len: usize = 0,
@@ -114,6 +126,10 @@ pub const Runtime = struct {
         const size = c.lua_tonumberx(l, -1, null);
         if (std.math.isFinite(size) and size >= 8 and size <= 96) self.font_size = @intFromFloat(size);
         c.lua_settop(l, -2);
+        _ = c.lua_getfield(l, -1, "tab_width");
+        const tab_width = c.lua_tointegerx(l, -1, null);
+        if (tab_width >= 1 and tab_width <= 16) self.tab_width = @intCast(tab_width);
+        c.lua_settop(l, -2);
         _ = c.lua_getfield(l, -1, "text_sharpen");
         if (c.lua_type(l, -1) == c.LUA_TNUMBER) {
             const sharpen = c.lua_tonumberx(l, -1, null);
@@ -140,7 +156,11 @@ pub const Runtime = struct {
             const grammar = try self.field(-1, "grammar");
             const symbol = try self.field(-1, "symbol");
             const query_file = try self.field(-1, "highlights_file");
+            _ = c.lua_getfield(l, -1, "tab_width");
+            const language_tab_width = c.lua_tointegerx(l, -1, null);
+            c.lua_settop(l, -2);
             try self.languages.append(a, .{
+                .tab_width = if (language_tab_width >= 1 and language_tab_width <= 16) @intCast(language_tab_width) else self.tab_width,
                 .name = try self.field(-1, "name"),
                 .extensions = try self.strings(-1, "extensions"),
                 .server = try self.strings(-1, "server"),
@@ -233,8 +253,24 @@ fn string(l: *c.lua_State, index: c_int) []const u8 {
     return ptr[0..length];
 }
 pub fn action(name: []const u8) ?InputEvent {
-    const names = .{ "save file", "open file", "undo", "redo", "request completion", "ai edit line", "increase font size", "decrease font size", "reset font size", "commands", "open buffers", "find" };
-    const values = [_]InputEvent{ .save, .picker_files, .undo, .redo, .completion_request, .edit_request, .font_increase, .font_decrease, .font_reset, .palette, .picker_buffers, .find_open };
+    const names = .{
+        "save file",           "open file",           "undo",                  "redo",            "request completion",
+        "lsp goto definition", "lsp status",          "lsp restart",           "ai edit line",    "increase font size",
+        "decrease font size",  "reset font size",     "commands",              "open buffers",    "find",
+        "inline ai prompt",    "chat",                "toggle file tree",      "toggle terminal", "new terminal tab",
+        "fullscreen pane",     "split pane vertical", "split pane horizontal", "close pane",      "focus pane left",
+        "focus pane down",     "focus pane up",       "focus pane right",      "swap pane left",  "swap pane down",
+        "swap pane up",        "swap pane right",
+    };
+    const values = [_]InputEvent{
+        .save,                 .picker_files,        .undo,                  .redo,            .completion_request,
+        .goto_definition,      .lsp_status,          .lsp_restart,           .edit_request,    .font_increase,
+        .font_decrease,        .font_reset,          .palette,               .picker_buffers,  .find_open,
+        .agent_inline_request, .chat_request,        .file_tree_toggle,      .terminal_toggle, .terminal_new_tab,
+        .pane_fullscreen,      .pane_split_vertical, .pane_split_horizontal, .pane_close,      .pane_focus_left,
+        .pane_focus_down,      .pane_focus_up,       .pane_focus_right,      .pane_swap_left,  .pane_swap_down,
+        .pane_swap_up,         .pane_swap_right,
+    };
     inline for (names, values) |n, value| if (std.mem.eql(u8, name, n)) return value;
     return null;
 }

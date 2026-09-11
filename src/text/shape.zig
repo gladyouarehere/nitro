@@ -54,6 +54,25 @@ pub const PlacedGlyph = struct {
     alpha: f32 = 1.0,
 };
 
+/// Shared by layout, width measurement and mouse hit testing. A tab owns
+/// one byte/caret step and no ink, but advances to the next visual tab stop.
+pub fn nextGlyph(font: *outline.Font, cp: u21, column: *usize) !outline.Glyph {
+    if (cp != '\t') {
+        column.* += 1;
+        return font.glyph(cp);
+    }
+    const width: usize = @max(1, font.tab_columns);
+    const cells = width - column.* % width;
+    column.* += cells;
+    var glyph = try font.glyph(' ');
+    glyph.codepoint = '\t';
+    glyph.advance *= @floatFromInt(cells);
+    glyph.width = 0;
+    glyph.height = 0;
+    glyph.curve_count = 0;
+    return glyph;
+}
+
 /// UTF-8 -> codepoints (std.unicode; error on invalid — callers validate).
 pub fn decode(allocator: std.mem.Allocator, text: []const u8) ![]u21 {
     const view = try std.unicode.Utf8View.init(text);
@@ -116,9 +135,10 @@ pub fn layoutRun(
 
     var cursor: SpanCursor = .{ .spans = spans };
     var pen = pen_x;
+    var column: usize = 0;
     for (codepoints, 0..) |cp, i| {
         const f = cursor.at(i);
-        const g = try font.glyph(cp);
+        const g = try nextGlyph(font, cp, &column);
         out.appendAssumeCapacity(.{
             .glyph = g,
             .x = pen + g.bearing_x * f.scale,
@@ -136,9 +156,10 @@ pub fn layoutRun(
 pub fn runWidth(font: *outline.Font, codepoints: []const u21, spans: []const Span) !f32 {
     var cursor: SpanCursor = .{ .spans = spans };
     var total: f32 = 0.0;
+    var column: usize = 0;
     for (codepoints, 0..) |cp, i| {
         const f = cursor.at(i);
-        const g = try font.glyph(cp);
+        const g = try nextGlyph(font, cp, &column);
         total += g.advance * f.scale;
     }
     return total;
@@ -176,6 +197,25 @@ test "decode empty and invalid UTF-8" {
     try testing.expectError(error.InvalidUtf8, decode(testing.allocator, "a\xffb"));
     // overlong encoding of 'a'
     try testing.expectError(error.InvalidUtf8, decode(testing.allocator, "\xC0\x81"));
+}
+
+test "literal tabs have no ink and layout agrees with caret widths at every tab size" {
+    const bytes = try loadTestFont(testing.allocator);
+    defer testing.allocator.free(bytes);
+    var font = try outline.Font.init(testing.allocator, bytes, 24);
+    defer font.deinit();
+    const cps = try decode(testing.allocator, "\t\tx\ty");
+    defer testing.allocator.free(cps);
+    for ([_]u8{ 2, 4, 8 }) |width| {
+        font.tab_columns = width;
+        const placed = try layoutLine(testing.allocator, &font, cps, 12, 50);
+        defer testing.allocator.free(placed);
+        for (cps, 0..) |cp, i| {
+            const expected = 12 + try runWidth(&font, cps[0..i], &.{});
+            try testing.expectApproxEqAbs(expected, placed[i].x - placed[i].glyph.bearing_x, 0.001);
+            if (cp == '\t') try testing.expectEqual(@as(u32, 0), placed[i].glyph.curve_count);
+        }
+    }
 }
 
 /// Machine-specific fixture: skips when DejaVuSans is absent.

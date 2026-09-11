@@ -9,8 +9,8 @@
 //!
 //! Parsing is defensive: missing optional fields become null, missing
 //! required fields cause `error.InvalidLsp` (the caller drops the message),
-//! and server-side null results surface as `error.NullResult` so the client
-//! can distinguish "no hover here" from a malformed response.
+//! and server-side null results are represented by the payload where the
+//! protocol permits them (for example, no definition at a position).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -97,9 +97,56 @@ pub const CompletionItem = struct {
         self.* = undefined;
     }
 };
+/// A definition target in a source document. Owns `uri`.
+pub const Location = struct {
+    uri: []u8,
+    range: Range,
+
+    pub fn deinit(self: *Location, gpa: Allocator) void {
+        gpa.free(self.uri);
+        self.* = undefined;
+    }
+};
+
+/// A definition target with a distinct selection range. Owns `target_uri`.
+pub const LocationLink = struct {
+    origin_selection_range: ?Range = null,
+    target_uri: []u8,
+    target_range: Range,
+    target_selection_range: Range,
+
+    pub fn deinit(self: *LocationLink, gpa: Allocator) void {
+        gpa.free(self.target_uri);
+        self.* = undefined;
+    }
+};
+
+/// The three shapes accepted by `textDocument/definition`: no result, one
+/// or more Locations, or one or more LocationLinks. A null result is a valid
+/// empty result (not a parse failure).
+pub const Definition = union(enum) {
+    none,
+    locations: []Location,
+    links: []LocationLink,
+
+    pub fn deinit(self: *Definition, gpa: Allocator) void {
+        switch (self.*) {
+            .none => {},
+            .locations => |items| {
+                for (items) |*item| item.deinit(gpa);
+                gpa.free(items);
+            },
+            .links => |items| {
+                for (items) |*item| item.deinit(gpa);
+                gpa.free(items);
+            },
+        }
+        self.* = undefined;
+    }
+};
 
 /// Request kinds the client tracks (used for response correlation).
-pub const Kind = enum { initialize, hover, completion };
+pub const Kind = enum { initialize, hover, completion, definition };
 
 pub const FailureReason = enum {
     timeout, // our deadline expired before the response arrived
@@ -129,6 +176,7 @@ pub const Payload = union(enum) {
     initialize: []u8,
     hover: ?Hover, // null = well-formed response, server has no hover
     completion: []CompletionItem,
+    definition: Definition,
 
     pub fn deinit(self: *Payload, gpa: Allocator) void {
         switch (self.*) {
@@ -140,6 +188,7 @@ pub const Payload = union(enum) {
                 for (items) |*item| item.deinit(gpa);
                 gpa.free(items);
             },
+            .definition => |*definition| definition.deinit(gpa),
         }
         self.* = undefined;
     }
@@ -192,6 +241,9 @@ pub const client_capabilities = .{
                 .snippetSupport = false,
                 .documentationFormat = [_][]const u8{"plaintext"},
             },
+        },
+        .definition = .{
+            .dynamicRegistration = false,
         },
     },
     .window = .{ .workDoneProgress = true },
@@ -298,6 +350,97 @@ fn parseRange(value: ?std.json.Value) Range {
         .start = parsePosition(v.object.get("start")),
         .end = parsePosition(v.object.get("end")),
     };
+}
+
+fn requiredString(value: ?std.json.Value) ParseError![]const u8 {
+    const v = value orelse return error.InvalidLsp;
+    return switch (v) {
+        .string => |s| s,
+        else => error.InvalidLsp,
+    };
+}
+
+fn requiredRange(value: ?std.json.Value) ParseError!Range {
+    const v = value orelse return error.InvalidLsp;
+    if (v != .object) return error.InvalidLsp;
+    if (v.object.get("start") == null or v.object.get("end") == null) return error.InvalidLsp;
+    if (v.object.get("start").? != .object or v.object.get("end").? != .object) return error.InvalidLsp;
+    return parseRange(v);
+}
+
+fn parseLocation(gpa: Allocator, value: std.json.Value) ParseError!Location {
+    if (value != .object) return error.InvalidLsp;
+    const uri = try gpa.dupe(u8, try requiredString(value.object.get("uri")));
+    errdefer gpa.free(uri);
+    return .{
+        .uri = uri,
+        .range = try requiredRange(value.object.get("range")),
+    };
+}
+
+fn parseLocationLink(gpa: Allocator, value: std.json.Value) ParseError!LocationLink {
+    if (value != .object) return error.InvalidLsp;
+    const target_uri = try gpa.dupe(u8, try requiredString(value.object.get("targetUri")));
+    errdefer gpa.free(target_uri);
+    return .{
+        .origin_selection_range = if (value.object.get("originSelectionRange")) |range|
+            if (range == .object) parseRange(range) else null
+        else
+            null,
+        .target_uri = target_uri,
+        .target_range = try requiredRange(value.object.get("targetRange")),
+        .target_selection_range = try requiredRange(value.object.get("targetSelectionRange")),
+    };
+}
+
+/// Parses the result of `textDocument/definition`, preserving whether the
+/// server returned Locations or LocationLinks. A null result is an owned,
+/// valid empty result.
+pub fn parseDefinition(gpa: Allocator, result: std.json.Value) ParseError!Definition {
+    if (result == .null) return .none;
+    if (result == .object) {
+        if (result.object.get("targetUri") != null) {
+            var links = try gpa.alloc(LocationLink, 1);
+            errdefer gpa.free(links);
+            links[0] = try parseLocationLink(gpa, result);
+            return .{ .links = links };
+        }
+        var locations = try gpa.alloc(Location, 1);
+        errdefer gpa.free(locations);
+        locations[0] = try parseLocation(gpa, result);
+        return .{ .locations = locations };
+    }
+    if (result != .array) return error.InvalidLsp;
+    if (result.array.items.len == 0) {
+        const locations = try gpa.alloc(Location, 0);
+        return .{ .locations = locations };
+    }
+    const first = result.array.items[0];
+    if (first != .object) return error.InvalidLsp;
+    if (first.object.get("targetUri") != null) {
+        var links = try gpa.alloc(LocationLink, result.array.items.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (links[0..initialized]) |*link| link.deinit(gpa);
+            gpa.free(links);
+        }
+        for (result.array.items) |entry| {
+            links[initialized] = try parseLocationLink(gpa, entry);
+            initialized += 1;
+        }
+        return .{ .links = links };
+    }
+    var locations = try gpa.alloc(Location, result.array.items.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (locations[0..initialized]) |*location| location.deinit(gpa);
+        gpa.free(locations);
+    }
+    for (result.array.items) |entry| {
+        locations[initialized] = try parseLocation(gpa, entry);
+        initialized += 1;
+    }
+    return .{ .locations = locations };
 }
 
 /// Parses a `textDocument/publishDiagnostics` params object.
@@ -436,7 +579,6 @@ pub fn parseCompletionItems(gpa: Allocator, result: std.json.Value) ParseError![
     }
     return items.toOwnedSlice(gpa);
 }
-
 /// Parses a successful response body for `kind`. `result` must be the
 /// response object's "result" member.
 pub fn parseSuccessResponse(gpa: Allocator, kind: Kind, id: i64, doc_version: i64, result: std.json.Value) ParseError!Response {
@@ -447,6 +589,7 @@ pub fn parseSuccessResponse(gpa: Allocator, kind: Kind, id: i64, doc_version: i6
             else => try parseHover(gpa, result),
         } },
         .completion => .{ .completion = try parseCompletionItems(gpa, result) },
+        .definition => .{ .definition = try parseDefinition(gpa, result) },
     };
     return .{ .id = id, .kind = kind, .doc_version = doc_version, .payload = payload };
 }
@@ -614,4 +757,32 @@ test "parseSuccessResponse and parseFailure round trip through client structs" {
     defer failure.deinit(testing.allocator);
     try testing.expectEqual(FailureReason.cancelled, failure.reason);
     try testing.expectEqualStrings("cancelled by client", failure.message);
+}
+
+test "parseDefinition owns Location and LocationLink results" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var location = try parseDefinition(testing.allocator, try parse(a,
+        \\{"uri":"file:///target.zig","range":{"start":{"line":2,"character":4},"end":{"line":2,"character":9}}}
+    ));
+    defer location.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), location.locations.len);
+    try testing.expectEqualStrings("file:///target.zig", location.locations[0].uri);
+    try testing.expectEqual(@as(u32, 2), location.locations[0].range.start.line);
+    try testing.expectEqual(@as(u32, 4), location.locations[0].range.start.character);
+
+    var links = try parseDefinition(testing.allocator, try parse(a,
+        \\[{"targetUri":"file:///target.zig","targetRange":{"start":{"line":3,"character":0},"end":{"line":3,"character":3}},"targetSelectionRange":{"start":{"line":3,"character":0},"end":{"line":3,"character":1}},"originSelectionRange":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}}}]
+    ));
+    defer links.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), links.links.len);
+    try testing.expectEqualStrings("file:///target.zig", links.links[0].target_uri);
+    try testing.expectEqual(@as(u32, 3), links.links[0].target_range.start.line);
+    try testing.expectEqual(@as(u32, 1), links.links[0].origin_selection_range.?.start.character);
+
+    var empty = try parseDefinition(testing.allocator, .null);
+    defer empty.deinit(testing.allocator);
+    try testing.expect(empty == .none);
 }

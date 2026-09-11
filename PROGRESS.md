@@ -2,16 +2,500 @@
 
 ## Current Status
 
-- **Phase:** 6 — Editor depth (2026-09-09). Search/replace, cursor
-  navigation, file/session resilience, incremental LSP sync, and idle work
-  elimination are now implemented and verified on-device.
-- **Completed this session:** modal `:s` substitution and non-modal `Ctrl+F`
-  find bar; sticky goal-column vertical movement; kernel-validated session-lock
-  re-take; background picker scanning; incremental `textDocument/didChange`;
-  and pre-layout skipping of idle layout/batch work.
-- **Remaining roadmap items:** the agent workspace view, visual block mode, and
-  selection surviving undo. Grid-fitting remains deliberately absent; the
-  verification-debt items remain host/display dependent.
+- **Phase:** 6.1 — Workspace surfaces and language depth (2026-09-10). Persistent
+  panes, file tree, terminal PTY tabs, contextual AI surfaces, Python environment-
+  aware LSP startup, goto-definition, SSH/Docker worker seams, visual-block editing,
+  Scheme, Clojure/Babashka, format-on-save, workspace chrome layout, deterministic
+  Python grammar/LSP integration, concurrent writable file sessions, and stable
+  buffer tabs, plus undo-surviving selections, are implemented and verified on-device.
+- **Completed this session:** fixed Tab's missing-glyph boxes with four-column soft
+  tabs; made Python Enter and normal-mode `o` share block indentation; made missing
+  formatter feedback actionable and fully visible; made selection endpoints
+  rope-backed and undo-aware; fixed the Save File prompt's redraw and Yes/No
+  activation state; sanitized terminal PTY output and made it redraw immediately;
+  added background Python tooling provisioning on first `.py`/`.pyi` open; made
+  terminal focus escapable; added expandable, navigable file-tree directories and
+  icon-only creation controls; scoped font scaling to pane/workspace state; made
+  the tree divider resizable, workspace chips compact under zoom, and status
+  messages transient and copyable; made
+  shell deletion and line-editing chords work without trapping Nitro focus; added
+  the Meta-key file/tree/buffer picker and visited-buffer history; isolated picker
+  scan results; and made shared chrome fixed during pane-local zoom but responsive
+  to workspace-wide zoom; corrected HiDPI/pane-zoom mouse columns and prioritized
+  primary Python diagnostics over parser-recovery fallout; added an advanced
+  Python fixture suite covering syntax highlighting, Pyright hover/diagnostics,
+  and formatter-on-save; corrected two Zig type-conversion errors exposed by the
+  final ReleaseFast build.
+- **Build portability:** Lua 5.4.9, SDL3 3.2.16, tree-sitter runtime, and C/Python/
+  Scheme/Clojure grammars are vendored; Vulkan, Wayland, xkbcommon, and D-Bus are
+  runtime-loaded. ReleaseFast depends only on glibc/libm.
+- **Remaining roadmap items:** grid-fitting remains open.
+  Verification debt remains host/display dependent as listed below.
+
+## 2026-09-10 — Resizable tree and transient copyable status UX
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: made the file-tree pane auto-size to the longest scanned name within a
+  bounded width and persist a manually dragged width per workspace; added a
+  thick divider hit area for reliable mouse resizing; compacted the nine
+  workspace chips to a `1..current..9` form when enlarged shared chrome would
+  crowd the bar; made status/LSP/formatter messages fade after three seconds;
+  and added drag-selection clipboard copying plus a visible copy glyph for
+  complete-message copying.
+- Changed/deleted: modified `src/editor/run.zig`, `src/platform/sdl.zig`,
+  `AGENTS.md`, and `PROGRESS.md`. No files deleted.
+- Verified: `zig build test --cache-dir /tmp/nitro-ui-test-local-3
+  --global-cache-dir /tmp/nitro-ui-test-global-3 --summary all` — 531/531
+  tests passed; `zig build -Doptimize=ReleaseFast` — success; Nitro's real
+  `lsp-check` reported PASS for `python_syntax_errors.py`; routed GUI captures
+  completed with Vulkan resources 3/3, including shared-chrome zoom and tree
+  layout runs, with frame p50/p99 of 0.66/2.59 ms and 0.65/8.47 ms.
+- Notes/deviations: the temporary Hyprland routing rule was removed
+  immediately after the GUI smokes and `hyprctl configerrors` was clean.
+  Clipboard copying is event-driven on pointer interaction; no frame-path
+  allocation was added.
+
+## 2026-09-10 — Final ReleaseFast build and launch verification
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: fixed the modal indent effect handoff by converting `modal.Effect.Range`
+  explicitly to `state.EditorState.Range`; fixed the compact workspace-label
+  layout by converting the font-size operand to `f32`.
+- Changed/deleted: modified `src/editor/run.zig` and `PROGRESS.md`. No files
+  deleted.
+- Verified: `zig fmt src/editor/run.zig`; `zig build -Doptimize=ReleaseFast`
+  completed successfully; `timeout --signal=TERM 12s ./zig-out/bin/nitro run`
+  launched the rebuilt binary, initialized Vulkan, rendered 20 frames, reported
+  `resources=3/3`, `device_lost_recoveries=0`, and exited with the expected
+  timeout status 124; `hyprctl configerrors` was empty after cleanup; `git diff
+  --check` passed.
+- Notes/deviations: the first post-fix build exposed the separate workspace-label
+  conversion error, which was fixed before the successful rebuild. The GUI run
+  was intentionally bounded because `nitro run` is interactive; its temporary
+  Hyprland routing rule was removed immediately afterward. No persistent desktop
+  configuration changed.
+
+## 2026-09-10 — Advanced Python integration fixtures
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: added valid and diagnostic-heavy Python fixtures covering protocols, TypedDicts, overloads, async generators, comprehensions, pattern matching, annotations, decorators, and UTF-8-safe source; added a highlighter regression for advanced control flow; added a Python integration gate that drives real Pyright hover/diagnostics and verifies Nitro's explicit-save formatter output against a checked expected file.
+- Changed/deleted: created `tools/lsp/fixtures/python_advanced.py`, `tools/lsp/fixtures/python_diagnostics.py`, `tools/lsp/fixtures/python_format.py`, `tools/lsp/fixtures/python_format.expected.py`, and `tools/lsp/test-python.sh`; modified `src/editor/highlight.zig`, `tools/lsp/test.sh`, `AGENTS.md`, and `PROGRESS.md`. No files deleted.
+- Verified: `zig fmt src/editor/highlight.zig`; `bash -n tools/lsp/test-python.sh`; `git diff --check`; full `zig build test --cache-dir <temporary>/local --global-cache-dir <temporary>/global --summary all` passed 525/525 (491 editor tests and 34 sidecar tests; the two intentional extension-budget messages remain); `./tools/lsp/test-python.sh` passed 3/3 — advanced Pyright hover, semantic diagnostics followed by clear-on-change, and exact Nitro save-time Ruff formatting. Direct Pyright checked the valid fixture clean and reported the intended wrong-return-type plus undefined-name errors in the diagnostic fixture.
+- Notes/deviations: the full suite and the formatter smoke use temporary writable Zig caches; local socket access and a temporary Hyprland routing rule were required for on-device verification, and the rule was removed immediately afterward with `hyprctl reload`; no persistent desktop configuration changed. No frame-loop or other hot-path code was changed.
+
+## 2026-09-10 — Accurate mouse columns and primary Python error underlines
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: fixed click/drag hit testing to restore the editor pane font and scale logical mouse coordinates exactly once, without scaling the already-drawable sidebar origin again. Diagnostic rendering now paints errors over overlapping warnings and uses advance-cell boundaries rather than glyph ink bearings. Python presentation keeps the undefined statement head red for `reurn x + y`, suppresses its separator/unused-expression fallout and same-function missing-return underline, and retains the complete server diagnostics plus unrelated type checks. Added two regression tests covering real Pyright messages, unrelated/type-mismatch cases, UTF-8, sidebar visibility, three display scales, and three pane font sizes.
+- Changed/deleted: modified `src/editor/run.zig`, `AGENTS.md`, and `PROGRESS.md`. No files deleted; user `main.py` was not edited. Temporary fixtures/captures are in `/tmp/nitro-diagnostics-Jfb6h4/`.
+- Verified: `zig fmt src/editor/run.zig` and `git diff --check` passed. `zig build test --cache-dir /tmp/nitro-terminal-delete-test/local --global-cache-dir /tmp/nitro-terminal-delete-test/global --summary all` passed 524/524. `zig build -Doptimize=ReleaseFast --cache-dir /tmp/nitro-terminal-delete-test/release-local --global-cache-dir /tmp/nitro-terminal-delete-test/release-global` passed. Ran `./zig-out/bin/nitro run --frames 12000 --file /tmp/nitro-diagnostics-Jfb6h4/typo.py --script 'C-plus|C-plus|wait:30' --capture /tmp/nitro-diagnostics-Jfb6h4/typo.png --capture-frame 11000`: one red underline, solely under `reurn`, frame p50/p99 0.52/2.52ms. Ran `./zig-out/bin/nitro run --frames 12000 --file /tmp/nitro-diagnostics-Jfb6h4/correct.py --capture /tmp/nitro-diagnostics-Jfb6h4/correct.png --capture-frame 11000`: zero diagnostics, frame p50/p99 0.51/2.30ms. Ran `./zig-out/bin/nitro run --frames 12000 --file /tmp/nitro-diagnostics-Jfb6h4/type_error.py --capture /tmp/nitro-diagnostics-Jfb6h4/type_error.png --capture-frame 11000`: real wrong-return-value underline retained, frame p50/p99 0.53/1.77ms. Visually inspected all three captures. `./zig-out/bin/nitro run --vim --frames 2400 --script 'wait:1000|type:iTyping after startup checks steady input latency while moving the caret across this editor pane. The quick brown fox jumps over the lazy dog. More input gives us enough samples for a meaningful percentile. This text stays in the scratch buffer and never touches any user file.|escape|wait:30'` measured frame p50/p99 0.52/2.32ms and input-process→submit p99 2.32ms across the 120-sample window. All GUI runs reported resources 3/3 and zero device-loss recoveries.
+- Notes/deviations: the installed Pyright independently reproduced five messages, including the missing-return error on `int`; that was a secondary semantic diagnostic, not invalid type-hint highlighting. Suppression is intentionally narrow presentation policy, not a disabled language-server rule. The first test compile required a `var`→`const` correction; an initial latency smoke used unsupported bare script token `i` and was rerun with `type:i`. The two startup zoom samples in the typo smoke had input-process→submit p99 58.18ms; the separate warmed typing run above is the steady-state measurement, not an input-to-photon claim. Click mapping and underline drawing add no heap allocations; filtering happens only when a diagnostic snapshot changes. The Omarchy guide's wiki fetch timed out, so GUI routing used the exact host-verified AGENTS.md runtime rule. Each smoke batch removed it with an EXIT-trapped `hyprctl reload`; `hyprctl configerrors` was clean. No persistent desktop config changes.
+
+## 2026-09-10 — Workspace-wide font scale includes shared chrome
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: gave each workspace its own shared-chrome scale, kept local Ctrl+plus/minus confined to the focused pane, and made Shift+Ctrl+plus/minus/reset scale every pane plus tabs, status, tree chrome, and overlays together; the scale is cloned with a first-visit workspace and included in idle-frame fingerprinting.
+- Changed/deleted: modified `src/editor/run.zig`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`. No files deleted.
+- Verified: `zig fmt src/editor/run.zig` and `git diff --check` passed; `zig build test --cache-dir /tmp/nitro-terminal-delete-test/local --global-cache-dir /tmp/nitro-terminal-delete-test/global --summary all` passed 522/522; ReleaseFast build passed; `./zig-out/bin/nitro run --frames 180 --script 'C-plus|C-S-plus|M-2|C-plus|C-S-plus|M-1|C-S-minus|C-minus|wait:30'` completed 180/180 with frame p99 3.71ms, input-process→submit p99 39.53ms, resources 3/3, and zero device-loss recoveries.
+- Notes/deviations: pane-local zoom still deliberately leaves shared chrome unchanged; only the workspace-wide chord changes it. The temporary Hyprland routing rule was removed with `hyprctl reload`, and `hyprctl configerrors` returned clean.
+
+## 2026-09-10 — REVISION: terminal-safe keymap and buffer-history picker
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: made plain Backspace, Ctrl-Backspace/Ctrl-W, and Meta-Backspace perform shell deletion; forwarded the requested Ctrl/Meta line-editing chords while a PTY has focus; moved file/tree/buffer navigation to Meta+Q/Meta+E/Meta+W with Meta+O/Meta+I history; isolated background file-scan batches from the buffer picker; kept pane-local font scaling out of shared tabs, status, and overlays while making workspace-wide scaling cover all panes and shared chrome; and replaced the tree creation controls with compact page/folder-plus icons.
+- Changed/deleted: modified `src/platform/sdl.zig`, `src/core/harness.zig`, `src/editor/run.zig`, `src/editor/picker.zig`, `src/editor/terminal.zig`, `src/editor/palette.zig`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`. No files deleted.
+- Verified: `zig fmt src/platform/sdl.zig src/core/harness.zig src/editor/picker.zig src/editor/run.zig src/editor/terminal.zig src/editor/palette.zig`; `git diff --check`; `zig build test --cache-dir /tmp/nitro-terminal-delete-test/local --global-cache-dir /tmp/nitro-terminal-delete-test/global --summary all` passed 521/521; ReleaseFast build passed; Meta-Backspace PTY capture showed `printf BAD` becoming `printf GOOD`; the exact previously crashing picker/history script completed 220/220; and the two-buffer `main.py`/scratch picker-history smoke completed 320/320 with Python tooling startup.
+- Notes/deviations: REVISION — Meta+Q replaces the old file-picker Ctrl+P and Meta+E replaces the old tree Ctrl+B so terminal Ctrl+P/A/B/D/E/F and Meta+B/D/F/Backspace remain usable; Meta+W intentionally reuses the file picker's fuzzy overlay for buffers. The first combined picker smoke exposed scan results being appended to a buffer picker and was fixed before final verification. The temporary Hyprland routing rule was removed with `hyprctl reload`; `hyprctl configerrors` is clean.
+
+## 2026-09-10 — Post-build terminal smoke
+- Phase: 6.1 — Goal: workspace surfaces and pane-local presentation
+- Did: exercised the rebuilt ReleaseFast terminal path through open, global
+  picker escape, close, typing, and submit actions.
+- Changed/deleted: modified `PROGRESS.md`. No files deleted.
+- Verified: `./zig-out/bin/nitro run --frames 240 --script
+  'M-m|C-p|escape|M-m|type:abc|enter|wait:40'` completed 240/240 frames;
+  frame p50/p99/max was 0.44/1.80/2.26ms, GPU resources were 3/3, and device
+  loss recoveries were 0. The temporary Hyprland routing rule was removed with
+  `hyprctl reload` immediately afterward.
+- Notes/deviations: input-process→submit p99 was 56.25ms across 8 scripted
+  samples; the smoke includes deliberate wait/terminal lifecycle transitions,
+  while frame pacing remained within the 120Hz target.
+
+## 2026-09-10 — Preserve terminal identity for pane-targeted commands
+- Phase: 6.1 — Goal: workspace surfaces and pane-local presentation
+- Did: kept terminal focus intact while handling pane-local font zoom and direct
+  workspace switches, while continuing to route all other Nitro-global commands
+  out of the PTY. This makes Ctrl+=/Ctrl+- resize the terminal when it is the
+  active pane and preserves terminal focus when saving/restoring workspace
+  chrome.
+- Changed/deleted: modified `src/editor/run.zig` and `PROGRESS.md`. No files
+  deleted.
+- Verified: `zig fmt --check` and `git diff --check` passed; `zig build test
+  --cache-dir /tmp/nitro-ui-test.Bo8UJ5/local --global-cache-dir
+  /tmp/nitro-ui-test.Bo8UJ5 --summary all` passed 518/518; ReleaseFast build
+  passed with the same temporary cache configuration.
+- Notes/deviations: the two extension-budget messages remain intentional test
+  diagnostics; no persistent desktop configuration was changed.
+
+## 2026-09-10 — PTY focus click escape hardening
+- Phase: 6.1 — Goal: workspace surfaces and pane-local presentation
+- Did: moved terminal focus hit-testing ahead of modal/edit guards so a click
+  outside the terminal always returns control to Nitro, even during a modal or
+  active AI edit.
+- Changed/deleted: modified `src/editor/run.zig` and `PROGRESS.md`. No files
+  deleted.
+- Verified: `zig fmt --check` and `git diff --check` passed; `zig build test
+  --summary all` passed 518/518; `zig build -Doptimize=ReleaseFast` passed.
+- Notes/deviations: none; the temporary GUI routing rule had already been
+  removed after the visual smoke.
+
+## 2026-09-10 — Final pane and terminal verification
+- Phase: 6.1 — Goal: workspace surfaces and pane-local presentation
+- Did: completed the regression pass for terminal shortcut escape, independent
+  pane font scaling, and the four-row file-tree navigation chrome.
+- Changed/deleted: no additional files; this closes the implementation entry
+  immediately below.
+- Verified: `zig build test --summary all` passed 518/518, including the explicit
+  terminal-global-command regression; `zig fmt --check` and `git diff --check`
+  passed; `zig build -Doptimize=ReleaseFast` passed. Final ReleaseFast tree
+  capture `./zig-out/bin/nitro run --frames 140 --capture
+  /tmp/nitro-ui-tree-visible.png --capture-frame 100 --script 'wait:100'`
+  completed 140/140 frames with frame p50/p99 0.81/1.32ms, GPU resources 3/3,
+  and no device-loss recovery; the capture showed the requested split icon and
+  navigation rows.
+- Notes/deviations: the temporary Hyprland workspace-10 rule used for the
+  capture was removed with `hyprctl reload`; no persistent desktop configuration
+  was changed.
+
+## 2026-09-10 — File-tree navigation, terminal focus, and pane-local zoom
+- Phase: 6.1 — Goal: workspace surfaces and pane-local presentation
+- Did: separated the file tree's background scan from the picker cache, added
+  parent/forward directory history with asynchronous refreshes, made directory
+  rows expand/collapse on click and open on double-click, and added split
+  icon-only new-file/new-directory controls above the back/forward arrows. Global
+  Nitro shortcuts now escape a focused PTY, clicking outside the terminal returns
+  focus to the editor/tree, the terminal draws its own caret, and M-m starts the
+  detected interactive shell. Ctrl+=/Ctrl+-/Ctrl+0 now affect the focused pane;
+  Shift applies the same step to all panes in the active workspace.
+- Changed/deleted: modified `src/core/harness.zig`, `src/platform/sdl.zig`,
+  `src/editor/picker.zig`, `src/editor/file_tree.zig`, `src/editor/run.zig`,
+  `src/editor/terminal_runtime.zig`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`.
+  No files deleted.
+- Verified: `zig fmt src/core/harness.zig src/platform/sdl.zig
+  src/editor/picker.zig src/editor/file_tree.zig src/editor/run.zig
+  src/editor/terminal_runtime.zig` completed; `zig build test --summary all`
+  passed 517/517, including the new tree-history regression; `zig build` passed;
+  `git diff --check` passed. Routed GUI smoke `./zig-out/bin/nitro run --frames
+  240 --script 'M-m|C-p|escape|M-m|type:abc|enter|wait:40'` completed 240/240
+  frames with frame p50/p99 0.67/1.54ms, GPU resources 3/3, and no device-loss
+  recovery.
+- Notes/deviations: the GUI smoke used the temporary workspace-10 Hyprland rule
+  required by `AGENTS.md`; it was removed with `hyprctl reload` immediately after
+  the run. The two extension-budget messages remain intentional test diagnostics.
+
+## 2026-09-10 — Responsive terminal and automatic Python tooling
+- Phase: 6.1 — Goal: terminal responsiveness and language tooling setup
+- Did: parsed and removed ANSI/OSC/control sequences before terminal text reaches
+  the glyph shaper, expanded tabs to spaces, rendered only the newest bounded
+  terminal rows under a scissor, drained the raw PTY transport queue, and added
+  PTY output generation to the idle redraw fingerprint. Added a one-shot worker
+  that starts on the first Python file open, installs missing Ruff/Black through
+  uv and missing managed Pyright through npm, then starts the language server when
+  provisioning completes. Save-time formatter resolution now also checks uv's
+  user-local bin locations directly.
+- Changed/deleted: modified `src/editor/run.zig`, `src/editor/terminal.zig`,
+  `src/editor/formatter.zig`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`; created
+  `src/editor/python_tools.zig`.
+  No files deleted.
+- Verified: `terminal_cache_dir=$(mktemp -d /tmp/nitro-terminal-test.XXXXXX) &&
+  zig test --global-cache-dir "$terminal_cache_dir" src/editor/terminal.zig` —
+  6/6 passed; `full_test_cache=$(mktemp -d /tmp/nitro-full-test-final.XXXXXX)
+  && zig build --global-cache-dir "$full_test_cache" test --summary all` —
+  516/516 passed, including the two intentional extension-budget diagnostics;
+  `release_verify_cache=$(mktemp -d /tmp/nitro-release-verify.XXXXXX) && zig
+  build --global-cache-dir "$release_verify_cache" -Doptimize=ReleaseFast` —
+  success; `zig fmt --check src/editor/run.zig src/editor/terminal.zig
+  src/editor/formatter.zig src/editor/python_tools.zig` and `git diff --check` —
+  clean. Real terminal smoke `./zig-out/bin/nitro run --frames 180 --capture
+  /tmp/nitro-terminal-fixed.png --capture-frame 120 --script
+  'M-m|type:printf terminal-forwarded\\\\n|enter|wait:30'` — clean prompt and
+  output capture, frame p50/p99 0.51/2.53ms; the aggregate input p99 was 55.43ms
+  over 30 samples because the first sample includes one-time PTY spawn. Python
+  smoke `./zig-out/bin/nitro run --frames 180 --file tools/lsp/fixtures/bad.py
+  --capture /tmp/nitro-python-open-fixed.png --capture-frame 120` — automatic
+  managed Pyright startup reported and the capture showed `Python tools ready —
+  Pyright starting`. Installed and checked `ruff 0.16.6`, `black 26.5.1`, and
+  the managed `pyright-langserver` executable.
+- Notes/deviations: provisioning is intentionally asynchronous, so the first
+  Python open can show a short “installing Python tools…” status while editing
+  remains responsive; missing `uv`, `npm`, or network produces a visible failure
+  status and never discards source bytes.
+
+## 2026-09-10 — Save prompt verification follow-up
+- Phase: 6.1 — Goal: workspace chrome and explicit-save close flow
+- Did: reran the complete suite with local socket access enabled after the sandbox
+  blocked its sidecar listener tests.
+- Changed/deleted: no source changes; corrected verification coverage for the
+  preceding Save File prompt entry.
+- Verified: `test_cache_dir=$(mktemp -d /tmp/nitro-close-test-escalated.XXXXXX) &&
+  zig build --global-cache-dir "$test_cache_dir" test --summary all` — 513/513
+  tests passed; the two extension-budget messages are intentional diagnostics.
+- Notes/deviations: none.
+
+## 2026-09-10 — Save prompt navigation and discard activation
+- Phase: 6.1 — Goal: workspace chrome and explicit-save close flow
+- Did: included the close prompt's visibility and selected button in the idle-frame
+  fingerprint, so opening the prompt and moving left/right redraw immediately.
+  Mouse activation now commits the clicked choice and closes the overlay. A No
+  choice, including `:q!`, arms the existing discard decision instead of reopening
+  the prompt with Yes selected.
+- Changed/deleted: modified `src/editor/run.zig` and `PROGRESS.md`. No files deleted.
+- Verified: `zig fmt --check src/editor/run.zig` — clean; `git diff --check` — clean;
+  `test_cache_dir=$(mktemp -d /tmp/nitro-close-test.XXXXXX) && zig build
+  --global-cache-dir "$test_cache_dir" test --summary all` — the editor aggregate
+  passed 479/479; five sidecar socket tests were blocked by sandbox `errno 1`, and
+  the two documented extension-budget diagnostics remained expected; `release_cache_dir=$(mktemp
+  -d /tmp/nitro-close-release.XXXXXX) && zig build --global-cache-dir
+  "$release_cache_dir" -Doptimize=ReleaseFast` — success.
+- Notes/deviations: the fix is entirely in the prompt state/close transition; no
+  persistence protocol or frame-path allocation was changed.
+
+## 2026-09-10 — Reliable indentation and formatter feedback
+- Phase: 6 — Goal: stable buffer tabs and deterministic text editing
+- Did: replaced Tab's raw `0x09` insertion with spaces to the next four-column
+  stop while retaining visible-ghost acceptance; Python Enter now inserts its
+  newline and indentation as one transaction, and normal-mode `o` uses the same
+  leading-whitespace/block-colon rule. Distinguished unsupported files from a
+  missing configured formatter, named Python's `ruff`/`black` choices in the
+  notice, and sized toast panels to the available viewport instead of clipping
+  text at a fixed 620 px.
+- Changed/deleted: modified `src/editor/run.zig`, `GOAL.md`, `AGENTS.md`, and
+  `PROGRESS.md`. No files deleted.
+- Verified: `zig build test --summary all` — 510/510; `zig build
+  -Doptimize=ReleaseFast` — success. Routed Vulkan smoke drove real `o`, Enter,
+  Tab, save, and capture paths; persisted bytes were exactly 4-space `o`
+  indentation, 8-space nested Enter indentation, and a further 4-space Tab with
+  no tab control bytes, while the captured formatter notice was fully readable.
+  A 360-frame ReleaseFast typing run measured frame p50/p99 0.72/1.34ms and
+  input-process→submit p99 1.29ms over the full 120-sample window. Temporary
+  Hyprland routing was removed and `hyprctl configerrors` was clean.
+- Notes/deviations: this host has neither `ruff` nor `black` on PATH, which is why
+  Python was saved unformatted; no package was installed. On Arch, the documented
+  `./install_arch_packages.sh --with-lsp` installs `ruff`.
+
+## 2026-09-10 — Stable tabs and Python indentation
+- Phase: 6.1 — Goal: editor depth and deterministic text editing
+- Did: assigned monotonic tab slots to buffers, kept inactive buffers sorted by slot,
+  and merged the active buffer into that stable order for rendering and hit-testing.
+  Tab still accepts visible ghost completions; otherwise it inserts a tab. Python
+  newlines preserve leading whitespace and add four spaces after a block colon.
+- Changed/deleted: modified `src/editor/run.zig`, `src/editor/buffers.zig`, `GOAL.md`,
+  `AGENTS.md`, and `PROGRESS.md`. No files deleted.
+- Verified: `zig build test --summary all` — 507/507; stable A→B→C→B→A slot
+  regression and Python indentation regression passed. Routed GUI smoke opened
+  `AGENTS.md`, `GOAL.md`, and `PROGRESS.md` in stable positions; Python smoke
+  produced `\tif ready:\n\t    return 1`. `zig build -Doptimize=ReleaseFast`
+  passed; temporary Hyprland routing was removed and `hyprctl configerrors` was clean.
+- Notes/deviations: stable slots are inactive-buffer ordering metadata and do not
+  allocate on the frame path; the active tab is merged without moving buffer state.
+
+## 2026-09-10 — Concurrent writable file sessions
+- Phase: 6 — Goal: multiple writable sessions and automatic file following
+- Did: replaced lifetime `.nitro-lock` ownership with a short save-time lock
+  around the complete WAL/checkpoint critical section; multiple Nitro instances
+  now open the same file writable. Save contention reports a non-modal conflict
+  without discarding local text. Existing external-write adoption remains
+  automatic, transaction-backed, and undoable; parked buffers compare source
+  identity before adopting changed bytes.
+- Changed/deleted: modified `src/editor/persistence.zig`, `src/editor/run.zig`,
+  `src/editor/buffers.zig`, `GOAL.md`, `AGENTS.md`, and `PROGRESS.md`. No files
+  deleted.
+- Verified: `zig build test --summary all` — 506/506; `zig build` — success;
+  live file-follow smoke with two editor sessions — `external_reloads=1`;
+  concurrent-session unit smoke — both sessions writable and rewritten bytes
+  adopted with undo preserved; temporary Hyprland routing removed and
+  `hyprctl configerrors` clean.
+- Notes/deviations: simultaneous conflicting saves are serialized by the
+  save-time lock; a losing save remains in memory and reports `save conflict —
+  another nitro session is saving; try again`. No confirmation dialog is shown
+  for external changes.
+
+
+## 2026-09-10 — Python syntax and LSP restored
+- Phase: 6.1 — Goal: deterministic Python editing depth
+- Did: replaced host-dependent Python grammar/query loading with the vendored
+  tree-sitter-python parser and predicate-free highlights query; wired managed
+  Pyright installation and a development fallback; exposed LSP status, restart,
+  and goto-definition through M-x and extension actions; added a visible status
+  toast.
+- Changed/deleted: created `vendor/tree-sitter-python/{LICENSE,src/parser.c,src/scanner.c,src/tree_sitter/{parser,alloc,array}.h}` and `src/extensions/python/highlights.scm`; modified `build.zig`, `src/editor/highlight.zig`, `src/editor/run.zig`, `src/editor/palette.zig`, `src/editor/extensions.zig`, `src/core/harness.zig`, `src/extensions/languages.lua`, `vendor/VENDOR.md`, `DEPENDENCIES.md`, `GOAL.md`, and `PROGRESS.md`. No files deleted.
+- Verified: `zig build test --summary all` — 506/506; `zig build` — success; `./tools/lsp/install.sh` — installed Pyright 1.1.413 into `~/.local/share/nitro/lsp`; `PATH=/home/user/.local/share/nitro/lsp/node_modules/.bin:/home/user/.local/share/mise/installs/node/26.8.1/bin:/usr/local/sbin:/usr/local/bin:/usr/bin ./zig-out/bin/nitro lsp-check tools/lsp/fixtures/bad.py diagnostics` — PASS; GUI smoke — `lsp_diag_spans=1` and visual Python captures showed colored syntax plus a red diagnostic underline; M-x restart smoke — two server starts and `lsp_diag_spans=1`.
+- Notes/deviations: the host did not have the optional `tree-sitter-python` package, so the grammar is now deterministic and self-contained. The managed language-server install is still required once per machine; restart Nitro after installing it.
+
+## 2026-09-10 — Centered file-tree shortcut
+- Phase: 6.1 — Goal: workspace chrome presentation
+- Did: measured the rendered `Ctrl-b` label width and centered it in the full
+  file-tree header instead of using a fixed left inset.
+- Changed/deleted: modified `src/editor/run.zig` and `PROGRESS.md`. No files
+  deleted.
+- Verified: `zig build test --summary all` passed 504/504; `zig build` passed;
+  routed `nitro run --frames 60 --capture ... --script 'wait:50'` completed
+  60/60 frames and the capture visually confirmed the centered label.
+  Hyprland smoke routing was removed and `hyprctl configerrors` returned clean.
+- Notes/deviations: none.
+
+## 2026-09-10 — Uncramped editor chrome
+- Phase: 6.1 — Goal: workspace chrome presentation
+- Did: reduced the file sidebar to a `Ctrl-b` header, two bordered SSH/Docker
+  connection tiles, icon-free names, one long root-back arrow, and a bottom
+  `<count> Files` footer. Clicking a connection tile opens a bounded,
+  kind-validated target prompt and starts the existing remote worker seam on
+  Enter. Replaced the crowded bottom status text with spaced workspace chips
+  at left, local `HH:MM` at right, and a centered basename only when it fits.
+  Increased buffer-tab padding, added clear boundaries and an active underline,
+  corrected tab hit geometry, and made long-name/list overflow explicit with
+  ellipses.
+- Changed/deleted: modified `src/editor/run.zig`, `AGENTS.md`, `GOAL.md`, and
+  `PROGRESS.md`; removed the obsolete status-string formatting test. No files
+  deleted.
+- Verified: `zig build test --summary all` passed 504/504; `zig build` and
+  `zig build -Doptimize=ReleaseFast` passed. A routed 260-frame Vulkan capture
+  with two open buffers visually confirmed full tab names and boundaries,
+  `Ctrl-b`, both connection tiles, the icon-free tree and long back arrow,
+  `17 Files` at the sidebar bottom, spaced workspace chips, centered `GOAL.md`,
+  and right-aligned time. Hyprland smoke routing was removed and
+  `hyprctl configerrors` returned clean.
+- Notes/deviations: the forced-frame ReleaseFast typing run measured frame
+  p50/p99 18.55/19.12ms with the populated sidebar visible; hiding the entire
+  sidebar measured 4.34/10.93ms. The absolute workload remains above the
+  performance contract on this host, but this redesign emits fewer sidebar
+  glyphs than the superseded icon-plus-name rows; there is no same-workload
+  pre-change sample from which to claim a regression.
+
+## 2026-09-10 — Independent workspace pane layouts
+- Phase: 6.1 — Goal: persistent split-pane workspace ownership
+- Did: replaced the shared runner pane tree with `WorkspaceLayouts`, which owns
+  one heap-stable `PaneTree` per workspace. First visit deep-clones the active
+  tree once; subsequent switches restore the slot's exact split geometry,
+  focused pane, fullscreen flag, next pane id, and independent layout undo/redo
+  history. The same switch restores file-tree visibility/focus and terminal
+  selection/visibility/focus, so pane surface presentation moves atomically with
+  the layout.
+- Changed/deleted: modified `src/editor/panes.zig`, `src/editor/run.zig`,
+  `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`. No files deleted.
+- Verified: `zig build test --summary all` passed 505/505, including clone
+  independence and switch-away/switch-back restoration tests; `zig build`
+  passed; routed Vulkan smoke
+  `M-\\|M-2|M-q|M-1|M-f|M-2|wait:10` exercised divergent pane mutations across
+  workspaces and completed 100/100 frames. The capture showed workspace 2
+  restored; temporary Hyprland routing was removed and `hyprctl configerrors`
+  returned clean.
+- Notes/deviations: this supersedes the 2026-09-09 note that pane layout was
+  shared. Layout history deliberately starts empty in a newly cloned workspace;
+  actions performed afterward remain private to that workspace.
+
+## 2026-09-09 — Workspace chrome, tabs, and terminal input
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: added a reserved top chrome row with clickable per-buffer tabs; M-w closes
+  terminal tabs and clean editor buffers; Meta-1..9 switch nine workspace slots,
+  lazily cloning the current terminal presentation on first visit; workspace
+  picker and palette command switch workspaces; workspace chips and a local
+  clock replace the old status-bar-only presentation; AI prompt surfaces are
+  associated with their workspace. The file sidebar now starts with a Files
+  header, uses directory/file/back icons, and supports deterministic create-file
+  and create-directory actions. Focused terminals forward text, navigation,
+  control bytes, and control-key aliases to the child PTY. Unsaved window close
+  opens a centered “Save File ?” popup with Yes selected, keyboard h/l/y/n and
+  arrow selection, Enter activation, and mouse button activation.
+- Changed/deleted: modified `src/editor/run.zig`, `src/core/harness.zig`,
+  `src/platform/sdl.zig`, `src/editor/palette.zig`, `src/editor/picker.zig`,
+  and `PROGRESS.md`. No files deleted.
+- Verified: `zig build test --summary all` passed 503/503; `zig build` passed;
+  routed `nitro run --frames 60 --capture ... --script 'M-2|wait:10'` showed
+  workspace 2 selected and the top/file chrome; routed terminal smoke with
+  `M-m|type:printf terminal-forwarded\\n|enter` rendered the child shell input
+  in the terminal surface; Hyprland routing was removed with
+  `hyprctl reload && hyprctl configerrors`.
+- Notes/deviations: workspace cloning currently snapshots terminal visibility,
+  focus, and selected tab; editor pane-tree layout remains shared because the
+  existing pane model has no per-workspace snapshot seam. Clean editor-buffer
+  close is supported; modified buffers require save first. The two intentional
+  extension-test diagnostics remain expected.
+
+## 2026-09-09 — Workspace chrome geometry and quiet interactive UI
+- Did: reserved the Ctrl-B tree's 224 px sidebar from document layout and mouse
+  hit testing; added visible-row hover highlighting; made picker and command-palette
+  panels draw as true overlays over the document without reflow; restored Ctrl-P and
+  Ctrl-Shift-P to the file picker; enabled vim-style modal editing by default; hid
+  the performance strip for interactive sessions while retaining it for scripted
+  `--frames` captures and exit diagnostics; filtered `.nitro-*` persistence artifacts
+  from workspace scans.
+- Changed/deleted: modified `src/editor/run.zig`, `src/editor/picker.zig`,
+  `src/editor/file_tree.zig`, `src/platform/sdl.zig`, `AGENTS.md`, `GOAL.md`, and
+  `PROGRESS.md`. No files deleted.
+- Verified: `zig build test --summary all` passed 502/502 (the suite reports two
+  intentional extension-test failures while still passing); scripted tree,
+  Ctrl-P, and M-x captures showed the picker/palette opening and overlaying the
+  document without vertical reflow; Ctrl-P smoke reported the normal 260-frame
+  run stats; `.nitro-*` fixtures were excluded from scan results. Temporary
+  Hyprland routing was removed with `hyprctl reload && hyprctl configerrors`.
+- Notes/deviations: pointer-motion injection was unavailable without stealing the
+  user's foreground workspace, so hover was verified through the input/state path and
+  rendered geometry rather than a live pointer screenshot. With no nitro process
+  running, stale generated `.nitro-lock` artifacts were removed from the workspace.
+
+
+## 2026-09-09 — Format-on-save and file-tree input isolation
+- Phase: 6.1 — Goal: format-on-save and workspace file-tree correctness
+- Did: added bounded stdin/stdout formatter execution for C/C++ via `clang-format`,
+  Python via `ruff format` with `black` fallback, and Rust via `rustfmt`; explicit
+  saves and scripted batch saves format through one editor transaction, preserving
+  undo and saving the unformatted buffer when no formatter is available or fails.
+  Fixed the Ctrl-B tree so it owns keyboard edits while focused, clips rows to the
+  panel, and maps mouse clicks to the visible row instead of the preceding row.
+- Changed/deleted: created `src/editor/formatter.zig`; modified
+  `src/editor/run.zig`, `src/editor/file_tree.zig`, `install_arch_packages.sh`,
+  `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`. No files deleted.
+- Verified: `zig build` succeeded; `zig build test --summary all` passed 500/500
+  (the suite reports two intentional extension-test failures while still passing);
+  `zig build -Doptimize=ReleaseFast` succeeded; C smoke `./zig-out/bin/nitro
+  run --frames 80 --file /tmp/nitro-format.c --save-frame 20` persisted
+  `int main() { return 0; }`; Rust smoke with the same command shape persisted a
+  multiline `rustfmt` result; Python smoke preserved the original bytes because
+  neither `ruff` nor `black` is installed; tree focus smoke left
+  `/tmp/nitro-tree-focus.txt` unchanged while typing with Ctrl-B open; captured
+  picker/tree output clipped text at the sidebar boundary. Temporary Hyprland
+  routing was removed with `hyprctl reload && hyprctl configerrors`.
+- Notes/deviations: this host has `clang-format` and `rustfmt`, but neither `ruff`
+  nor `black`; Python format-on-save therefore safely reports unavailable and saves
+  original bytes until one is installed. The package installer now includes `ruff`
+  and `rust` in its optional language-tool group.
+
+## 2026-09-09 — Stateful Clojure/Babashka environment
+- Phase: 6.1 — Goal: Clojure/Babashka live environment
+- Did: vendored tree-sitter-clojure with predicate-free highlights; added a
+  stateful Babashka evaluator protocol with eval, buffer eval, macroexpand,
+  describe, completion, load, captured stdout, and guarded errors; added the
+  worker-thread Clojure client with `bb`/`clojure`/`clj` discovery; wired
+  `.bb`/`.clj`/`.cljs`/`.cljc` syntax, palette aliases, dynamic REPL selection,
+  generation-anchored inline results, and Clojure result fingerprints.
+- Changed/deleted: created `src/clojure/{root,client,nitro-bb}.clj`,
+  `src/editor/clojure_parser.c`, `src/extensions/clojure/highlights.scm`, and
+  `vendor/tree-sitter-clojure/{parser.c,COPYING.txt,src/tree_sitter/parser.h}`;
+  modified `build.zig`, `src/editor/{highlight,palette,run}.zig`,
+  `src/extensions/languages.lua`, `src/scheme/client.zig`, `src/tests.zig`,
+  `vendor/VENDOR.md`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`. No files
+  deleted.
+- Verified: Babashka protocol probe covered ping, stateful definitions, captured
+  stdout, macroexpand, describe, completion, and divide-by-zero errors;
+  `zig build test --summary all` passed 500/500 and
+  `zig build test -Doptimize=ReleaseFast --summary all` passed 500/500;
+  `./zig-out/bin/nitro run --frames 320 --file /tmp/nitro-clojure-smoke.clj
+  --script 'wait:30|end|wait:2|M-e|wait:250' --capture
+  /tmp/nitro-clojure-warmed.png --capture-frame 300` rendered
+  `user/answer` inline with `Clojure evaluation complete`, no allocator leaks,
+  and no Vulkan validation errors; debug smoke frame p50 1.84ms/p99 3.04ms,
+  input-process→submit p99 2.05ms. Temporary Hyprland routing was removed with
+  `hyprctl reload && hyprctl configerrors`.
+- Notes/deviations: the host's Clojure CLI is installed but cannot start because
+  Java is absent; Babashka v1.13.220 is the selected runtime. The Clojure
+  parser is compiled through a wrapper so its generated parser header cannot
+  collide with the older Scheme parser header.
+
 - **Working code:** `text/outline.zig` pre-extracts every font line,
   quadratic, and cubic segment once into a flat immutable curve table.
   Shaping returns exact fractional metrics at any scale. The editor emits a
@@ -133,21 +617,367 @@
 - **Persistence model:** unchanged: file-backed sessions write only on
   explicit Ctrl+S / --save-frame (plus documented scripted batch-driver exit
   flush); staged AI bytes never enter the journal before commit.
-- **Blockers:** none. Open work is enumerated in GOAL.md: the agent workspace
-  view, visual block mode, and selection surviving undo; grid-fitting remains
-  deliberately out of scope unless exact outlines stop being sufficient.
-  Verification debt remains the RADV half of the risk-#5 matrix, display-side
-  HDR, X11 presentation timing, a live IME daemon, Ctrl+E against a real model
-  backend, and golden-frame visual regression.
-- **Closed this session:** modal substitution and non-modal find, goal-column
-  movement, lock re-take, asynchronous picker scanning, incremental LSP
-  changes, and layout/batch skipping on idle. One repo-hygiene wart survives:
-  `src/buffer/gap_oracle.zig` has no trailing newline, so `zig fmt --check
-  src/` flags it (pre-existing, commit 22fca23, deliberately left out of
-  unrelated diffs).
+- **Blockers:** none. Open roadmap work is selection surviving undo and
+  grid-fitting/hinting. Verification debt remains the RADV half of the risk-#5
+  matrix, display-side HDR, X11 presentation timing, a live IME daemon, Ctrl+E
+  against a real model backend, and golden-frame visual regression.
+- **Closed this session:** the Chez Scheme live environment and reproducible
+  Scheme syntax grammar; framebuffer capture now copies the still-acquired
+  swapchain image in the rendering submission instead of touching an image
+  after presentation. One repo-hygiene wart survives: `src/buffer/gap_oracle.zig`
+  has no trailing newline, so `zig fmt --check src/` flags it (pre-existing,
+  commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-11 — Top-right severity toasts, shell pick-to-edit, M-c project search, M-[ / M-] word jumps
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: moved the transient status toast out of the status-bar strip to a banner
+  at the top right under the buffer tabs (shared `toastRect` behind draw, click
+  and drag so hit testing cannot drift), with a red/yellow severity stripe and
+  border for LSP diagnostic toasts (severity travels beside the message via
+  pointer identity with the LSP print buffer — no re-parse of 60 producer
+  sites). In the M-U command-history picker, Enter or Tab on a listed command
+  now PICKS it into the editable query (`Picker.pick()`) instead of running it:
+  modify the command, Enter again submits; Enter on the already-picked text
+  runs directly. M-[ / M-] jump to the previous/next whole-word occurrence of
+  the word under the cursor with wraparound (`wordRangeAt`/`nextWordOccurrence`
+  in run.zig), and scrub the AI timeline instead while one is visible. M-c
+  opens a project-wide text search in the picker window: new `SearchScan` in
+  picker.zig — plain Zig, no external grep — walks the tree once per session
+  (worker-owned sorted path cache), re-reads only text files per query
+  (≤1 MiB, zero-byte binary probe), matches case-insensitively, and streams
+  `path:line: text` rows to the picker by match count and every 256 files;
+  Enter opens the hit's file and jumps to its line (mirrors the files accept
+  flow including all LSP/buffer bookkeeping). `walkPaths` now takes a
+  duck-typed owner (`WalkGate` for synchronous callers).
+- Changed/deleted: src/editor/picker.zig (Kind.search, Picker.pick, SearchScan,
+  WalkGate), src/editor/run.zig (toastRect + toast draw/hit-test rewrite,
+  lsp_toast_severity, shell pick-to-edit, .search_open + query watcher +
+  frame poll + .search accept, word-jump helpers and handlers),
+  src/core/harness.zig (word_previous/word_next/search_open events),
+  src/platform/sdl.zig (Alt+C and bracket remaps + tests), AGENTS.md
+  keybinds/toast paragraphs.
+- Verified: zig build test --summary all → 547/547 pass; ReleaseFast build
+  clean; GUI smokes on the release binary: diagnostic toast renders top-right
+  with red border + stripe and the "Expected ':'" message; M-U picker shows the
+  picked command loaded into the query with the list still open and the command
+  ran on the second Enter; M-c "bindless" streams 93 matches, "GateRing" 3/3,
+  and Enter opened picker.zig at the matched line; M-]/M-[ moved the caret to
+  offset 11 (second "alpha") from offset 0 in both directions; python
+  `lsp-check` PASS.
+- Notes/deviations: the query watcher must run AFTER the picker applies the
+  event — placed before the switch it always searched the one-keystroke-old
+  query, and Enter's own kick then cleared the hit cache right before the
+  accept read it (silent no-op). Search results stream in; the first query in
+  a session pays the one-time walk, later keystrokes re-read files only.
+  Instrumentation used to pin the accept bug was removed; the installed
+  release binary matches current source. Debug↔ReleaseFast switches can leave
+  zig's install step believing the artifact is current (stale install
+  manifest) — after a mode switch, verify zig-out/bin/nitro's mtime before
+  smoking.
+
+## 2026-09-11 — Literal-tab Python indentation, parser-drawn syntax errors, tree nesting clarity
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: made literal tabs the single indentation currency for Python. `Tab` inserts
+  a tab byte; `editor.settings.tab_width` (1..16, default 4) and a per-language
+  `tab_width` set its display width, with one shared tab-stop calculation behind
+  layout, width measurement, mouse hit testing, and the caret (block cursor
+  included). New `src/editor/python_indent.zig` is a lexical statement scanner
+  (brackets, strings, comments, escaped newlines; only a suite colon opens a
+  block): Enter and normal-mode `o`/`O` preserve the complete indentation of the
+  statement, never the caret's own prefix, and add one tab after a suite colon;
+  Backspace/Delete inside leading indentation remove one whole tab; first Python
+  edit converts leading spaces to tabs in one undoable prefix-only transaction
+  (multiline literals preserved), and save-time ruff/black output is normalized
+  to tabs the same way. Tree-sitter syntax spans now carry error/missing nodes
+  and suite colons from the parse worker, so `def add(x, y) -> int` shows an
+  error underline at line end and a toast without waiting for Pyright; zero-width
+  diagnostics draw a visible tick at line end and on empty lines. File tree: the
+  divider's grab area widened to 28 px each side with cursor-follow offset,
+  expanded directories show a minus glyph, collapsed a plus, one vertical nesting
+  guide per level, directories tinted, and the selected row carries an accent
+  bar. The New File prompt keeps its text inside the box with a scissored,
+  scrolling input, drops the Ctrl-A/B/D/E/F hint, and its "Enter create"/"Esc
+  cancel" rows are clickable.
+- Changed/deleted: src/editor/python_indent.zig (new), src/editor/run.zig,
+  src/editor/state.zig, src/editor/highlight.zig, src/editor/extensions.zig,
+  src/editor/formatter.zig, src/text/shape.zig, src/text/outline.zig,
+  src/core/harness.zig (scripted click/down/move/up gestures), EXTENDING.md,
+  AGENTS.md commands, tools/lsp/fixtures/python_format.expected.py.
+- Verified: zig build test --summary all → 538/538 pass; ReleaseFast build clean.
+  GUI smokes: missing-colon capture shows the end-of-line underline plus "LSP
+  error line 3: Expected ':'" toast; prompt capture shows the contained two-row
+  box; tree capture shows expanded `src` with −/+ glyphs, nesting guide, tinted
+  directories; `o`-capture shows the new line at statement indent; save-format
+  `cmp` matched the tab-indented expected fixture; `lsp-check` PASS through
+  diagnostics-cleared.
+- Notes/deviations: `normalizePythonIndentation` only fires when leading spaces
+  actually exist, runs before structure-aware edits in the same event batch
+  (h.run() flushes earlier SDL events first so a colon typed then Enter is seen),
+  and maps redo cursor/selection through the prefix replacements. While the
+  parse worker is catching up, the lexical scanner answers newlines; the
+  grammar's suite node wins once fresh.
+
+## 2026-09-10 — Selection survives undo
+- Phase: 6 — Goal: selection survives undo
+- Did: backed the selection origin with a persistent rope anchor and kept the
+  existing offset field as a compatibility cache. Every transaction records the
+  pre-edit selection and dismisses it as before; undo restores a selection that
+  the edit consumed, while an independently made live selection remains active
+  and follows both rope endpoints as undo shifts bytes. Redo returns to the
+  post-edit unselected state. Shift-selection movement now initializes the
+  rope handle instead of only assigning the offset cache.
+- Changed/deleted: modified `src/editor/state.zig`, `GOAL.md`, `AGENTS.md`, and
+  `PROGRESS.md`. No files deleted.
+- Verified: `test_cache_dir=$(mktemp -d /tmp/nitro-zig-cache.XXXXXX) && zig
+  build --global-cache-dir "$test_cache_dir" test --summary all` — 513/513;
+  the two extension budget diagnostics remain intentional. `release_cache_dir=$(mktemp
+  -d /tmp/nitro-zig-cache.XXXXXX) && zig build --global-cache-dir
+  "$release_cache_dir" -Doptimize=ReleaseFast` — success; `zig fmt --check
+  src/editor/state.zig` — clean. New state tests cover reversed replacement
+  selection restoration, shifted endpoints, and redo dismissal.
+- Notes/deviations: selection handles are allocated once per editor state and
+  never on the frame path. A normal edit still clears the visible selection;
+  only undo restores the selection state recorded before that edit. Grid-fitting
+  remains the sole unchecked roadmap item.
+
+## 2026-09-09 — Stateful Chez Scheme environment with inline results
+- Phase: 6.1 — Goal: Chez Scheme live environment
+- Did: vendored and wired the tree-sitter-scheme grammar plus a Scheme/Chez
+  highlights query; added a stateful Scheme evaluator speaking a bounded
+  one-line s-expression protocol through a worker-thread client and a separate
+  `scheme -q` child, so interpreter failure cannot take down the editor. Added
+  a nesting/comment/string-aware form scanner; M-e form eval, M-b buffer eval,
+  Ctrl+. macroexpand, M-d symbol describe, M-r raw REPL terminal tab, and matching
+  M-x commands. Results are anchored to the evaluated line and document
+  generation, fade in through the existing spring, participate completely in
+  idle-frame fingerprinting, and disappear after an edit. Scheme files prewarm
+  the child before the frame loop so evaluator startup does not enter key latency.
+  While visually proving the result, fixed framebuffer capture: the old path
+  read a swapchain image after presentation had released it and omitted
+  `TRANSFER_SRC` usage; capture is now armed before draw and copied in the
+  acquired image's graphics submission before its present transition.
+- Changed/deleted: created `src/scheme/{root,client,protocol}.zig`,
+  `src/scheme/nitro-swank.scm`, `src/editor/sexp.zig`,
+  `src/extensions/scheme/highlights.scm`, and
+  `vendor/tree-sitter-scheme/{parser.c,tree_sitter/parser.h,LICENSE}`; modified
+  `build.zig`, `src/{tests,core/harness,platform/sdl,gpu/vulkan}.zig`,
+  `src/editor/{highlight,run,palette,root}.zig`,
+  `src/extensions/languages.lua`, `vendor/VENDOR.md`, `AGENTS.md`, `GOAL.md`,
+  and `PROGRESS.md`. No files deleted.
+- Verified: direct `scheme -q` protocol probe covered ping, stateful eval,
+  captured stdout, multiple values, guarded errors, describe, file load,
+  macroexpand, and completion; `zig test src/editor/sexp.zig` 5/5 and
+  `zig test src/scheme/protocol.zig` 2/2; `zig build test --summary all`
+  499/499 and `zig build test -Doptimize=ReleaseFast --summary all` 499/499.
+  ReleaseFast GUI command
+  `./zig-out/bin/nitro run --frames 320 --file /tmp/nitro-scheme-smoke.scm
+  --script 'wait:30|end|wait:2|M-e|wait:250' --capture
+  /tmp/nitro-scheme-warmed.png --capture-frame 300` rendered the inline result
+  `42` with status `scheme evaluation complete`, no Vulkan validation errors,
+  frame p50 0.60ms/p99 0.94ms and input-process→submit p99 1.09ms (n=2).
+  `hyprctl reload && hyprctl configerrors` removed the temporary routing rule
+  and reported no configuration errors.
+- Notes/deviations: Chez 10.5.0-pre-release.1 is the measured host interpreter.
+  Evaluation and protocol allocations occur only on explicit commands; the
+  settled frame adds one null optional check per visible line, and a visible
+  result uses the retained frame arena. Capture remains an explicit one-shot
+  operation and refuses formats that cannot be represented honestly as RGBA8.
+
+## 2026-09-09 — Musl-static measured and rejected: Zig's static musl has no dlopen
+- Phase: infrastructure — Goal: close the "fully static executable" question with a measurement, not an opinion
+- Did: flipped the build target to `x86_64-linux-musl` (static) and fixed the four
+  musl divergences (SDL config wcslcpy/wcslcat off, `TIOCSPTLCK`/`TIOCGPTN`
+  request constants per-libc, an opaque `struct_timespec` cImport replaced with an
+  explicit extern struct). The build produced a zero-`NEEDED` static binary —
+  which then could not run: a minimal probe confirms Zig's bundled musl compiles
+  `dlopen` out of static executables (`dlopen: Dynamic loading not supported`,
+  measured on both libwayland-client and libvulkan), and Vulkan ICDs are dlopened
+  shared objects by spec. A fully static GPU-capable binary is therefore
+  impossible on Zig 0.16.0/musl. Reverted the target to the glibc-2.43 pin
+  (kept: the per-libc ioctl helper, the explicit Timespec, the SDL config change);
+  the shipped endgame remains glibc-dynamic with NEEDED = libc + libm and every
+  subsystem (SDL's wayland/xkb/dbus, libvulkan, the ICD) runtime-loaded.
+- Changed/deleted: modified `build.zig`, `src/editor/terminal_runtime.zig`,
+  `src/gpu/vulkan.zig`, `vendor/SDL3/build_config/SDL_build_config.h`,
+  `PROGRESS.md`. No files added or deleted.
+- Verified: musl build compiled (`not a dynamic executable`, zero NEEDED) but
+  `dlopen` failed at runtime (probe + editor SDL_Init); after revert —
+  `zig build` clean, `zig build test` 489/489, `readelf -d` NEEDED = libm/libc
+  only, windowed smoke p50 0.98ms (Debug) and ReleaseFast p50 0.66ms with
+  ReleaseFast tests 489/489.
+- Notes/deviations: if a future Zig ships musl static with dlopen support
+  (upstream musl supports static dlopen), the zero-NEEDED flip is a target
+  change; the Vulkan side is already loader-free and would work unchanged.
+
+## 2026-09-09 — Vulkan runtime load: the binary no longer links the loader
+- Phase: infrastructure — Goal: zero link-time system dependencies (Stage 3 of the
+  shipped-dependencies migration)
+- Did: added `src/gpu/vulkan_load.zig` — a dlopen-based function table
+  (`std.DynLib` on `libvulkan.so.1`, everything else via
+  `vkGetInstanceProcAddr`, NULL-scope functions at startup, the 79 instance/
+  device-scoped ones once per instance). Extracted the Vulkan cImport into
+  `src/gpu/vulkan_c.zig` so `vulkan.zig` and the loader share one set of
+  imported types; table variables are non-optional unwrapped pointers so the
+  175 call sites in `vulkan.zig` kept C-style call syntax (`c.vkX` →
+  `vk.vkX`). Removed `linkSystemLibrary("vulkan")`; the loader, driver ICD and
+  the Wayland client stack are now purely runtime dlopen targets. Build
+  requirements are down to zig + a font.
+- Changed/deleted: added `src/gpu/vulkan_load.zig`, `src/gpu/vulkan_c.zig`;
+  modified `src/gpu/vulkan.zig`, `build.zig`, `install_arch_packages.sh`,
+  `DEPENDENCIES.md`, `PROGRESS.md`. No files deleted.
+- Verified: `readelf -d zig-out/bin/nitro` — NEEDED is now exactly libm.so.6,
+  libc.so.6, ld-linux-x86-64.so.2 (libvulkan gone); `zig build test
+  --summary all` 489/489; ReleaseFast build + tests pass; windowed smokes on
+  both configs (Debug p50 0.81ms, ReleaseFast p50 0.76ms, 120 frames, typing,
+  clean exit). Two failures found and fixed during verification: a table use
+  before load (the validation-layer probe) moved behind an init-top
+  `vk.load()`, and a repaired-out `.enabledExtensionCount` field that made
+  the loader withhold VK_KHR_surface functions.
+- Notes/deviations: trampolines resolved against the instance remain valid for
+  its lifetime; device-loss recovery recreates only device-scoped state, so no
+  re-resolve is needed. Musl-static flip (zero NEEDED) still awaits Stage 2:
+  vendoring libwayland-client/cursor + xkbcommon so SDL can link them
+  statically, plus the vendored font.
+
+## 2026-09-09 — Vendor SDL3: the editor builds without the sdl3 system package
+- Phase: infrastructure — Goal: ship build-time dependencies with the repo (user request:
+  "all dependencies shipped with the project, just a zig build on any linux")
+- Did: vendored SDL 3.2.16 (`vendor/SDL3`: include/ + src/ + the 22 bundled wayland
+  protocol XMLs), generated the 44 protocol header/code files with wayland-scanner,
+  captured the cmake-generated `SDL_build_config.h` for a Wayland-only static build
+  (X11/EGL/audio/joystick/haptic/HIDAPI/camera/dialog/power/sensor/libdecor off;
+  `SDL_WAYLAND_SHARED=ON` so libwayland-client/libxkbcommon/libdbus are dlopened at
+  runtime), and compiled the cmake-selected 253-file list directly into nitro via a
+  committed `build_sdl3_sources.zig`. Removed `linkSystemLibrary("SDL3")`;
+  `sdl3` and `pkgconf` (for SDL) are no longer build requirements. Combined with the
+  earlier Lua vendoring the binary's only remaining NEEDED entries are
+  libvulkan.so.1 + libm + libc. Also investigated Vulkan-Loader static linking for
+  the follow-up: upstream supports static loader builds on Apple only ("not
+  supported" elsewhere), so the planned Stage 3 is a Zig `vkGetInstanceProcAddr`
+  table in `vulkan.zig`, then a musl-static flip (Stage 2: vendor libwayland/xkbcommon
+  sources + default font).
+- Changed/deleted: added `vendor/SDL3/` (include, src, wayland-protocols,
+  wayland-generated, build_config), `build_sdl3_sources.zig`; modified `build.zig`,
+  `install_arch_packages.sh`, `DEPENDENCIES.md`, `vendor/VENDOR.md`, `PROGRESS.md`.
+  No files deleted.
+- Verified: `zig build` clean; `zig build test --summary all` 489/489 pass;
+  windowed Wayland smoke
+  `./zig-out/bin/nitro run --frames 120 --type "vendored SDL3 smoke"` — device
+  accepted, typing + rendering + clean exit, frame p50 0.80ms;
+  `readelf -d zig-out/bin/nitro` — NEEDED: libvulkan.so.1, libm.so.6, libc.so.6
+  (libSDL3.so.0 gone; libwayland/libxkbcommon absent because SDL dlopens them).
+- Notes/deviations: the pinned glibc-2.43 target stubs vs host glibc-2.44 still
+  require `linker_allow_shlib_undefined` for libvulkan/libm references. The dbus
+  headers are include-only (SDL dlopens libdbus); hidapi was disabled in the
+  generated config since the editor has no gamepad input.
+
+## 2026-09-09 — Vendor Lua runtime into nitro
+- Phase: infrastructure — Goal: remove a system build dependency without changing the extension API
+- Did: vendored Lua 5.4.9 source under `vendor/lua54/src`, compiled the runtime
+  directly from `build.zig` with `LUA_USE_LINUX`, and changed the C/Zig includes
+  to the vendored headers. The editor no longer links `liblua5.4.so`.
+- Changed/deleted: added `vendor/lua54/src/*`; modified `build.zig`,
+  `src/editor/lua_budget.c`, `src/editor/extensions.zig`, `vendor/VENDOR.md`,
+  `DEPENDENCIES.md`, and `PROGRESS.md`. No files deleted.
+- Verified: `zig build` passed; `zig build test -Doptimize=ReleaseFast --summary all`
+  passed 489/489 tests (the extension budget test prints its intentional failure
+  diagnostic); the final ReleaseFast rebuild is run separately at session end.
+- Notes/deviations: SDL3, the Wayland runtime, the Vulkan loader, and vendor GPU
+  ICDs are not yet source-bundled. The intended portable boundary is build-time
+  source vendoring while retaining the Linux libc, compositor, kernel, and GPU
+  driver as runtime interfaces.
+
+## 2026-09-09 — Fix ReleaseFast Lua/glibc linker mismatch
+- Phase: infrastructure — Goal: keep the documented ReleaseFast build reproducible on the current host
+- Did: fixed the ReleaseFast linker failure where `/usr/lib/liblua5.4.so` referenced
+  `sinh@GLIBC_2.44` and `cosh@GLIBC_2.44` but Zig 0.16.0's pinned target stubs stop
+  at glibc 2.43. The compile steps now allow unresolved symbols from system shared
+  libraries; the host dynamic loader resolves the versioned Lua/libm references.
+- Changed/deleted: modified `build.zig`, `DEPENDENCIES.md`, and `PROGRESS.md`.
+  No files deleted.
+- Verified: the user's exact `zig build -Doptimize=ReleaseFast` now passes;
+  `zig build test -Doptimize=ReleaseFast --summary all` passes 489/489 tests;
+  `./zig-out/bin/nitro stream` passes both insert/collapse invariants with
+  `arena_growth=0`.
+- Notes/deviations: this preserves the existing glibc-2.43 cross-target workaround,
+  but the current host's system Lua requires glibc 2.44 at runtime. The planned
+  source-vendored dependency migration will remove this system-library coupling.
+
+## 2026-09-09 — Agent workspace view and diff timeline
+- Phase: 5 — Goal: Agent workspace view: "what the AI is looking at" live visualization, diff timeline scrubbing
+- Did: added a fixed-capacity `agent_workspace` presentation model with request identity,
+  phase, target line, context-cache counters, prompt/stream lengths, revision/review entries,
+  and bounded selection scrubbing. Wired chat, inline AI, and streamed-edit lifecycle updates
+  into the model; rendered the live summary beside chat and exposed `M-[`/`M-]` timeline navigation
+  without mutating the staged document.
+- Changed/deleted: added `src/editor/agent_workspace.zig`; modified
+  `src/editor/root.zig`, `src/editor/run.zig`, `src/editor/streaming.zig`,
+  `src/core/harness.zig`, `src/platform/sdl.zig`, `AGENTS.md`, `GOAL.md`,
+  and `PROGRESS.md`. No files deleted.
+- Verified: `zig test src/editor/agent_workspace.zig` — all 4 tests passed;
+  `zig build test --summary all` — 489/489 tests passed (the expected extension
+  instruction-budget test still prints its intentional failure message);
+  `zig build` — passed; GUI smoke
+  `./zig-out/bin/nitro run --frames 180 --script 'C-l|M-[|M-]|wait:10' --capture /tmp/nitro-agent-workspace.png`
+  — completed with frame p50 1.95ms, p99 2.25ms, and the captured workspace panel visible.
+- Notes/deviations: project context is currently a worker-fed cache and the existing
+  run path has no populated scan entries, so the panel reports cache counts rather than
+  inventing file reads on the frame path. Timeline scrubbing is presentation-only and
+  does not rewrite staged or committed text. The capture smoke emitted existing Vulkan
+  validation warnings about swapchain transfer usage but exited successfully.
+
+## 2026-09-09 — Visual block editing
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: added modal `Ctrl+V` visual-block mode with fixed line/byte-column
+  anchors, reversed-anchor normalization, per-line clamped ranges, newline
+  exclusion, block highlighting, and d/c/y/x multi-range operations. Block
+  yanks join selected line slices with newlines; delete/change apply descending
+  ranges through one command-layer transaction, preserving undo atomicity.
+  Restored the existing modal `a`, `I`, and selection-anchor paths after the
+  integration merge.
+- Changed/deleted: `src/editor/modal.zig`, `src/editor/run.zig`,
+  `src/core/harness.zig`, `src/platform/sdl.zig`, `GOAL.md`, `PROGRESS.md`.
+- Verified: `zig build` passed; `zig build test --summary all` passed with
+  450 editor tests plus 34 sidecar tests (484 total); modal/Vulkan smoke
+  `run --vim --frames 180 --script
+  'type:i|type:abcd|enter|type:12345|enter|type:xy|escape|C-v|type:hklj|escape|wait:10'`
+  presented 180 frames without errors, with frame p99 2.28ms.
+- Notes/deviations: Ctrl+V is ignored by the headless document mutator and
+  consumed by the interactive runner; the existing extension budget test still
+  prints its intentional failure and budget-exceeded diagnostics while the
+  aggregate gate succeeds. The temporary Hyprland smoke routing rule was
+  removed immediately after the GUI run.
+
+## 2026-09-09 — Workspace surfaces, AI panes, and Python tooling
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: added an allocator-owned persistent pane tree with vertical/horizontal splits,
+  directional focus and swaps, fullscreen, close/reopen, and layout undo/redo; added
+  a bounded worker-fed file tree with `Ctrl-B` visibility and deterministic navigation;
+  added real Linux PTY terminal tabs with `M-m`, `Ctrl-T`, `M-1..9`, bounded scrollback,
+  and lazy startup; added `Ctrl-K` current-line inline AI and `Ctrl-L` contextual
+  chat with bounded project context, sequence/generation guards, and streamed state;
+  added Python uv/`.venv`/`venv`/global discovery, pyright/pylsp selection, F12
+  definition requests/navigation, and safe SSH/Docker workspace worker adapters.
+- Changed/deleted: `src/core/harness.zig`, `src/platform/sdl.zig`,
+  `src/editor/palette.zig`, `src/editor/root.zig`, `src/editor/run.zig`,
+  `src/editor/extensions.zig`, `src/editor/extensions.lua`, `src/lsp/client.zig`,
+  `src/lsp/protocol.zig`; added `src/editor/{panes,file_tree,terminal,
+  terminal_runtime,agent_chat,project_context,python_env,remote_workspace,
+  remote_runtime}.zig`; updated `GOAL.md`.
+- Verified: `zig build` passed; `zig build test --summary all` passed with
+  448 editor tests plus 34 sidecar tests (482 total); Release/debug SDL/Vulkan
+  smoke `run --frames 180 --script 'C-b|C-k|type:open a file in go|C-l|M-m|C-t|M-2|M-f|M-h|M-H|wait:10'`
+  presented 180 frames without errors; 240-frame typing smoke with 120 input
+  samples measured frame p99 1.83ms and input-process→submit p99 1.72ms.
+- Notes/deviations: terminal PTY creation was moved from startup to `M-m` lazy
+  activation after short-input measurements showed startup skew; the feature smoke
+  intentionally includes the PTY spawn control event and measured 131.72ms input
+  p99, while delayed ordinary typing remained under 2ms. GUI smoke windows were
+  routed to workspace 10 with a runtime Hyprland rule and the rule was removed
+  immediately afterward. Existing untracked `main.py` was untouched.
 
 ## 2026-09-09 — Search, resilience, and idle build elimination
 - Phase: 6 — Goal: editor depth

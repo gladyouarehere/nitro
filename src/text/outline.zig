@@ -53,6 +53,8 @@ const FontUnitGlyph = struct {
 };
 
 pub const Font = struct {
+    /// Display columns per literal tab; language settings may override this.
+    tab_columns: u8 = 4,
     allocator: std.mem.Allocator,
     info: stb.stbtt_fontinfo,
     scale: f32,

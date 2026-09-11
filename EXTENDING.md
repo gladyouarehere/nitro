@@ -24,6 +24,7 @@ rest of the editor comes up with defaults.
 editor.settings.vim = true          -- modal editing on from the first frame
 editor.settings.caret_blink = false -- keep the caret solid; avoids periodic redraws
 editor.settings.font_size = 18      -- 8..96 (default 20)
+editor.settings.tab_width = 4       -- 1..16 display columns; indentation uses literal tabs
 editor.settings.text_sharpen = 0.4  -- 0..1; --text-sharpen on the command line wins
 ```
 
@@ -102,6 +103,12 @@ end)
 
 ## Languages
 
+Tab and indentation commands insert literal tab characters. Changing `tab_width`
+changes their displayed width, not file contents. Python converts existing leading
+space indentation to tabs in a separate undoable transaction when editing starts;
+save-time Python formatting also emits tab indentation. Spaces inside strings are
+preserved. Python's parser indentation rules are independent of the display width.
+
 A language entry says which files it claims, which language server runs for
 them, and which grammar highlights them. Later declarations win, so redeclaring
 a name from your config replaces the shipped default.
@@ -110,6 +117,7 @@ a name from your config replaces the shipped default.
 editor.language("python", {
   extensions = { ".py", ".pyi" },
   server = { "pyright-langserver", "--stdio" },
+  tab_width = 4, -- optional language override of editor.settings.tab_width
 })
 
 editor.language("ruby", {
@@ -125,6 +133,7 @@ editor.language("ruby", {
 | field | meaning |
 |---|---|
 | `extensions` | file suffixes this language claims |
+| `tab_width` | 1..16 display columns per tab; defaults to `editor.settings.tab_width` (4) |
 | `server` | the language server argv; omit for no server |
 | `grammar` | path to a tree-sitter grammar shared library, or `"builtin:c"` |
 | `symbol` | the grammar's entry point, e.g. `tree_sitter_ruby` |
@@ -136,12 +145,13 @@ such as `@keyword.return`, `@type.builtin`, and `@function.method.call`.
 `@comment`, `@string`, `@number`, `@constant`, `@type`, and `@function` are
 supported; unknown captures stay plain text.
 
-Twenty languages ship configured (`nitro extensions` lists them). C highlighting
-is built in. Bash, JavaScript/JSX, Lua, Markdown, Python, and Rust use distro
-tree-sitter grammars and version-matched queries when installed:
+Twenty languages ship configured (`nitro extensions` lists them). C, Python,
+Scheme, and Clojure highlighting is built in. Bash, JavaScript/JSX, Lua,
+Markdown, and Rust use distro tree-sitter grammars and version-matched queries.
+The normal Arch/CachyOS provisioner installs the complete shipped language set:
 
 ```sh
-./install_arch_packages.sh --with-languages
+./install_arch_packages.sh
 ```
 
 Missing grammar packages are non-fatal: the language server still runs and the
@@ -153,8 +163,9 @@ editing without it.
 ## Language servers
 
 nitro looks for a server in `~/.local/share/nitro/lsp/node_modules/.bin` first,
-then on `PATH`. To install the pinned Node-based set (Python, TypeScript,
-JavaScript, JSON, HTML, CSS/SCSS/Less, YAML, Bash):
+then on `PATH`. The normal provisioner installs the pinned Node-based set
+(Python, TypeScript, JavaScript, JSON, HTML, CSS/SCSS/Less, YAML, Bash) and the
+distro-backed servers and formatters. To reinstall only the Node bundle:
 
 ```sh
 ./tools/lsp/install.sh
@@ -163,6 +174,11 @@ JavaScript, JSON, HTML, CSS/SCSS/Less, YAML, Bash):
 Compiler-backed servers come from your distribution: `clang` (C/C++), `zls`,
 `rust-analyzer`, `gopls`, `lua-language-server`, and `shellcheck` for bash
 diagnostics.
+
+Babashka and Chez Scheme are installed as hash-verified releases under
+`~/.local/share/nitro/languages`; Nitro resolves that managed directory before
+`PATH`, including for raw REPL terminal tabs. Reinstall only those runtimes with
+`./tools/languages/install.sh`.
 
 Every configured server is checked against a real fixture — spawn, initialize,
 open, a real diagnostic or hover, then teardown — by:

@@ -34,6 +34,11 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
         c.SDLK_BACKSPACE => {
             if (ctrl and alt) return if (!repeat and composition_len == 0) .cursor_remove else null;
             if (alt) return if (!repeat and composition_len == 0) .hunk_reject else null;
+            if (ctrl) {
+                // Ctrl+Backspace is the terminal/readline backward-word
+                // erase, the same control byte produced by Ctrl+W.
+                return if (!repeat and composition_len == 0) .{ .terminal_control = 23 } else null;
+            }
             return .backspace;
         },
         c.SDLK_DELETE => return .delete_forward,
@@ -49,7 +54,7 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             if (alt) return if (!repeat and composition_len == 0) .hunk_next else null;
             return if (shift) .cursor_down_select else .cursor_down;
         },
-        // Everything below ignores repeats.
+        c.SDLK_F12 => return if (!repeat and composition_len == 0) .goto_definition else null,
         c.SDLK_HOME => return if (!repeat) (if (shift) .cursor_home_select else .cursor_home) else null,
         c.SDLK_END => return if (!repeat) (if (shift) .cursor_end_select else .cursor_end) else null,
         c.SDLK_SPACE => {
@@ -70,11 +75,54 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             return .newline;
         },
         c.SDLK_E => {
+            if (alt and !ctrl) {
+                // M-e toggles the project file tree. Scheme evaluation remains
+                // available through the command palette.
+                if (shift or repeat or composition_len > 0) return null;
+                return .file_tree_toggle;
+            }
             // Ctrl+E: request a streamed AI edit of the cursor's line.
             // Distinct from the ghost controls (Ctrl+Space/Tab/Escape) and
             // from undo/redo; ignored inside an active IME composition.
             if (!ctrl or repeat or composition_len > 0) return null;
             return .edit_request;
+        },
+        c.SDLK_K => {
+            if (alt and !ctrl) {
+                if (repeat or composition_len > 0) return null;
+                return if (shift) .pane_swap_up else .pane_focus_up;
+            }
+            // Ctrl+K: request an inline AI edit. Unlike text input, this is
+            // a non-repeating controller event and is swallowed by IME.
+            if (!ctrl or shift or repeat or composition_len > 0) return null;
+            return .agent_inline_request;
+        },
+        c.SDLK_L => {
+            if (alt and !ctrl) {
+                if (repeat or composition_len > 0) return null;
+                return if (shift) .pane_swap_right else .pane_focus_right;
+            }
+            // Ctrl+L: open the conversational chat surface.
+            if (!ctrl or shift or repeat or composition_len > 0) return null;
+            return .chat_request;
+        },
+        c.SDLK_LEFTBRACKET => {
+            // M-[ jumps to the previous occurrence of the word under the
+            // cursor. While an AI timeline is visible the runner scrubs it
+            // with the same chord. Brackets remain ordinary text input
+            // without this exact chord.
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .word_previous;
+        },
+        c.SDLK_RIGHTBRACKET => {
+            // M-] jumps to the next occurrence of the word under the cursor.
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .word_next;
+        },
+        c.SDLK_C => {
+            // M-c: project-wide text search in the picker window.
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .search_open;
         },
         c.SDLK_S => {
             // Ctrl+S: explicit save of a file-backed session. Non-repeating
@@ -82,20 +130,119 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             if (!ctrl or repeat or composition_len > 0) return null;
             return .save;
         },
+        c.SDLK_V => {
+            // Ctrl+V opens the visual-block selection modal. Keep plain V
+            // available to SDL text input and reject shifted/alt variants.
+            if (!ctrl or shift or alt or repeat or composition_len > 0) return null;
+            return .modal_visual_block;
+        },
+        c.SDLK_T => {
+            // Ctrl+T: create and select a new terminal tab.
+            if (!ctrl or shift or repeat or composition_len > 0) return null;
+            return .terminal_new_tab;
+        },
         // Ctrl+= and Ctrl+- resize the view. Both the main row and the
         // keypad are accepted, and SDLK_PLUS is what a US layout reports for
         // Ctrl+Shift+=, which is what most people actually press.
         c.SDLK_EQUALS, c.SDLK_PLUS, c.SDLK_KP_PLUS => {
             if (!ctrl or composition_len > 0) return null;
-            return .font_increase;
+            return if (shift) .font_increase_all else .font_increase;
         },
         c.SDLK_MINUS, c.SDLK_KP_MINUS => {
+            if (alt and !ctrl) {
+                // M--: split the active pane horizontally. This chord is
+                // intentionally distinct from Ctrl+- font scaling.
+                if (shift or repeat or composition_len > 0) return null;
+                return .pane_split_horizontal;
+            }
             if (!ctrl or composition_len > 0) return null;
-            return .font_decrease;
+            return if (shift) .font_decrease_all else .font_decrease;
         },
         c.SDLK_0, c.SDLK_KP_0 => {
             if (!ctrl or repeat or composition_len > 0) return null;
-            return .font_reset;
+            return if (shift) .font_reset_all else .font_reset;
+        },
+        c.SDLK_M => {
+            // M-m toggles terminal visibility.
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .terminal_toggle;
+        },
+        c.SDLK_H => {
+            if (!alt or ctrl or repeat or composition_len > 0) return null;
+            return if (shift) .pane_swap_left else .pane_focus_left;
+        },
+        c.SDLK_J => {
+            if (!alt or ctrl or repeat or composition_len > 0) return null;
+            return if (shift) .pane_swap_down else .pane_focus_down;
+        },
+        c.SDLK_BACKSLASH => {
+            // M-\ (also commonly typed M-|) splits the active pane vertically.
+            if (!alt or ctrl or repeat or composition_len > 0) return null;
+            return .pane_split_vertical;
+        },
+        c.SDLK_Q => {
+            if (ctrl and !alt) {
+                if (shift or repeat or composition_len > 0) return null;
+                return .{ .terminal_control = 17 };
+            }
+            if (!alt or shift or repeat or composition_len > 0) return null;
+            // M-q is the file picker. It replaces the old pane-close chord;
+            // closing remains available by name from M-x.
+            return .picker_files;
+        },
+        c.SDLK_W => {
+            if (ctrl and !alt) {
+                if (shift or repeat or composition_len > 0) return null;
+                return .{ .terminal_control = 23 };
+            }
+            if (!alt or shift or repeat or composition_len > 0) return null;
+            // M-w opens the buffer picker. Closing remains available from
+            // M-x, while Ctrl+W stays the shell's backward-word erase.
+            return .picker_buffers;
+        },
+        // M-1..9 switch workspaces. Terminal tabs remain reachable through
+        // their top tab strip and Ctrl+T creates another terminal tab.
+        c.SDLK_1 => {
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .{ .workspace_switch = 0 };
+        },
+        c.SDLK_2 => {
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .{ .workspace_switch = 1 };
+        },
+        c.SDLK_3 => {
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .{ .workspace_switch = 2 };
+        },
+        c.SDLK_4 => {
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .{ .workspace_switch = 3 };
+        },
+        c.SDLK_5 => {
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .{ .workspace_switch = 4 };
+        },
+        c.SDLK_6 => {
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .{ .workspace_switch = 5 };
+        },
+        c.SDLK_7 => {
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .{ .workspace_switch = 6 };
+        },
+        c.SDLK_8 => {
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .{ .workspace_switch = 7 };
+        },
+        c.SDLK_9 => {
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .{ .workspace_switch = 8 };
+        },
+        c.SDLK_P => {
+            // Ctrl+P is readline's previous-history command when the
+            // terminal owns focus. The file picker is M-q below.
+            if (!ctrl or alt or repeat or composition_len > 0) return null;
+            return .{ .terminal_control = 16 };
         },
         c.SDLK_X => {
             // M-x, the command palette. Alt rather than Ctrl: Ctrl+X is cut
@@ -103,13 +250,12 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             if (!alt or repeat or composition_len > 0) return null;
             return .palette;
         },
-        c.SDLK_P => {
-            // Ctrl+P opens the file picker, and moves the selection UP while
-            // one is open. The runner decides which, because only it knows.
-            if (!ctrl or composition_len > 0) return null;
-            return .picker_files;
-        },
         c.SDLK_F => {
+            if (alt and !ctrl) {
+                // M-f toggles pane fullscreen; Ctrl+F retains the find bar.
+                if (shift or repeat or composition_len > 0) return null;
+                return .pane_fullscreen;
+            }
             // Ctrl+F opens the non-modal find bar; Enter/Up navigate while
             // it is open. The runner decides which, like the picker.
             if (!ctrl or composition_len > 0) return null;
@@ -128,12 +274,69 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             return .redo;
         },
         c.SDLK_R => {
+            if (alt and !ctrl) {
+                // M-r: open a raw Chez REPL terminal tab.
+                if (shift or repeat or composition_len > 0) return null;
+                return .scheme_repl;
+            }
             if (!ctrl or repeat or composition_len > 0) return null;
             return .redo;
         },
+        c.SDLK_A => {
+            if (!ctrl or alt or repeat or composition_len > 0) return null;
+            return .{ .terminal_control = 1 };
+        },
+        c.SDLK_G => {
+            if (!ctrl or alt or repeat or composition_len > 0) return null;
+            return .{ .terminal_control = 7 };
+        },
+        c.SDLK_O => {
+            if (alt and !ctrl) {
+                if (shift or repeat or composition_len > 0) return null;
+                return .buffer_history_previous;
+            }
+            if (!ctrl or alt or repeat or composition_len > 0) return null;
+            return .{ .terminal_control = 15 };
+        },
+        c.SDLK_I => {
+            if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
+            return .buffer_history_next;
+        },
+        c.SDLK_U => {
+            if (alt and !ctrl) {
+                if (repeat or composition_len > 0) return null;
+                return if (shift) .run_shell_command else .run_last_shell_command;
+            }
+            if (!ctrl or alt or repeat or composition_len > 0) return null;
+            return .{ .terminal_control = 21 };
+        },
         c.SDLK_B => {
-            if (!ctrl or !shift or composition_len > 0) return null;
-            return .picker_buffers;
+            if (alt and !ctrl) {
+                // M-b evaluates the whole buffer outside a terminal; the
+                // terminal route forwards Meta-b to readline.
+                if (shift or repeat or composition_len > 0) return null;
+                return .scheme_eval_buffer;
+            }
+            if (!ctrl or composition_len > 0 or (!shift and repeat)) return null;
+            // Ctrl+Shift+B keeps the existing buffer picker. Ctrl+B is
+            // readline's backward-character command in a focused terminal.
+            if (shift) return .picker_buffers;
+            return .{ .terminal_control = 2 };
+        },
+        c.SDLK_D => {
+            // Ctrl+D is sent to a focused terminal; Meta+D remains the
+            // symbol-description command outside the terminal.
+            if (ctrl and !alt) {
+                if (shift or repeat or composition_len > 0) return null;
+                return .{ .terminal_control = 4 };
+            }
+            if (!alt or shift or repeat or composition_len > 0) return null;
+            return .scheme_describe;
+        },
+        c.SDLK_PERIOD => {
+            // Ctrl+.: expand the form at the cursor (macroexpansion view).
+            if (!ctrl or alt or shift or repeat or composition_len > 0) return null;
+            return .scheme_expand_form;
         },
         else => return null,
     }
@@ -145,8 +348,20 @@ fn keycodeFor(name: []const u8) ?c.SDL_Keycode {
     if (name.len == 1) {
         const ch = name[0];
         if ((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9')) return ch;
+        if (ch >= 'A' and ch <= 'Z') return ch + ('a' - 'A');
+        if (ch == '-' or ch == '\\' or ch == '|' or ch == '[' or ch == ']' or ch == '.') {
+            return switch (ch) {
+                '-' => c.SDLK_MINUS,
+                '\\', '|' => c.SDLK_BACKSLASH,
+                '[' => c.SDLK_LEFTBRACKET,
+                ']' => c.SDLK_RIGHTBRACKET,
+                '.' => c.SDLK_PERIOD,
+                else => unreachable,
+            };
+        }
     }
     const named = [_]struct { []const u8, c.SDL_Keycode }{
+        .{ "f12", c.SDLK_F12 },
         .{ "enter", c.SDLK_RETURN },
         .{ "escape", c.SDLK_ESCAPE },
         .{ "tab", c.SDLK_TAB },
@@ -161,6 +376,9 @@ fn keycodeFor(name: []const u8) ?c.SDL_Keycode {
         .{ "end", c.SDLK_END },
         .{ "plus", c.SDLK_EQUALS },
         .{ "minus", c.SDLK_MINUS },
+        .{ "hyphen", c.SDLK_MINUS },
+        .{ "backslash", c.SDLK_BACKSLASH },
+        .{ "pipe", c.SDLK_BACKSLASH },
     };
     for (named) |entry| {
         if (std.mem.eql(u8, entry[0], name)) return entry[1];
@@ -173,7 +391,6 @@ fn keycodeFor(name: []const u8) ?c.SDL_Keycode {
 /// real binding instead of a parallel one that can drift from it.
 /// A key plus its modifier mask, as written in a `--script` token.
 pub const Chord = struct { key: c.SDL_Keycode, modifiers: c.SDL_Keymod };
-
 pub fn scriptChord(token: []const u8) ?Chord {
     var rest = token;
     var mod: c.SDL_Keymod = 0;
@@ -185,6 +402,16 @@ pub fn scriptChord(token: []const u8) ?Chord {
             else => return null,
         }
         rest = rest[2..];
+    }
+    // Script users commonly spell shifted letter chords as M-H rather than
+    // M-S-h. Preserve that ergonomic spelling while keeping keycodes in the
+    // same lowercase form SDL reports for both physical key variants.
+    if (rest.len == 1 and rest[0] >= 'A' and rest[0] <= 'Z') {
+        mod |= c.SDL_KMOD_LSHIFT;
+    } else if (std.mem.eql(u8, rest, "pipe")) {
+        mod |= c.SDL_KMOD_LSHIFT;
+    } else if (rest.len == 1 and rest[0] == '|') {
+        mod |= c.SDL_KMOD_LSHIFT;
     }
     return .{ .key = keycodeFor(rest) orelse return null, .modifiers = mod };
 }
@@ -292,6 +519,14 @@ pub const Platform = struct {
         var h: c_int = 0;
         _ = c.SDL_GetWindowSizeInPixels(self.window_ptr, &w, &h);
         return .{ @intCast(@max(w, 0)), @intCast(@max(h, 0)) };
+    }
+
+    /// Copies a status/diagnostic message through SDL's platform clipboard.
+    /// This is called only from pointer input, never from the frame hot path.
+    pub fn setClipboardText(self: *Platform, text: []const u8) bool {
+        const owned = self.allocator.dupeZ(u8, text) catch return false;
+        defer self.allocator.free(owned);
+        return c.SDL_SetClipboardText(owned.ptr);
     }
 
     /// Drains the SDL event queue, appending translated editor events to
@@ -519,6 +754,10 @@ test "key mapping matrix" {
     try expectMap(c.SDLK_RETURN, alt, false, 0, .hunk_accept);
     try expectMap(c.SDLK_KP_ENTER, alt, false, 0, .hunk_accept);
     try expectMap(c.SDLK_BACKSPACE, alt, false, 0, .hunk_reject);
+    try expectMap(c.SDLK_BACKSPACE, ctrl, false, 0, .terminal_control);
+    try testing.expectEqual(@as(u8, 23), mapKey(c.SDLK_BACKSPACE, ctrl, false, 0).?.terminal_control);
+    try expectMap(c.SDLK_W, ctrl, false, 0, .terminal_control);
+    try testing.expectEqual(@as(u8, 23), mapKey(c.SDLK_W, ctrl, false, 0).?.terminal_control);
     try expectMap(c.SDLK_UP, alt, true, 0, null);
     try expectMap(c.SDLK_RETURN, alt, false, 1, null);
     try expectMap(c.SDLK_BACKSPACE, alt, false, 1, null);
@@ -539,8 +778,30 @@ test "key mapping matrix" {
     // swallowed by an active IME composition.
     try expectMap(c.SDLK_S, ctrl, false, 0, .save);
     try expectMap(c.SDLK_S, ctrl, true, 0, null);
+    // Ctrl+V opens visual-block selection: only the plain, non-repeating
+    // chord outside an active IME composition is intercepted.
+    try expectMap(c.SDLK_V, ctrl, false, 0, .modal_visual_block);
+    try expectMap(c.SDLK_V, ctrl, true, 0, null);
+    try expectMap(c.SDLK_V, ctrl, false, 1, null);
+    try expectMap(c.SDLK_V, ctrl | shift, false, 0, null);
+    try expectMap(c.SDLK_V, ctrl | alt, false, 0, null);
+    try expectMap(c.SDLK_V, none, false, 0, null);
     try expectMap(c.SDLK_S, ctrl, false, 1, null);
     try expectMap(c.SDLK_S, none, false, 0, null);
+    // Ctrl+P is terminal history navigation; M-q opens the file picker and
+    // M-w opens the buffer picker. M-o/M-i walk the editor buffer history.
+    try expectMap(c.SDLK_P, ctrl, false, 0, .terminal_control);
+    try testing.expectEqual(@as(u8, 16), mapKey(c.SDLK_P, ctrl, false, 0).?.terminal_control);
+    try testing.expectEqual(harness.InputEvent.run_shell_command, mapKey(c.SDLK_U, c.SDL_KMOD_LALT | c.SDL_KMOD_LSHIFT, false, 0).?);
+    try testing.expectEqual(harness.InputEvent.run_last_shell_command, mapKey(c.SDLK_U, c.SDL_KMOD_LALT, false, 0).?);
+    try expectMap(c.SDLK_P, ctrl | shift, false, 0, .terminal_control);
+    try expectMap(c.SDLK_P, ctrl, true, 0, null);
+    try expectMap(c.SDLK_P, ctrl, false, 1, null);
+    try expectMap(c.SDLK_P, none, false, 0, null);
+    try expectMap(c.SDLK_Q, alt, false, 0, .picker_files);
+    try expectMap(c.SDLK_W, alt, false, 0, .picker_buffers);
+    try expectMap(c.SDLK_O, alt, false, 0, .buffer_history_previous);
+    try expectMap(c.SDLK_I, alt, false, 0, .buffer_history_next);
 
     // Escape dismisses: repeats and IME composition are ignored.
     try expectMap(c.SDLK_ESCAPE, none, false, 0, .completion_dismiss);
@@ -565,6 +826,86 @@ test "key mapping matrix" {
     // Unmapped keys produce nothing (letters arrive as TEXT_INPUT).
     try expectMap(c.SDLK_A, none, false, 0, null);
 }
+test "scheme command mappings and script chords" {
+    const none = c.SDL_KMOD_NONE;
+    const alt = c.SDL_KMOD_ALT;
+    const ctrl = c.SDL_KMOD_CTRL;
+
+    try expectMap(c.SDLK_E, alt, false, 0, .file_tree_toggle);
+    try expectMap(c.SDLK_B, alt, false, 0, .scheme_eval_buffer);
+    try expectMap(c.SDLK_PERIOD, ctrl, false, 0, .scheme_expand_form);
+    try expectMap(c.SDLK_D, alt, false, 0, .scheme_describe);
+    try expectMap(c.SDLK_F, alt, false, 0, .pane_fullscreen);
+    try expectMap(c.SDLK_R, alt, false, 0, .scheme_repl);
+
+    try expectMap(c.SDLK_E, alt, true, 0, null);
+    try expectMap(c.SDLK_E, alt, false, 1, null);
+    try expectMap(c.SDLK_E, alt | ctrl, false, 0, .edit_request);
+    try expectMap(c.SDLK_D, none, false, 0, null);
+
+    try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_E, alt, false, 0).?), std.meta.activeTag(scriptKey("M-e").?));
+    try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_B, alt, false, 0).?), std.meta.activeTag(scriptKey("M-b").?));
+    try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_PERIOD, ctrl, false, 0).?), std.meta.activeTag(scriptKey("C-.").?));
+    try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_D, alt, false, 0).?), std.meta.activeTag(scriptKey("M-d").?));
+    try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_R, alt, false, 0).?), std.meta.activeTag(scriptKey("M-r").?));
+}
+
+test "terminal editing chords retain their shell events" {
+    const ctrl = c.SDL_KMOD_CTRL;
+    const alt = c.SDL_KMOD_ALT;
+
+    // These editor-level mappings are translated back to their control byte
+    // or Meta sequence only when the terminal owns focus. Outside a terminal
+    // they continue to perform their normal Nitro actions.
+    try testing.expectEqual(@as(u8, 1), mapKey(c.SDLK_A, ctrl, false, 0).?.terminal_control);
+    try testing.expectEqual(@as(u8, 2), mapKey(c.SDLK_B, ctrl, false, 0).?.terminal_control);
+    try testing.expectEqual(@as(u8, 4), mapKey(c.SDLK_D, ctrl, false, 0).?.terminal_control);
+    try expectMap(c.SDLK_F, ctrl, false, 0, .find_open);
+    try expectMap(c.SDLK_E, ctrl, false, 0, .edit_request);
+    try expectMap(c.SDLK_B, alt, false, 0, .scheme_eval_buffer);
+    try expectMap(c.SDLK_D, alt, false, 0, .scheme_describe);
+    try expectMap(c.SDLK_F, alt, false, 0, .pane_fullscreen);
+    try expectMap(c.SDLK_BACKSPACE, alt, false, 0, .hunk_reject);
+}
+
+test "word jump bracket mappings and script chords" {
+    const none = c.SDL_KMOD_NONE;
+    const alt = c.SDL_KMOD_ALT;
+    const ctrl = c.SDL_KMOD_CTRL;
+    const shift = c.SDL_KMOD_SHIFT;
+
+    // Meta brackets are non-repeating word-jump events, swallowed by an
+    // active IME; bare brackets remain ordinary text input.
+    try expectMap(c.SDLK_LEFTBRACKET, alt, false, 0, .word_previous);
+    try expectMap(c.SDLK_RIGHTBRACKET, alt, false, 0, .word_next);
+    try expectMap(c.SDLK_LEFTBRACKET, alt, true, 0, null);
+    try expectMap(c.SDLK_RIGHTBRACKET, alt, true, 0, null);
+    try expectMap(c.SDLK_LEFTBRACKET, alt, false, 1, null);
+    try expectMap(c.SDLK_RIGHTBRACKET, alt, false, 1, null);
+    try expectMap(c.SDLK_LEFTBRACKET, alt | ctrl, false, 0, null);
+    try expectMap(c.SDLK_RIGHTBRACKET, alt | ctrl, false, 0, null);
+    try expectMap(c.SDLK_LEFTBRACKET, alt | shift, false, 0, null);
+    try expectMap(c.SDLK_RIGHTBRACKET, alt | shift, false, 0, null);
+    try expectMap(c.SDLK_LEFTBRACKET, none, false, 0, null);
+    try expectMap(c.SDLK_RIGHTBRACKET, none, false, 0, null);
+
+    // Scripted chords resolve through the same key map as live SDL input.
+    try testing.expectEqual(
+        std.meta.activeTag(mapKey(c.SDLK_LEFTBRACKET, alt, false, 0).?),
+        std.meta.activeTag(scriptKey("M-[").?),
+    );
+    try testing.expectEqual(
+        std.meta.activeTag(mapKey(c.SDLK_RIGHTBRACKET, alt, false, 0).?),
+        std.meta.activeTag(scriptKey("M-]").?),
+    );
+    try expectMap(c.SDLK_C, alt, false, 0, .search_open);
+    try expectMap(c.SDLK_C, alt, true, 0, null);
+    try expectMap(c.SDLK_C, none, false, 0, null);
+    try testing.expectEqual(
+        std.meta.activeTag(mapKey(c.SDLK_C, alt, false, 0).?),
+        std.meta.activeTag(scriptKey("M-c").?),
+    );
+}
 
 test "multi-cursor key mappings and script tokens" {
     const ctrl_alt = c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT;
@@ -588,6 +929,11 @@ test "multi-cursor key mappings and script tokens" {
     try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_UP, ctrl_alt, false, 0).?), std.meta.activeTag(scriptKey("C-M-up").?));
     try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_DOWN, ctrl_alt, false, 0).?), std.meta.activeTag(scriptKey("C-A-down").?));
     try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_BACKSPACE, ctrl_alt, false, 0).?), std.meta.activeTag(scriptKey("C-M-backspace").?));
+    // Scripted C-v resolves through the same built-in map.
+    try testing.expectEqual(
+        std.meta.activeTag(mapKey(c.SDLK_V, c.SDL_KMOD_CTRL, false, 0).?),
+        std.meta.activeTag(scriptKey("C-v").?),
+    );
 }
 
 test "updateComposition replaces and clears owned text" {

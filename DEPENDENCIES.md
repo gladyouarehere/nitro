@@ -26,15 +26,19 @@ target/linker recipe; revisit when zig or GCC updates fix the sframe relocation.
 
 ## SDL3
 
-Present as a system package: `pacman -Q sdl3` → **sdl3 3.4.14-1.1**;
-`pkg-config --modversion sdl3` → **3.4.14** (note: the .pc name is lowercase
-`sdl3`; `SDL3` is not registered). Headers at `/usr/include/SDL3/SDL.h`,
-loader entries `libSDL3.so.0` / `libSDL3.so` present in `ldconfig -p`.
-Install command (if missing): `sudo pacman -S sdl3`.
-Consumption in build.zig: **pkg-config system link** — query `sdl3` for
-cflags/link args (`pkg-config --libs sdl3` → `-lSDL3`). Recommendation:
-system package. It is version-pinned by the repo on Arch, boring, and matches
-decision #2; vendored-by-hash is deferred until a reproducibility need exists.
+SDL 3.2.16 is vendored under `vendor/SDL3/` and compiled statically into the
+editor by `build.zig` (config header + wayland protocol generations pinned in
+`vendor/VENDOR.md`). The `sdl3` and `pkgconf` packages are no longer needed to
+build. At runtime the vendored SDL dlopens only what every Wayland desktop
+already ships: `libwayland-client.so.0`, `libwayland-cursor.so.0`,
+`libxkbcommon.so.0`, and (optionally, for screensaver/dialog plumbing)
+`libdbus-1.so.3`.
+
+## Lua 5.4
+
+Lua 5.4.9 is now vendored under `vendor/lua54/src/` and compiled into the
+editor by `build.zig`; `liblua5.4.so` and the `lua54` package are no longer
+required to build. The vendored source is pinned in `vendor/VENDOR.md`.
 
 ## Vulkan
 
@@ -60,15 +64,32 @@ is at `/usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json` and
 the debug renderer picks it up automatically. `vulkan-tools` 1.4.357.0-1.1
 provides `vulkaninfo`.
 
-## tree-sitter
+## tree-sitter and grammar packages
 
-Present as a system package: `pacman -Q tree-sitter` → **tree-sitter
-0.26.9-1.1**; `pkg-config --modversion tree-sitter` → **0.26.9**. Note: no
-`/usr/include/tree-sitter/api.h` on this machine's include path — the runtime
-library is installed but the parser-consumable headers come with the vendored
-source anyway. Strategy (decision #7): **vendored C source pinned by hash in
-`vendor/`**, built through the C interop path; no zig package manager
-dependency. The system package is incidental and not consumed.
+The tree-sitter runtime and C, Python, Scheme, and Clojure grammars are
+vendored and compiled into the editor. The system `tree-sitter` package is
+incidental and not consumed. Python support uses the pinned
+`vendor/tree-sitter-python/` grammar plus the predicate-free query at
+`src/extensions/python/highlights.scm`; the Arch `tree-sitter-python` package
+is installed with the complete language tool set but is not consumed by Python.
+
+## Shipped language tooling
+
+`./install_arch_packages.sh` installs language support as part of its default
+contract, rather than behind opt-in flags. Distro packages provide `clangd` and
+`clang-format`, Ruff and Black, `zls`, `rust-analyzer` and `rustfmt`, `gopls`,
+`lua-language-server`, ShellCheck, Node/npm, and the dynamic tree-sitter grammar
+packages used by the shipped language table. The pinned npm lock installs
+Pyright, TypeScript/JavaScript, JSON, HTML, CSS, YAML, and Bash servers under
+`~/.local/share/nitro/lsp`.
+
+Babashka 1.13.220 is installed from its official static release archive
+(SHA-256 `eb3edd128276f0b6fbdefcb18dc7d42652a95ea409a81b34f08e36b8ac3cbc3c`).
+Chez Scheme 10.4.1 is built from its official source release with X11/curses
+disabled (SHA-256
+`2e74952db7bc177f0c3602e2217a341ba677d733eec4cd7726418c3a4e1ef308`).
+Both live under `~/.local/share/nitro/languages`; evaluator clients and raw REPL
+tabs resolve this managed location before `PATH`.
 
 ## stb_truetype
 
@@ -96,10 +117,10 @@ packages are acceptable with recorded versions (this document is that
 record: sdl3 3.4.14, vulkan-icd-loader 1.4.357, tree-sitter 0.26.9, zig
 0.16.0); a rebuild of this machine or a contributor on a different distro
 re-resolves through the pinned-tarball fallbacks described per section. The
-`vendor/` directory already hosts the Vulkan-Headers tree (pinned: tag
-v1.4.357, SHA-256 recorded in `vendor/VENDOR.md`); tree-sitter and
-stb_truetype join it in Phase 1, landing with SHA-256 pins and no
-package-manager coupling.
+`vendor/` already hosts the Vulkan-Headers tree and the tree-sitter runtime
+plus C/Python/Scheme/Clojure grammars, all pinned by SHA-256 in
+`vendor/VENDOR.md`; `stb_truetype` is also vendored. There is no
+package-manager coupling for these compiled dependencies.
 
 ## Resolution commands
 
@@ -109,7 +130,7 @@ display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
 `--check` reports without installing.
 
 ```sh
-./install_arch_packages.sh              # core + dev packages + GPU ICD
+./install_arch_packages.sh              # editor + all shipped language tooling + GPU ICD
 ./install_arch_packages.sh --check      # report only
 ./install_arch_packages.sh --with-zig   # + pinned, sha256-verified zig 0.16.0
 ./install_arch_packages.sh --with-ime   # + fcitx5 (risk #9 IME verification)
@@ -117,21 +138,25 @@ display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
 
 Package set and the reason each one is needed:
 
-| Package | Why |
-|---|---|
-| `sdl3` | `build.zig` `linkSystemLibrary("SDL3")`, headers `/usr/include/SDL3` |
-| `vulkan-icd-loader` | `linkSystemLibrary("vulkan")` → `libvulkan.so` |
-| `pkgconf` | zig's `linkSystemLibrary` resolves through pkg-config |
-| `ttf-dejavu` | default `font_path` (see Fonts section) |
-| `nvidia-utils` / `vulkan-radeon` / `vulkan-intel` | the Vulkan ICD; without one, no device is found. `vulkan-swrast` is the software fallback |
-| `glslang` | graphics/compute shader regen → pinned `.spv` blobs (AGENTS.md) |
-| `vulkan-validation-layers` | debug renderer enables the layer automatically |
-| `vulkan-tools` | `vulkaninfo`, driver-matrix checks (risk #5) |
+Editor build requirements: **zig 0.16.0 and a font** (`ttf-dejavu`). SDL3, Lua,
+tree-sitter and stb are vendored and compiled from `vendor/`. The full
+provisioner also installs Clang and Make to build its pinned Chez runtime.
 
-Deliberately NOT packages: `vulkan-headers` and stb_truetype are vendored and
-hash-pinned in `vendor/`; tree-sitter is consumed as vendored source in Phase 3;
-no C toolchain is required because zig compiles `src/text/stb_impl.c` itself and
-links against its own bundled glibc (see the linker note below).
+Runtime requirements (the machine's, not shippable): the Vulkan loader
+(`libvulkan.so.1` — dlopened at startup, also pulled in by any GPU driver
+package), a GPU driver ICD, and the Wayland compositor stack
+(`libwayland-client.so.0`, `libwayland-cursor.so.0`, `libxkbcommon.so.0`,
+`libdbus-1.so.3` — dlopened by vendored SDL at runtime, present on every
+Wayland desktop).
+
+Dev-only: `glslang` (shader regen), `vulkan-validation-layers` (debug layer),
+`vulkan-tools` (vulkaninfo). Language packages are runtime/editor tooling, not
+optional development extras.
+
+Deliberately NOT packages: `vulkan-headers`, stb_truetype, the tree-sitter
+runtime, Lua 5.4, and SDL3 are vendored and hash-pinned in `vendor/` and
+compiled by zig itself. Clang and Make are installed for the pinned Chez
+runtime build; the editor links against zig's bundled glibc (see below).
 
 NVIDIA caveat: `nvidia-utils` ships the Vulkan ICD but **not** the kernel
 module; the matching module package (`nvidia-open-dkms`, `nvidia-dkms`, …) is
@@ -148,6 +173,14 @@ RESOLVED (2026-09-04): build.zig pins the default target to glibc 2.43
 (`std.Target.Query.glibc_version`) so Zig substitutes its bundled glibc for
 host crt files; `-Dtarget` override still wins. The editor links SDL3 +
 Vulkan + stb and runs (see PROGRESS.md 2026-09-04 platform entry).
+
+**Current host ABI note (2026-09-09):** this machine has glibc 2.44 while
+Zig 0.16.0's bundled target stubs stop at glibc 2.43. The remaining system
+SDL3/Vulkan libraries may carry newer versioned references, so `build.zig`
+enables `linker_allow_shlib_undefined` on the compile steps; the host dynamic
+loader resolves those references at runtime. Lua 5.4 is vendored and no longer
+depends on `liblua5.4.so`. A deployment target still needs compatible system
+graphics libraries until the planned SDL3/Wayland/Vulkan source migration lands.
 
 ## Verification transcript
 

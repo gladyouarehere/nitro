@@ -16,7 +16,7 @@ local function tree_sitter(name)
   }
 end
 
-language("python", { ".py", ".pyi" }, { "pyright-langserver", "--stdio" }, tree_sitter("python"))
+language("python", { ".py", ".pyi" }, { "pyright-langserver", "--stdio" }, { grammar = "builtin:python" })
 language("typescript", { ".ts", ".mts", ".cts" }, { "typescript-language-server", "--stdio" })
 language("typescriptreact", { ".tsx" }, { "typescript-language-server", "--stdio" })
 language("javascript", { ".js", ".mjs", ".cjs" }, { "typescript-language-server", "--stdio" }, tree_sitter("javascript"))
@@ -34,3 +34,5 @@ language("rust", { ".rs" }, { "rust-analyzer" }, tree_sitter("rust"))
 language("go", { ".go" }, { "gopls" })
 language("lua", { ".lua" }, { "lua-language-server" }, tree_sitter("lua"))
 language("markdown", { ".md", ".markdown" }, {}, tree_sitter("markdown"))
+language("scheme", { ".scm", ".ss", ".sls" }, {}, { grammar = "builtin:scheme" })
+language("clojure", { ".bb", ".clj", ".cljs", ".cljc" }, {}, { grammar = "builtin:clojure" })

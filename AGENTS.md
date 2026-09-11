@@ -1,4 +1,4 @@
-# nitro — Agent Handbook
+	# nitro — Agent Handbook
 
 **nitro** is a Linux-first, GPU-owned, AI-native code editor: Zig + SDL3 (window/input/IME) + raw Vulkan (rendering).
 Mission: make Cursor look like software from 20 years ago. Fluid streaming AI edits, <5ms p99 input-to-photon,
@@ -50,11 +50,11 @@ every layer owned by us. Full context: **GOAL.md** (what to build, why, decision
 Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without installing):
 
 ```sh
-./install_arch_packages.sh              # core + dev packages, auto-detects the GPU's Vulkan ICD
+./install_arch_packages.sh              # editor, every shipped language tool, and auto-detected GPU ICD
 ./install_arch_packages.sh --check      # report prerequisite state only
 ./install_arch_packages.sh --with-zig   # also install pinned zig 0.16.0 (sha256-verified tarball)
 ./install_arch_packages.sh --with-ime   # also install fcitx5, for IME/CJK verification (risk #9)
-./install_arch_packages.sh --with-languages # also install shipped tree-sitter grammars/queries
+# --with-lsp and --with-languages remain accepted as compatibility no-ops
 ```
 
 ```sh
@@ -65,6 +65,7 @@ zig build test                   # unit tests (use --summary all — silent on s
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
 ./zig-out/bin/nitro run --vim                    # start in modal (vim-style) editing
 ./zig-out/bin/nitro run --frames N --script "C-p|type:ve.c|enter|wait:20"  # scripted keys, one action per presented frame
+./zig-out/bin/nitro run --frames N --script "click:80,190|down:470,240|move:390,240|up:390,240" # pointer gestures in logical window coordinates
 ./zig-out/bin/nitro run --frames N --capture out.png [--capture-frame M]   # write a presented frame as a PNG, read back from the swapchain
 ./zig-out/bin/nitro run --frames 900 --zoom 2.75 --type "…"  # fractional analytic-outline zoom smoke
 ./zig-out/bin/nitro run --frames 900 --hdr auto --type "…"   # scRGB HDR swapchain when the surface offers one (silently SDR otherwise)
@@ -85,7 +86,9 @@ zig build test                   # unit tests (use --summary all — silent on s
 ./zig-out/bin/nitro logout openrouter|chatgpt|claude   # remove one browser-login credential
 ./zig-out/bin/nitro auth                              # show browser-login status without exposing tokens
 ./tools/lsp/install.sh                           # install the pinned npm language servers into ~/.local/share/nitro/lsp
+./tools/languages/install.sh                     # install pinned Babashka + Chez into ~/.local/share/nitro/languages
 ./tools/lsp/test.sh [--download] [--strict]      # every configured server against a fixture; SKIP for ones not installed
+./tools/lsp/test-python.sh [--download] [--strict] # Python syntax/semantic diagnostics, hover, and save-time formatting
 ./zig-out/bin/sidecar                            # stdio JSON-lines AI daemon, protocol v1 (src/ai) — driven by the editor; probe manually by piping JSON lines
 ```
 
@@ -95,20 +98,94 @@ scroll-follow brings it into view.
 
 Keybinds (interactive): arrows move the cursor (Up/Down keep the byte column); Ctrl+Alt+Up/Down add a cursor on the adjacent line at the same byte column, and Ctrl+Alt+Backspace removes the newest secondary cursor. While multiple cursors exist, ordinary typing, deletion, newline, movement and Home/End apply to every cursor; undo/redo remains one transaction.
 Mouse input: left-click places the caret, left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
-Ctrl+= / Ctrl+- / Ctrl+0 scale the font at runtime (exact outlines, no re-upload);
-Ctrl+P opens the fuzzy file picker and Alt+X (M-x) the command palette — inside
+Click and drag columns use the editor pane's font scale and convert logical mouse coordinates to drawable pixels once; shared chrome sizing never affects text hit testing.
+Ctrl+= / Ctrl+- / Ctrl+0 scale the current pane's font at runtime (exact outlines, no re-upload);
+hold Shift with those chords to scale every pane and the shared tabs/status/overlay chrome in the
+active workspace;
+Meta+Q opens the fuzzy file picker and Alt+X (M-x) the command palette — inside
 either, Ctrl+P/Ctrl+N and the arrows move the selection, Enter accepts, Escape
-closes. Ctrl+Space requests a ghost completion, Tab accepts, Escape dismisses;
+closes. In the file picker, Enter on a non-empty query with no existing match
+creates that filename and opens the empty file. Ctrl+Space requests a ghost completion; Tab accepts it when visible and otherwise inserts
+literal tabs. `editor.settings.tab_width` sets their display width (1..16, default 4),
+and a language's `tab_width` overrides it. Python Enter and normal-mode `o` use
+logical statement structure, preserving the complete indentation even when the
+caret is inside its prefix; suite colons add one tab. Escape dismisses;
 Ctrl+F opens the non-modal find bar; typing highlights literal matches and
 shows the current/total count, Enter advances with wraparound, Up moves to the
 previous match, and Escape or Ctrl+F closes it while keeping the current match selected.
+M-c opens a project-wide text search in the same picker window (native Zig scan —
+no external grep): rows are `path:line: text` streamed in while the search runs,
+and Enter opens the hit's file at its line. M-[ and M-] jump to the previous or
+next whole-word occurrence of the word under the cursor, wrapping; while an AI
+timeline is visible the same chords scrub the timeline instead.
+For `.py` and `.pyi`, syntax highlighting uses the vendored Python grammar and
+the managed Pyright server. The first Python file opened in a Nitro session
+starts a background provisioning pass for Pyright, Ruff, and Black when they are
+missing; the editor remains interactive while it runs, and the server starts
+automatically when ready. In M-x, `lsp status` reports startup/readiness,
+`lsp restart` reopens the configured server, and `lsp goto definition` requests
+the current symbol's definition. `./install_arch_packages.sh` remains the
+one-command fresh-machine setup for all shipped servers, formatters, grammars,
+and evaluator runtimes.
+LSP diagnostics also appear as a compact toast with severity, line, and
+message, so a syntax error is actionable even when its underline is off-screen.
+Status toasts are a banner at the top right under the buffer tabs, carrying a
+red or yellow severity stripe and border for LSP diagnostics; they fade after
+about three seconds, drag-selecting their text copies the selection, and the
+copy glyph copies the complete message.
+Diagnostic underlines paint errors over overlapping warnings. For Python's
+undefined-statement-head plus missing-separator recovery (e.g. `reurn x + y`),
+the view prioritizes the undefined name and hides secondary unused-expression
+and same-function missing-return underlines. Full server diagnostics remain
+intact; unrelated return-type errors and warnings are not disabled. Zero-width
+diagnostics at line ends and on empty lines draw a visible error tick. Python's
+syntax worker also publishes missing/error nodes independently of LSP readiness.
+Multiple Nitro processes may open the same file writable. Saves acquire a short-lived
+per-file lock only for the atomic WAL/checkpoint; a concurrent save reports a
+non-modal conflict without discarding local text. External saves are adopted
+automatically within the file-follow interval, with one undo step and no prompt.
+The Meta-e file tree reserves its sidebar width from the document viewport, so text, carets, selection geometry, and mouse hit testing begin to its right. Its top row contains only `Meta-e`, followed by side-by-side SSH and Docker connection tiles; clicking one opens a bounded target prompt. Below those tiles are icon-only new-file/new-directory controls and split back/forward navigation controls. Tree rows use indented names without decorative icons; clicking a directory expands/collapses it, double-clicking opens it, and clicking a file opens that file. The visible count is a `<count> Files` footer. Hovering a row highlights it. The creation controls open a centered filename prompt with Ctrl+A/B/D/E/F readline editing; M-q also creates a missing filename on Enter. The tree's right divider has a forgiving grab area and can be dragged between bounded widths; its initial width follows the longest scanned name. The file picker and command palette are true overlays drawn over the document's top rows without reflowing editor text.
+Interactive sessions hide the top performance strip to keep editor space clear. Scripted `run --frames N` sessions retain it for deterministic captures and diagnostics; exit-time `RunStats` remain available for automated checks. The bottom bar contains only spaced workspace chips on the left, local time on the right, and the current basename centered when those edge groups leave room. Top buffer tabs have padded labels, explicit boundaries, an active underline, and ellipses for clipped names or overflow.
+Meta+W opens the same fuzzy picker over open buffers; Meta+O and Meta+I move backward and forward
+through the visited-buffer history. Meta+1…9 switches editor workspaces. A workspace's first visit deep-clones the
+current pane tree; later switches restore its own split geometry, focused pane,
+fullscreen state, layout undo history, file-tree presentation, selected terminal
+tab, terminal visibility/focus, and pane-local font scales. Pane mutations never cross workspace slots.
+`M-x switch workspace` opens the same nine-slot selector. Ctrl+T creates a terminal
+tab; terminal and clean-buffer closing remains available from M-x. M-m opens
+the detected `$SHELL` (falling back through installed shells), focuses its terminal
+pane, and draws a terminal caret there. Meta+Q, M-x, and Meta-e are Nitro
+commands; shell line editing chords Ctrl+A/B/D/E/F and Meta+B/D/F/Backspace are
+forwarded to the focused terminal, while workspace switching, pane focus, and
+history in the fuzzy picker before starting the command in a bash terminal;
+M-u runs `run-last-shell-cmd` immediately. In the M-U history picker, Enter or
+Tab on a listed command picks it into the editable query instead of running it —
+modify it (e.g. a different filename) and Enter again submits; Enter on the
+already-picked text runs it directly.
+focus back to it.
 Ctrl+S explicitly saves a file-backed session (Ctrl+E requests a streamed AI edit of the
 cursor's current line; live sidecar session required — `--ai-provider`/`--ai-model`/`--ai-base-url`
 as with completions). Once its post-stream hunk review
 appears, Alt+Up selects the previous hunk, Alt+Down selects the next hunk, Alt+Enter accepts the
 selected hunk, and Alt+Backspace rejects it.
+While an AI request or streamed edit is visible, Alt+[ and Alt+] scrub the bounded
+workspace timeline shown in the right panel; scrubbing changes presentation only.
+In Vim normal/visual mode, `>>` and `<<` indent or outdent complete lines by one
+literal tab. Tabs are one caret/deletion step regardless of their display width.
+Python converts leading spaces consistently to tabs on editing through a separate
+undoable transaction; multiline literal contents are preserved. Ctrl-Backspace/
+Meta-Backspace outdent one unit within indentation and delete a word in text.
 
-Extensions (2026-09-08): `src/editor/extensions.zig` runs one Lua 5.4 state for
+Scheme (`.scm`, `.ss`, `.sls`): the command palette evaluates the form at the
+cursor or the buffer, Ctrl+. macroexpands the form, M-d describes the symbol at
+the cursor, and M-r opens a raw Chez REPL terminal tab. Evaluation runs in one
+stateful crash-isolated Chez child; results fade in beside the source line and
+are dropped when the document changes.
+Clojure/Babashka (`.clj`, `.cljs`, `.cljc`, `.bb`): the command-palette form /
+buffer actions plus Ctrl+./M-d use one stateful crash-isolated `bb` child (falling back to `clojure`
+or `clj` when configured), and M-r opens `bb repl`. The Clojure evaluator
+supports definitions, macroexpand, symbol describe, completion, captured
+stdout, and generation-anchored inline results.
 configuration and explicit editor events — never on the frame path, never in
 drawing. `src/editor/extensions.lua` is the whole public API (`editor.settings`,
 `editor.command`, `editor.bind`, `editor.on`, `editor.language`), documented for
@@ -122,13 +199,19 @@ out of a runaway callback instead of hanging the editor. Only
 directory never executes code. Language packages live in `src/extensions/`;
 `src/extensions/languages.lua` carries the 20 shipped language/server entries and
 `src/extensions/c/highlights.scm` the C highlight query the core used to embed.
+Format on save: explicit saves and scripted batch-driver saves run
+`clang-format` for C/C++, `ruff format` (falling back to `black`) for Python,
+and `rustfmt` for Rust. Python tooling is auto-provisioned on first Python open;
+a missing or failing formatter never discards the buffer, and the original
+bytes are saved.
 
 Buffers (2026-09-08): `src/editor/buffers.zig` holds every file the session has
 opened but is not showing — each with its own `EditorState` (text, undo history,
 cursors), highlighter, journal and modified flag. Opening a file swaps those
 wholesale, so switching away from unsaved work no longer refuses or discards it;
-`Ctrl+Shift+B`, `:buffers`/`:ls`, and `:bn`/`:bp` reach the list, and quitting
-warns while any buffer is modified. A language server is re-pointed with
+`Meta+W` opens the same fuzzy buffer picker, `Meta+O`/`Meta+I` walk its visited
+history, and `Ctrl+Shift+B`, `:buffers`/`:ls`, and `:bn`/`:bp` remain compatible
+access paths. Quitting warns while any buffer is modified. A language server is re-pointed with
 didClose/didOpen when the new file uses the same server command (`serverServes`)
 and only restarted when it does not.
 
@@ -185,10 +268,10 @@ mutating `worker_base_hash` from the frame thread would be a data race — so cr
 reload recovers from what the file actually holds. `run --file` reports `external_reloads=N` when it
 happened.
 
-Modal editing (2026-09-06): `--vim`, or "toggle modal editing" in the palette.
+Modal editing (2026-09-06): Nitro starts in vim-style modal editing by default; `--vim` remains an explicit
+affirmation, and "toggle vim mode" (also kept as "toggle modal editing") in the palette switches it at runtime.
 `src/editor/modal.zig` is a pure state machine — keys in, `Effect`s out — so
 every motion, operator and count is tested against a plain string, and the
-runner applies each effect through the command layer like any other mutation.
 Implemented: normal/insert/visual/visual-line/command-line modes; motions
 `h j k l w b e 0 ^ $ gg G` with counts; the `d`/`c`/`y` operators over those
 motions plus their doubled line forms (`dd`, `cc`, `yy`); `x D C Y`; `p`/`P`
@@ -200,13 +283,15 @@ Added 2026-09-08: text objects (`iw aw i( a{ i" …`, so `ciw`/`daw`/`di(` work)
 with counts that multiply an operator count; `f`/`F`/`t`/`T` with `;`/`,`;
 `r`; `s`/`S`/`X`; `/` and `?` search with `n`/`N` and `*`/`#`; `J`; and `%`.
 
-The selection lives in `EditorState.selection_anchor` — one offset that any
-mutation clears — not in the modal engine, so the view has one place to read
-and a future non-modal selection uses the same field. The engine only says when
-to set and drop it. What the view HIGHLIGHTS is `Modal.highlightRange`, the
-same range the operators consume: vim's visual range includes the character
-under the cursor, and drawing the raw anchor↔cursor span would show one
-character less than `d` removes.
+The selection lives in `EditorState.selection_anchor` — a compatibility offset
+cache backed by a persistent rope anchor — not in the modal engine, so the view
+has one place to read and a future non-modal selection uses the same field. The
+engine only says when to set and drop it. Edits still dismiss their live
+selection; undo restores a selection consumed by that edit, while a selection
+made afterward follows both rope endpoints through an undo. What the view
+HIGHLIGHTS is `Modal.highlightRange`, the same range the operators consume:
+vim's visual range includes the character under the cursor, and drawing the
+raw anchor↔cursor span would show one character less than `d` removes.
 
 Text crispness (2026-09-06): exact analytic coverage is geometrically right and
 visually soft — without grid-fitting, a 1.5px stem at a fractional position
@@ -335,10 +420,9 @@ nitro/
 ├── AGENTS.md          # this file
 ├── GOAL.md            # spec + roadmap
 ├── PROGRESS.md        # work log
-├── HANDOFF.md         # restart handoff note (deletable)
 ├── DEPENDENCIES.md    # measured host deps + linker recipe
 ├── install_arch_packages.sh  # provision an Arch host (pacman deps + pinned zig)
-├── vendor/            # hash-pinned: Vulkan-Headers, stb_truetype, tree-sitter + tree-sitter-c (see vendor/VENDOR.md)
+├── vendor/            # hash-pinned: Vulkan-Headers, stb_truetype, tree-sitter + C/Python/Scheme/Clojure grammars (see vendor/VENDOR.md)
 ├── src/
 │   ├── main.zig       # dispatch: default=editor, run, stream, ghost, replay, version
 │   ├── core/          # headless harness: input queue → editor core → display list; SPSC primitive; math.zig (Vec3/Mat4/Camera)
@@ -347,9 +431,12 @@ nitro/
 │   ├── text/          # stb_truetype outline extraction, identity shaper, line layout
 │   ├── ui/            # solid + analytic-glyph batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
-│   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (Ctrl+P / M-x), palette.zig
-│   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI client). `setDocument`
+│   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (M-q / M-x), palette.zig,
+│   │                  #   terminal.zig + terminal_runtime.zig, python_env.zig + python_tools.zig, formatter.zig
+│   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI, Scheme, and Clojure clients). `setDocument`
 │   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
+│   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client
+│   ├── clojure/       # stateful Babashka/Clojure evaluator script and worker-thread client
 │   └── ai/            # sidecar protocol + editor-side sidecar client (Phase 4)
 └── sidecar/           # AI sidecar binary (Phase 4)
 ```

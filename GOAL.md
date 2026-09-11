@@ -200,8 +200,9 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - [x] Text rendering fixed: `font_px` is the em, monospace default face (2026-09-06 — see PROGRESS.md)
 - [x] Vertical cursor movement (arrow keys, byte-column preserving) (2026-09-06)
 - [x] Status bar: file, modified marker, cursor position, line count, font size, mode (2026-09-06)
-- [x] Runtime font scaling, Ctrl+= / Ctrl+- / Ctrl+0 (2026-09-06)
-- [x] Fuzzy file picker on Ctrl+P, over a cached recursive scan (2026-09-06)
+- [x] Runtime font scaling, Ctrl+= / Ctrl+- / Ctrl+0 scoped to the active pane, with Shift applying
+      the same scale to every pane and shared chrome in the active workspace (2026-09-10)
+- [x] Fuzzy file picker on M-q, over a cached recursive scan (2026-09-06; key revised 2026-09-10 — see PROGRESS.md)
 - [x] Command palette on M-x over a named-command table (2026-09-06)
 - [x] Vim-style modal editing: normal/insert/visual/command-line, motions, operators, registers, `:w`/`:q` (2026-09-06)
 - [x] Selection model (`EditorState.selection_anchor`) + visual/visual-line mode with a rendered highlight (2026-09-06)
@@ -215,7 +216,7 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - [x] Bindless descriptor path (2026-09-06; buffer-device-address resource table — zero descriptor sets, pools or set layouts; shaders dereference 64-bit pointers pushed with the screen transform — see PROGRESS.md)
 - [x] 3D capability: depth-tested pipeline + camera; demo 3D codebase-graph view (proof of headroom) (2026-09-06; reverse-Z depth pass as a per-pass toggle, camera math in `core/math.zig`, `nitro graph` renders the scanned source tree with 2D labels composed over it — see PROGRESS.md)
 - [x] Multi-cursor on rope snapshots (2026-09-07; right-gravity rope anchors, one transaction across all cursors, Ctrl+Alt+Up/Down add adjacent-line cursors, Ctrl+Alt+Backspace removes the newest secondary cursor)
-- [ ] Agent workspace view: "what the AI is looking at" live visualization, diff timeline scrubbing
+- [x] Agent workspace view: "what the AI is looking at" live visualization, diff timeline scrubbing (2026-09-09)
 
 ### Phase 6 — Editor depth (gaps found by using it; none are blocked)
 
@@ -228,17 +229,22 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       transaction, and spring-driven fractional wheel scrolling (2026-09-07)
 - [x] Goal column across vertical movement — vertical moves retain the intended byte column
       across short lines and restore it when a later line permits it (2026-09-09)
-- [ ] Visual block mode (`Ctrl+V`) — needs a rectangular selection, a different shape from the
-      single byte range everything (including multi-cursor) is built on
+- [x] Visual block mode (`Ctrl+V`) — rectangular line/byte-column selection with
+      newline-excluding multi-range d/c/y/x operations and block highlighting (2026-09-09)
 - [x] Multiple open buffers: every opened file keeps its own text, undo history, cursor, journal
-      and modified flag in `editor/buffers.zig`; `Ctrl+Shift+B`, `:buffers`/`:ls` and `:bn`/`:bp`
-      switch between them and unsaved work survives the switch (2026-09-08)
+      and modified flag in `editor/buffers.zig`; `M-w` opens the same fuzzy picker,
+      `M-o`/`M-i` walk its visited-buffer history, and `Ctrl+Shift+B`, `:buffers`/`:ls` and
+      `:bn`/`:bp` switch between them and unsaved work survives the switch (2026-09-10;
+      key revision — see PROGRESS.md)
+- [x] Stable buffer tab positions across file switches; Tab inserts spaces to the next four-column
+      stop when no ghost is visible, and Python Enter/normal-mode `o` preserve leading whitespace
+      plus one block level after `:` (2026-09-10)
 - [x] Spawn a language server when a file is opened into a session that started without one; a
       running server is re-pointed when the new file uses the same server command and replaced when
       it does not (2026-09-08)
-- [x] Re-take a session lock without restarting — read-only buffers retry the kernel-validated
-      flock during file checks and buffer switch-in, adopt changed/recovered bytes safely, and
-      become editable when the prior owner exits (2026-09-09)
+- [x] Multiple writable sessions per file: each instance edits in memory,
+      save-time locking serializes atomic checkpoints, and save conflicts remain
+      non-modal without discarding local text (2026-09-10)
 - [x] Follow external writes: anything that rewrites an open file — another nitro, an agent, a
       formatter, `git checkout` — is adopted within ~250ms as one undoable transaction, with no
       prompt, in the foreground buffer and on switch-in for background ones (2026-09-08)
@@ -250,18 +256,80 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       input, and p99 input→submit improved rather than regressed (2026-09-08)
 - [x] Skip the layout and batch build too when idle — a pre-layout state fingerprint skips
       both stages when the displayed state is unchanged (2026-09-09)
-- [x] Background file scan for the picker — Ctrl+P opens immediately while a bounded worker
+- [x] Background file scan for the picker — M-q opens immediately while a bounded worker
       scan streams deterministic chunks into the cached result list (2026-09-09)
 - [x] Incremental `textDocument/didChange` — negotiated incremental sync uses strict UTF-16
       range mapping and falls back to full text when a change cannot be mapped (2026-09-09)
 - [x] Answer the server→client LSP requests that matter — `workspace/configuration` and
       `window/workDoneProgress/create`; anything else still gets MethodNotFound (2026-09-08)
-- [ ] Selection survives undo — it is cleared by every transaction today, which is what lets it be
-      a plain offset; a surviving selection needs the rope anchors decision #17 already provides
+- [x] Selection survives undo — the selection origin is backed by a persistent rope anchor; edits
+      still dismiss their live selection, undo restores a consumed selection and preserves a live
+      selection while both endpoints follow the undone bytes (2026-09-10)
 - [x] `Ctrl+R` as redo in normal mode (2026-09-08)
 - [ ] Grid-fitting or hinting for small text — deliberately absent (exact outlines at fractional
       positions is the point), with `--text-sharpen` as the measured lever. Revisit only if the
       sharpening dial stops being enough
+
+### Phase 6.1 — Workspace surfaces and language depth
+
+- [x] Persistent split-pane layout: vertical/horizontal splits, directional focus
+      (`M-hjkl`), directional swaps (`M-HJKL`), fullscreen (`M-f`), close/reopen,
+      and bounded undo/redo of layout state (2026-09-09)
+- [x] VS Code-style file tree model and sidebar toggle (`M-e`), with bounded
+      worker-fed scans, deterministic sorting, click expansion, selection, file
+      open integration, parent/forward directory history, and icon-only creation
+      controls (2026-09-10)
+- [x] Bottom terminal surface (`M-m`) with real Linux PTY sessions, bounded
+      sanitized scrollback, terminal tabs (`Ctrl-T`; clickable tab strip),
+      immediate redraw on PTY output, detected-shell startup, visible terminal
+      focus/caret handoff, shell line-editing chords, global editor shortcuts, and
+      lifecycle teardown outside the frame path (2026-09-10; key routing revised —
+      see PROGRESS.md)
+- [x] Contextual AI surfaces: current-line inline requests (`Ctrl-K`), right chat
+      pane (`Ctrl-L`), bounded generation-tagged project context, streamed chunks,
+      stale-request rejection, and transaction-only inline application (2026-09-09)
+- [x] Python environment discovery for uv, `.venv`, `venv`, and global interpreters;
+      pyright/pylsp selection, stdio startup, completion, and F12 goto-definition
+      navigation with UTF-16 range conversion; missing Pyright is provisioned in
+      the background when the first Python file opens (2026-09-10)
+- [x] SSH and Docker workspace targets with safe argv construction, path mapping,
+      bounded worker request/response queues, and explicit remote file operations
+      (2026-09-09)
+- [x] Chez Scheme live environment: vendored tree-sitter grammar/highlights,
+      crash-isolated stateful evaluator, form/buffer evaluation, macroexpand,
+      symbol describe, raw REPL terminal tab, and generation-anchored inline
+      results (2026-09-09)
+- [x] Clojure/Babashka live environment: vendored tree-sitter grammar/highlights,
+      crash-isolated stateful `bb`/Clojure evaluator, form/buffer evaluation,
+      macroexpand, symbol describe, captured stdout, raw REPL terminal tab, and
+      generation-anchored inline results for `.clj`, `.cljs`, `.cljc`, and `.bb`
+      files (2026-09-09)
+- [x] Format on explicit save for C/C++ (`clang-format`), Python (`ruff` with
+      `black` fallback), and Rust (`rustfmt`), preserving one undoable buffer
+      transaction and saving original bytes when no formatter is available or
+      formatting fails; Python formatters are provisioned on first Python open
+      (2026-09-10)
+- [x] One-command Arch/CachyOS provisioning installs every server, formatter,
+      dynamic grammar, and evaluator runtime used by the shipped language table;
+      managed npm, Babashka, and Chez tools are resolved without PATH edits
+      (2026-09-10)
+- [x] Workspace chrome reserves document space: the `M-e` tree owns a
+      horizontal sidebar with SSH/Docker connect tiles, icon-free rows, a
+      count footer, icon-only create controls, expandable directories, and
+      back/forward navigation; picker/palette overlays do not
+      reflow text; the minimal bottom bar contains spaced workspaces, centered
+      basename when space permits, and right-aligned time; buffer tabs expose
+      padded boundaries and truncation; shared tabs, status, and overlays retain
+      fixed chrome metrics during pane-local zoom and follow workspace-wide zoom
+      (2026-09-10; key/scale revision — see PROGRESS.md)
+- [x] Nine editor workspaces (`M-1..9`, command-palette selector) with first-visit
+      pane-tree cloning and independently owned split geometry, focus, fullscreen
+      state, layout history, file-tree presentation, terminal selection, and
+      terminal visibility/focus plus pane-local font scales (2026-09-10)
+- [x] Deterministic Python editing depth: vendored tree-sitter-python grammar and
+      predicate-free highlights, managed Pyright installation/startup, and
+      discoverable M-x commands for LSP status, restart, and goto-definition
+      (2026-09-10)
 
 ### Verification debt (things claimed but not proven on this host)
 
@@ -287,7 +355,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
   see PROGRESS.md), but discovery, distribution, sandboxed third-party code and versioning do not
 - Huge-file (GB-scale) lazy loading — sum-tree handles it structurally; mmap/streamed loading is later
 - Accessibility (AT-SPI/screen readers) — tracked as future work, deliberately not silently ignored
-- Multi-window, remote/SSH editing — after v0.1
+- Multi-window editing and remote collaboration/multi-user synchronization (SSH/Docker
+  workspace access is now part of Phase 6.1, REVISED 2026-09-09 — see PROGRESS.md)
 
 ## Editor v0.1 — definition of done
 

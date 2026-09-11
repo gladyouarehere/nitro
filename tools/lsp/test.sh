@@ -14,12 +14,16 @@ for argument in "$@"; do
   esac
 done
 
-export PATH="$PWD/tools/lsp/node_modules/.bin:$PATH"
+managed_bin="${XDG_DATA_HOME:-$HOME/.local/share}/nitro/lsp/node_modules/.bin"
+export PATH="$PWD/tools/lsp/node_modules/.bin:$managed_bin:$PATH"
 zig build -Doptimize=ReleaseFast || exit 1
 
 # fixture : server binary the language table asks for : feature to verify.
 checks=(
   "bad.py:pyright-langserver:diagnostics"
+  "python_advanced.py:pyright-langserver:hover"
+  "python_diagnostics.py:pyright-langserver:diagnostics"
+  "python_syntax_errors.py:pyright-langserver:diagnostics"
   "bad.ts:typescript-language-server:diagnostics"
   "bad.tsx:typescript-language-server:diagnostics"
   "bad.js:typescript-language-server:diagnostics"

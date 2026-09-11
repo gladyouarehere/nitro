@@ -43,6 +43,17 @@ function editor._invoke(name, context, is_event)
   end
   return pending
 end
+-- Surface commands are intentionally routed back through the host's bounded
+-- InputEvent table; Lua never mutates pane, terminal, or chat state directly.
+editor.command("inline ai prompt", function() editor.run("inline ai prompt") end)
+editor.command("chat", function() editor.run("chat") end)
+editor.command("toggle file tree", function() editor.run("toggle file tree") end)
+editor.command("toggle terminal", function() editor.run("toggle terminal") end)
+editor.command("new terminal tab", function() editor.run("new terminal tab") end)
+editor.command("fullscreen pane", function() editor.run("fullscreen pane") end)
+editor.command("split pane vertical", function() editor.run("split pane vertical") end)
+editor.command("split pane horizontal", function() editor.run("split pane horizontal") end)
+editor.command("close pane", function() editor.run("close pane") end)
 -- Trusted, explicitly installed local packages. No project directory auto-loading.
 function editor._load_config()
   local root = os.getenv("XDG_CONFIG_HOME") or ((os.getenv("HOME") or "") .. "/.config")

@@ -1,4 +1,4 @@
-//! editor/picker — the overlay list behind Ctrl+P (files) and M-x (commands).
+//! editor/picker — the overlay list behind M-q (files) and M-x (commands).
 //!
 //! One widget, two sources. It owns a query string, a set of entries, and a
 //! ranked view of them; everything else (drawing, key bindings, what an
@@ -13,7 +13,7 @@
 //!
 //! Phase 6: the file list arrives in the background. `FileScan` walks the
 //! tree on a worker thread and hands the picker bounded chunks through the
-//! core SPSC ring (`src/core/spsc.zig`), so Ctrl+P opens immediately on the
+//! core SPSC ring (`src/core/spsc.zig`), so M-q opens immediately on the
 //! cached/incoming results and a scan-count status line shows progress.
 //! Every chunk carries a generation tag; a superseded scan's chunks are
 //! dropped by comparing tags (risk #6), never by assumption. The walk itself
@@ -24,7 +24,7 @@ const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
 const spsc = @import("../core/spsc.zig");
 
-pub const Kind = enum { files, buffers, commands };
+pub const Kind = enum { files, buffers, commands, workspaces, shell_commands, search };
 
 pub const Entry = struct {
     /// Matched and displayed.
@@ -48,6 +48,8 @@ pub const Picker = struct {
     ranked: std.ArrayList(Ranked) = .empty,
     /// Index into `ranked`, not into `entries`.
     selected: usize = 0,
+    /// Index into `ranked` under the pointer, independent of keyboard selection.
+    hovered: ?usize = null,
     /// First visible row, so the selection can move past the window.
     scroll: usize = 0,
 
@@ -82,16 +84,18 @@ pub const Picker = struct {
         self.kind = kind;
         self.open = true;
         self.selected = 0;
+        self.hovered = null;
         self.scroll = 0;
         try self.refilter();
     }
 
     pub fn hide(self: *Picker) void {
         self.open = false;
+        self.hovered = null;
         self.query.clearRetainingCapacity();
     }
 
-    /// Opens the file picker with an empty list, so Ctrl+P never waits for a
+    /// Opens the file picker with an empty list, so M-q never waits for a
     /// directory scan: the background `FileScan` fills the list in through
     /// `appendEntries` while the picker stays fully usable.
     pub fn showScanning(self: *Picker) !void {
@@ -169,6 +173,40 @@ pub const Picker = struct {
         return self.entries.items[self.ranked.items[self.selected].index];
     }
 
+    /// Loads the selected entry's text into the query for editing without
+    /// accepting it. The selection follows the entry — an exact query keeps
+    /// matching it, so Enter submits after edits. Shell-command history
+    /// uses this: pick first, modify, then run.
+    pub fn pick(self: *Picker) !void {
+        const entry = self.selectedEntry() orelse return;
+        const text = entry.text;
+        self.query.clearRetainingCapacity();
+        try self.query.appendSlice(self.allocator, text);
+        try self.refilter();
+        for (self.ranked.items, 0..) |ranked, index| {
+            if (std.mem.eql(u8, self.entries.items[ranked.index].text, text)) {
+                self.selected = index;
+                break;
+            }
+        }
+        self.scrollToSelection();
+    }
+
+    /// Selects an entry by its caller-owned id after the list has been shown.
+    /// This is used by buffer-history navigation so it follows the exact same
+    /// picker acceptance path as a user moving the selection and pressing
+    /// Enter.
+    pub fn selectId(self: *Picker, id: u32) bool {
+        for (self.ranked.items, 0..) |ranked, index| {
+            if (self.entries.items[ranked.index].id == id) {
+                self.selected = index;
+                self.scrollToSelection();
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Rows to draw: `ranked[first .. first + count]`.
     pub fn window(self: *const Picker) struct { first: usize, count: usize } {
         const count = @min(max_visible, self.ranked.items.len -| self.scroll);
@@ -201,6 +239,14 @@ pub const Picker = struct {
 /// Directories a file picker must never walk into. `.git` alone holds more
 /// entries than the repository it belongs to.
 const skipped_dirs = [_][]const u8{ "zig-out", "node_modules", "target" };
+/// Session persistence sentinels are implementation details, not workspace
+/// files. They must stay out of both the picker and the file tree.
+const nitro_artifact_suffixes = [_][]const u8{
+    ".nitro-lock",
+    ".nitro-wal",
+    ".nitro-wal.tmp-",
+    ".nitro-tmp-",
+};
 /// Ceiling on a scan, so opening the picker in a home directory cannot hang.
 pub const max_files: usize = 20000;
 
@@ -210,6 +256,13 @@ fn skipDir(name: []const u8) bool {
         if (std.mem.eql(u8, dir, name)) return true;
     }
     return false;
+}
+
+fn isNitroArtifact(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".nitro-lock") or
+        std.mem.endsWith(u8, path, ".nitro-wal") or
+        std.mem.indexOf(u8, path, ".nitro-wal.tmp-") != null or
+        std.mem.indexOf(u8, path, ".nitro-tmp-") != null;
 }
 
 /// Every file under `root`, as paths relative to it, sorted. Sorting is what
@@ -225,7 +278,7 @@ pub fn scanFiles(
         for (paths.items) |path| allocator.free(path);
         paths.deinit(allocator);
     }
-    _ = try walkPaths(allocator, io, root, &paths, null, null);
+    _ = try walkPaths(allocator, io, root, &paths, null, WalkGate{});
     std.mem.sort([]const u8, paths.items, {}, lessThanPath);
     return paths.toOwnedSlice(allocator);
 }
@@ -233,22 +286,34 @@ pub fn scanFiles(
 fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
-
 /// The walk behind `scanFiles`, shared verbatim with the background
-/// `FileScan` worker so directory pruning, hidden-file handling, the
-/// walkSelectively symlink behavior and the `max_files` cap cannot drift
-/// between the synchronous and chunked paths. Returns whether the cap cut
-/// the walk short. `progress`, when given, is the worker's live file counter
-/// for the status line; `owner`, when given, turns a stop or a queued
+/// `FileScan` and `SearchScan` workers so directory pruning, hidden-file
+/// handling, the walkSelectively symlink behavior and the `max_files` cap
+/// cannot drift between the synchronous and chunked paths. Returns whether
+/// the cap cut the walk short. `progress`, when given, is the worker's live
+/// file counter for the status line; `owner` turns a stop or a queued
 /// superseding request into `error.Cancelled` — a scan the picker no longer
-/// wants.
+/// wants. The gate is duck-typed: any scan with a `stop` flag and a
+/// `requests` ring qualifies; a synchronous caller passes `WalkGate{}`.
+const GateRing = struct {
+    items: usize = 0,
+
+    pub fn count(self: *const GateRing) usize {
+        return self.items;
+    }
+};
+
+pub const WalkGate = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    requests: GateRing = .{},
+};
 fn walkPaths(
     allocator: std.mem.Allocator,
     io: std.Io,
     root: []const u8,
     paths: *std.ArrayList([]const u8),
     progress: ?*std.atomic.Value(u32),
-    owner: ?*const FileScan,
+    owner: anytype,
 ) !bool {
     var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
@@ -257,13 +322,12 @@ fn walkPaths(
     var walker = try dir.walkSelectively(allocator);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
-        if (owner) |scan| {
-            if (scan.stop.load(.acquire) or scan.requests.count() > 0)
-                return error.Cancelled;
-        }
+        if (owner.stop.load(.acquire) or owner.requests.count() > 0)
+            return error.Cancelled;
         switch (entry.kind) {
             .directory => if (!skipDir(entry.basename)) try walker.enter(io, entry),
             .file => {
+                if (isNitroArtifact(entry.path)) continue;
                 if (paths.items.len >= max_files) {
                     capped = true;
                     break;
@@ -306,7 +370,7 @@ fn sleepNs(ns: u64) void {
     _ = std.os.linux.nanosleep(&request, &remaining);
 }
 
-/// Background directory scan for the picker: Ctrl+P never blocks on it.
+/// Background directory scan for the picker: M-q never blocks on it.
 ///
 /// The worker walks `root` (same pruning, cap and sort as `scanFiles` —
 /// they share `walkPaths`), then hands the sorted list to the frame thread
@@ -321,12 +385,17 @@ fn sleepNs(ns: u64) void {
 /// `persistence.Journal`); `destroy` stops and joins the worker, then frees
 /// everything both sides may still own.
 pub const FileScan = struct {
+    const ScanRequest = struct {
+        generation: u64,
+        root: []u8,
+    };
+
     allocator: std.mem.Allocator,
     io: std.Io,
     root: []u8,
 
     // -- handoff (frame thread <-> worker) --------------------------------
-    requests: spsc.Spsc(u64, request_capacity) = .{},
+    requests: spsc.Spsc(ScanRequest, request_capacity) = .{},
     results: spsc.Spsc(Chunk, result_capacity) = .{},
     /// Frame -> worker: set by `destroy` to end the poll loop.
     stop: std.atomic.Value(bool) = .init(false),
@@ -339,7 +408,7 @@ pub const FileScan = struct {
     /// Bumped by every `rescan`; the tag every chunk carries.
     generation: u64 = 0,
     /// A rescan the request ring could not take yet; `poll` keeps trying.
-    pending_request: ?u64 = null,
+    pending_request: ?ScanRequest = null,
     /// Merged paths of the current generation, sorted; owned here.
     cache: std.ArrayList([]const u8) = .empty,
     cache_generation: u64 = 0,
@@ -355,7 +424,7 @@ pub const FileScan = struct {
 
     /// Prepares a scan of `root`. With `threaded` — the editor's choice —
     /// the worker spawns right away and generation 1 begins immediately, so
-    /// the first Ctrl+P usually opens on a finished cache. Tests pass
+    /// the first M-q usually opens on a finished cache. Tests pass
     /// `false` and drive `scanOnce` themselves.
     pub fn create(
         allocator: std.mem.Allocator,
@@ -380,6 +449,8 @@ pub const FileScan = struct {
             thread.join();
             self.thread = null;
         }
+        if (self.pending_request) |request| self.allocator.free(request.root);
+        while (self.requests.pop()) |request| self.allocator.free(request.root);
         while (self.results.pop()) |chunk| self.freeChunk(chunk);
         self.freeCache();
         self.cache.deinit(self.allocator);
@@ -392,14 +463,29 @@ pub const FileScan = struct {
     /// by generation in `poll`. Rescan triggers stay what they were before
     /// the background scan: session start, and a retry after a failed scan.
     pub fn rescan(self: *FileScan) void {
+        self.rescanRoot(self.root) catch {
+            self.failed = true;
+        };
+    }
+
+    /// Rescans a different directory without stopping the worker. The root
+    /// bytes travel with the request, so an in-flight walk never reads a path
+    /// that the frame thread is changing underneath it.
+    pub fn rescanRoot(self: *FileScan, root_path: []const u8) !void {
+        if (root_path.len == 0 or root_path.len > std.Io.Dir.max_path_bytes)
+            return error.InvalidRoot;
+        const root = try self.allocator.dupe(u8, root_path);
+        errdefer self.allocator.free(root);
         self.generation += 1;
         self.complete_generation = null;
         self.failed = false;
         self.capped = false;
         self.freeCache();
         self.cache_generation = 0;
-        self.requests.push(self.generation) catch {
-            self.pending_request = self.generation;
+        const request = ScanRequest{ .generation = self.generation, .root = root };
+        self.requests.push(request) catch {
+            if (self.pending_request) |old| self.allocator.free(old.root);
+            self.pending_request = request;
         };
     }
 
@@ -442,8 +528,8 @@ pub const FileScan = struct {
     /// until the next `poll` or `rescan` (appending may reallocate the
     /// cache), so the caller feeds them to `Picker.appendEntries` at once.
     pub fn poll(self: *FileScan) !?[]const []const u8 {
-        if (self.pending_request) |generation| {
-            if (self.requests.push(generation)) {
+        if (self.pending_request) |request| {
+            if (self.requests.push(request)) {
                 self.pending_request = null;
             } else |_| {}
         }
@@ -482,13 +568,17 @@ pub const FileScan = struct {
     /// discards everything the moment a newer request is queued or `destroy`
     /// stops the worker.
     pub fn scanOnce(self: *FileScan, generation: u64) void {
+        self.scanOnceAt(generation, self.root);
+    }
+
+    fn scanOnceAt(self: *FileScan, generation: u64, root: []const u8) void {
         self.scanned.store(0, .monotonic);
         var collected: std.ArrayList([]const u8) = .empty;
         defer collected.deinit(self.allocator);
         const capped = walkPaths(
             self.allocator,
             self.io,
-            self.root,
+            root,
             &collected,
             &self.scanned,
             self,
@@ -568,9 +658,10 @@ pub const FileScan = struct {
     fn workerMain(self: *FileScan) void {
         var idle_ns = idle_poll_min_ns;
         while (!self.stop.load(.acquire)) {
-            if (self.takeRequest()) |generation| {
+            if (self.takeNewestRequest()) |request| {
                 idle_ns = idle_poll_min_ns;
-                self.scanOnce(generation);
+                self.scanOnceAt(request.generation, request.root);
+                self.allocator.free(request.root);
             } else {
                 sleepNs(idle_ns);
                 idle_ns = @min(idle_ns * 2, idle_poll_max_ns);
@@ -580,12 +671,418 @@ pub const FileScan = struct {
 
     /// Pops every queued request and keeps the newest: the owner bumps the
     /// generation before each push, so the largest tag is the only live one.
+    /// Test/compatibility seam: consume the newest request and return only
+    /// its generation, as the synchronous scan path does not need its root.
+    /// The worker uses `takeNewestRequest` so a rescan of another directory
+    /// keeps the request-owned root alive until that walk completes.
     fn takeRequest(self: *FileScan) ?u64 {
-        var newest: ?u64 = null;
-        while (self.requests.pop()) |generation| newest = generation;
+        const request = self.takeNewestRequest() orelse return null;
+        const generation = request.generation;
+        self.allocator.free(request.root);
+        return generation;
+    }
+
+    fn takeNewestRequest(self: *FileScan) ?ScanRequest {
+        var newest: ?ScanRequest = null;
+        while (self.requests.pop()) |request| {
+            if (newest) |old| self.allocator.free(old.root);
+            newest = request;
+        }
         return newest;
     }
 };
+
+/// One matched line of a project-wide text search (M-c).
+pub const SearchHit = struct {
+    /// Path relative to the search root; owned by the scan's cache.
+    path: []u8,
+    /// 1-based line number.
+    line: u32,
+    /// The matched line, trimmed and bounded for display; owned by the cache.
+    text: []u8,
+};
+
+pub const SearchChunk = struct {
+    generation: u64,
+    hits: []SearchHit,
+    final: bool = false,
+    failed: bool = false,
+    capped: bool = false,
+};
+
+const SearchRequest = struct {
+    generation: u64,
+    query: []u8,
+};
+
+/// Background project-wide text search for the picker (M-c). Plain Zig —
+/// no external grep or ripgrep. The worker walks `root` with exactly the
+/// pruning and cap of `FileScan` (`walkPaths`), reads each text file up to
+/// `max_file_bytes` (binary files are skipped by a zero-byte probe), and
+/// hands case-insensitive whole-line matches to the frame thread in bounded
+/// chunks through the SPSC ring. A newer query supersedes an in-flight
+/// search through the request ring; the same generation-tag discipline the
+/// file scan uses drops stale chunks (risk #6).
+pub const SearchScan = struct {
+    pub const max_matches: usize = 2000;
+    pub const max_file_bytes: usize = 1024 * 1024;
+    const max_hit_text: usize = 200;
+    const chunk_hits: usize = 64;
+    /// Flush partial hits at least this often while scanning, so a few
+    /// early matches reach the picker long before the walk ends.
+    const flush_files: usize = 256;
+    const request_capacity = 4;
+    const result_capacity = 8;
+
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []u8,
+
+    requests: spsc.Spsc(SearchRequest, request_capacity) = .{},
+    results: spsc.Spsc(SearchChunk, result_capacity) = .{},
+    /// Frame -> worker: set by `destroy` to end the poll loop.
+    stop: std.atomic.Value(bool) = .init(false),
+    /// Live match count of the in-flight search; worker writes, frame reads.
+    matched: std.atomic.Value(u32) = .init(0),
+    // -- worker-only state below ------------------------------------------
+    /// The walk runs once per session; every later query reuses this sorted
+    /// path list instead of re-walking the tree per keystroke.
+    cached_paths: std.ArrayList([]const u8) = .empty,
+    cached_capped: bool = false,
+    /// Spawned by `create` when threaded; joined by `destroy`.
+    thread: ?std.Thread = null,
+
+    // -- owner (frame thread) state below ---------------------------------
+    /// Bumped by every `search`; the tag every chunk carries.
+    generation: u64 = 0,
+    /// A search the request ring could not take yet; `poll` keeps trying.
+    pending_request: ?SearchRequest = null,
+    /// Merged hits of the current generation, in file order; owned here.
+    hits: std.ArrayList(SearchHit) = .empty,
+    hits_generation: u64 = 0,
+    complete_generation: ?u64 = null,
+    failed: bool = false,
+    capped: bool = false,
+
+    pub fn create(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        root: []const u8,
+        threaded: bool,
+    ) !*SearchScan {
+        const self = try allocator.create(SearchScan);
+        errdefer allocator.destroy(self);
+        self.* = .{ .allocator = allocator, .io = io, .root = try allocator.dupe(u8, root) };
+        errdefer allocator.free(self.root);
+        if (threaded) self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+        return self;
+    }
+
+    pub fn destroy(self: *SearchScan) void {
+        if (self.thread) |thread| {
+            self.stop.store(true, .release);
+            thread.join();
+            self.thread = null;
+        }
+        if (self.pending_request) |request| self.allocator.free(request.query);
+        for (self.cached_paths.items) |path| self.allocator.free(path);
+        self.cached_paths.deinit(self.allocator);
+        while (self.requests.pop()) |request| self.allocator.free(request.query);
+        while (self.results.pop()) |chunk| self.freeChunk(chunk);
+        self.freeCache();
+        self.hits.deinit(self.allocator);
+        self.allocator.free(self.root);
+        self.allocator.destroy(self);
+    }
+
+    /// Supersedes any in-flight search: bumps the generation, clears the
+    /// merged hits and queues the new query. An empty query completes
+    /// immediately with no matches without touching the filesystem.
+    pub fn search(self: *SearchScan, query: []const u8) void {
+        self.generation += 1;
+        self.complete_generation = null;
+        self.failed = false;
+        self.capped = false;
+        self.freeCache();
+        self.hits_generation = 0;
+        const copied = self.allocator.dupe(u8, query) catch return;
+        const request = SearchRequest{ .generation = self.generation, .query = copied };
+        self.requests.push(request) catch {
+            if (self.pending_request) |old| self.allocator.free(old.query);
+            self.pending_request = request;
+        };
+    }
+
+    pub fn complete(self: *const SearchScan) bool {
+        return if (self.complete_generation) |generation|
+            generation == self.generation and !self.failed
+        else
+            false;
+    }
+
+    /// Status for the picker's count slot while the search is the news.
+    pub fn statusText(self: *const SearchScan, buf: []u8) ?[]const u8 {
+        if (self.failed) return "search failed";
+        if (self.complete()) {
+            if (!self.capped) return null;
+            return std.fmt.bufPrint(buf, "capped at {d} matches", .{max_matches}) catch null;
+        }
+        return std.fmt.bufPrint(buf, "searching… {d} matches", .{self.matched.load(.monotonic)}) catch null;
+    }
+
+    /// Frame thread, once per frame: drains the result ring, drops chunks
+    /// from superseded generations and merges the rest by stable append.
+    /// Returns the hits that became part of the list this call — borrowed
+    /// until the next `poll` or `search` (appending may reallocate the
+    /// cache), so the caller turns them into picker entries at once.
+    pub fn poll(self: *SearchScan) !?[]const SearchHit {
+        if (self.pending_request) |request| {
+            if (self.requests.push(request)) {
+                self.pending_request = null;
+            } else |_| {}
+        }
+        const before = self.hits.items.len;
+        while (self.results.pop()) |chunk| {
+            if (chunk.generation != self.generation) {
+                self.freeChunk(chunk);
+                continue;
+            }
+            if (self.hits_generation != self.generation) {
+                self.freeCache();
+                self.hits_generation = self.generation;
+            }
+            self.hits.ensureUnusedCapacity(self.allocator, chunk.hits.len) catch {
+                self.freeChunk(chunk);
+                return error.OutOfMemory;
+            };
+            for (chunk.hits) |hit| self.hits.appendAssumeCapacity(hit);
+            if (chunk.hits.len > 0) self.allocator.free(chunk.hits);
+            if (chunk.final) {
+                self.complete_generation = chunk.generation;
+                self.capped = chunk.capped;
+                self.failed = chunk.failed;
+                if (chunk.failed) self.freeCache();
+            }
+        }
+        if (self.hits.items.len == before) return null;
+        return self.hits.items[before..];
+    }
+
+    /// One full search for `generation`, delivered chunk by chunk into the
+    /// result ring: the worker body without the idle loop, so tests drive it
+    /// deterministically. Hits stream out every `chunk_hits` matches while
+    /// the scan is still walking, so the picker fills in live.
+    pub fn scanOnce(self: *SearchScan, generation: u64, query: []const u8) void {
+        self.scanOnceAt(generation, query);
+    }
+
+    fn scanOnceAt(self: *SearchScan, generation: u64, query: []const u8) void {
+        self.matched.store(0, .monotonic);
+        if (query.len == 0) {
+            self.pushFinal(generation, false, false);
+            return;
+        }
+        // The walk runs once per session (worker-owned state; only this
+        // thread touches it) and every later query reuses its sorted list,
+        // so a keystroke costs only the file reads, never a re-walk.
+        if (self.cached_paths.items.len == 0) {
+            const walk_capped = walkPaths(
+                self.allocator,
+                self.io,
+                self.root,
+                &self.cached_paths,
+                null,
+                self,
+            ) catch |err| {
+                if (err == error.Cancelled) return;
+                for (self.cached_paths.items) |path| self.allocator.free(path);
+                self.cached_paths.clearRetainingCapacity();
+                self.pushFinal(generation, true, false);
+                return;
+            };
+            std.mem.sort([]const u8, self.cached_paths.items, {}, lessThanPath);
+            self.cached_capped = walk_capped;
+        }
+        const paths: []const []const u8 = self.cached_paths.items;
+        var hits: std.ArrayList(SearchHit) = .empty;
+        defer hits.deinit(self.allocator);
+        // Hits in [0..flushed) already moved into delivered chunks; only the
+        // remainder is still owned here.
+        var flushed: usize = 0;
+        // A walk cut short by the cap still searches everything it found.
+        var capped = self.cached_capped;
+        var scanned: usize = 0;
+        for (paths) |path| {
+            if (self.stop.load(.acquire) or self.requests.count() > 0) {
+                freeHits(self.allocator, hits.items[flushed..]);
+                return;
+            }
+            if (hits.items.len >= max_matches) {
+                capped = true;
+                break;
+            }
+            self.searchFile(path, query, &hits) catch continue;
+            scanned += 1;
+            // Stream by match count and by file count, whichever comes
+            // first: a rare match must not wait for the whole walk, and
+            // a match-rich tree must not wait for 64 hits to pile up.
+            while (hits.items.len - flushed >= chunk_hits or
+                (scanned % flush_files == 0 and hits.items.len > flushed))
+            {
+                if (!self.flushChunk(generation, &hits, &flushed)) {
+                    freeHits(self.allocator, hits.items[flushed..]);
+                    return;
+                }
+            }
+        }
+        if (hits.items.len > flushed) _ = self.flushChunk(generation, &hits, &flushed);
+        self.pushFinal(generation, false, capped);
+    }
+
+    /// Moves the next `chunk_hits` hits of `hits` into one delivered chunk.
+    /// Returns false when a stop or a superseding request cancelled the
+    /// search while the result ring was full.
+    fn flushChunk(self: *SearchScan, generation: u64, hits: *std.ArrayList(SearchHit), flushed: *usize) bool {
+        const take = @min(chunk_hits, hits.items.len - flushed.*);
+        const chunk = self.allocator.alloc(SearchHit, take) catch {
+            self.pushFinal(generation, true, false);
+            return false;
+        };
+        // The strings move to the chunk; the list shell stays behind.
+        @memcpy(chunk, hits.items[flushed.*..][0..take]);
+        flushed.* += take;
+        while (true) {
+            self.results.push(.{ .generation = generation, .hits = chunk }) catch {
+                if (self.stop.load(.acquire) or self.requests.count() > 0) {
+                    for (chunk) |hit| {
+                        self.allocator.free(hit.path);
+                        self.allocator.free(hit.text);
+                    }
+                    self.allocator.free(chunk);
+                    return false;
+                }
+                sleepNs(idle_poll_min_ns);
+                continue;
+            };
+            return true;
+        }
+    }
+
+    fn searchFile(
+        self: *SearchScan,
+        path: []const u8,
+        query: []const u8,
+        hits: *std.ArrayList(SearchHit),
+    ) !void {
+        const joined = try std.fs.path.join(self.allocator, &.{ self.root, path });
+        defer self.allocator.free(joined);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(
+            self.io,
+            joined,
+            self.allocator,
+            .limited(max_file_bytes),
+        ) catch |err| switch (err) {
+            error.FileNotFound,
+            error.IsDir,
+            error.AccessDenied,
+            error.StreamTooLong,
+            => return, // unreadable, a directory, or oversized: skipped
+            else => return err,
+        };
+        defer self.allocator.free(bytes);
+        // A zero byte inside the head is the cheapest text/binary split.
+        if (std.mem.indexOfScalar(u8, bytes[0..@min(bytes.len, 8192)], 0) != null) return;
+        var line_start: usize = 0;
+        var line_number: u32 = 0;
+        while (line_start < bytes.len) {
+            const line_end = std.mem.indexOfScalarPos(u8, bytes, line_start, '\n') orelse bytes.len;
+            line_number += 1;
+            if (lineContains(bytes[line_start..line_end], query)) {
+                const trimmed = std.mem.trim(u8, bytes[line_start..line_end], " \t\r");
+                const taken = @min(trimmed.len, max_hit_text);
+                var cut = taken;
+                while (cut > 0 and cut < trimmed.len and (trimmed[cut] & 0xC0) == 0x80) cut -= 1;
+                try hits.append(self.allocator, .{
+                    .path = try self.allocator.dupe(u8, path),
+                    .line = line_number,
+                    .text = try self.allocator.dupe(u8, trimmed[0..cut]),
+                });
+                _ = self.matched.fetchAdd(1, .monotonic);
+            }
+            if (line_end == bytes.len) break;
+            line_start = line_end + 1;
+        }
+    }
+
+    fn pushFinal(self: *SearchScan, generation: u64, failed: bool, capped: bool) void {
+        while (true) {
+            self.results.push(.{
+                .generation = generation,
+                .hits = &.{},
+                .final = true,
+                .failed = failed,
+                .capped = capped,
+            }) catch {
+                if (self.stop.load(.acquire) or self.requests.count() > 0) return;
+                sleepNs(idle_poll_min_ns);
+                continue;
+            };
+            break;
+        }
+    }
+
+    fn freeChunk(self: *SearchScan, chunk: SearchChunk) void {
+        for (chunk.hits) |hit| {
+            self.allocator.free(hit.path);
+            self.allocator.free(hit.text);
+        }
+        if (chunk.hits.len > 0) self.allocator.free(chunk.hits);
+    }
+
+    fn freeCache(self: *SearchScan) void {
+        freeHits(self.allocator, self.hits.items);
+        self.hits.clearRetainingCapacity();
+    }
+
+    fn workerMain(self: *SearchScan) void {
+        var idle_ns = idle_poll_min_ns;
+        while (!self.stop.load(.acquire)) {
+            if (self.takeNewestRequest()) |request| {
+                idle_ns = idle_poll_min_ns;
+                self.scanOnceAt(request.generation, request.query);
+                self.allocator.free(request.query);
+            } else {
+                sleepNs(idle_ns);
+                idle_ns = @min(idle_ns * 2, idle_poll_max_ns);
+            }
+        }
+    }
+
+    fn takeNewestRequest(self: *SearchScan) ?SearchRequest {
+        var newest: ?SearchRequest = null;
+        while (self.requests.pop()) |request| {
+            if (newest) |old| self.allocator.free(old.query);
+            newest = request;
+        }
+        return newest;
+    }
+};
+
+fn lineContains(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn freeHits(allocator: std.mem.Allocator, hits: []SearchHit) void {
+    for (hits) |hit| {
+        allocator.free(hit.path);
+        allocator.free(hit.text);
+    }
+}
 
 const testing = std.testing;
 
@@ -718,6 +1215,10 @@ fn testSeedTree(tmp: *std.testing.TmpDir) !void {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "zig-out/bin/nitro", .data = "" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".hidden/secret.zig", .data = "" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".dotfile", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "README.md.nitro-lock", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/main.zig.nitro-wal", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/editor/picker.zig.nitro-wal.tmp-abc", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/gpu/vulkan.zig.nitro-tmp-abc", .data = "" });
 }
 
 const test_tree_paths = [_][]const u8{
@@ -961,4 +1462,125 @@ test "appendEntries stably appends chunks, re-ranks the current query and keeps 
         try testing.expectEqual(want.index, got.index);
         try testing.expectEqual(want.score, got.score);
     }
+}
+
+// --- shell-command pick-to-edit (M-U) ---------------------------------------
+
+test "pick loads the selected entry for editing" {
+    var picker = Picker.init(testing.allocator);
+    defer picker.deinit();
+    const commands = [_]Entry{
+        .{ .text = "python3 main.py", .id = 0 },
+        .{ .text = "cargo test", .id = 1 },
+    };
+    try picker.show(.shell_commands, &commands);
+
+    // Pick loads the selected entry into the query without accepting it,
+    // and the selection follows the entry: pressing Enter with the query
+    // still equal to the text submits it.
+    picker.move(1);
+    try picker.pick();
+    try testing.expectEqualStrings("cargo test", picker.query.items);
+    try testing.expectEqualStrings("cargo test", picker.selectedEntry().?.text);
+    try testing.expectEqual(Kind.shell_commands, picker.kind);
+
+    // The query extends for editing. pick() never consumes the entry, so it
+    // stays in the list for the runner's exact-equality submit check.
+    try picker.insertText(" -v");
+    try testing.expectEqualStrings("cargo test -v", picker.query.items);
+    var entry_kept = false;
+    for (picker.entries.items) |entry| {
+        if (std.mem.eql(u8, entry.text, "cargo test")) entry_kept = true;
+    }
+    try testing.expect(entry_kept);
+}
+
+// --- SearchScan (M-c) --------------------------------------------------------
+
+/// A tree for the search scan: mixed-case matches at known 1-based lines in
+/// two text files, and a binary file (a zero byte in the head) that must
+/// produce no hit even though it contains the needle.
+fn testSeedSearchTree(tmp: *std.testing.TmpDir) !void {
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/alpha.zig", .data = "first line\n    // Needle here\nno match\n\tNEEDLE indented\nlast line\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "beta.txt", .data =
+        \\needle lowercase
+        \\nothing to see
+        \\
+    });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "blob.bin", .data = "\x00needle\x00" });
+}
+
+test "SearchScan finds case-insensitive matches and skips binaries" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testSeedSearchTree(&tmp);
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try testRealPath(&root_buf, &tmp);
+
+    var scan = try SearchScan.create(a, testing.io, root, false);
+    defer scan.destroy();
+
+    // search() queues the worker's request; take it (freeing its query) and
+    // run the worker body synchronously, the way the FileScan tests drive
+    // their request seam.
+    scan.search("needle");
+    const first = scan.takeNewestRequest().?;
+    scan.scanOnce(first.generation, first.query);
+    a.free(first.query);
+
+    var total: usize = 0;
+    while (try scan.poll()) |fresh| total += fresh.len;
+    try testing.expectEqual(@as(usize, 3), total);
+    try testing.expect(scan.complete());
+
+    // Relative paths, 1-based lines, trimmed text. The walk order is the
+    // directory order, so the hits are asserted as a set.
+    const expected = [_]struct { path: []const u8, line: u32, text: []const u8 }{
+        .{ .path = "src/alpha.zig", .line = 2, .text = "// Needle here" },
+        .{ .path = "src/alpha.zig", .line = 4, .text = "NEEDLE indented" },
+        .{ .path = "beta.txt", .line = 1, .text = "needle lowercase" },
+    };
+    for (expected) |want| {
+        var found = false;
+        for (scan.hits.items) |hit| {
+            found = found or (std.mem.eql(u8, hit.path, want.path) and
+                hit.line == want.line and std.mem.eql(u8, hit.text, want.text));
+        }
+        try testing.expect(found);
+    }
+    // The binary file's zero byte excludes it: three hits, not four.
+
+    // A superseding search clears the old hits and delivers only its own.
+    scan.search("nothing");
+    const second = scan.takeNewestRequest().?;
+    scan.scanOnce(second.generation, second.query);
+    a.free(second.query);
+    while (try scan.poll()) |_| {}
+    try testing.expect(scan.complete());
+    try testing.expectEqual(@as(usize, 1), scan.hits.items.len);
+    try testing.expectEqualStrings("beta.txt", scan.hits.items[0].path);
+    try testing.expectEqual(@as(u32, 2), scan.hits.items[0].line);
+    try testing.expectEqualStrings("nothing to see", scan.hits.items[0].text);
+}
+
+test "an empty search query completes with no matches" {
+    const a = testing.allocator;
+    var scan = try SearchScan.create(a, testing.io, ".", false);
+    defer scan.destroy();
+    scan.search("");
+    // An empty query never walks the tree: the final marker arrives at once.
+    scan.scanOnce(scan.generation, "");
+    try testing.expectEqual(@as(?[]const SearchHit, null), try scan.poll());
+    try testing.expect(scan.complete());
+    try testing.expectEqual(@as(usize, 0), scan.hits.items.len);
+}
+
+test "lineContains is case-insensitive and rejects empty needles" {
+    try testing.expect(lineContains("const Needle = 1;", "needle"));
+    try testing.expect(lineContains("NEEDLE", "needle"));
+    try testing.expect(!lineContains("nothing to find", "needle"));
+    try testing.expect(!lineContains("", "needle"));
+    try testing.expect(!lineContains("anything", ""));
 }

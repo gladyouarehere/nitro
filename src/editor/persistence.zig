@@ -194,16 +194,17 @@ pub fn load(
     return .{ .bytes = recovered, .base_hash = source_hash, .recovered = true };
 }
 
-/// Re-take this file's session lock without reopening the session: a buffer
-/// that opened read-only because another nitro owned the file can come back
-/// once that session dies. Whether a retake is possible is decided by
-/// ATTEMPTING the lock, never by stat'ing it — a live owner's `flock` denies
-/// the attempt, while a dead owner's is released by the kernel no matter that
-/// its lock file lingers, so the file's existence means nothing.
+/// Re-take this file after a parked buffer needs to become writable.
+/// The probe is only a save-lock check: it prevents reading the source and WAL
+/// while another session is in the middle of its save. A lock file left by a
+/// dead session is harmless because the kernel releases its flock.
 ///
-/// On success the returned journal owns the lock from here on, and `bytes`
-/// (the caller owns and frees) is what the file plus its recovery rules say
-/// the buffer must hold — exactly the rules `load` applies at session open:
+/// A live journal does not reserve this lock. Journal instances are writable
+/// concurrently and contend only when they enter a save operation.
+///
+/// On success the returned journal is writable and `bytes` (the caller owns
+/// and frees) is what the file plus its recovery rules say the buffer must
+/// hold — exactly the rules `load` applies at session open:
 ///
 ///  * no WAL: the source itself;
 ///  * a stale WAL whose payload already matches the source: the source, and
@@ -214,11 +215,11 @@ pub fn load(
 ///    atomically replaces it, so a crash of this session in between still
 ///    recovers the same bytes;
 ///  * an invalid, unsupported, oversized, or conflicting WAL (its base no
-///    longer matches the source): an error, nothing touched — the same
-///    refusal session opening gets, and the caller stays read-only.
+///    longer matches the source): an error, nothing touched.
 ///
-/// A live owner still holding the lock yields `.held`; the caller stays
-/// read-only and says nothing rather than retrying noisily.
+/// A save currently in progress yields `.held`; callers can retry after it
+/// finishes. Whether a save is active is decided by attempting the flock,
+/// never by stat'ing the lock file.
 pub const Retake = union(enum) {
     held,
     retaken: struct {
@@ -234,9 +235,9 @@ pub fn retakeLock(
     path: []const u8,
     limit: std.Io.Limit,
 ) !Retake {
-    // Probe before touching anything else, so a still-held file is neither
-    // read nor cleaned. The probe releases its own descriptor; the journal
-    // below takes the lock again, revalidating, for keeps.
+    // Probe before touching anything else, so a save currently in progress
+    // is neither read nor cleaned. The probe releases its descriptor before
+    // loading; the returned journal acquires the lock only when it saves.
     const lock_path = try makePath(allocator, path, ".nitro-lock");
     defer allocator.free(lock_path);
     var probe = acquireSessionLock(io, lock_path) catch |err| switch (namedLockError(err)) {
@@ -303,7 +304,6 @@ const ErrorEvent = struct {
     generation: u64,
     err: anyerror,
 };
-
 /// Heap-stable asynchronous write-ahead journal. Once `create` returns, the
 /// pointer must remain at the same address until `destroy`.
 pub const Journal = struct {
@@ -314,7 +314,8 @@ pub const Journal = struct {
     lock_path: []u8,
     wal_tmp_path: []u8,
     source_tmp_path: []u8,
-    session_lock: std.Io.File,
+    /// Held only while this journal is executing a save operation.
+    session_lock: ?std.Io.File = null,
     session_id: SessionId,
     threaded: bool,
 
@@ -365,8 +366,6 @@ pub const Journal = struct {
         const source_tmp_path = try makeUniquePath(allocator, path, ".nitro-tmp-", &session_hex);
         errdefer allocator.free(source_tmp_path);
 
-        var session_lock = acquireSessionLock(io, lock_path) catch |err| return namedLockError(err);
-        errdefer session_lock.close(io);
         var source = try openRegularFile(io, path);
         defer source.close(io);
         const source_metadata = try metadataForOpenFile(io, source);
@@ -382,7 +381,6 @@ pub const Journal = struct {
             .lock_path = lock_path,
             .wal_tmp_path = wal_tmp_path,
             .source_tmp_path = source_tmp_path,
-            .session_lock = session_lock,
             .session_id = session_id,
             .threaded = threaded,
             .worker_base_hash = base_hash,
@@ -437,11 +435,14 @@ pub const Journal = struct {
     /// Clean-shutdown barrier. It may block, but all snapshot traversal and IO
     /// still occur on the worker when threaded. The newest generation is first
     /// made durable in the WAL, then atomically checkpointed to the source.
+    /// The save lock covers the complete WAL/checkpoint critical section.
     pub fn flush(self: *Journal) !void {
         const target = self.latest_generation orelse return;
         if (self.checkpointed_generation != null and self.checkpointed_generation.? >= target) return;
 
-        try self.flushWalOnly();
+        try self.acquireSaveLock();
+        defer self.releaseSaveLock();
+        try self.flushWalOnlyLocked(target);
 
         while (self.checkpointed_generation == null or self.checkpointed_generation.? < target) {
             _ = self.scheduleCheckpoint();
@@ -449,6 +450,44 @@ pub const Journal = struct {
             if (self.error_event) |event| {
                 self.error_event = null;
                 if (event.kind == .checkpoint and event.generation == target) return event.err;
+            }
+        }
+    }
+
+    fn acquireSaveLock(self: *Journal) !void {
+        if (self.session_lock != null) return error.AlreadyOpenElsewhere;
+        self.session_lock = acquireSessionLock(self.io, self.lock_path) catch |err| return namedLockError(err);
+    }
+
+    fn releaseSaveLock(self: *Journal) void {
+        if (self.session_lock) |*lock| {
+            lock.close(self.io);
+            self.session_lock = null;
+        }
+    }
+
+    /// Flushes the newest generation to a durable WAL, without checkpointing
+    /// the source. The save lock is held for the entire operation.
+    pub fn flushWalOnly(self: *Journal) !void {
+        const target = self.latest_generation orelse return;
+        try self.acquireSaveLock();
+        defer self.releaseSaveLock();
+        try self.flushWalOnlyLocked(target);
+    }
+
+    fn flushWalOnlyLocked(self: *Journal, target: u64) !void {
+        self.error_event = null;
+        var retried = false;
+        while (self.durable_generation == null or self.durable_generation.? < target) {
+            _ = self.submitPending();
+            self.blockingStep();
+            if (self.error_event) |event| {
+                self.error_event = null;
+                if (event.kind == .wal and event.generation == target and self.pending != null and !retried) {
+                    retried = true;
+                    continue;
+                }
+                if (event.generation >= target) return event.err;
             }
         }
     }
@@ -473,9 +512,8 @@ pub const Journal = struct {
         _ = self.drainAllCompletions();
         if (self.durable_snapshot) |*work| work.snapshot.deinit();
         self.durable_snapshot = null;
-
         const allocator = self.allocator;
-        self.session_lock.close(self.io);
+        self.releaseSaveLock();
         allocator.free(self.source_tmp_path);
         allocator.free(self.wal_tmp_path);
         allocator.free(self.lock_path);
@@ -584,24 +622,6 @@ pub const Journal = struct {
         } else {
             _ = self.processOne();
             _ = self.drainAllCompletions();
-        }
-    }
-
-    pub fn flushWalOnly(self: *Journal) !void {
-        const target = self.latest_generation orelse return;
-        self.error_event = null;
-        var retried = false;
-        while (self.durable_generation == null or self.durable_generation.? < target) {
-            _ = self.submitPending();
-            self.blockingStep();
-            if (self.error_event) |event| {
-                self.error_event = null;
-                if (event.kind == .wal and event.generation == target and self.pending != null and !retried) {
-                    retried = true;
-                    continue;
-                }
-                if (event.generation >= target) return event.err;
-            }
         }
     }
 
@@ -1088,10 +1108,9 @@ fn restrictExistingWal(
     defer wal.close(io);
     try wal.setPermissions(io, permissions);
 }
-/// Taken for as long as a session owns a file. Two nitro processes editing one
-/// path would each run the write-ahead protocol against the same WAL, so the
-/// second one is refused — but with a name that says WHY, because the caller's
-/// job is to open the file anyway and disable saving, not to retry.
+
+/// Save lock held for one critical section only. Multiple journals may be
+/// live for a source; this flock serializes their WAL/checkpoint operations.
 pub const SessionLockError = error{AlreadyOpenElsewhere};
 
 fn acquireSessionLock(io: std.Io, lock_path: []const u8) !std.Io.File {
@@ -1120,8 +1139,8 @@ fn acquireSessionLock(io: std.Io, lock_path: []const u8) !std.Io.File {
     return lock_file;
 }
 
-/// `acquireSessionLock` reports a held lock as `WouldBlock`, an errno name that
-/// reads like something to retry. It is not: another editor owns the file.
+/// `acquireSessionLock` reports a held save lock as `WouldBlock`, an errno name
+/// that reads like something to retry. It is not: another editor is saving.
 fn namedLockError(err: anyerror) anyerror {
     return if (err == error.WouldBlock) error.AlreadyOpenElsewhere else err;
 }
@@ -1286,12 +1305,14 @@ test "persistence syncs a real parent directory descriptor" {
     try syncParent(std.testing.io, path);
 }
 
-test "persistence holds an exclusive per-source session lock" {
+test "persistence allows concurrent journals and serializes save locks" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try testPath(allocator, &tmp, "locked.txt");
     defer allocator.free(path);
+    const lock_path = try makePath(allocator, path, ".nitro-lock");
+    defer allocator.free(lock_path);
     try testWrite(path, "source");
 
     const first = try Journal.create(
@@ -1302,13 +1323,36 @@ test "persistence holds an exclusive per-source session lock" {
         false,
     );
     defer first.destroy();
-    try std.testing.expectError(error.AlreadyOpenElsewhere, Journal.create(
+    const second = try Journal.create(
         allocator,
         std.testing.io,
         path,
         contentHash("source"),
         false,
-    ));
+    );
+    defer second.destroy();
+
+    var first_rope = Rope.init(allocator);
+    defer first_rope.deinit();
+    try first_rope.insert(0, "first");
+    first.note(&first_rope, 1);
+
+    {
+        var held = try acquireSessionLock(std.testing.io, lock_path);
+        defer held.close(std.testing.io);
+        try std.testing.expectError(error.AlreadyOpenElsewhere, first.flushWalOnly());
+        try std.testing.expect(first.session_lock == null);
+    }
+
+    try first.flushWalOnly();
+    try std.testing.expect(first.session_lock == null);
+
+    var second_rope = Rope.init(allocator);
+    defer second_rope.deinit();
+    try second_rope.insert(0, "second");
+    second.note(&second_rope, 1);
+    try second.flushWalOnly();
+    try std.testing.expect(second.session_lock == null);
 }
 
 test "persistence refuses source and temporary symlinks" {
@@ -1824,7 +1868,7 @@ test "persistence retakes a released lock and recovers the dead session's WAL" {
     }
 }
 
-test "persistence does not retake a lock a live session still holds" {
+test "persistence retakes while another journal is live" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1836,16 +1880,14 @@ test "persistence does not retake a lock a live session still holds" {
     defer owner.destroy();
 
     switch (try retakeLock(allocator, std.testing.io, path, .limited(1024 * 1024))) {
-        .held => {},
+        .held => return error.TestUnexpectedResult,
         .retaken => |taken| {
-            taken.journal.destroy();
-            allocator.free(taken.bytes);
-            return error.TestUnexpectedResult;
+            defer taken.journal.destroy();
+            defer allocator.free(taken.bytes);
+            try std.testing.expect(!taken.recovered);
+            try std.testing.expectEqualStrings("source", taken.bytes);
         },
     }
-    const source = try testRead(allocator, path);
-    defer allocator.free(source);
-    try std.testing.expectEqualStrings("source", source);
 }
 
 test "persistence retake removes a stale WAL and adopts the source" {

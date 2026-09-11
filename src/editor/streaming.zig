@@ -218,6 +218,13 @@ pub const Controller = struct {
     pub fn hunkCount(self: *const Controller) usize {
         return self.hunk_len;
     }
+    pub fn acceptedCount(self: *const Controller) usize {
+        return @intCast(self.hunk_accepted);
+    }
+
+    pub fn rejectedCount(self: *const Controller) usize {
+        return @intCast(self.hunk_rejected);
+    }
 
     pub fn hunkAt(self: *const Controller, index: usize) ?Hunk {
         if (index >= self.hunk_len) return null;

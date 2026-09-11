@@ -18,9 +18,18 @@ pub const palette = @import("palette.zig");
 pub const persistence = @import("persistence.zig");
 pub const picker = @import("picker.zig");
 pub const staging = @import("staging.zig");
+pub const sexp = @import("sexp.zig");
 pub const stream = @import("stream.zig");
 pub const streaming = @import("streaming.zig");
 
+pub const panes = @import("panes.zig");
+pub const file_tree = @import("file_tree.zig");
+pub const terminal = @import("terminal.zig");
+pub const project_context = @import("project_context.zig");
+pub const python_env = @import("python_env.zig");
+pub const remote_workspace = @import("remote_workspace.zig");
+pub const agent_chat = @import("agent_chat.zig");
+pub const agent_workspace = @import("agent_workspace.zig");
 test {
     _ = buffers;
     _ = commands;
@@ -36,6 +45,15 @@ test {
     _ = palette;
     _ = persistence;
     _ = picker;
+    _ = sexp;
     _ = stream;
     _ = streaming;
+    _ = panes;
+    _ = file_tree;
+    _ = terminal;
+    _ = project_context;
+    _ = python_env;
+    _ = remote_workspace;
+    _ = agent_chat;
+    _ = agent_workspace;
 }

@@ -7,7 +7,8 @@
 //!
 //! Scope is normal, insert, visual (charwise and linewise) and command-line
 //! mode: motions (h j k l, w b e, 0 ^ $, gg G) with counts, the d/c/y
-//! operators over those motions and their doubled line forms, x/D/C/Y, p/P
+//! operators over those motions and their doubled line forms, << / >>,
+//! x/D/C/Y, p/P
 //! through one unnamed register, the insert entries (i a I A o O), u, and
 //! `:w`/`:q`/`:wq`/`:q!`. `v` and `V` select; motions extend the selection and
 //! d/c/y/x act on it.
@@ -18,14 +19,23 @@
 //! selection uses the same field.
 const std = @import("std");
 
-pub const Mode = enum { normal, insert, visual, visual_line, command_line };
+pub const Mode = enum { normal, insert, visual, visual_line, visual_block, command_line };
+
+/// A line and byte-column point. Both coordinates are zero-based and are
+/// clamped to the document line they are used with.
+pub const Point = struct {
+    line: usize,
+    column: usize,
+};
 
 /// The document as the engine sees it: flat text, a byte cursor, and the
 /// selection anchor the editor is holding (null outside visual mode).
+// block_anchor is supplied by the runner for the origin of a visual block.
 pub const View = struct {
     text: []const u8,
     cursor: usize,
     anchor: ?usize = null,
+    block_anchor: ?Point = null,
 };
 
 /// What the runner should do. Byte ranges are document offsets, already
@@ -44,6 +54,8 @@ pub const Effect = union(enum) {
     /// Insert `text` at `at`, leaving the cursor after it.
     insert: Insert,
     replace: struct { range: Range, text: []const u8 },
+    /// Shift the affected whole lines left/right by one indentation unit.
+    indent: struct { range: Range, direction: i8 },
     /// Insert `text` at `at` and enter insert mode (o, O).
     open: Insert,
     undo,
@@ -70,6 +82,9 @@ pub const Effect = union(enum) {
     select_anchor,
     /// Drop the selection.
     select_clear,
+    /// Operate on the independent ranges of a visual block. The ranges and
+    /// register text are borrowed and consumed synchronously by the runner.
+    block_operator: struct { ranges: []const Range, operator: u8 },
 
     pub const Range = struct { start: usize, end: usize };
     pub const Insert = struct { at: usize, text: []const u8 };
@@ -282,6 +297,8 @@ pub const Modal = struct {
     sub_message: std.ArrayList(u8) = .empty,
     /// The `:` line being typed, without the colon.
     command: std.ArrayList(u8) = .empty,
+    /// Scratch ranges for the current visual block, in document order.
+    block_ranges: std.ArrayList(Effect.Range) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Modal {
         return .{ .allocator = allocator };
@@ -293,6 +310,7 @@ pub const Modal = struct {
         self.last_search.deinit(self.allocator);
         self.sub_text.deinit(self.allocator);
         self.sub_message.deinit(self.allocator);
+        self.block_ranges.deinit(self.allocator);
     }
 
     /// Name for the status bar. Empty when modal editing is off, so the bar
@@ -304,12 +322,13 @@ pub const Modal = struct {
             .insert => "INSERT",
             .visual => "VISUAL",
             .visual_line => "VISUAL LINE",
+            .visual_block => "VISUAL BLOCK",
             .command_line => "COMMAND",
         };
     }
 
     pub fn selecting(self: *const Modal) bool {
-        return self.mode == .visual or self.mode == .visual_line;
+        return self.mode == .visual or self.mode == .visual_line or self.mode == .visual_block;
     }
 
     /// Escape: back to normal mode, dropping any pending state. From insert
@@ -341,7 +360,7 @@ pub const Modal = struct {
         return switch (self.mode) {
             .insert => .passthrough,
             .command_line => try self.commandKey(ch),
-            .normal, .visual, .visual_line => try self.normalKey(view, ch),
+            .normal, .visual, .visual_line, .visual_block => try self.normalKey(view, ch),
         };
     }
 
@@ -612,11 +631,41 @@ pub const Modal = struct {
         return self.command.items;
     }
 
+    /// Compute the half-open byte ranges represented by a visual block.
+    /// Empty lines are omitted; every returned range excludes its newline.
+    pub fn blockRanges(self: *Modal, view: View) []const Effect.Range {
+        self.block_ranges.clearRetainingCapacity();
+        const anchor = view.block_anchor orelse return self.block_ranges.items;
+        const text = view.text;
+        const cursor = @min(view.cursor, text.len);
+        const cursor_line = lineIndexOf(text, cursor);
+        const cursor_column = cursor - lineStart(text, cursor);
+        const last_line = lineCount(text) - 1;
+        const anchor_line = @min(anchor.line, last_line);
+        const first_line = @min(anchor_line, cursor_line);
+        const final_line = @max(anchor_line, cursor_line);
+        const left_column = @min(anchor.column, cursor_column);
+        const right_column = @max(anchor.column, cursor_column);
+
+        var line = first_line;
+        while (line <= final_line) : (line += 1) {
+            const start = startOfLine(text, line);
+            const end = lineEnd(text, start);
+            const length = end - start;
+            const range_start = start + @min(left_column, length);
+            const range_end = start + @min(right_column +| 1, length);
+            if (range_end > range_start) {
+                self.block_ranges.append(self.allocator, .{ .start = range_start, .end = range_end }) catch unreachable;
+            }
+        }
+        return self.block_ranges.items;
+    }
+
     /// The selected byte range, for the view. It must be the SAME range the
     /// operators below consume: highlighting one span and deleting another
     /// tells the user a lie about what the next key will do.
     pub fn highlightRange(self: *const Modal, view: View) ?Effect.Range {
-        if (!self.selecting()) return null;
+        if (!self.selecting() or self.mode == .visual_block) return null;
         return selectionSpan(view, self.mode == .visual_line);
     }
 
@@ -769,6 +818,16 @@ pub const Modal = struct {
                 while (steps > 0) : (steps -= 1) target = wordEnd(text, target);
                 return self.applyMotion(view, target, false);
             },
+            0x16 => {
+                if (self.mode == .visual_block) {
+                    self.mode = .normal;
+                    return .select_clear;
+                }
+                const already = self.selecting();
+                self.mode = .visual_block;
+                // A runner-provided block anchor survives mode switches.
+                return if (already) .none else .select_anchor;
+            },
             'v', 'V' => {
                 const wanted: Mode = if (ch == 'v') .visual else .visual_line;
                 if (self.mode == wanted) {
@@ -781,7 +840,26 @@ pub const Modal = struct {
                 // Switching between charwise and linewise keeps the anchor.
                 return if (already) .none else .select_anchor;
             },
-            'd', 'c', 'y' => {
+            'd', 'c', 'y', '<', '>' => {
+                if (self.mode == .visual_block) return try self.blockOperator(view, ch);
+                if (ch == '<' or ch == '>') {
+                    if (self.selecting()) {
+                        const range = selectionSpan(view, true) orelse {
+                            self.mode = .normal;
+                            return .select_clear;
+                        };
+                        self.mode = .normal;
+                        return .{ .indent = .{ .range = range, .direction = if (ch == '>') 1 else -1 } };
+                    }
+                    if (self.operator) |pending_indent| {
+                        self.operator = null;
+                        if (pending_indent != ch) return .none;
+                        return self.indentOperator(view, if (ch == '>') 1 else -1, self.takeCount(1));
+                    }
+                    self.operator = ch;
+                    self.operator_count = self.takeCount(1);
+                    return .none;
+                }
                 if (self.selecting()) {
                     const linewise = self.mode == .visual_line;
                     const range = selectionSpan(view, linewise) orelse {
@@ -808,6 +886,7 @@ pub const Modal = struct {
             'X' => return try self.rangeOperator(view, 'd', .{ .start = backward(text, cursor, self.takeCount(1)), .end = cursor }, false),
             'Y' => return try self.lineOperator(view, 'y', self.takeCount(1)),
             'x' => {
+                if (self.mode == .visual_block) return try self.blockOperator(view, 'x');
                 if (self.selecting()) {
                     const linewise = self.mode == .visual_line;
                     const range = selectionSpan(view, linewise) orelse {
@@ -949,6 +1028,37 @@ pub const Modal = struct {
             if (end >= text.len) break;
         }
         return try self.rangeOperator(view, operator, .{ .start = start, .end = end }, true);
+    }
+
+    fn indentOperator(self: *Modal, view: View, direction: i8, lines: usize) Effect {
+        const cursor = @min(view.cursor, view.text.len);
+        const start = lineStart(view.text, cursor);
+        var end = start;
+        var remaining = lines;
+        while (remaining > 0) : (remaining -= 1) {
+            end = @min(lineEnd(view.text, end) + 1, view.text.len);
+            if (end >= view.text.len) break;
+        }
+        self.mode = .normal;
+        return .{ .indent = .{ .range = .{ .start = start, .end = end }, .direction = direction } };
+    }
+
+    /// Fill the unnamed register and produce a multi-range visual-block
+    /// operator effect. The returned ranges borrow `block_ranges`.
+    pub fn blockOperator(self: *Modal, view: View, operator: u8) !Effect {
+        const ranges = self.blockRanges(view);
+        if (ranges.len == 0) {
+            self.mode = .normal;
+            return .select_clear;
+        }
+        self.register.clearRetainingCapacity();
+        for (ranges, 0..) |range, index| {
+            if (index != 0) try self.register.append(self.allocator, '\n');
+            try self.register.appendSlice(self.allocator, view.text[range.start..range.end]);
+        }
+        self.register_linewise = false;
+        self.mode = if (operator == 'c') .insert else .normal;
+        return .{ .block_operator = .{ .ranges = ranges, .operator = operator } };
     }
 
     /// Fills the register and produces the operator's effect.
@@ -1322,6 +1432,69 @@ test "c from visual mode enters insert, x deletes, escape just clears" {
     try testing.expectEqual(Mode.normal, modal.mode);
 }
 
+test "visual block mode and ranges preserve rectangular byte columns" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "abcd\n12345\n";
+    const enter: View = .{ .text = text, .cursor = 1 };
+    try testing.expectEqual(Effect.select_anchor, try modal.key(enter, 0x16));
+    try testing.expectEqual(Mode.visual_block, modal.mode);
+    try testing.expectEqualStrings("VISUAL BLOCK", modal.modeName());
+    try testing.expectEqual(Effect.select_clear, try modal.key(enter, 0x16));
+    try testing.expectEqual(Mode.normal, modal.mode);
+
+    modal.mode = .visual_block;
+    const view: View = .{
+        .text = text,
+        .cursor = 5 + 3,
+        .block_anchor = .{ .line = 0, .column = 1 },
+    };
+    const ranges = modal.blockRanges(view);
+    try testing.expectEqual(@as(usize, 2), ranges.len);
+    try testing.expectEqual(Effect.Range{ .start = 1, .end = 4 }, ranges[0]);
+    try testing.expectEqual(Effect.Range{ .start = 6, .end = 9 }, ranges[1]);
+    try testing.expect(modal.highlightRange(view) == null);
+
+    const reversed = modal.blockRanges(.{
+        .text = text,
+        .cursor = 1,
+        .block_anchor = .{ .line = 1, .column = 3 },
+    });
+    try testing.expectEqual(@as(usize, 2), reversed.len);
+    try testing.expectEqual(Effect.Range{ .start = 1, .end = 4 }, reversed[0]);
+    try testing.expectEqual(Effect.Range{ .start = 6, .end = 9 }, reversed[1]);
+}
+
+test "visual block clamps short lines and joins register text for d" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    modal.mode = .visual_block;
+    const text = "abcd\n\nxy\n";
+    const view: View = .{
+        .text = text,
+        .cursor = 6 + 2,
+        .block_anchor = .{ .line = 0, .column = 1 },
+    };
+    const ranges = modal.blockRanges(view);
+    try testing.expectEqual(@as(usize, 2), ranges.len);
+    try testing.expectEqual(Effect.Range{ .start = 1, .end = 3 }, ranges[0]);
+    try testing.expectEqual(Effect.Range{ .start = 7, .end = 8 }, ranges[1]);
+
+    const effect = try modal.key(view, 'd');
+    switch (effect) {
+        .block_operator => |block| {
+            try testing.expectEqual(@as(u8, 'd'), block.operator);
+            try testing.expectEqual(@as(usize, 2), block.ranges.len);
+        },
+        else => return error.UnexpectedEffect,
+    }
+    try testing.expectEqualStrings("bc\ny", modal.register.items);
+    try testing.expect(!modal.register_linewise);
+    try testing.expectEqual(Mode.normal, modal.mode);
+}
+
 test "visual mode without an anchor cannot produce an edit" {
     var modal = Modal.init(testing.allocator);
     defer modal.deinit();
@@ -1330,6 +1503,30 @@ test "visual mode without an anchor cannot produce an edit" {
     const effect = try modal.key(.{ .text = "abc\n", .cursor = 1, .anchor = null }, 'd');
     try testing.expectEqual(Effect.select_clear, effect);
     try testing.expectEqual(Mode.normal, modal.mode);
+}
+
+test "double angle operators produce whole-line indent effects" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const view: View = .{ .text = "one\ntwo\n", .cursor = 4 };
+
+    _ = try modal.key(view, '>');
+    const right = try modal.key(view, '>');
+    switch (right) {
+        .indent => |effect| {
+            try testing.expectEqual(Effect.Range{ .start = 4, .end = 8 }, effect.range);
+            try testing.expectEqual(@as(i8, 1), effect.direction);
+        },
+        else => return error.UnexpectedEffect,
+    }
+
+    _ = try modal.key(view, '<');
+    const left = try modal.key(view, '<');
+    switch (left) {
+        .indent => |effect| try testing.expectEqual(@as(i8, -1), effect.direction),
+        else => return error.UnexpectedEffect,
+    }
 }
 
 test "escape leaves insert mode and steps the cursor back" {

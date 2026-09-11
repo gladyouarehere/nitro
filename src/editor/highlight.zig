@@ -45,21 +45,34 @@ const ts = @cImport({
     @cInclude("tree_sitter/api.h");
 });
 
-/// Exported by the vendored grammar's parser.c (vendor/tree-sitter-c, see
-/// vendor/VENDOR.md); linked statically into the editor binary.
+/// Exported by the vendored grammars' parser.c (vendor/tree-sitter-c,
+/// vendor/tree-sitter-scheme, vendor/tree-sitter-clojure, see vendor/VENDOR.md);
+/// linked statically into the editor binary.
 extern fn tree_sitter_c() ?*const ts.TSLanguage;
-
+extern fn tree_sitter_python() ?*const ts.TSLanguage;
+extern fn tree_sitter_scheme() ?*const ts.TSLanguage;
+extern fn tree_sitter_clojure() ?*const ts.TSLanguage;
 /// Semantic token classes; `none` renders in the default text color.
 pub const TokenKind = enum(u8) { none, comment, keyword, type, string, number, function, constant };
 
 /// One highlighted byte range over the document the worker last parsed.
 pub const TokenSpan = struct { start: usize, end: usize, kind: TokenKind };
+pub const SyntaxSpan = struct {
+    start: usize,
+    end: usize,
+    kind: enum { error_node, missing, suite_colon },
+    indent_columns: usize = 0,
+};
 
 pub const Grammar = struct {
     library: ?[]const u8 = null,
     symbol: ?[:0]const u8 = null,
     query: []const u8 = highlights_scm,
+    /// Which statically-linked grammar answers when `library` is null.
+    builtin: Builtin = .c,
 };
+
+pub const Builtin = enum { c, python, scheme, clojure };
 
 /// Maps standard tree-sitter highlight capture families to nitro's compact
 /// token palette. Qualifiers such as `@keyword.return` and
@@ -125,6 +138,7 @@ const Result = struct {
     generation: u64,
     /// Allocated with the highlighter's allocator; freed by whoever drops it.
     tokens: []TokenSpan,
+    syntax: []SyntaxSpan,
 };
 
 /// Bounded SPSC ring with monotonic head/tail counters (no wraparound
@@ -249,7 +263,12 @@ pub const Highlighter = struct {
             const symbol = grammar.symbol orelse return error.LanguageMissing;
             const entry = self.library.?.lookup(*const fn () callconv(.c) ?*const ts.TSLanguage, symbol) orelse return error.LanguageMissing;
             break :blk entry() orelse return error.LanguageMissing;
-        } else tree_sitter_c() orelse return error.LanguageMissing;
+        } else switch (grammar.builtin) {
+            .c => tree_sitter_c() orelse return error.LanguageMissing,
+            .python => tree_sitter_python() orelse return error.LanguageMissing,
+            .scheme => tree_sitter_scheme() orelse return error.LanguageMissing,
+            .clojure => tree_sitter_clojure() orelse return error.LanguageMissing,
+        };
         if (!ts.ts_parser_set_language(self.parser, language)) return error.LanguageMissing;
 
         var error_offset: u32 = 0;
@@ -282,9 +301,9 @@ pub const Highlighter = struct {
             w.join();
             self.worker = null;
         }
-        if (self.current) |res| self.allocator.free(res.tokens);
+        if (self.current) |res| self.freeResult(res);
         self.current = null;
-        while (self.results.pop()) |res| self.allocator.free(res.tokens);
+        while (self.results.pop()) |res| self.freeResult(res);
         // A queued full-reparse request owns its seed until the worker consumes
         // it; the worker is joined above, so nothing else will ever free these.
         while (self.requests.pop()) |req| {
@@ -408,19 +427,19 @@ pub const Highlighter = struct {
             if (res.generation == display_generation) {
                 if (self.current) |old| {
                     if (old.generation == res.generation) {
-                        self.allocator.free(res.tokens);
+                        self.freeResult(res);
                         continue;
                     }
-                    self.allocator.free(old.tokens);
+                    self.freeResult(old);
                 }
                 self.current = res;
             } else {
-                self.allocator.free(res.tokens);
+                self.freeResult(res);
             }
         }
         if (self.current) |res| {
             if (res.generation != display_generation) {
-                self.allocator.free(res.tokens);
+                self.freeResult(res);
                 self.current = null;
             }
         }
@@ -430,6 +449,15 @@ pub const Highlighter = struct {
     /// last `collect`, or null when nothing matches (render unpainted).
     pub fn tokens(self: *const Highlighter) ?[]const TokenSpan {
         return if (self.current) |res| res.tokens else null;
+    }
+    pub fn syntax(self: *const Highlighter, generation: u64) []const SyntaxSpan {
+        const current = self.current orelse return &.{};
+        return if (current.generation == generation) current.syntax else &.{};
+    }
+
+    fn freeResult(self: *Highlighter, result: Result) void {
+        self.allocator.free(result.tokens);
+        self.allocator.free(result.syntax);
     }
     fn workerMain(self: *Highlighter) void {
         while (!self.stop.load(.acquire)) {
@@ -515,10 +543,53 @@ pub const Highlighter = struct {
         self.needs_source.store(false, .release);
 
         const spans = try self.collectCaptures();
+        errdefer self.allocator.free(spans);
+        const structure = try self.collectSyntax();
         // Only the newest result matters; if the ring is full the frame has
         // already missed everything older anyway.
-        if (!self.results.push(.{ .generation = generation, .tokens = spans })) {
-            self.allocator.free(spans);
+        const result: Result = .{ .generation = generation, .tokens = spans, .syntax = structure };
+        if (!self.results.push(result)) {
+            self.freeResult(result);
+        }
+    }
+
+    /// Extract error/missing nodes and real suite delimiters on the parse
+    /// worker. The UI receives immutable, generation-tagged byte ranges.
+    fn collectSyntax(self: *Highlighter) ![]SyntaxSpan {
+        var spans: std.ArrayList(SyntaxSpan) = .empty;
+        errdefer spans.deinit(self.allocator);
+        var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(self.tree.?));
+        defer ts.ts_tree_cursor_delete(&cursor);
+        while (true) {
+            const node = ts.ts_tree_cursor_current_node(&cursor);
+            const kind = std.mem.span(ts.ts_node_type(node));
+            const missing = ts.ts_node_is_missing(node);
+            if (missing or ts.ts_node_is_error(node)) {
+                try spans.append(self.allocator, .{
+                    .start = ts.ts_node_start_byte(node),
+                    .end = ts.ts_node_end_byte(node),
+                    .kind = if (missing) .missing else .error_node,
+                });
+            } else if (std.mem.eql(u8, kind, ":")) {
+                const parent = ts.ts_node_parent(node);
+                var child: u32 = 0;
+                while (child < ts.ts_node_named_child_count(parent)) : (child += 1) {
+                    const sibling = ts.ts_node_named_child(parent, child);
+                    if (std.mem.eql(u8, std.mem.span(ts.ts_node_type(sibling)), "block")) {
+                        try spans.append(self.allocator, .{
+                            .start = ts.ts_node_start_byte(node),
+                            .end = ts.ts_node_end_byte(node),
+                            .kind = .suite_colon,
+                            .indent_columns = @import("python_indent.zig").prefix(self.source.items, ts.ts_node_start_byte(parent)).columns + 4,
+                        });
+                        break;
+                    }
+                }
+            }
+            if (ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+            while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+                if (!ts.ts_tree_cursor_goto_parent(&cursor)) return spans.toOwnedSlice(self.allocator);
+            }
         }
     }
 
@@ -817,6 +888,29 @@ test "the vendored C grammar and highlights query initialize" {
     try testing.expect(ts.ts_parser_language(h.parser) != null);
 }
 
+test "the vendored Python grammar and highlights query initialize" {
+    var h = try Highlighter.createGrammar(testing.allocator, false, .{
+        .builtin = .python,
+        .query = @embedFile("../extensions/python/highlights.scm"),
+    });
+    defer h.destroy();
+    try testing.expect(ts.ts_parser_language(h.parser) != null);
+}
+
+test "the vendored scheme grammar and highlights query initialize" {
+    var h = try Highlighter.createGrammar(testing.allocator, false, .{ .builtin = .scheme, .query = @embedFile("../extensions/scheme/highlights.scm") });
+    defer h.destroy();
+    try testing.expect(ts.ts_parser_language(h.parser) != null);
+}
+test "the vendored clojure grammar and highlights query initialize" {
+    var h = try Highlighter.createGrammar(testing.allocator, false, .{
+        .builtin = .clojure,
+        .query = @embedFile("../extensions/clojure/highlights.scm"),
+    });
+    defer h.destroy();
+    try testing.expect(ts.ts_parser_language(h.parser) != null);
+}
+
 test "highlight predicates keep identifier captures narrow" {
     const query =
         \\((identifier) @constant
@@ -859,6 +953,74 @@ test "highlights a fixed C snippet" {
     try expectSpan(tokens, offsetOf(sample_c, "3.5e2"), "3.5e2".len, .number);
     // Identifiers with no capture stay unpainted.
     try expectUnpainted(tokens, offsetOf(sample_c, "buf[256]"), "buf".len);
+}
+test "highlights a fixed Python snippet without system packages" {
+    const source =
+        \\import math
+        \\
+        \\class Greeter:
+        \\    def greet(self, name: str) -> str:
+        \\        # typed greeting
+        \\        return print(f"hello {name}", 42)
+        \\
+    ;
+    var st = state_mod.EditorState.init(testing.allocator);
+    defer st.deinit();
+    try st.insertText(source);
+    var h = try Highlighter.createGrammar(testing.allocator, false, .{
+        .builtin = .python,
+        .query = @embedFile("../extensions/python/highlights.scm"),
+    });
+    defer h.destroy();
+    try seedSync(h, &st, source);
+    const tokens = h.tokens() orelse return error.NoTokens;
+
+    try expectSpan(tokens, offsetOf(source, "import"), "import".len, .keyword);
+    try expectSpan(tokens, offsetOf(source, "Greeter"), "Greeter".len, .type);
+    try expectSpan(tokens, offsetOf(source, "greet"), "greet".len, .function);
+    try expectSpan(tokens, offsetOf(source, "# typed"), "# typed greeting".len, .comment);
+    try expectSpan(tokens, offsetOf(source, "f\"hello"), "f\"hello {name}\"".len, .string);
+    try expectSpan(tokens, offsetOf(source, "print"), "print".len, .function);
+    try expectSpan(tokens, offsetOf(source, "42"), "42".len, .number);
+}
+
+test "highlights advanced Python control flow and annotations" {
+    const source =
+        \\from dataclasses import dataclass
+        \\
+        \\@dataclass
+        \\class Worker:
+        \\    async def run(self, limit: int = 42) -> list[str]:
+        \\        # preserve the branch shape while streaming
+        \\        match limit:
+        \\            case 0:
+        \\                return []
+        \\            case count if count > 0:
+        \\                return [f"item-{count}"]
+    ;
+    var st = state_mod.EditorState.init(testing.allocator);
+    defer st.deinit();
+    try st.insertText(source);
+    var h = try Highlighter.createGrammar(testing.allocator, false, .{
+        .builtin = .python,
+        .query = @embedFile("../extensions/python/highlights.scm"),
+    });
+    defer h.destroy();
+    try seedSync(h, &st, source);
+    const tokens = h.tokens() orelse return error.NoTokens;
+
+    try expectSpan(tokens, offsetOf(source, "from"), "from".len, .keyword);
+    try expectSpan(tokens, offsetOf(source, "@dataclass"), "@dataclass".len, .function);
+    try expectSpan(tokens, offsetOf(source, "Worker"), "Worker".len, .type);
+    try expectSpan(tokens, offsetOf(source, "async"), "async".len, .keyword);
+    try expectSpan(tokens, offsetOf(source, "run"), "run".len, .function);
+    try expectSpan(tokens, offsetOf(source, "int"), "int".len, .type);
+    try expectSpan(tokens, offsetOf(source, "42"), "42".len, .number);
+    try expectSpan(tokens, offsetOf(source, "# preserve"), "# preserve the branch shape while streaming".len, .comment);
+    try expectSpan(tokens, offsetOf(source, "match"), "match".len, .keyword);
+    try expectSpan(tokens, offsetOf(source, "case 0"), "case".len, .keyword);
+    try expectSpan(tokens, offsetOf(source, "return []"), "return".len, .keyword);
+    try expectSpan(tokens, offsetOf(source, "f\"item"), "f\"item-{count}\"".len, .string);
 }
 
 test "TSInputEdit chain stays correct across multi-byte UTF-8 edits" {
@@ -1041,4 +1203,26 @@ test "threaded worker publishes tokens for the current generation" {
     // "int" was typed at the cursor (end of document): the incremental
     // chain must have painted it as a type.
     try expectSpan(h.tokens().?, sample_c.len, "int".len, .type);
+}
+
+test "Python missing colon publishes syntax error without LSP and clears on repair" {
+    const source = "def add(x, y) -> int\n    return x + y\n";
+    const h = try Highlighter.createGrammar(testing.allocator, false, .{ .builtin = .python, .query = @embedFile("../extensions/python/highlights.scm") });
+    defer h.destroy();
+    h.provideFullSource(try testing.allocator.dupe(u8, source));
+    h.schedule(1);
+    try h.processRequests();
+    h.collect(1);
+    var errors: usize = 0;
+    for (h.syntax(1)) |span| {
+        if (span.kind != .suite_colon) errors += 1;
+    }
+    try testing.expect(errors > 0);
+    try testing.expectEqual(@as(usize, 0), h.syntax(2).len);
+    h.provideFullSource(try testing.allocator.dupe(u8, "def add(x, y) -> int:\n\treturn x + y\n"));
+    h.schedule(2);
+    try h.processRequests();
+    h.collect(2);
+    for (h.syntax(2)) |span| try testing.expectEqual(.suite_colon, span.kind);
+    try testing.expectEqual(@as(usize, 1), h.syntax(2).len);
 }

@@ -23,7 +23,19 @@ pub const EditorState = struct {
     /// Cursor seam for one history-stack entry. Kept for compatibility with
     /// callers that inspect the single-cursor seam; cursor anchors are the
     /// authoritative state across multi-op undo/redo.
-    pub const Seam = struct { undo_cursor: usize, redo_cursor: usize };
+    const SelectionSeam = struct { anchor: usize, cursor: usize };
+    pub const Seam = struct {
+        undo_cursor: usize,
+        redo_cursor: usize,
+        /// The selection that was active before this transaction. A normal
+        /// edit dismisses its selection, but undo restores this snapshot.
+        undo_selection: ?SelectionSeam = null,
+        /// Reserved for a future transaction that intentionally leaves a
+        /// selection active. Current edits always leave this null, matching
+        /// the usual editor behavior on redo.
+        redo_selection: ?SelectionSeam = null,
+    };
+    tabs_for_indent: bool = false,
     undo_seams: std.ArrayList(Seam) = .empty,
     redo_seams: std.ArrayList(Seam) = .empty,
 
@@ -36,8 +48,17 @@ pub const EditorState = struct {
     cursor: usize = 0,
     /// Rope-owned cursor handles. Index 0 is always the primary cursor.
     cursors: std.ArrayList(rope.Rope.Anchor) = .empty,
-    /// Selection anchor: the span between this and the primary cursor.
+    /// Selection anchor offset cache: the span between this and the primary
+    /// cursor. The rope-owned handle below is authoritative while a
+    /// selection is active; this cache preserves the existing public field
+    /// used by the modal runner without putting a persistent byte offset in
+    /// the rope mutation path.
     selection_anchor: ?usize = null,
+    /// Persistent rope handle for the selection origin. It survives the
+    /// path-copying edits used by history, so undo can restore a selection
+    /// even when bytes before it moved. It remains allocated for the life of
+    /// the editor state; clearing a selection only toggles the cache above.
+    selection_anchor_handle: rope.Rope.Anchor,
     /// Global goal column (byte offset from line start) remembered across
     /// vertical movement; null when the next vertical motion re-derives it
     /// from the primary cursor. Cleared on every successful transaction
@@ -49,14 +70,17 @@ pub const EditorState = struct {
             .allocator = allocator,
             .buffer = rope.Rope.init(allocator),
             .history = undefined,
+            .selection_anchor_handle = undefined,
         };
         self.history = commands.History.init(allocator, &self.buffer);
         self.cursors.append(allocator, self.buffer.createAnchor(0, .right) catch @panic("out of memory creating primary cursor")) catch @panic("out of memory storing primary cursor");
+        self.selection_anchor_handle = self.buffer.createAnchor(0, .left) catch @panic("out of memory creating selection anchor");
         return self;
     }
 
     pub fn deinit(self: *EditorState) void {
         for (self.cursors.items) |anchor| self.buffer.destroyAnchor(anchor);
+        self.buffer.destroyAnchor(self.selection_anchor_handle);
         self.cursors.deinit(self.allocator);
         self.history.deinit();
         self.buffer.deinit();
@@ -119,10 +143,10 @@ pub const EditorState = struct {
     /// Byte range covered by the selection, normalized, or null when there is
     /// none (or when it is empty).
     pub fn selectionRange(self: *const EditorState) ?Range {
-        const anchor = self.selection_anchor orelse return null;
+        if (self.selection_anchor == null) return null;
         const length = self.buffer.length();
-        const a = @min(anchor, length);
-        const b = @min(self.cursor, length);
+        const a = @min(self.buffer.anchorOffset(self.selection_anchor_handle), length);
+        const b = @min(self.buffer.anchorOffset(self.cursors.items[0]), length);
         if (a == b) return null;
         return .{ .start = @min(a, b), .end = @max(a, b) };
     }
@@ -130,7 +154,9 @@ pub const EditorState = struct {
     pub const Range = struct { start: usize, end: usize };
 
     pub fn setSelectionAnchor(self: *EditorState, offset: usize) void {
-        self.selection_anchor = @min(offset, self.buffer.length());
+        const target = @min(offset, self.buffer.length());
+        self.buffer.moveAnchor(self.selection_anchor_handle, target) catch unreachable;
+        self.selection_anchor = target;
     }
 
     pub fn clearSelection(self: *EditorState) void {
@@ -141,12 +167,21 @@ pub const EditorState = struct {
     /// rope anchor gravity, including undo and redo.
     pub fn applyTransaction(self: *EditorState, tx: commands.Transaction, seam: Seam) !void {
         self.rebind();
-        self.selection_anchor = null;
+        const previous_selection: ?SelectionSeam = if (self.selection_anchor != null) .{
+            .anchor = self.buffer.anchorOffset(self.selection_anchor_handle),
+            .cursor = self.cursorOffset(0),
+        } else null;
         self.goal_column = null;
         try self.undo_seams.ensureUnusedCapacity(self.allocator, 1);
         try self.history.apply(tx);
-        self.undo_seams.appendAssumeCapacity(seam);
+        var recorded_seam = seam;
+        recorded_seam.undo_selection = previous_selection;
+        recorded_seam.redo_selection = null;
+        self.undo_seams.appendAssumeCapacity(recorded_seam);
         self.redo_seams.clearRetainingCapacity();
+        // The live selection is consumed by the edit. Keep its rope handle
+        // around so the pre-edit endpoint can be reinstated by undo.
+        self.selection_anchor = null;
         self.dedupeCursors();
     }
 
@@ -177,6 +212,14 @@ pub const EditorState = struct {
 
     /// Inserts `text` at every cursor in one transaction.
     pub fn insertText(self: *EditorState, text: []const u8) !void {
+        if (self.tabs_for_indent and std.mem.eql(u8, text, " ") and self.selectionRange() == null) {
+            const bytes = try self.buffer.bytes(self.allocator);
+            defer self.allocator.free(bytes);
+            if (self.cursor <= @import("python_indent.zig").prefix(bytes, self.cursor).end and !@import("python_indent.zig").inLiteral(bytes, self.cursor)) {
+                try self.insertText("\t");
+                return;
+            }
+        }
         self.rebind();
         if (text.len == 0) return;
         if (self.cursors.items.len == 1) if (self.selectionRange()) |range| {
@@ -262,7 +305,160 @@ pub const EditorState = struct {
         try self.applyDeletes(false);
     }
 
+    /// Emacs/readline-style backward-word deletion for insert-mode editing.
+    /// Whitespace immediately before the cursor is consumed first, followed
+    /// by the preceding non-whitespace run. All cursors share one transaction.
+    pub fn deletePreviousWord(self: *EditorState) !void {
+        self.rebind();
+        if (try self.deleteSelection()) return;
+        if (self.tabs_for_indent and try self.deleteIndentUnit()) return;
+        const text = try self.buffer.bytes(self.allocator);
+        defer self.allocator.free(text);
+        var offsets: std.ArrayList(usize) = .empty;
+        defer offsets.deinit(self.allocator);
+        for (self.cursors.items) |anchor| try offsets.append(self.allocator, self.buffer.anchorOffset(anchor));
+        std.mem.sort(usize, offsets.items, {}, descendingUsize);
+        var ops: std.ArrayList(commands.EditOp) = .empty;
+        defer ops.deinit(self.allocator);
+        const primary = self.cursorOffset(0);
+        var primary_undo = primary;
+        var primary_redo = primary;
+        for (offsets.items) |cursor| {
+            var start = @min(cursor, text.len);
+            while (start > 0 and std.ascii.isWhitespace(text[start - 1])) start -= 1;
+            while (start > 0 and !std.ascii.isWhitespace(text[start - 1])) start -= 1;
+            while (start > 0 and start < text.len and (text[start] & 0xc0) == 0x80) start -= 1;
+            if (start == cursor) continue;
+            if (cursor == primary) {
+                primary_undo = cursor;
+                primary_redo = start;
+            }
+            try ops.append(self.allocator, .{ .delete = .{ .start = start, .end = cursor } });
+        }
+        if (ops.items.len == 0) return;
+        try self.applyTransaction(.{ .ops = ops.items, .label = "backward word" }, .{ .undo_cursor = primary_undo, .redo_cursor = primary_redo });
+    }
+
+    /// Removes one visual indentation unit when the primary cursor is inside
+    /// leading whitespace. This makes Backspace in Python blocks land on the
+    /// previous four-column stop instead of deleting one space at a time.
+    /// Returns false when ordinary character deletion should be used.
+    pub fn deleteIndentUnit(self: *EditorState) !bool {
+        self.rebind();
+        if (self.selectionRange() != null) return false;
+        const text = try self.buffer.bytes(self.allocator);
+        defer self.allocator.free(text);
+        const cursor = self.cursorOffset(0);
+        var line_start = cursor;
+        while (line_start > 0 and text[line_start - 1] != '\n') line_start -= 1;
+        var at = line_start;
+        var column: usize = 0;
+        while (at < cursor and (text[at] == ' ' or text[at] == '\t')) {
+            if (text[at] == '\t') column += 4 - (column % 4) else column += 1;
+            at += 1;
+        }
+        if (at != cursor or column == 0) return false;
+        const remove_columns = @min(@as(usize, 4), if (column % 4 == 0) @as(usize, 4) else column % 4);
+        const target_column = column - remove_columns;
+        at = line_start;
+        column = 0;
+        while (at < cursor and column < target_column) {
+            if (text[at] == '\t') column += 4 - (column % 4) else column += 1;
+            at += 1;
+        }
+        const ops = [_]commands.EditOp{.{ .delete = .{ .start = at, .end = cursor } }};
+        try self.applyTransaction(.{ .ops = &ops, .label = "outdent" }, .{ .undo_cursor = cursor, .redo_cursor = at });
+        try self.cursorTo(at);
+        return true;
+    }
+
+    fn lineStartForOffset(text: []const u8, offset: usize) usize {
+        var at = @min(offset, text.len);
+        while (at > 0 and text[at - 1] != '\n') at -= 1;
+        return at;
+    }
+
+    fn lineEndForOffset(text: []const u8, offset: usize) usize {
+        const at = @min(offset, text.len);
+        return std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+    }
+
+    /// Indents or outdents a whole-line range in one undoable transaction.
+    /// The range is expected to include complete lines, as produced by modal
+    /// `<<`/`>>`; a partial range is expanded defensively to line boundaries.
+    pub fn indentLines(self: *EditorState, range: Range, direction: i8) !void {
+        self.rebind();
+        const text = try self.buffer.bytes(self.allocator);
+        defer self.allocator.free(text);
+        const start = lineStartForOffset(text, @min(range.start, text.len));
+        const requested_end = @min(range.end, text.len);
+        var end = if (requested_end == 0) 0 else lineEndForOffset(text, requested_end - 1);
+        if (end < text.len and text[end] == '\n') end += 1;
+        if (end <= start) return;
+        var replacement: std.ArrayList(u8) = .empty;
+        defer replacement.deinit(self.allocator);
+        try replacement.ensureTotalCapacity(self.allocator, end - start + 16);
+        const cursor = self.cursorOffset(0);
+        var new_cursor: ?usize = null;
+        var old_line = start;
+        var new_line = start;
+        while (old_line < end) {
+            const old_end = if (std.mem.indexOfScalarPos(u8, text, old_line, '\n')) |nl|
+                @min(nl + 1, end)
+            else
+                end;
+            const content_end = if (old_end > old_line and text[old_end - 1] == '\n') old_end - 1 else old_end;
+            var leading = old_line;
+            while (leading < content_end and (text[leading] == ' ' or text[leading] == '\t')) leading += 1;
+            const old_leading_len = leading - old_line;
+            const removed_leading = if (old_leading_len > 0 and text[old_line] == '\t') @as(usize, 1) else @min(@as(usize, 4), old_leading_len);
+            const added: usize = if (self.tabs_for_indent) 1 else 4;
+            const new_leading_len: usize = if (direction > 0)
+                old_leading_len + added
+            else if (old_leading_len == 0)
+                0
+            else if (text[old_line] == '\t')
+                old_leading_len - 1
+            else
+                old_leading_len - @min(@as(usize, 4), old_leading_len);
+            if (new_cursor == null and cursor >= old_line and cursor <= old_end) {
+                const local = cursor - old_line;
+                const local_after = if (local <= old_leading_len)
+                    if (direction > 0) local + added else if (local > removed_leading) local - removed_leading else 0
+                else
+                    new_leading_len + (local - old_leading_len);
+                new_cursor = new_line + local_after;
+            }
+            if (direction > 0) {
+                try replacement.appendSlice(self.allocator, text[old_line..leading]);
+                try replacement.appendSlice(self.allocator, if (self.tabs_for_indent) "\t" else "    ");
+            } else if (new_leading_len > 0) {
+                try replacement.appendSlice(self.allocator, text[old_line .. old_line + new_leading_len]);
+            }
+            try replacement.appendSlice(self.allocator, text[leading..old_end]);
+            new_line += (if (direction > 0) old_leading_len + added else new_leading_len) + old_end - leading;
+            old_line = old_end;
+        }
+        const ops = [_]commands.EditOp{
+            .{ .delete = .{ .start = start, .end = end } },
+            .{ .insert = .{ .at = start, .text = replacement.items } },
+        };
+        try self.applyTransaction(.{ .ops = &ops, .label = if (direction > 0) "indent" else "outdent" }, .{ .undo_cursor = cursor, .redo_cursor = new_cursor orelse start });
+        try self.cursorTo(new_cursor orelse start);
+    }
+
     pub fn newline(self: *EditorState) !void {
+        if (self.tabs_for_indent) {
+            const bytes = try self.buffer.bytes(self.allocator);
+            defer self.allocator.free(bytes);
+            const p = @import("python_indent.zig").prefix(bytes, self.cursor);
+            var out: [257]u8 = undefined;
+            out[0] = '\n';
+            const count = @min((p.columns + 3) / 4, out.len - 1);
+            @memset(out[1..][0..count], '\t');
+            try self.insertText(out[0 .. count + 1]);
+            return;
+        }
         try self.insertText("\n");
     }
 
@@ -296,7 +492,7 @@ pub const EditorState = struct {
     /// primary cursor moves. Secondary cursors still move as a normal
     /// multi-cursor operation; the selection is intentionally primary-only.
     pub fn moveCursorSelect(self: *EditorState, delta: isize) !void {
-        if (self.selection_anchor == null) self.selection_anchor = self.cursorOffset(0);
+        if (self.selection_anchor == null) self.setSelectionAnchor(self.cursorOffset(0));
         try self.moveCursor(delta);
     }
 
@@ -369,7 +565,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveCursorLineSelect(self: *EditorState, delta: isize) !void {
-        if (self.selection_anchor == null) self.selection_anchor = self.cursorOffset(0);
+        if (self.selection_anchor == null) self.setSelectionAnchor(self.cursorOffset(0));
         try self.moveCursorLine(delta);
     }
 
@@ -382,7 +578,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveCursorHomeSelect(self: *EditorState) !void {
-        if (self.selection_anchor == null) self.selection_anchor = self.cursorOffset(0);
+        if (self.selection_anchor == null) self.setSelectionAnchor(self.cursorOffset(0));
         try self.moveCursorHome();
     }
 
@@ -395,7 +591,7 @@ pub const EditorState = struct {
     }
 
     pub fn moveCursorEndSelect(self: *EditorState) !void {
-        if (self.selection_anchor == null) self.selection_anchor = self.cursorOffset(0);
+        if (self.selection_anchor == null) self.setSelectionAnchor(self.cursorOffset(0));
         try self.moveCursorEnd();
     }
 
@@ -455,12 +651,26 @@ pub const EditorState = struct {
     pub fn undo(self: *EditorState) !bool {
         self.rebind();
         try self.redo_seams.ensureUnusedCapacity(self.allocator, 1);
+        const had_live_selection = self.selection_anchor != null;
         const undone = try self.history.undo();
         if (undone) {
             const seam = self.undo_seams.pop().?;
             self.redo_seams.appendAssumeCapacity(seam);
             const primary = self.cursors.items[0];
-            try self.buffer.moveAnchor(primary, @min(seam.undo_cursor, self.buffer.length()));
+            if (had_live_selection) {
+                // A selection made after the last edit is view state, not
+                // part of that edit's seam. Let both rope endpoints follow
+                // the inverse operation naturally instead of moving the
+                // primary cursor to the edit seam.
+                self.selection_anchor = @min(
+                    self.buffer.anchorOffset(self.selection_anchor_handle),
+                    self.buffer.length(),
+                );
+            } else {
+                const undo_cursor = if (seam.undo_selection) |selection| selection.cursor else seam.undo_cursor;
+                try self.buffer.moveAnchor(primary, @min(undo_cursor, self.buffer.length()));
+                self.restoreSelection(seam.undo_selection);
+            }
             self.syncCursorCache();
             self.goal_column = null;
             self.dedupeCursors();
@@ -479,11 +689,26 @@ pub const EditorState = struct {
             self.undo_seams.appendAssumeCapacity(seam);
             const primary = self.cursors.items[0];
             try self.buffer.moveAnchor(primary, @min(seam.redo_cursor, self.buffer.length()));
+            self.restoreSelection(seam.redo_selection);
             self.syncCursorCache();
             self.goal_column = null;
             self.dedupeCursors();
         }
         return redone;
+    }
+
+    /// Restores the selection state recorded on a history seam. The content
+    /// has already been moved to the target history frame when this runs, so
+    /// the saved byte offsets are valid in that frame. The rope handle keeps
+    /// this restoration allocation-free and codepoint-stable.
+    fn restoreSelection(self: *EditorState, selection: ?SelectionSeam) void {
+        if (selection) |saved| {
+            const len = self.buffer.length();
+            self.buffer.moveAnchor(self.selection_anchor_handle, @min(saved.anchor, len)) catch unreachable;
+            self.selection_anchor = @min(saved.anchor, len);
+        } else {
+            self.selection_anchor = null;
+        }
     }
 };
 
@@ -551,6 +776,41 @@ test "deleteForward removes the codepoint after the cursor and no-ops at end" {
     try testing.expectEqual(@as(u64, 4), s.history.generation());
 }
 
+test "deletePreviousWord removes whitespace and the preceding UTF-8 word" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("alpha  café");
+    try s.deletePreviousWord();
+    try expectState(&s, "alpha  ", 7);
+    try s.deletePreviousWord();
+    try expectState(&s, "", 0);
+    try testing.expect(try s.undo());
+    try expectState(&s, "alpha  ", 7);
+}
+
+test "deleteIndentUnit removes one four-column Python indent" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("        return value");
+    try s.cursorTo(8);
+    try testing.expect(try s.deleteIndentUnit());
+    try expectState(&s, "    return value", 4);
+    try testing.expect(try s.deleteIndentUnit());
+    try expectState(&s, "return value", 0);
+    try testing.expect(!(try s.deleteIndentUnit()));
+}
+
+test "indentLines shifts complete lines in one undoable transaction" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("if ready:\n    first\n    second\n");
+    try s.cursorTo(13);
+    try s.indentLines(.{ .start = 10, .end = 31 }, 1);
+    try expectState(&s, "if ready:\n        first\n        second\n", 17);
+    try s.indentLines(.{ .start = 10, .end = 35 }, -1);
+    try expectState(&s, "if ready:\n    first\n    second\n", 13);
+}
+
 test "newline inserts a line break" {
     var s = EditorState.init(testing.allocator);
     defer s.deinit();
@@ -559,6 +819,24 @@ test "newline inserts a line break" {
     try expectState(&s, "ab\n", 3);
     try testing.expectEqual(@as(u64, 2), s.history.generation());
     try testing.expectEqual(@as(usize, 2), s.buffer.lineCount());
+}
+
+test "tab indentation stays atomic through deletion and indent commands" {
+    var s = EditorState.init(std.testing.allocator);
+    defer s.deinit();
+    s.tabs_for_indent = true;
+    try s.insertText("\t\tvalue");
+    try s.cursorTo(1);
+    try s.deleteForward();
+    try expectState(&s, "\tvalue", 1);
+    try s.backspace();
+    try expectState(&s, "value", 0);
+    try s.insertText(" ");
+    try expectState(&s, "\tvalue", 1);
+    try s.indentLines(.{ .start = 0, .end = 6 }, 1);
+    try expectState(&s, "\t\tvalue", 2);
+    try s.indentLines(.{ .start = 0, .end = 7 }, -1);
+    try expectState(&s, "\tvalue", 1);
 }
 
 test "moveCursor steps codepoints with clamping; cursorTo clamps and snaps" {
@@ -723,6 +1001,67 @@ test "mouse-style selection replaces and deletes through one transaction" {
     s.setSelectionAnchor(0);
     try s.deleteForward();
     try expectState(&s, " world", 0);
+}
+
+test "undo restores the selection consumed by a replacement and redo dismisses it" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("hello world");
+
+    // Select in reverse so both the selected endpoints and the cursor's
+    // orientation are covered by the history snapshot.
+    try s.cursorTo(11);
+    s.setSelectionAnchor(6);
+    try s.cursorTo(0);
+    try testing.expectEqual(EditorState.Range{ .start = 0, .end = 6 }, s.selectionRange().?);
+    try s.insertText("hi");
+    try expectState(&s, "hiworld", 2);
+    try testing.expect(s.selectionRange() == null);
+
+    try testing.expect(try s.undo());
+    try expectState(&s, "hello world", 0);
+    try testing.expectEqual(EditorState.Range{ .start = 0, .end = 6 }, s.selectionRange().?);
+
+    try testing.expect(try s.redo());
+    try expectState(&s, "hiworld", 2);
+    try testing.expect(s.selectionRange() == null);
+}
+
+test "selection anchor follows rope history across a shifted replacement" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("prefix target suffix");
+    try s.cursorTo(7);
+    s.setSelectionAnchor(7);
+    try s.cursorTo(13);
+    try s.insertText("new");
+    try expectState(&s, "prefix new suffix", 10);
+
+    try testing.expect(try s.undo());
+    try expectState(&s, "prefix target suffix", 13);
+    try testing.expectEqual(EditorState.Range{ .start = 7, .end = 13 }, s.selectionRange().?);
+}
+
+test "a live selection follows bytes when undo shifts both rope endpoints" {
+    var s = EditorState.init(testing.allocator);
+    defer s.deinit();
+    try s.insertText("abcdef");
+    try s.cursorTo(0);
+    try s.insertText("XX");
+
+    // The selection is made after the insertion, then undo removes bytes
+    // before both endpoints. Its range should move from [2, 4) to [0, 2).
+    try s.cursorTo(2);
+    s.setSelectionAnchor(2);
+    try s.cursorTo(4);
+    try testing.expectEqual(EditorState.Range{ .start = 2, .end = 4 }, s.selectionRange().?);
+    try testing.expect(try s.undo());
+    try expectState(&s, "abcdef", 2);
+    try testing.expectEqual(EditorState.Range{ .start = 0, .end = 2 }, s.selectionRange().?);
+
+    try testing.expect(try s.redo());
+    try expectState(&s, "XXabcdef", 2);
+    try testing.expect(s.selectionRange() == null);
 }
 
 test "moveCursorLine keeps a global goal column across short lines, down and up" {
