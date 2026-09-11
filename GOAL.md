@@ -36,7 +36,7 @@ from 20 years ago — built bottom-up in Zig + SDL3 + raw Vulkan, with every lay
 |---|------|----------|-----|
 | 1 | Language | **Zig**, toolchain pinned in Phase 0 | comptime specialization, best-in-class cross-compilation (kept for future), C interop for tree-sitter/SDL, one toolchain for editor + sidecar |
 | 2 | Window/input/IME | **SDL3**, forever | best-in-class input, IME/text-events, DPI; `SDL_Vulkan_CreateSurface` hands us the VkSurface |
-| 3 | Rendering | **Raw Vulkan 1.3**, Linux-only for now | presentation-timing control (`VK_GOOGLE_display_timing`) makes input-to-photon measurable; async compute queue enables Slug/GPU shaping; bindless; HDR (`VK_EXT_hdr_metadata`); no middleman. Behind a `Renderer` interface seam with a future SDL3_gpu fallback slot as the port shim |
+| 3 | Rendering | **Raw Vulkan 1.3** (Linux) / **raw D3D12** (Windows) (REVISED 2026-09-12 — see PROGRESS.md) | presentation-timing control (`VK_GOOGLE_display_timing`) makes input-to-photon measurable; async compute queue enables Slug/GPU shaping; bindless (Vulkan: buffer device address; D3D12: one shader-visible descriptor heap + tables — this machine's runtime rejects root descriptors); HDR (`VK_EXT_hdr_metadata` / `SetHDRMetaData`); no middleman. One `Renderer` interface seam (`gpu/root.zig`, comptime backend switch) — the Windows port rode exactly this seam |
 | 4 | 3D-readiness | Depth buffer = per-pass toggle; camera/projection math in core; pipelines pluggable | future 3D agent-workspace / codebase-graph views must be an added pipeline, not a rewrite |
 | 5 | Text buffer | **Xi-style persistent sum-tree rope** | O(1) snapshots power undo, multi-cursor, and — critically — AI speculative edits as staged buffer branches |
 | 6 | Fonts/shaping | stb_truetype outline extraction + shaped-run identity v1 → **Slug-style analytic** now; HarfBuzz shaping remains the next shaping upgrade; the temporary MSDF stage was skipped (REVISED 2026-09-06 — see PROGRESS.md) | landing the owned zoom-independent endgame directly removes raster cache/upload complexity; shaped runs still preserve the HarfBuzz/bidi upgrade seam |
@@ -280,7 +280,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 
 ## Non-goals (until further notice)
 
-- macOS/Windows ports (renderer seam + SDL3_gpu fallback slot exist for the day this changes)
+- macOS port (the Windows port shipped 2026-09-12 behind the `gpu/root.zig` seam with a raw D3D12
+  backend — REVISION, see PROGRESS.md; the seam is the same one the SDL3_gpu fallback slot was held for)
 - Web/Electron anything
 - A general-purpose widget framework — we own exactly the widgets the editor needs
 - Plugin marketplace — a local Lua extension API ships (see `EXTENDING.md`, REVISED 2026-09-08 —

@@ -89,6 +89,23 @@ zig build test                   # unit tests (use --summary all — silent on s
 ./zig-out/bin/sidecar                            # stdio JSON-lines AI daemon, protocol v1 (src/ai) — driven by the editor; probe manually by piping JSON lines
 ```
 
+On Windows hosts (2026-09-12 port; backend switch is comptime — `gpu/root.zig` picks D3D12 on
+Windows, Vulkan on Linux; the Linux recipe above is unchanged). Windows needs the pinned zig 0.16.0
+tarball (unzip to e.g. `%USERPROFILE%\nitro-toolchain`; `zig build` defaults to
+x86_64-windows-msvc and reads the Windows SDK for d3d12/dxgi import libs) — SDL3 and Lua come from
+`vendor/` (see vendor/VENDOR.md), SDL3.dll is copied next to nitro.exe by the install step. Note
+this host's Git Bash cannot exec zig.exe directly — run it via PowerShell or a .ps1 script.
+
+```powershell
+zig build                        # zig-out\bin\nitro.exe + sidecar.exe (+ SDL3.dll)
+zig build -Doptimize=ReleaseFast # release
+zig build test --summary all     # unit tests; POSIX-only tests report SKIP
+zig-out\bin\nitro.exe run --frames 300 --type "…" --capture out.png   # self-terminating D3D12 smoke
+$env:NITRO_D3D12_WARP='1'; zig-out\bin\nitro.exe run --frames 300 --type "…"  # software adapter smoke
+zig-out\bin\nitro.exe graph --frames 200   # 3D graph on D3D12 (depth_samples_passed is the evidence)
+NITRO_FAULT_DEVICE_LOST=100 zig-out\bin\nitro.exe run --frames 900 --type "…"  # device-loss recovery smoke
+```
+
 Note: `--edit-decisions` only injects a decision after a presented frame actually drew a hunk's
 inline controls on screen — an off-screen selected hunk receives no decision until review
 scroll-follow brings it into view.
@@ -342,7 +359,7 @@ nitro/
 ├── src/
 │   ├── main.zig       # dispatch: default=editor, run, stream, ghost, replay, version
 │   ├── core/          # headless harness: input queue → editor core → display list; SPSC primitive; math.zig (Vec3/Mat4/Camera)
-│   ├── gpu/           # raw Vulkan 1.3 renderer + shaders/ (GLSL sources + pinned .spv)
+│   ├── gpu/           # renderer seam (root.zig → vulkan.zig on Linux / dx12.zig on Windows) + shaders/ (GLSL + .spv, HLSL + .cso, D3D12-NOTES.md)
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
 │   ├── text/          # stb_truetype outline extraction, identity shaper, line layout
 │   ├── ui/            # solid + analytic-glyph batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig

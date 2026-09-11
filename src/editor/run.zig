@@ -4892,6 +4892,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         last_drawn_fingerprint = fingerprint;
         last_drawn_state_fingerprint = state_fingerprint;
         last_drawn_batch_fingerprint = fingerprint;
+        if (options.capture_path != null) renderer.requestCaptureFrame(options.capture_frame orelse (if (options.max_frames) |max| max - 1 else 0));
         if (renderer.draw(batch, clear_color)) |_| {} else |err| {
             meter.onDrop();
             switch (err) {

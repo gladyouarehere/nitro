@@ -1,5 +1,11 @@
 # DEPENDENCIES — Phase 0 (measured on this machine, CachyOS x86_64)
 
+> Windows hosts (2026-09-12 port): the dependency recipe there is different —
+> pinned zig 0.16.0 Windows tarball (`zig-x86_64-windows-0.16.0.zip`, sha256
+> `68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e`),
+> Windows SDK for the d3d12/dxgi import libs, vendored SDL3 + Lua 5.4.9 (see
+> vendor/VENDOR.md), no Vulkan loader. Commands: AGENTS.md §Commands.
+
 ## Zig toolchain
 
 Installed and on PATH: **zig 0.16.0** (`zig version`). Not from the Arch `zig`

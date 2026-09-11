@@ -27,7 +27,10 @@ pub const Options = struct {
     /// Directory to scan (the repository root by default).
     dir: []const u8 = ".",
     max_frames: ?u64 = null,
-    font_path: []const u8 = "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    font_path: []const u8 = if (@import("builtin").os.tag == .windows)
+        "C:/Windows/Fonts/segoeui.ttf"
+    else
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
     font_px: u32 = 16,
     /// Force-solve iterations. Fixed, not converged-until-stable: a
     /// deterministic count is what makes two runs identical.

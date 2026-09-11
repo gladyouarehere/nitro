@@ -54,6 +54,16 @@ three 64-bit device-address slots are **DEAD** — the tables arrive as
 **root descriptors** (`SetGraphicsRootShaderResourceView` etc.). Every
 deviation from the Vulkan layout is listed per shader below.
 
+NDC convention (D3D12 backend; SUPERSEDES the old "scalars identical to
+Vulkan" claim repeated under §2.1/§3): D3D12 clip space is **y-up** — the
+viewport maps `ScreenY = (1-Y)*H/2 + Top`, so NDC -1 is the viewport bottom,
+the mirror of Vulkan's positive-height viewport (-1 = top). The backend
+therefore pushes `u_screen = (2/w, -2/h, -1, +1)` for the 2D pipelines where
+Vulkan pushes `(2/w, 2/h, -1, -1)` (dx12.zig `screenPushConstant`), and
+negates the clip-space y row of the mesh camera matrix before upload
+(dx12.zig `meshPushConstantsFor`) so the y-up viewport reproduces the
+Vulkan-authored image and its CW on-screen winding.
+
 ### 2.1 Shared 2D root signature (quad solid + text pipelines, VS and PS)
 
 ```text
@@ -115,8 +125,11 @@ Inputs: `POSITION0 float2`, `TEXCOORD0 float2`, `COLOR0 float4` (UNORM-converted
 Outputs: `TEXCOORD0 float2 v_uv`, `COLOR0 float4 v_color` (linear light),
 `SV_Position` = `a_pos * u_screen.xy + u_screen.zw` with z=0, w=1.
 
-Deviation from Vulkan: none in the scalars (bytes 0..31 identical); the
-push-block pointer slots are gone.
+Deviation from Vulkan — SUPERSEDED claim: an earlier revision said the
+scalars were "identical to Vulkan" (bytes 0..31). The byte layout still is,
+but the `u_screen` VALUES differ per backend (see the NDC convention note in
+§2): D3D12 pushes `(2/w, -2/h, -1, +1)`, Vulkan `(2/w, 2/h, -1, -1)`. The
+push-block pointer slots are gone either way.
 
 ### quad_solid_ps.hlsl → `quad_solid_ps.cso`, `quad_solid_ps_srgb.cso` (ps_6_3, PSMain)
 
@@ -136,7 +149,6 @@ the same. See §4 for the SRGB_ENCODE variants.
 
 Reads `jobs.Load4(job*32+0)` (rect) and `jobs.Load4(job*32+16)` (range).
 `v_range = (range.z, range.y)` = (prepared output base, curve count).
-Corner ordinal from `SV_VertexID & 3` (== `gl_VertexIndex & 3`).
 
 Deviation from Vulkan: the job table was reached via the device address at
 push offset 40; here it is root-descriptor SRV t2. No descriptor set / heap
@@ -182,11 +194,15 @@ three root descriptors above; the push block's scalar half is not bound.
 
 `mul(u_view_projection, pos)` — HLSL's default column-major cbuffer packing
 makes this the same math as the GLSL column-major `u_view_projection * vec4`.
-The matrix itself (reverse-Z, Vulkan y-down clip space) is produced by the
-CPU and passes through unchanged, so the D3D12 backend needs no matrix fixup.
+The matrix is reverse-Z and authored for Vulkan's y-down clip space
+(`perspectiveReverseZ` negates y). SUPERSEDED claim: an earlier revision
+said the matrix "is produced by the CPU and passes through unchanged, so the
+D3D12 backend needs no matrix fixup". D3D12's y-up clip space needs one
+fixup: the backend negates the clip-space y row before upload (dx12.zig
+`meshPushConstantsFor`), which reproduces the Vulkan image and keeps the
+on-screen winding clockwise for the CW-front cull state. World-space
+lighting is unaffected.
 No vertex input layout (see §1).
-
-### mesh_ps.hlsl → `mesh_ps.cso`, `mesh_ps_srgb.cso` (ps_6_3, PSMain)
 
 Uses no root parameters. Output `SV_Target0 = float4(rgb, a)`.
 

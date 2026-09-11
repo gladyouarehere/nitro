@@ -5,7 +5,8 @@
 //! src/editor/graph.zig) imports this file instead of a concrete backend.
 //! Both backends present an identical public API: the `Renderer` struct with
 //! init/deinit/stats/outputStats/bindlessStats/analyticStats/recreate/
-//! uploadOutlines/uploadMesh/captureFrame/captureExtent/sceneStats/
+//! uploadOutlines/uploadMesh/requestCaptureFrame/captureFrame/captureExtent/
+//! sceneStats/
 //! depthFormat/draw/drawScene, plus the shared value types in types.zig.
 //! Backend C types (VkFormat, D3D12 handles) never cross this seam.
 
