@@ -5684,34 +5684,43 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const tree_line_height = lineHeight(tree_layout_font_px);
                         const tile_top = tree_top_now + tree_line_height;
                         if (py >= tile_top and py < tile_top + tree_line_height) {
-                            const kind: remote_workspace_mod.Kind = if (px < content_left_px + file_tree_width_px * 0.5) .ssh else .docker;
-                            var initial_buf: [remote_workspace_mod.max_request_path]u8 = undefined;
-                            const initial = if (remote_workspace) |*workspace|
-                                if (workspace.target.kind() == kind)
-                                    workspace.displayName(&initial_buf) catch if (kind == .ssh) "ssh://" else "docker://"
-                                else if (kind == .ssh) "ssh://" else "docker://"
-                            else if (kind == .ssh) "ssh://" else "docker://";
-                            remote_connect_prompt.open(kind, initial);
+                            // The connect prompt lives on this row while it
+                            // is open, so a click here must not re-open it.
+                            if (remote_connect_prompt.kind == null) {
+                                const kind: remote_workspace_mod.Kind = if (px < content_left_px + file_tree_width_px * 0.5) .ssh else .docker;
+                                var initial_buf: [remote_workspace_mod.max_request_path]u8 = undefined;
+                                const initial = if (remote_workspace) |*workspace|
+                                    if (workspace.target.kind() == kind)
+                                        workspace.displayName(&initial_buf) catch if (kind == .ssh) "ssh://" else "docker://"
+                                    else if (kind == .ssh) "ssh://" else "docker://"
+                                else if (kind == .ssh) "ssh://" else "docker://";
+                                remote_connect_prompt.open(kind, initial);
+                            }
                             continue;
                         }
-                        const toolbar_top = tree_top_now + 2 * tree_line_height;
-                        const navigation_top = tree_top_now + 3 * tree_line_height;
-                        if (remote_connect_prompt.kind == null and py >= toolbar_top and py < navigation_top) {
-                            try events.append(allocator, if (px < content_left_px + file_tree_width_px * 0.5)
-                                .tree_create_file
-                            else
-                                .tree_create_directory);
-                            continue;
-                        }
-                        if (remote_connect_prompt.kind == null and py >= navigation_top and py < navigation_top + tree_line_height) {
-                            try events.append(allocator, if (px < content_left_px + file_tree_width_px * 0.5)
-                                .tree_navigate_back
-                            else
-                                .tree_navigate_forward);
+                        // One merged actions row: file and directory creation
+                        // live in the left quadrants, history navigation in
+                        // the right ones. Quadrant hits forgive imprecise
+                        // clicks; the icons are drawn inside their quadrant.
+                        const actions_top = tree_top_now + 2 * tree_line_height;
+                        if (py >= actions_top and py < actions_top + tree_line_height) {
+                            if (remote_connect_prompt.kind == null) {
+                                const quarter_w = file_tree_width_px * 0.25;
+                                const rel_x = px - content_left_px;
+                                const action: harness_mod.InputEvent = if (rel_x < quarter_w)
+                                    .tree_create_file
+                                else if (rel_x < 2 * quarter_w)
+                                    .tree_create_directory
+                                else if (rel_x < 3 * quarter_w)
+                                    .tree_navigate_back
+                                else
+                                    .tree_navigate_forward;
+                                try events.append(allocator, action);
+                            }
                             continue;
                         }
                         if (py >= tree_bottom - tree_line_height) continue;
-                        const list_top = tree_top_now + 4 * tree_line_height;
+                        const list_top = tree_top_now + 3 * tree_line_height;
                         if (py < list_top) continue;
                         const row = @as(usize, @intFromFloat(@floor((py - list_top) / tree_line_height)));
                         if (file_tree.visibleChildAt(row)) |node_id| {
@@ -5781,7 +5790,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             if (terminal.isVisible()) @as(f32, 184) else 0;
                         const tree_layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
                         const tree_line_height = lineHeight(tree_layout_font_px);
-                        const list_top = tree_top + 4 * tree_line_height;
+                        const list_top = tree_top + 3 * tree_line_height;
                         const list_bottom = tree_bottom - tree_line_height;
                         if (file_tree.isVisible() and px < content_left_px + file_tree_width_px and
                             py >= list_top and py < list_bottom)
@@ -8486,10 +8495,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // at HiDPI, while the center line keeps the boundary crisp.
             batcher.quad(.{ .x = left_panel_w - 4, .y = panel_top, .w = 8, .h = tree_h }, status_bar_color);
             batcher.quad(.{ .x = left_panel_w - 1, .y = panel_top, .w = 2, .h = tree_h }, picker_border_color);
-            const tree_shortcut = "M-e";
-            const tree_shortcut_cps = try shape.decode(arena, tree_shortcut);
-            const tree_shortcut_width = try shape.runWidth(&font, tree_shortcut_cps, &.{});
-            _ = try drawText(arena, &batcher, &font, tree_shortcut, (left_panel_w - tree_shortcut_width) * 0.5, panel_top + baselineOffset(tree_layout_font_px), picker_detail_color);
+            // Row 0 — panel hint, right-aligned like a keyboard hint. While
+            // the connect prompt is open it teaches the submit and cancel
+            // keys instead; both fit even the minimum auto-sized panel.
+            const panel_hint: []const u8 = if (remote_connect_prompt.kind != null) "Enter · Esc" else "M-e";
+            const hint_cps = try shape.decode(arena, panel_hint);
+            const hint_width = try shape.runWidth(&font, hint_cps, &.{});
+            _ = try drawText(arena, &batcher, &font, panel_hint, left_panel_w - 10 - hint_width, panel_top + baselineOffset(tree_layout_font_px), picker_detail_color);
 
             var configured_kind: ?remote_workspace_mod.Kind = null;
             var remote_failed = false;
@@ -8497,75 +8509,73 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 configured_kind = workspace.target.kind();
                 remote_failed = workspace.state == .failed;
             }
-            const tile_y = panel_top + tree_line_h_px + 2;
-            const tile_w = (left_panel_w - 12) * 0.5;
-            const ssh_x: f32 = 4;
-            const docker_x = ssh_x + tile_w + 4;
             const ssh_selected = remote_connect_prompt.kind == .ssh or configured_kind == .ssh;
             const docker_selected = remote_connect_prompt.kind == .docker or configured_kind == .docker;
-            batcher.quad(
-                .{ .x = ssh_x, .y = tile_y, .w = tile_w, .h = tree_line_h_px - 4 },
-                if (ssh_selected) picker_selected_color else status_bar_color,
-            );
-            batcher.quad(
-                .{ .x = docker_x, .y = tile_y, .w = tile_w, .h = tree_line_h_px - 4 },
-                if (docker_selected) picker_selected_color else status_bar_color,
-            );
-            batcher.quad(.{ .x = ssh_x, .y = tile_y, .w = tile_w, .h = 1 }, picker_border_color);
-            batcher.quad(.{ .x = ssh_x + tile_w - 1, .y = tile_y, .w = 1, .h = tree_line_h_px - 4 }, picker_border_color);
-            batcher.quad(.{ .x = docker_x, .y = tile_y, .w = tile_w, .h = 1 }, picker_border_color);
-            batcher.quad(.{ .x = docker_x + tile_w - 1, .y = tile_y, .w = 1, .h = tree_line_h_px - 4 }, picker_border_color);
-            _ = try drawText(arena, &batcher, &font, "SSH", ssh_x + 8, panel_top + tree_line_h_px + baselineOffset(tree_layout_font_px), if (ssh_selected and !remote_failed) cursor_color else picker_detail_color);
-            _ = try drawText(arena, &batcher, &font, "Docker", docker_x + 8, panel_top + tree_line_h_px + baselineOffset(tree_layout_font_px), if (docker_selected and !remote_failed) cursor_color else picker_detail_color);
-
-            const toolbar_top = panel_top + 2 * tree_line_h_px;
-            const navigation_top = panel_top + 3 * tree_line_h_px;
+            const connections_top = panel_top + tree_line_h_px;
             if (remote_connect_prompt.kind != null) {
-                batcher.quad(.{ .x = 4, .y = toolbar_top + 2, .w = left_panel_w - 8, .h = 2 * tree_line_h_px - 4 }, status_bar_color);
-                batcher.pushScissor(.{ .x = 10, .y = toolbar_top, .w = left_panel_w - 20, .h = tree_line_h_px });
-                _ = try drawText(arena, &batcher, &font, remote_connect_prompt.text(), 10, toolbar_top + baselineOffset(tree_layout_font_px), if (remote_connect_prompt.failed) status_modified_color else text_color);
+                // The prompt replaces the connections row in place: the
+                // target being typed reads like any other panel text, and
+                // the hint row above carries the submit/cancel keys.
+                batcher.pushScissor(.{ .x = 10, .y = connections_top, .w = left_panel_w - 20, .h = tree_line_h_px });
+                _ = try drawText(arena, &batcher, &font, remote_connect_prompt.text(), 10, connections_top + baselineOffset(tree_layout_font_px), if (remote_connect_prompt.failed) status_modified_color else text_color);
                 batcher.popScissor();
-                _ = try drawText(arena, &batcher, &font, "Enter connect  Esc cancel", 10, toolbar_top + tree_line_h_px + baselineOffset(tree_layout_font_px), picker_detail_color);
             } else {
-                const split_x = left_panel_w * 0.5;
-                batcher.quad(.{ .x = 0, .y = toolbar_top, .w = left_panel_w, .h = tree_line_h_px }, status_bar_color);
-                batcher.quad(.{ .x = split_x, .y = toolbar_top, .w = 1, .h = tree_line_h_px }, picker_border_color);
-                // New-file icon: a quiet one-pixel page outline with the
-                // plus inside its own breathing room. Keeping both shapes
-                // centered in their half makes the toolbar read as two
-                // deliberate actions instead of a row of loose glyphs.
-                const icon_center_y = toolbar_top + tree_line_h_px * 0.5;
-                const file_x = split_x * 0.5 - 13;
-                const file_y = icon_center_y - 8;
-                batcher.quad(.{ .x = file_x, .y = file_y, .w = 10, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = file_x, .y = file_y, .w = 1, .h = 16 }, picker_detail_color);
-                batcher.quad(.{ .x = file_x, .y = file_y + 15, .w = 13, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = file_x + 12, .y = file_y + 3, .w = 1, .h = 13 }, picker_detail_color);
-                batcher.quad(.{ .x = file_x + 9, .y = file_y, .w = 4, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = file_x + 10, .y = file_y + 1, .w = 3, .h = 1 }, picker_detail_color);
-                const file_plus_x = file_x + 17;
-                batcher.quad(.{ .x = file_plus_x, .y = icon_center_y - 1, .w = 9, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = file_plus_x + 4, .y = icon_center_y - 5, .w = 1, .h = 9 }, picker_detail_color);
+                // Row 1 — connections. Two quiet dot-and-label buttons
+                // sharing the row; selection speaks the file rows' language
+                // (inset fill + accent) instead of drawn borders.
+                const half_w = left_panel_w * 0.5;
+                const Connection = struct { label: []const u8, x: f32, active: bool };
+                const buttons = [_]Connection{
+                    .{ .label = "SSH", .x = 0, .active = ssh_selected },
+                    .{ .label = "Docker", .x = half_w, .active = docker_selected },
+                };
+                for (buttons) |btn| {
+                    if (btn.active) batcher.quad(.{ .x = btn.x + 2, .y = connections_top + 2, .w = half_w - 6, .h = tree_line_h_px - 4 }, picker_selected_color);
+                    const dot_x = btn.x + 12;
+                    const dot_y = connections_top + tree_line_h_px * 0.5 - 2;
+                    if (btn.active and !remote_failed) {
+                        batcher.quad(.{ .x = dot_x, .y = dot_y, .w = 5, .h = 5 }, cursor_color);
+                    } else {
+                        batcher.quad(.{ .x = dot_x, .y = dot_y, .w = 5, .h = 1 }, picker_detail_color);
+                        batcher.quad(.{ .x = dot_x, .y = dot_y + 4, .w = 5, .h = 1 }, picker_detail_color);
+                        batcher.quad(.{ .x = dot_x, .y = dot_y, .w = 1, .h = 5 }, picker_detail_color);
+                        batcher.quad(.{ .x = dot_x + 4, .y = dot_y, .w = 1, .h = 5 }, picker_detail_color);
+                    }
+                    _ = try drawText(arena, &batcher, &font, btn.label, btn.x + 24, connections_top + baselineOffset(tree_layout_font_px), if (btn.active and !remote_failed) cursor_color else picker_detail_color);
+                }
 
-                // New-directory icon: the same restrained stroke weight, a
-                // tabbed folder, and a small plus centered in its face.
-                const dir_x = split_x + split_x * 0.5 - 17;
-                const dir_y = icon_center_y - 6;
-                batcher.quad(.{ .x = dir_x + 2, .y = dir_y - 3, .w = 8, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = dir_x, .y = dir_y - 2, .w = 2, .h = 3 }, picker_detail_color);
-                batcher.quad(.{ .x = dir_x, .y = dir_y, .w = 27, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = dir_x, .y = dir_y, .w = 1, .h = 14 }, picker_detail_color);
-                batcher.quad(.{ .x = dir_x, .y = dir_y + 13, .w = 27, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = dir_x + 26, .y = dir_y, .w = 1, .h = 14 }, picker_detail_color);
-                const dir_plus_x = dir_x + 10;
-                const dir_plus_y = dir_y + 5;
-                batcher.quad(.{ .x = dir_plus_x, .y = dir_plus_y, .w = 9, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = dir_plus_x + 4, .y = dir_plus_y - 4, .w = 1, .h = 9 }, picker_detail_color);
-
-                batcher.quad(.{ .x = 0, .y = navigation_top, .w = left_panel_w, .h = tree_line_h_px }, picker_panel_color);
-                batcher.quad(.{ .x = split_x, .y = navigation_top, .w = 1, .h = tree_line_h_px }, picker_border_color);
-                _ = try drawText(arena, &batcher, &font, "←", 14, navigation_top + baselineOffset(tree_layout_font_px), if (tree_history.canBack()) text_color else picker_detail_color);
-                _ = try drawText(arena, &batcher, &font, "→", split_x + 14, navigation_top + baselineOffset(tree_layout_font_px), if (tree_history.canForward()) text_color else picker_detail_color);
+                // Row 2 — one merged actions row: creation icons in the left
+                // quadrants, history arrows in the right ones. No divider
+                // lines, no background bands; each icon is centered inside
+                // the quadrant its click hit-test uses.
+                const actions_top = panel_top + 2 * tree_line_h_px;
+                const quarter_w = left_panel_w * 0.25;
+                const icon_cy = actions_top + tree_line_h_px * 0.5;
+                // Page-plus: a clean 9x12 page outline with the plus beside it.
+                const page_x = quarter_w * 0.5 - 9;
+                const page_y = icon_cy - 6;
+                batcher.quad(.{ .x = page_x, .y = page_y, .w = 9, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = page_x, .y = page_y + 11, .w = 9, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = page_x, .y = page_y, .w = 1, .h = 12 }, picker_detail_color);
+                batcher.quad(.{ .x = page_x + 8, .y = page_y, .w = 1, .h = 12 }, picker_detail_color);
+                batcher.quad(.{ .x = page_x + 12, .y = icon_cy, .w = 7, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = page_x + 15, .y = icon_cy - 3, .w = 1, .h = 7 }, picker_detail_color);
+                // Folder-plus: a tabbed 15x10 folder outline, plus in the face.
+                const folder_x = quarter_w * 1.5 - 8;
+                const folder_y = icon_cy - 7;
+                batcher.quad(.{ .x = folder_x + 1, .y = folder_y, .w = 6, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = folder_x, .y = folder_y + 2, .w = 15, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = folder_x, .y = folder_y + 2, .w = 1, .h = 11 }, picker_detail_color);
+                batcher.quad(.{ .x = folder_x, .y = folder_y + 12, .w = 15, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = folder_x + 14, .y = folder_y + 2, .w = 1, .h = 11 }, picker_detail_color);
+                batcher.quad(.{ .x = folder_x + 4, .y = folder_y + 7, .w = 7, .h = 1 }, picker_detail_color);
+                batcher.quad(.{ .x = folder_x + 7, .y = folder_y + 4, .w = 1, .h = 7 }, picker_detail_color);
+                // History arrows in the right quadrants.
+                const arrow_cps = try shape.decode(arena, "←");
+                const arrow_w = try shape.runWidth(&font, arrow_cps, &.{});
+                const arrow_y = actions_top + baselineOffset(tree_layout_font_px);
+                _ = try drawText(arena, &batcher, &font, "←", quarter_w * 2.5 - arrow_w * 0.5, arrow_y, if (tree_history.canBack()) text_color else picker_detail_color);
+                _ = try drawText(arena, &batcher, &font, "→", quarter_w * 3.5 - arrow_w * 0.5, arrow_y, if (tree_history.canForward()) text_color else picker_detail_color);
             }
 
             const footer_top = panel_top + tree_h - tree_line_h_px;
@@ -8573,7 +8583,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             while (row < @min(file_tree.visibleChildCount(), 64)) : (row += 1) {
                 const id = file_tree.visibleChildAt(row) orelse break;
                 const path = file_tree.name(id) orelse continue;
-                const row_top = panel_top + @as(f32, @floatFromInt(row + 4)) * tree_line_h_px;
+                const row_top = panel_top + @as(f32, @floatFromInt(row + 3)) * tree_line_h_px;
                 if (row_top + tree_line_h_px > footer_top) break;
                 const hovered = file_tree.hovered_row != null and file_tree.hovered_row.? == row and
                     file_tree.selectedId() != id;

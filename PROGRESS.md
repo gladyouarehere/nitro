@@ -631,6 +631,43 @@
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
 
+## 2026-09-11 — File-tree header redesign: three quiet rows
+- Phase: 6.1 — Goal: workspace surfaces and language depth (user-requested
+  overhaul of the tree's top chrome)
+- Did: replaced the four-row boxed header with three quiet rows. Row 0 is a
+  right-aligned `M-e` hint that becomes `Enter · Esc` while the connect prompt
+  is open (both fit the minimum auto-sized panel). Row 1 is the connections
+  row: borderless dot-and-label SSH/Docker buttons that speak the file rows'
+  visual language (inset fill + accent + filled/hollow dot) instead of drawn
+  borders, and the connect prompt now renders IN PLACE on that row rather than
+  overlaying two toolbar rows. Row 2 merges creation and navigation: quad-drawn
+  page-plus and folder-plus icons (clean single-stroke outlines, no jagged
+  seams) in the left quadrants, back/forward arrows in the right ones, each
+  icon centered inside the quadrant its click hit-test uses — the header is
+  one row shorter, so the file list gains a row. List offset moved from
+  row+4 to row+3 in the click handler, drag-hover math, and the draw loop.
+- Changed/deleted: modified src/editor/run.zig (tree header draw rewrite,
+  click-region rewrite, list offsets), tools/visual/regress.sh (tree scene now
+  expands `sub` by click after the scan settles — the old `M-e` toggle HID the
+  already-visible tree, so the scene's golden never covered the tree at all;
+  fixture directory reset wholesale so manual-smoke strays cannot leak into
+  goldens), AGENTS.md tree paragraph. No files deleted.
+- Verified: zig build test --summary all 547/547; ReleaseFast build; scripted
+  smokes on the release binary: page-icon click opens the create-file prompt
+  and Enter created `icon_file.md` (toast + list refresh), SSH click renders
+  the in-place prompt with the `Enter · Esc` hint, folder icon opens
+  `New Directory`; golden suite regenerated — 4/4 PASS twice, tree golden now
+  distinct from editor (expanded `sub` with child + selection visible);
+  hyprctl reload after the batch, configerrors clean.
+- Notes/deviations: two apparent bugs during verification were NOT redesign
+  regressions: (1) the first typed char vanishing into a create prompt is the
+  tree pane's type-ahead (focused tree turns `n`/`d` into create-file/-dir);
+  (2) the click coordinates in my smokes were below the actions row because
+  tree rows are 30 drawable px while scripted clicks are logical*2 — the
+  quadrant layout itself is consistent. Transient `zig build` failures while a
+  smoke's binary was still resident are suspected ETXTBSY on install-rename;
+  builds pass once the process exits.
+
 ## 2026-09-11 — Landing Phase 6.1, stale-install guard, window pinning, golden-frame regression
 - Phase: 6.1 — Goal: land the uncommitted pile, close the golden-frame debt item
 - Did: re-verified the whole uncommitted Phase 6.1 + UX pile on the existing

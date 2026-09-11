@@ -44,6 +44,9 @@ command -v hyprctl >/dev/null || { echo "hyprctl is required (workspace routing)
 # --- fixture ----------------------------------------------------------------
 # Deterministic content; "gamma" appears twice so the search scene has real
 # hits, and the zig file exercises plain-text fallback rendering (no zls).
+# The directory is reset wholesale so stray files from manual smokes can
+# never leak into a golden.
+rm -rf "$FIXTURE"
 mkdir -p "$FIXTURE/sub"
 cat > "$FIXTURE/alpha.md" <<'EOF'
 # Alpha fixture
@@ -85,7 +88,7 @@ trap 'hyprctl reload >/dev/null 2>&1; hyprctl configerrors >/dev/null 2>&1' EXIT
 # leading wait in each script covers routing settle: the dispatcher runs on
 # wall time while frames are presented one per ~8.3ms.
 SCENE_NAMES=(editor tree picker search)
-SCENE_SCRIPTS=("" "M-e|wait:500" "M-q|wait:600" "M-c|type:gamma|wait:500")
+SCENE_SCRIPTS=("" "wait:200|click:14,122|wait:280" "M-q|wait:600" "M-c|type:gamma|wait:500")
 FRAMES=1400
 CAP=1340
 # Crop band (physical px on this host's 2x scale): excludes the performance
