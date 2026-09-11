@@ -90,7 +90,9 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
         c.SDLK_K => {
             if (alt and !ctrl) {
                 if (repeat or composition_len > 0) return null;
-                return if (shift) .pane_swap_up else .pane_focus_up;
+                // Meta+Shift+K kills the current buffer; unsaved work raises
+                // the Save Changes ? prompt. Meta+K moves pane focus.
+                return if (shift) .buffer_close else .pane_focus_up;
             }
             // Ctrl+K: request an inline AI edit. Unlike text input, this is
             // a non-repeating controller event and is swallowed by IME.
@@ -804,6 +806,14 @@ test "key mapping matrix" {
     try expectMap(c.SDLK_P, none, false, 0, null);
     try expectMap(c.SDLK_Q, alt, false, 0, .picker_files);
     try expectMap(c.SDLK_W, alt, false, 0, .picker_buffers);
+    // Meta+K moves pane focus; Meta+Shift+K kills the current buffer.
+    try expectMap(c.SDLK_K, alt, false, 0, .pane_focus_up);
+    try expectMap(c.SDLK_K, alt | shift, false, 0, .buffer_close);
+    try expectMap(c.SDLK_K, alt, false, 1, null);
+    try testing.expectEqual(
+        std.meta.activeTag(mapKey(c.SDLK_K, alt | shift, false, 0).?),
+        std.meta.activeTag(scriptKey("M-S-k").?),
+    );
     try expectMap(c.SDLK_O, alt, false, 0, .buffer_history_previous);
     try expectMap(c.SDLK_I, alt, false, 0, .buffer_history_next);
 

@@ -2,6 +2,23 @@
 
 ## Current Status
 
+- **Buffer kill (2026-09-11):** Meta+Shift+K kills the current buffer. With
+  unsaved changes it raises the existing Yes/No overlay retitled "Save
+  Changes ?" — Yes (preselected) saves the file then closes the buffer, No
+  closes discarding; clean buffers close immediately onto the oldest parked
+  one. `swap pane up` lost its Meta+Shift+K chord and remains reachable from
+  M-x.
+- **Latest interaction fixes (2026-09-11):** LSP diagnostics no longer become
+  top-right notifications and wait 650ms after typing stops before underlining;
+  editor carets are semi-transparent over block-selected glyphs; completed
+  shell-command tabs are recycled; and binary files open as read-only notices
+  with platform-specific inspection results instead of entering the highlighter.
+  Vim yank now also writes the unnamed register to the system clipboard.
+- **Latest UI fixes (2026-09-11):** file-tree folding invalidates idle frames;
+  a lazy worker reads only expanded directories and swaps root/rows atomically,
+  preserving the old view on failure. Icons/indentation follow font zoom, and
+  SSH/Docker have brighter labels and raised button borders. Seven visual scenes
+  pass; repeated source-tree clicks measure input-process→submit p99 1.15ms.
 - **Phase:** 6.1 — Workspace surfaces and language depth (2026-09-10). Persistent
   panes, file tree, terminal PTY tabs, contextual AI surfaces, Python environment-
   aware LSP startup, goto-definition, SSH/Docker worker seams, visual-block editing,
@@ -31,6 +48,68 @@
   runtime-loaded. ReleaseFast depends only on glibc/libm.
 - **Remaining roadmap items:** grid-fitting remains open.
   Verification debt remains host/display dependent as listed below.
+
+## 2026-09-11 — Meta+Shift+K kills the current buffer with a save prompt
+- Phase: 6.1 — Goal: editor depth: close a buffer like other editors do
+- Did: Meta+Shift+K now kills the current buffer instead of swapping the pane
+  up. Killing a clean buffer closes it immediately after activating the oldest
+  parked buffer. Killing a modified buffer opens the runner's existing
+  close-confirmation overlay, retitled "Save Changes ?", with Yes preselected:
+  Enter, click, or y applies; h/l or arrows move; Escape dismisses. Yes runs
+  the full explicit-save protocol and closes the buffer only after the flush
+  lands (a failed save keeps the buffer open); No closes immediately through a
+  forced `.buffer_close`, discarding. Memory-only buffers cannot be saved, so
+  Yes there keeps them open with "this buffer cannot be saved" — the quit
+  prompt's answer. The close body moved into `closeActiveBuffer`, shared by
+  the command and the save-then-close path, and is reachable as `close buffer`
+  from M-x and `editor.run("close buffer")`. The `.buffer_close` event, which
+  existed with a live handler but no key, is now reachable.
+- Changed/deleted: modified `src/platform/sdl.zig` (K chord), `src/editor/
+  run.zig` (ClosePromptKind, applyBufferCloseChoice, closeActiveBuffer, prompt
+  and save-block wiring, close-kill handler, fingerprint field, tests),
+  `src/editor/palette.zig` (action + command, swap-pane-up binding cleared),
+  `src/editor/extensions.zig` (built-in mapping), `EXTENDING.md`, `AGENTS.md`,
+  and `PROGRESS.md`; nothing deleted.
+- Verified: `zig build test --summary all` — 550/550 passed (two new unit
+  tests: prompt decision saves/discards; closeActiveBuffer refuses without a
+  parked buffer and kills the active one). Scripted smokes on a /tmp fixture:
+  clean `beta.txt` + M+Shift+K closed it instantly onto `alpha.txt` ("buffer
+  closed" toast, single tab); `HELLObeta` + M+Shift+K showed "Save Changes ?"
+  with Yes highlighted; y+Enter saved `beta.txt` as "HELLObeta" (RunStats
+  explicit_saves=1) and closed the buffer; n+Enter closed it leaving
+  `beta.txt` byte-identical on disk. `tools/visual/regress.sh` — 7/7 scenes
+  PASS. ReleaseFast build clean; `zig fmt --check` and `git diff --check`
+  clean.
+- Notes/deviations: Meta+Shift+K previously triggered `swap pane up`
+  (`M-HJKL`); that chord now belongs to the buffer kill and the swap stays
+  available from M-x only — deliberate tradeoff taken from the user's
+  instruction. Scripted `type:` events feed the modal engine, so typing into a
+  fresh file session needs `type:i` first (normal-mode `O` inserts a line —
+  cost one smoke round to learn). `pre` captures `events.items.len` before the
+  pump, so the post-save close runs `closeActiveBuffer` directly in the save
+  block instead of leaving an event the next drain would skip.
+
+## 2026-09-11 — Quiet language startup, clipboard yank, and binary details
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: separated Python tooling availability checks from actual package-manager
+  installation, so reopening a Python file no longer flashes “installing” during
+  the normal check. Startup notices were removed for Python, Scheme, Clojure,
+  and ordinary language servers; failures remain visible. Vim `y`, visual yank,
+  and visual-block yank now copy the selected text through SDL's system
+  clipboard. Binary notices now run Linux `file --brief --mime-type` or a
+  concise Windows PowerShell `Get-Item` query and show the result directly.
+- Changed/deleted: modified `src/editor/python_tools.zig`,
+  `src/editor/modal.zig`, `src/editor/run.zig`, `AGENTS.md`, and `PROGRESS.md`;
+  no files deleted.
+- Verified: `zig test src/editor/modal.zig` — 32/32 passed;
+  `zig build --cache-dir /tmp/nitro-python-status-build-local
+  --global-cache-dir /tmp/nitro-python-status-build-global` — build passed;
+  `zig build test --cache-dir /tmp/nitro-python-status-test-local
+  --global-cache-dir /tmp/nitro-python-status-test-global --summary all` —
+  548/548 passed; `zig fmt --check ...` and `git diff --check` — clean.
+- Notes/deviations: the platform file-information command runs only when the
+  user explicitly opens a detected binary; its output is bounded and omitted
+  if the utility is unavailable. No shell interpolation is used.
 
 ## 2026-09-10 — Resizable tree and transient copyable status UX
 - Phase: 6.1 — Goal: workspace surfaces and language depth
@@ -629,7 +708,140 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-09-11 — Calm diagnostics, reusable shell tabs, and safe binary opens
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: removed LSP diagnostic status toasts while retaining document underlines,
+  added a 650ms post-edit quiet period before a new diagnostic snapshot becomes
+  visible, and gave editor/terminal carets a separate 175-alpha color so text
+  remains readable beneath them. Completed shell-command process tabs now get
+  recycled after exit instead of consuming tab slots forever; startup reports
+  specific capacity/cwd failures. Added a bounded UTF-8 and magic-header probe
+  for ELF, PE, Mach-O, PNG, PDF, ZIP, archives, and WebAssembly. Binary files
+  become read-only notice buffers with Linux `file` or Windows PowerShell
+  inspection guidance, including `--file` startup sessions.
+- Changed/deleted: modified `src/editor/run.zig`, `src/editor/terminal.zig`,
+  `AGENTS.md`, and `PROGRESS.md`. No files deleted.
+- Verified: `zig fmt src/editor/run.zig src/editor/terminal.zig`; `git diff
+  --check`; authorized `zig build test --cache-dir
+  /tmp/nitro-userfix-test-local --global-cache-dir /tmp/nitro-userfix-test-global
+  --summary all` — 548/548 passed; authorized
+  `zig build -Doptimize=ReleaseFast --cache-dir
+  /tmp/nitro-userfix-release-local --global-cache-dir
+  /tmp/nitro-userfix-release-global` — success; GUI smoke
+  `./zig-out/bin/nitro run --frames 240 --file ./zig-out/bin/nitro --capture
+  /tmp/nitro-binary-open.png --capture-frame 180` — exited cleanly with
+  resources=3/3, frame p50/p99 0.76/1.75ms, and a visually inspected ELF
+  binary notice capture.
+- Notes/deviations: the temporary Hyprland routing rule was installed only for
+  the GUI smoke and removed with `hyprctl reload`; no persistent desktop config
+  changed. The two extension-budget diagnostics remain intentional test output.
+  Binary probing reads only 8192 bytes during file-open handling and adds no
+  frame-path allocation or syscall.
+
+## 2026-09-11 — Responsive tree navigation and proportional icons
+- Phase: 6.1 — Goal: Modern file sidebar
+- Did: fixed invisible fold/unfold changes by including tree revision, visibility,
+  and loading state in idle fingerprinting. Replaced the recursive picker scan
+  used by the tree with a dedicated lazy snapshot worker: only the current root
+  and expanded directories are read, including empty directories. IO, model
+  construction/sorting, and retirement run on the worker; generation-tagged
+  snapshots replace the root and rows together. Failed scans preserve the old
+  model, restore the history index, and report an error instead of silently
+  showing mismatched paths. The worker sleeps on a futex when idle; pending
+  scans poll at most 16ms apart in the interactive loop. Chevron clicks always
+  toggle; name/icon double-clicks require the same path, and their open action
+  runs before another queued click can change selection. Scaled folder/page/plus/
+  chevron geometry, indentation, and label spacing with the tree font, updated
+  automatic width after zoom, and gave SSH/Docker centered bright labels and
+  outlined, raised button surfaces. Preserved the existing folder appearance.
+- Changed/deleted: created `src/editor/file_tree_scan.zig`; modified
+  `src/editor/file_tree.zig`, `src/editor/run.zig`, `src/editor/tree_style.zig`,
+  `tools/visual/regress.sh`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`; refreshed
+  the four existing `tools/visual/golden/*.crop.png` images and added
+  `tree_zoom.crop.png`, `tree_parent.crop.png`, and `tree_forward.crop.png`.
+  No files deleted. Pre-existing workspace changes and `main.py` were preserved.
+- Verified: `zig fmt --check src/editor/file_tree.zig src/editor/file_tree_scan.zig
+  src/editor/tree_style.zig src/editor/run.zig`; `zig build test --cache-dir
+  /tmp/nitro-tree-fix-cache --global-cache-dir /tmp/nitro-tree-fix-global --summary
+  all` — 548/548 passed; `zig build -Doptimize=ReleaseFast --cache-dir
+  /tmp/nitro-tree-fix-cache --global-cache-dir /tmp/nitro-tree-fix-global` — success.
+  New regressions cover lazy/empty directories, immediate collapse, rapid
+  supersession, failed navigation retaining the old root/rows, and repeated
+  same-selection toggles invalidating idle frames. `bash -n tools/visual/regress.sh`;
+  `tools/visual/regress.sh --update && tools/visual/regress.sh` — 7/7 passed,
+  captures all 2560x1600 and visually inspected for expansion, zoom, and actual
+  parent/forward contents. The zoom golden excludes its enlarged live metrics
+  and clock; exposed caret cells are masked consistently. Normal tree, enlarged
+  tree, parent, and forward runs had frame p50/p99 0.52/1.45, 1.10/1.70,
+  0.49/1.07, and 0.48/1.15ms respectively. `bash /tmp/nitro-tree-click-perf.sh`
+  (120 repeated clicks, 2200 frames on the generated fixture) measured frame
+  p50/p99 0.47/1.49ms and input-process→submit p99 0.95ms (120 samples).
+  `bash /tmp/nitro-tree-click-perf.sh /home/user/nitro/src` on the final binary
+  measured frame p50/p99 0.42/1.07ms and input-process→submit p99 1.15ms
+  (120 samples). Both scripts use `wait:500` followed by 120 repetitions of
+  `click:10,148|wait:8`; all runs reported GPU resources 3/3 and zero device
+  losses. `git diff --check` passed.
+- Notes/deviations: scoped to the reported sidebar regressions. Request storage
+  is event-driven; drawing adds no persistent heap allocations, and snapshot
+  construction/destruction no longer runs on the frame thread. Existing bounded
+  tree limits still apply; an over-limit/failed scan keeps the prior view and
+  reports failure. These latency numbers measure input processing to submission,
+  not display-side photon timing. Frame maxima include ~110–133ms startup;
+  picker/search startup samples remain outside the tree-click benchmark. The
+  first sandboxed tests lacked local socket access and the first sandboxed
+  release build encountered a compiler-cache read-only error; both passed with
+  the required tool permissions. Temporary Hyprland rules were removed after
+  every smoke batch, with clean `hyprctl configerrors`. No desktop config files
+  changed. Logs/captures are under `/tmp/nitro-tree-*` and `/tmp/nitro-visual/`.
+
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-11 — Modern file sidebar
+- Phase: 6.1 — Goal: Modern file sidebar (explicit user-requested visual refresh)
+- Did: gave the sidebar a slate palette, Explorer heading and shortcut keycap,
+  rounded SSH/Docker buttons, hover-aware creation/history controls, a project
+  heading, disclosure chevrons, blue folders and restrained file-type colors.
+  Added padded rows, rounded selection/hover backgrounds, active-file highlighting,
+  modified dots, bounded UTF-8-safe ellipses, empty/loading copy, and an accurate
+  visible-item footer. Increased minimum width to 280 drawable pixels and kept
+  the 480px maximum and per-workspace drag sizing. Click and hover row geometry
+  share the new row height/header count. Control hover participates in idle-state
+  fingerprinting. Resolved initial cwd/file paths once during startup so the
+  project heading shows its name and active-file comparison uses consistent paths.
+- Changed/deleted: created `src/editor/tree_style.zig`; modified
+  `src/editor/run.zig`, `tools/visual/regress.sh`, all four
+  `tools/visual/golden/*.crop.png` images, `AGENTS.md`, `GOAL.md`, and
+  `PROGRESS.md`. No files deleted; the pre-existing untracked `main.py` is untouched.
+- Verified: `zig fmt --check src/editor/run.zig src/editor/tree_style.zig`;
+  `zig build test --summary all` — 547/547 passed; `zig build
+  -Doptimize=ReleaseFast` — success; `bash -n tools/visual/regress.sh`;
+  `git diff --check`. `/tmp/nitro-tree-controls.sh` completed six 650-frame
+  captures (SSH prompt, New File, New Directory, shared zoom, nested folders
+  with long names/hover, and divider resize); every capture was 2560x1600 and
+  visually inspected, all runs reported resources=3/3 and zero device losses.
+  `/tmp/nitro-tree-perf.sh /tmp/nitro-tree-baseline/nitro baseline` and
+  `/tmp/nitro-tree-perf.sh /home/user/nitro/zig-out/bin/nitro after` used identical
+  1800-frame scratch typing scripts and verified 2560x1600 captures: baseline
+  frame p50/p99 0.53/2.75ms, input-process→submit p99 2.69ms; final frame
+  p50/p99 0.53/2.28ms, input-process→submit p99 1.92ms (120 samples each).
+  GPU graphics average was 0.339ms before / 0.392ms after. These are measured
+  input-to-submit timings; Wayland photon timing remains an estimate.
+  `tools/visual/regress.sh --update && tools/visual/regress.sh` — all four
+  scenes PASS after updating the intended appearance. Temporary routing was
+  removed by EXIT traps after each batch; `hyprctl configerrors` was empty.
+- Notes/deviations: this user request takes precedence over the remaining
+  grid-fitting roadmap item. Rendering uses bounded solid-quad primitives and
+  the existing retained frame arena/batcher; no new heap allocator or IO on the
+  frame path. The wider golden crop includes the entire sidebar header/footer;
+  its editor scene masks only the newly exposed blinking 12x30 caret cell,
+  which was the sole difference in the first golden comparison (tree/picker/
+  search already passed). The first sandboxed checks lacked display, compiler
+  cache, and fake-server socket access; authorized host checks passed. An early
+  baseline copied under a different executable name bypassed the class-based
+  routing rule and was excluded; the reported baseline retained basename
+  `nitro` and passed the dimension guard. The first compile also caught and
+  corrected a mistyped resize-state identifier before verification.
 
 ## 2026-09-11 — File-tree header redesign: three quiet rows
 - Phase: 6.1 — Goal: workspace surfaces and language depth (user-requested

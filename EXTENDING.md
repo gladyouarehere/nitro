@@ -68,7 +68,7 @@ Built-in names, for `editor.run` and `editor.bind`:
 ```
 save file            open file            open buffers         commands
 undo                 redo                 request completion   ai edit line
-increase font size   decrease font size   reset font size
+close buffer         increase font size   decrease font size   reset font size
 ```
 
 ## Keys

@@ -70,7 +70,7 @@ zig build test                   # unit tests (use --summary all — silent on s
 ./zig-out/bin/nitro run --frames N --script "click:80,190|down:470,240|move:390,240|up:390,240" # pointer gestures in logical window coordinates
 ./zig-out/bin/nitro run --frames N --capture out.png [--capture-frame M]   # write a presented frame as a PNG, read back from the swapchain
 ./zig-out/bin/nitro run --frames N --window WxH …        # pin the logical window size (goldens; pair with the floating routing rule)
-tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual regression: 4 deterministic scenes on a generated /tmp fixture,
+tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual regression: 7 deterministic scenes on a generated /tmp fixture,
                                                         #   crops live regions (perf strip, clock) and hashes the band vs tools/visual/golden/*.png
 ./zig-out/bin/nitro run --frames 900 --zoom 2.75 --type "…"  # fractional analytic-outline zoom smoke
 ./zig-out/bin/nitro run --frames 900 --hdr auto --type "…"   # scRGB HDR swapchain when the surface offers one (silently SDR otherwise)
@@ -132,12 +132,19 @@ automatically when ready. In M-x, `lsp status` reports startup/readiness,
 the current symbol's definition. `./install_arch_packages.sh` remains the
 one-command fresh-machine setup for all shipped servers, formatters, grammars,
 and evaluator runtimes.
-LSP diagnostics also appear as a compact toast with severity, line, and
-message, so a syntax error is actionable even when its underline is off-screen.
-Status toasts are a banner at the top right under the buffer tabs, carrying a
-red or yellow severity stripe and border for LSP diagnostics; they fade after
-about three seconds, drag-selecting their text copies the selection, and the
-copy glyph copies the complete message.
+LSP diagnostics render only as severity-colored underlines in the document;
+they are hidden while the document is changing and appear after about 650ms
+of typing silence, so a one-character intermediate state does not immediately
+shout at the user. Status toasts are reserved for editor actions and failures:
+they are a banner at the top right under the buffer tabs, fade after about
+three seconds, drag-selecting their text copies the selection, and the copy
+glyph copies the complete message.
+Binary files opened from the tree or picker are detected from a bounded UTF-8/
+format probe before syntax highlighting. Nitro opens a read-only text notice
+with the path and detected format instead of parsing executable bytes; on
+Linux it runs `file --brief --mime-type`, while Windows runs an equivalent
+concise PowerShell `Get-Item` query; the result is shown directly instead of
+making the user run a command.
 Diagnostic underlines paint errors over overlapping warnings. For Python's
 undefined-statement-head plus missing-separator recovery (e.g. `reurn x + y`),
 the view prioritizes the undefined name and hides secondary unused-expression
@@ -149,7 +156,7 @@ Multiple Nitro processes may open the same file writable. Saves acquire a short-
 per-file lock only for the atomic WAL/checkpoint; a concurrent save reports a
 non-modal conflict without discarding local text. External saves are adopted
 automatically within the file-follow interval, with one undo step and no prompt.
-The Meta-e file tree reserves its sidebar width from the document viewport, so text, carets, selection geometry, and mouse hit testing begin to its right. Its header is three quiet rows: a right-aligned `Meta-e` hint (swapped for `Enter · Esc` while the connect prompt is open); a connections row with borderless dot-and-label SSH and Docker buttons — clicking either opens a bounded target prompt rendered in place on that row; and one merged actions row with quad-drawn page-plus and folder-plus icons in the left quadrants and back/forward history arrows in the right ones, each icon centered inside the quadrant its click hit-test uses. Tree rows use indented names without decorative icons; clicking a directory expands/collapses it, double-clicking opens it, and clicking a file opens that file. The visible count is a `<count> Files` footer. Hovering a row highlights it. The creation controls open a centered filename prompt with Ctrl+A/B/D/E/F readline editing; M-q also creates a missing filename o
+The Meta-e file tree reserves its sidebar width from the document viewport, so text, carets, selection geometry, and mouse hit testing begin to its right. The slate sidebar has an Explorer heading and shortcut keycap, rounded SSH/Docker connection buttons, page-plus/folder-plus creation controls and back/forward arrows, then the current project name. Its roomier rows use disclosure chevrons, blue folders, restrained file-type colors, indentation guides, and rounded hover/selection backgrounds. Icons and indentation scale with the sidebar font; SSH/Docker have outlined, raised button surfaces. The active file is highlighted and shows a dot when modified; long names end in an ellipsis. Clicking a directory expands/collapses it, double-clicking its name/icon opens it, and clicking a file opens that file. Disclosure-chevron clicks always toggle. A dedicated lazy worker reads only the root and expanded directories, including empty folders, then swaps the complete root and rows together; failed navigation retains the previous tree and reports an error. Expansion and visibility participate in idle redraw detection. The footer reports visible items (including directories). The connection prompt replaces the SSH/Docker row; creation controls open the centered filename prompt with Ctrl+A/B/D/E/F readline editing. The sidebar auto-sizes within 280–480 drawable pixels and remains manually resizable per workspace; M-q also creates a missing filename and opens it.
 Interactive sessions hide the top performance strip to keep editor space clear. Scripted `run --frames N` sessions retain it for deterministic captures and diagnostics; exit-time `RunStats` remain available for automated checks. The bottom bar contains only spaced workspace chips on the left, local time on the right, and the current basename centered when those edge groups leave room. Top buffer tabs have padded labels, explicit boundaries, an active underline, and ellipses for clipped names or overflow.
 Meta+W opens the same fuzzy picker over open buffers; Meta+O and Meta+I move backward and forward
 through the visited-buffer history. Meta+1…9 switches editor workspaces. A workspace's first visit deep-clones the
@@ -216,9 +223,16 @@ cursors), highlighter, journal and modified flag. Opening a file swaps those
 wholesale, so switching away from unsaved work no longer refuses or discards it;
 `Meta+W` opens the same fuzzy buffer picker, `Meta+O`/`Meta+I` walk its visited
 history, and `Ctrl+Shift+B`, `:buffers`/`:ls`, and `:bn`/`:bp` remain compatible
-access paths. Quitting warns while any buffer is modified. A language server is re-pointed with
-didClose/didOpen when the new file uses the same server command (`serverServes`)
-and only restarted when it does not.
+access paths. Quitting warns while any buffer is modified. Meta+Shift+K kills
+the current buffer; when it holds unsaved changes a "Save Changes ?" prompt
+appears (Yes is preselected: h/l or ←/→ move, Enter/Click applies, y/n also
+work) — Yes saves the file and then closes the buffer, No closes discarding.
+With nothing unsaved the buffer closes immediately, switching to the oldest
+parked one. A memory-only buffer cannot be saved, so Yes there keeps it open
+and only No discards. `swap pane up` (formerly Meta+Shift+K) remains reachable
+from M-x. A language server is re-pointed with didClose/didOpen when the new
+file uses the same server command (`serverServes`) and only restarted when it
+does not.
 
 Idle cost (2026-09-08): an interactive session draws only when the frame would
 differ from the one already on screen. `Batcher.fingerprintExcluding` hashes
@@ -463,7 +477,8 @@ nitro/
 │   ├── ui/            # solid + analytic-glyph batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
 │   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (M-q / M-x), palette.zig,
-│   │                  #   terminal.zig + terminal_runtime.zig, python_env.zig + python_tools.zig, formatter.zig
+│   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig, terminal.zig + terminal_runtime.zig,
+│   │                  #   python_env.zig + python_tools.zig, formatter.zig
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI, Scheme, and Clojure clients). `setDocument`
 │   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client

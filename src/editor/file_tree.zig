@@ -57,6 +57,7 @@ pub const FileTree = struct {
     allocator: std.mem.Allocator,
     nodes: std.ArrayList(Node) = .empty,
     selected: ?NodeId = null,
+    revision: u64 = 0,
     /// Visible row index under the pointer, independent of selection.
     hovered_row: ?usize = null,
     visible: bool = true,
@@ -202,7 +203,7 @@ pub const FileTree = struct {
         self.selected = id;
         var current = id;
         while (self.nodes.items[@intCast(current)].parent) |parent| {
-            self.nodes.items[@intCast(parent)].expanded = true;
+            _ = self.setExpanded(parent, true);
             current = parent;
         }
         return true;
@@ -211,6 +212,7 @@ pub const FileTree = struct {
     pub fn setExpanded(self: *FileTree, id: NodeId, expanded: bool) bool {
         const n = self.nodeMutable(id) orelse return false;
         if (n.kind != .directory) return false;
+        if (n.expanded != expanded) self.revision +%= 1;
         n.expanded = expanded;
         return true;
     }
@@ -218,6 +220,7 @@ pub const FileTree = struct {
     pub fn toggleExpanded(self: *FileTree, id: NodeId) bool {
         const n = self.nodeMutable(id) orelse return false;
         if (n.kind != .directory) return false;
+        self.revision +%= 1;
         n.expanded = !n.expanded;
         return true;
     }
@@ -333,7 +336,7 @@ pub const FileTree = struct {
         const id = self.selected orelse return false;
         const n = self.nodes.items[@intCast(id)];
         if (n.kind == .directory and n.expanded) {
-            self.nodes.items[@intCast(id)].expanded = false;
+            _ = self.setExpanded(id, false);
             return true;
         }
         if (n.parent) |parent| {
@@ -346,10 +349,10 @@ pub const FileTree = struct {
     fn expandOrChild(self: *FileTree) bool {
         const id = self.selected orelse return false;
         const n = self.nodes.items[@intCast(id)];
-        if (n.kind != .directory or n.children.items.len == 0) return true;
+        if (n.kind != .directory) return true;
         if (!n.expanded) {
-            self.nodes.items[@intCast(id)].expanded = true;
-        } else {
+            _ = self.setExpanded(id, true);
+        } else if (n.children.items.len > 0) {
             self.selected = n.children.items[0];
         }
         return true;
@@ -390,6 +393,7 @@ pub const FileTree = struct {
         self.root_path = next.root_path;
         self.selected = next.selected;
         self.hovered_row = null;
+        self.revision +%= 1;
         self.visible = next.visible;
         next.nodes = .empty;
         next.root_path = null;

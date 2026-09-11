@@ -9,6 +9,7 @@ const std = @import("std");
 
 pub const Status = enum(u8) {
     idle,
+    checking,
     installing,
     ready,
     failed,
@@ -48,12 +49,15 @@ pub const Runtime = struct {
         return @enumFromInt(self.status_value.load(.acquire));
     }
 
-    /// Starts provisioning once. Repeated Python opens during installation
-    /// share the same worker and never spawn a second package manager.
+    /// Starts provisioning once. Repeated Python opens while checking or
+    /// installing share the same worker and never spawn a second package
+    /// manager. `checking` is deliberately distinct from `installing`: the
+    /// editor must not tell the user that it is installing until a package
+    /// manager command is actually about to run.
     pub fn ensure(self: *Runtime) void {
         if (self.status_value.cmpxchgStrong(
             @intFromEnum(Status.idle),
-            @intFromEnum(Status.installing),
+            @intFromEnum(Status.checking),
             .acq_rel,
             .acquire,
         ) != null) return;
@@ -74,6 +78,7 @@ pub const Runtime = struct {
 
     fn install(self: *Runtime) !bool {
         if (!formatterAvailable(self.allocator, "ruff")) {
+            self.markInstalling();
             const uv = [_][]const u8{ "uv", "tool", "install", "--force", "ruff" };
             if (!self.runCommand(&uv)) return false;
         }
@@ -83,11 +88,13 @@ pub const Runtime = struct {
         // a Black failure does not make an otherwise working Python save path
         // unusable.
         if (!formatterAvailable(self.allocator, "black")) {
+            self.markInstalling();
             const uv = [_][]const u8{ "uv", "tool", "install", "--force", "black" };
             _ = self.runCommand(&uv);
         }
 
         if (!lspAvailable(self.allocator)) {
+            self.markInstalling();
             const data_home = try dataHome(self.allocator);
             defer self.allocator.free(data_home);
             const destination = try std.fmt.allocPrint(self.allocator, "{s}/nitro/lsp", .{data_home});
@@ -106,6 +113,10 @@ pub const Runtime = struct {
             if (!self.runCommand(&npm)) return false;
         }
         return lspAvailable(self.allocator);
+    }
+
+    fn markInstalling(self: *Runtime) void {
+        self.status_value.store(@intFromEnum(Status.installing), .release);
     }
 
     fn runCommand(self: *Runtime, argv: []const []const u8) bool {

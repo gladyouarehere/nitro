@@ -279,6 +279,10 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       worker-fed scans, deterministic sorting, click expansion, selection, file
       open integration, parent/forward directory history, and icon-only creation
       controls (2026-09-10)
+- [x] Modern file sidebar: project heading, rounded controls and selection,
+      folder/file icons, active-file and modified indicators, padded rows,
+      UTF-8-safe name truncation, proportional icons, lazy atomic directory navigation,
+      reliable idle redraw on folding, and verified zoom/resize behavior (2026-09-11)
 - [x] Bottom terminal surface (`M-m`) with real Linux PTY sessions, bounded
       sanitized scrollback, terminal tabs (`Ctrl-T`; clickable tab strip),
       immediate redraw on PTY output, detected-shell startup, visible terminal
@@ -343,8 +347,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       daemon is not
 - [ ] Ctrl+E streamed AI edit against a real model backend — proven end to end against a local
       fake-SSE provider only
-- [x] Golden-frame visual regression — `tools/visual/regress.sh` renders four deterministic
-      scenes (editor, file tree, file picker, project search) on a self-generated /tmp fixture,
+- [x] Golden-frame visual regression — `tools/visual/regress.sh` renders seven deterministic
+      scenes (editor, file tree, file picker, project search, enlarged tree, parent, forward) on a self-generated /tmp fixture,
       routes and pins the window with a Hyprland rule, crops the live regions (performance strip,
       clock) and hashes the remaining band against committed goldens; `--update` refreshes them
       after intended visual changes (2026-09-11)

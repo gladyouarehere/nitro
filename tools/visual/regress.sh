@@ -47,7 +47,7 @@ command -v hyprctl >/dev/null || { echo "hyprctl is required (workspace routing)
 # The directory is reset wholesale so stray files from manual smokes can
 # never leak into a golden.
 rm -rf "$FIXTURE"
-mkdir -p "$FIXTURE/sub"
+mkdir -p "$FIXTURE/sub/empty"
 cat > "$FIXTURE/alpha.md" <<'EOF'
 # Alpha fixture
 
@@ -87,26 +87,27 @@ trap 'hyprctl reload >/dev/null 2>&1; hyprctl configerrors >/dev/null 2>&1' EXIT
 # parallel arrays (name + script) instead of one delimiter-ambiguous row. The
 # leading wait in each script covers routing settle: the dispatcher runs on
 # wall time while frames are presented one per ~8.3ms.
-SCENE_NAMES=(editor tree picker search)
-SCENE_SCRIPTS=("" "wait:200|click:14,122|wait:280" "M-q|wait:600" "M-c|type:gamma|wait:500")
+SCENE_NAMES=(editor tree picker search tree_zoom tree_parent tree_forward)
+SCENE_SCRIPTS=("" "wait:200|click:30,148|move:45,170|wait:280" "M-q|wait:600" "M-c|type:gamma|wait:500" "wait:200|click:30,148|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|wait:280" "wait:200|click:87,113|wait:280" "wait:200|click:87,113|wait:100|click:122,113|wait:280")
 FRAMES=1400
 CAP=1340
-# Crop band (physical px on this host's 2x scale): excludes the performance
-# strip plus tab bar (top ~210px) and the bottom bar with the local clock
-# (~200px). No scene shows a toast, so the toast rows under the tabs are safe
-# to include — they carry the picker overlays, which are the point.
-CROP_W=2560; CROP_H=1190; CROP_X=0; CROP_Y=210
+# Crop below the live performance strip and tabs, down to the clock bar.
+# Include the entire sidebar header and footer so visual checks cover its
+# project identity, controls, expanded directory, hover, and selected file.
+CROP_W=2560; CROP_H=1434; CROP_X=0; CROP_Y=136
 fail=0
 i=0
 install_rule
+rm -rf "$WORK/run"; mkdir -p "$WORK/run"
 for scene in "${SCENE_NAMES[@]}"; do
   if [ -n "$ONE" ] && [ "$scene" != "$ONE" ]; then i=$((i+1)); continue; fi
   script="${SCENE_SCRIPTS[$i]}"; i=$((i+1))
-  rm -rf "$WORK/run"; mkdir -p "$WORK/run"
   log="$WORK/run/$scene.log"
   script_args=()
   [ -n "$script" ] && script_args=(--script "$script")
-  ( cd "$FIXTURE" && exec "$NITRO" run --frames "$FRAMES" --window ${W}x${H} \
+  scene_dir="$FIXTURE"
+  case "$scene" in tree_parent|tree_forward) scene_dir="$FIXTURE/sub" ;; esac
+  ( cd "$scene_dir" && exec "$NITRO" run --frames "$FRAMES" --window ${W}x${H} \
       --file "$FIXTURE/alpha.md" \
       "${script_args[@]}" --capture "$WORK/run/$scene.png" --capture-frame "$CAP" \
       > "$log" 2>&1 ) &
@@ -126,7 +127,19 @@ print('%dx%d' % struct.unpack('>II', d[16:24]))")
   fi
   # -strip: ImageMagick embeds per-file creation timestamps in tEXt chunks,
   # which would make byte-identical pixels hash differently every run.
-  magick "$WORK/run/$scene.png" -strip -crop ${CROP_W}x${CROP_H}+${CROP_X}+${CROP_Y} +repage "$WORK/run/$scene.crop.png"
+  crop_y=$CROP_Y; crop_h=$CROP_H
+  # Ten shared zoom steps reach 68px: the metrics/tabs end at 424 and
+  # the clock bar starts at 1494. Keep live text out of this golden too.
+  if [ "$scene" = tree_zoom ]; then crop_y=424; crop_h=1070; fi
+  magick "$WORK/run/$scene.png" -strip -crop ${CROP_W}x${crop_h}+${CROP_X}+${crop_y} +repage "$WORK/run/$scene.crop.png"
+  # Mask the blinking document caret in every scene that leaves the
+  # document exposed. Tree focus does not stop the document caret's phase.
+  case "$scene" in
+    editor|tree|tree_parent|tree_forward)
+      magick "$WORK/run/$scene.crop.png" -fill '#101116' -draw 'rectangle 288,0 299,29' -strip "$WORK/run/$scene.crop.png" ;;
+    tree_zoom)
+      magick "$WORK/run/$scene.crop.png" -fill '#101116' -draw 'rectangle 488,0 529,101' -strip "$WORK/run/$scene.crop.png" ;;
+  esac
   if [ "$UPDATE" != 1 ]; then
     mkdir -p "$WORK/fail"; cp "$WORK/run/$scene.crop.png" "$WORK/fail/$scene.crop.png" 2>/dev/null || true
   fi

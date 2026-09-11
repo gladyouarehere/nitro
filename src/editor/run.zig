@@ -118,6 +118,7 @@
 //! explicit save flush as batch drivers, then RunStats are printed to stderr.
 
 const std = @import("std");
+const zig_builtin = @import("builtin");
 const platform_mod = @import("../platform/sdl.zig");
 const time_c = @cImport({
     @cInclude("time.h");
@@ -148,6 +149,7 @@ const ai_client_mod = @import("../ai/client.zig");
 const ai_protocol = @import("../ai/protocol.zig");
 const panes_mod = @import("panes.zig");
 const file_tree_mod = @import("file_tree.zig");
+const tree_style = @import("tree_style.zig");
 const terminal_mod = @import("terminal.zig");
 const terminal_runtime_mod = @import("terminal_runtime.zig");
 const project_context_mod = @import("project_context.zig");
@@ -174,6 +176,8 @@ const WorkspaceChrome = struct {
     tree_width_px: f32 = 0,
     tree_width_manual: bool = false,
 };
+
+const tree_scan_mod = @import("file_tree_scan.zig");
 
 const TreeHistory = struct {
     allocator: std.mem.Allocator,
@@ -919,6 +923,10 @@ pub const default_refresh_hz: f32 = 60.0;
 
 pub const text_color: [4]u8 = .{ 0xD8, 0xD8, 0xDC, 255 };
 pub const cursor_color: [4]u8 = .{ 0xE8, 0xE8, 0xEC, 255 };
+/// The editor caret sits over document glyphs, so leave enough alpha for the
+/// character underneath a modal block cursor to remain legible. The active
+/// chrome color above stays opaque because it is also used for labels.
+pub const caret_color: [4]u8 = .{ 0xE8, 0xE8, 0xEC, 175 };
 pub const ime_color: [4]u8 = .{ 0x8A, 0xD8, 0xB4, 255 };
 /// Revealed-but-uncommitted (staged) text: a distinct hue is the only signal
 /// that these glyphs are a proposal living in the shadow rope, not document
@@ -946,8 +954,8 @@ pub const picker_selected_color: [4]u8 = .{ 0x2B, 0x3A, 0x52, 255 };
 pub const picker_hover_color: [4]u8 = .{ 0x24, 0x2B, 0x38, 255 };
 pub const picker_prompt_color: [4]u8 = .{ 0x7A, 0xB8, 0xF0, 255 };
 pub const picker_detail_color: [4]u8 = .{ 0x6A, 0x73, 0x7D, 255 };
-pub const file_tree_panel_width_px: f32 = 224;
-const file_tree_min_width_px: f32 = 160;
+pub const file_tree_panel_width_px: f32 = 320;
+const file_tree_min_width_px: f32 = 280;
 const file_tree_max_width_px: f32 = 480;
 const file_tree_divider_hit_px: f32 = 28;
 const top_tab_max_width_px: f32 = 220;
@@ -971,7 +979,7 @@ fn autoFileTreeWidth(tree: *const file_tree_mod.FileTree, font_px: f32) f32 {
     for (tree.nodes.items) |node| {
         const name = std.fs.path.basename(node.path);
         const depth = @as(f32, @floatFromInt(tree.depth(node.id)));
-        const natural = 40 + depth * 24 + @as(f32, @floatFromInt(name.len)) * font_px * 0.62;
+        const natural = 34 + (38 + (depth - 1) * 22) * tree_style.iconScale(font_px) + @as(f32, @floatFromInt(name.len)) * font_px * 0.62;
         widest = @max(widest, natural);
     }
     return @min(file_tree_max_width_px, widest);
@@ -1080,10 +1088,10 @@ fn failedFormatterMessage(path: []const u8) []const u8 {
 
 /// Geometry of the transient status toast: a banner at the top right, just
 /// under the buffer tabs, floating over the first document rows like the
-/// picker overlays. A diagnostic toast carries a severity stripe on its
-/// left edge; the copy glyph lives in a right-hand zone and the message is
-/// clipped to what remains. The three call sites (draw, click, drag) share
-/// this so hit testing can never disagree with what is on screen.
+/// picker overlays. The copy glyph lives in a right-hand zone and the message
+/// is clipped to what remains. The three call sites (draw, click, drag) share
+/// this so hit testing can never disagree with what is on screen. Diagnostics
+/// are not status toasts; they are delayed underlines in the document.
 pub const ToastRect = struct {
     x: f32,
     y: f32,
@@ -1281,6 +1289,98 @@ pub const font_candidates = [_][]const u8{
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
 };
 
+const binary_probe_bytes: usize = 8192;
+const binary_info_limit: std.Io.Limit = .limited(4096);
+
+fn binaryFormat(bytes: []const u8) []const u8 {
+    if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "\x7fELF")) return "ELF executable or object";
+    if (bytes.len >= 2 and std.mem.eql(u8, bytes[0..2], "MZ")) return "Windows executable or DOS binary";
+    if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "\x89PNG")) return "PNG image";
+    if (bytes.len >= 5 and std.mem.eql(u8, bytes[0..5], "%PDF-")) return "PDF document";
+    if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "!<arch>\n")) return "archive";
+    if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "PK\x03\x04")) return "ZIP archive";
+    if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "\x00asm")) return "WebAssembly module";
+    if (bytes.len >= 4 and (std.mem.eql(u8, bytes[0..4], "\xCA\xFE\xBA\xBE") or
+        std.mem.eql(u8, bytes[0..4], "\xCF\xFA\xED\xFE"))) return "Mach-O executable or object";
+    return "binary data";
+}
+
+/// Cheap, bounded text/binary probe used before a file becomes an editor
+/// buffer. It does not invoke a shell or an external process, so opening a
+/// compiled binary cannot crash the parser/highlighter with arbitrary bytes.
+fn probeBinary(io: std.Io, path: []const u8) !?[]const u8 {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{
+        .allow_directory = false,
+        .follow_symlinks = false,
+    });
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    var probe: [binary_probe_bytes]u8 = undefined;
+    const n = try reader.interface.readSliceShort(&probe);
+    const bytes = probe[0..n];
+    if (std.mem.indexOfScalar(u8, bytes, 0) != null or !std.unicode.utf8ValidateSlice(bytes)) {
+        return binaryFormat(bytes);
+    }
+    return null;
+}
+
+/// Runs the native file-information utility for an explicitly opened binary.
+/// The path is passed as an argv item, never interpolated into a shell
+/// command. A missing utility or a non-zero exit only removes the optional
+/// detail line; binary opening still succeeds using the bounded probe above.
+fn binaryInfo(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
+    const result = switch (zig_builtin.os.tag) {
+        .linux => blk: {
+            const argv = [_][]const u8{ "file", "--brief", "--mime-type", path };
+            break :blk std.process.run(allocator, io, .{
+                .argv = &argv,
+                .stdout_limit = binary_info_limit,
+                .stderr_limit = binary_info_limit,
+            }) catch return null;
+        },
+        .windows => blk: {
+            const script = "$i=Get-Item -LiteralPath $args[0]; '{0} ({1} bytes)' -f $i.Name,$i.Length";
+            const argv = [_][]const u8{
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+                path,
+            };
+            break :blk std.process.run(allocator, io, .{
+                .argv = &argv,
+                .stdout_limit = binary_info_limit,
+                .stderr_limit = binary_info_limit,
+            }) catch return null;
+        },
+        else => return null,
+    };
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return null;
+    const info = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (info.len == 0) return null;
+    return allocator.dupe(u8, info) catch null;
+}
+
+fn binaryNotice(allocator: std.mem.Allocator, io: std.Io, path: []const u8, format: []const u8) ![]u8 {
+    const info = binaryInfo(allocator, io, path);
+    defer if (info) |details| allocator.free(details);
+    if (info) |details| {
+        return std.fmt.allocPrint(
+            allocator,
+            "Binary file\n\nPath: {s}\nType: {s}\nInfo: {s}\n\nRead-only binary notice.",
+            .{ path, format, details },
+        );
+    }
+    return std.fmt.allocPrint(
+        allocator,
+        "Binary file\n\nPath: {s}\nType: {s}\n\nRead-only binary notice.",
+        .{ path, format },
+    );
+}
+
 /// First candidate that exists, so every entry point (editor, headless
 /// demos) picks the same face. Falls back to the last candidate so the error
 /// a caller sees is the honest "that font is not installed".
@@ -1370,6 +1470,9 @@ pub fn pickerRowAt(panel: PickerRect, font_px: u32, py: f32) ?usize {
     return @intFromFloat(@floor((py - list_top) / lineHeight(font_px)));
 }
 pub const ClosePromptChoice = enum { yes, no };
+/// Which decision the Yes/No prompt is making: quitting the session, or
+/// killing the current buffer (Meta+Shift+K).
+pub const ClosePromptKind = enum { quit, buffer_close };
 pub const ClosePromptRect = struct { x: f32, y: f32, w: f32, h: f32 };
 
 pub fn closePromptRect(viewport_w: f32, viewport_h: f32, font_px: u32) ClosePromptRect {
@@ -1390,6 +1493,33 @@ pub fn closePromptChoiceAt(rect: ClosePromptRect, font_px: u32, px: f32, py: f32
     if (py < button_y or py > button_y + lineHeight(font_px)) return null;
     if (px < rect.x or px > rect.x + rect.w) return null;
     return if (px < rect.x + rect.w * 0.5) .yes else .no;
+}
+
+/// Applies a buffer-close prompt decision. Yes saves a file-backed buffer and
+/// closes it once the save lands; No closes now, discarding changes. A
+/// memory-only buffer cannot be saved, so Yes keeps it open with a message —
+/// the same answer the quit prompt gives.
+fn applyBufferCloseChoice(
+    choice: ClosePromptChoice,
+    journal: ?*persistence_mod.Journal,
+    save_requested: *bool,
+    close_after_save: *bool,
+    close_force: *bool,
+    events: *std.ArrayList(harness_mod.InputEvent),
+    allocator: std.mem.Allocator,
+    status_message: *[]const u8,
+) !void {
+    if (choice == .yes) {
+        if (journal != null) {
+            save_requested.* = true;
+            close_after_save.* = true;
+        } else {
+            status_message.* = "this buffer cannot be saved";
+        }
+    } else {
+        close_force.* = true;
+        try events.append(allocator, .buffer_close);
+    }
 }
 
 /// Drawable height available between the content top and the status bar.
@@ -1768,6 +1898,7 @@ pub const FrameStateSummary = struct {
     // change pixels even though neither changes the document.
     close_prompt_open: bool = false,
     close_prompt_choice: ClosePromptChoice = .yes,
+    close_prompt_kind: ClosePromptKind = .quit,
     pane_count: usize = 1,
     pane_active_id: u64 = 1,
     pane_active_kind: panes_mod.PaneKind = .editor,
@@ -1775,7 +1906,9 @@ pub const FrameStateSummary = struct {
     tree_visible: bool = true,
     tree_selected: usize = 0,
     tree_hovered: usize = 0,
+    tree_control_hovered: u8 = 0,
     tree_generation: u64 = 0,
+    tree_loading: bool = false,
     tree_view_path: []const u8 = "",
     tree_history_index: usize = 0,
     tree_history_len: usize = 0,
@@ -1963,13 +2096,17 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.find_total);
     hashStateField(&h, s.close_prompt_open);
     hashStateField(&h, @intFromEnum(s.close_prompt_choice));
+    hashStateField(&h, @intFromEnum(s.close_prompt_kind));
     hashStateField(&h, s.pane_count);
     hashStateField(&h, s.pane_active_id);
     hashStateField(&h, @intFromEnum(s.pane_active_kind));
     hashStateField(&h, s.pane_fullscreen);
+    hashStateField(&h, s.tree_visible);
     hashStateField(&h, s.tree_selected);
     hashStateField(&h, s.tree_hovered);
+    hashStateField(&h, s.tree_control_hovered);
     hashStateField(&h, s.tree_generation);
+    hashStateField(&h, s.tree_loading);
     hashStateBytes(&h, s.tree_view_path);
     hashStateField(&h, s.tree_history_index);
     hashStateField(&h, s.tree_history_len);
@@ -2291,6 +2428,33 @@ fn drawText(
     return shape.runWidth(font, codepoints, &.{}) catch 0;
 }
 
+/// Fit a UTF-8 prefix using shaped advances, reserving a complete ellipsis.
+/// Only the visible prefix reaches the quad builder; clipping also contains
+/// unusual glyph bearings inside the panel.
+fn drawTreeLabel(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: *outline_mod.Font, label: []const u8, x: f32, top: f32, right: f32, height: f32, baseline: f32, color: [4]u8) !void {
+    if (right <= x) return;
+    const available = right - x;
+    const ellipsis_w = (try font.glyph('…')).advance;
+    const view = try std.unicode.Utf8View.init(label);
+    var it = view.iterator();
+    var column: usize = 0;
+    var width: f32 = 0;
+    var prefix: usize = 0;
+    var truncated = false;
+    while (it.nextCodepoint()) |cp| {
+        width += (try shape.nextGlyph(font, cp, &column)).advance;
+        if (width <= available - ellipsis_w) prefix = it.i;
+        if (width > available) {
+            truncated = true;
+            break;
+        }
+    }
+    batcher.pushScissor(.{ .x = x, .y = top, .w = available, .h = height });
+    defer batcher.popScissor();
+    const written = try drawText(arena, batcher, font, if (truncated) label[0..prefix] else label, x, top + baseline, color);
+    if (truncated) _ = try drawText(arena, batcher, font, "…", x + written, top + baseline, color);
+}
+
 /// Session flags a modal effect can set. Passed as pointers because the
 /// runner owns them and `:w` / `:q` have to reach the same close and save
 /// paths a keyboard shortcut does — a second, parallel quit path is exactly
@@ -2300,16 +2464,13 @@ fn drawText(
 /// caller, single-threaded, and shows the message until the next one
 /// replaces it.
 var modal_status_buffer: [192]u8 = undefined;
-var lsp_status_buffer: [512]u8 = undefined;
-/// Severity (LSP 1=error, 2=warning, else 3) of the diagnostic currently
-/// occupying `lsp_status_buffer`; the draw side colors the toast edge with it.
-var lsp_toast_severity: u8 = 0;
 
 pub const ModalRequests = struct {
     save: *bool,
     quit: *bool,
     confirm_discard: *?u64,
     status_message: *[]const u8,
+    clipboard: *platform_mod.Platform,
 };
 
 /// Applies one modal effect through the command layer (decision #15).
@@ -2322,11 +2483,17 @@ pub fn applyModalEffect(
     switch (effect) {
         .none, .passthrough => return,
         .move => |target| try editor.cursorTo(target),
+        .yank => |yank| {
+            _ = requests.clipboard.setClipboardText(yank.text);
+            editor.clearSelection();
+            try editor.cursorTo(yank.range.start);
+        },
         .select_anchor => editor.setSelectionAnchor(editor.cursor),
         .select_clear => editor.clearSelection(),
         .block_operator => |block| {
             if (block.ranges.len == 0) return;
             if (block.operator == 'y') {
+                _ = requests.clipboard.setClipboardText(block.text);
                 editor.clearSelection();
                 try editor.cursorTo(block.ranges[0].start);
             } else {
@@ -2670,9 +2837,8 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
             tools.ensure();
             if (request.status_message) |status| {
                 switch (tools.status()) {
-                    .installing => status.* = "installing Python tools…",
                     .failed => status.* = "Python tools install failed — need uv, npm, and network",
-                    .idle, .ready => {},
+                    .idle, .checking, .installing, .ready => {},
                 }
             }
         }
@@ -2682,6 +2848,11 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         defer request.allocator.free(canonical);
         if (std.mem.eql(u8, canonical, path)) return .already_open;
     };
+    const binary_kind = probeBinary(request.io, path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return .failed,
+    };
+    const binary_open = binary_kind != null;
     // Reserve everything before transferring ownership of the active state.
     try request.buffers.items.ensureUnusedCapacity(request.allocator, 1);
     const old_path = if (request.open_path.*) |name|
@@ -2699,33 +2870,54 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     if (existing) |index| {
         next = request.buffers.items.orderedRemove(index);
     } else {
-        const loaded = persistence_mod.load(request.allocator, request.io, path, source_read_limit) catch {
-            if (old_path) |name| request.allocator.free(name);
-            request.allocator.free(owned);
-            return .failed;
-        };
-        defer request.allocator.free(loaded.bytes);
         var state = @import("state.zig").EditorState.init(request.allocator);
         errdefer state.deinit();
-        try state.insertText(loaded.bytes);
-        try state.cursorTo(0);
-        const syntax = try createSyntax(request.allocator, request.io, request.extensions, path);
-        errdefer syntax.destroy();
-        syntax.provideFullSource(try request.allocator.dupe(u8, loaded.bytes));
-        // A journal is writable in memory even when another Nitro session is
-        // active. The save-time lock is acquired by `flush`, not by `create`.
-        const new_journal = try persistence_mod.Journal.create(request.allocator, request.io, path, loaded.base_hash, true);
-        next = .{
-            .path = null,
-            .state = state,
-            .highlight = syntax,
-            .journal = new_journal,
-            .modified = loaded.recovered,
-            .read_only = false,
-            .stamp = persistence_mod.sourceStamp(request.io, path),
-            .tab_slot = request.next_slot.*,
-        };
-        request.next_slot.* += 1;
+        if (binary_kind) |format| {
+            const notice = try binaryNotice(request.allocator, request.io, path, format);
+            defer request.allocator.free(notice);
+            try state.insertText(notice);
+            try state.cursorTo(0);
+            const syntax = try createSyntax(request.allocator, request.io, request.extensions, "");
+            errdefer syntax.destroy();
+            syntax.provideFullSource(try request.allocator.dupe(u8, notice));
+            next = .{
+                .path = null,
+                .state = state,
+                .highlight = syntax,
+                .journal = null,
+                .modified = false,
+                .read_only = true,
+                .stamp = null,
+                .tab_slot = request.next_slot.*,
+            };
+            request.next_slot.* += 1;
+        } else {
+            const loaded = persistence_mod.load(request.allocator, request.io, path, source_read_limit) catch {
+                if (old_path) |name| request.allocator.free(name);
+                request.allocator.free(owned);
+                return .failed;
+            };
+            defer request.allocator.free(loaded.bytes);
+            try state.insertText(loaded.bytes);
+            try state.cursorTo(0);
+            const syntax = try createSyntax(request.allocator, request.io, request.extensions, path);
+            errdefer syntax.destroy();
+            syntax.provideFullSource(try request.allocator.dupe(u8, loaded.bytes));
+            // A journal is writable in memory even when another Nitro session is
+            // active. The save-time lock is acquired by `flush`, not by `create`.
+            const new_journal = try persistence_mod.Journal.create(request.allocator, request.io, path, loaded.base_hash, true);
+            next = .{
+                .path = null,
+                .state = state,
+                .highlight = syntax,
+                .journal = new_journal,
+                .modified = loaded.recovered,
+                .read_only = false,
+                .stamp = persistence_mod.sourceStamp(request.io, path),
+                .tab_slot = request.next_slot.*,
+            };
+            request.next_slot.* += 1;
+        }
     }
     // The active state is parked at its old horizontal position. Inactive
     // buffers are ordered by slot, so switching never changes tab geometry.
@@ -2750,9 +2942,9 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     request.source_stamp.* = next.stamp;
     if (next.path) |name| request.allocator.free(name);
     if (request.open_path_owned.*) |previous| request.allocator.free(previous);
-    request.open_path_owned.* = if (scratch) null else owned;
-    request.open_path.* = if (scratch) null else owned;
-    if (scratch) request.allocator.free(owned);
+    request.open_path_owned.* = if (scratch or binary_open) null else owned;
+    request.open_path.* = if (scratch or binary_open) null else owned;
+    if (scratch or binary_open) request.allocator.free(owned);
     try request.harness.refreshDisplay();
     // A parked buffer keeps its local transaction history when the file's
     // identity is unchanged. Atomic replacement saves swap the inode, so an
@@ -2769,6 +2961,14 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
             .failed => {},
         };
         request.source_stamp.* = current;
+    }
+
+    if (binary_open) {
+        if (request.lsp.*) |client| deinitClient(client, request.allocator);
+        request.lsp.* = null;
+        request.lsp_language.* = null;
+        request.lsp_phase.* = .failed;
+        return .opened;
     }
 
     const language = request.extensions.language(path);
@@ -2804,6 +3004,53 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     request.lsp_phase.* = .initializing;
 
     return .opened;
+}
+
+/// Kills the active buffer: activates the oldest parked buffer, then destroys
+/// the parked entry whose tab slot was the active one. Shared by the
+/// `.buffer_close` command and the prompt's save-then-close decision.
+///
+/// `request` is an open template whose `path` is overwritten here; every other
+/// field is used as passed. With no parked buffer (or only an untitled one to
+/// switch to) the close refuses through `status_message` and changes nothing.
+fn closeActiveBuffer(
+    request: OpenRequest,
+    closing_slot: usize,
+    buffer_history: *BufferHistory,
+    journal_noted_gen: *u64,
+    lsp_snapshot_version: *i64,
+) !void {
+    if (request.buffers.items.items.len == 0) {
+        if (request.status_message) |message| message.* = "cannot close the last buffer";
+        return;
+    }
+    var open = request;
+    open.path = request.buffers.items.items[0].path orelse {
+        if (request.status_message) |message| message.* = "cannot activate an untitled buffer";
+        return;
+    };
+    open.buffer_index = 0;
+    if (try openFileInSession(open) != .opened) {
+        if (request.status_message) |message| message.* = "could not close buffer";
+        return;
+    }
+    var closed_index: usize = 0;
+    while (closed_index < request.buffers.items.items.len and
+        request.buffers.items.items[closed_index].tab_slot != closing_slot)
+    {
+        closed_index += 1;
+    }
+    if (closed_index >= request.buffers.items.items.len) return error.InvalidBufferState;
+    var closed = request.buffers.items.orderedRemove(closed_index);
+    if (closed.journal) |old_journal| old_journal.destroy();
+    closed.highlight.destroy();
+    closed.state.deinit();
+    if (closed.path) |path| request.allocator.free(path);
+    buffer_history.remove(closing_slot);
+    try buffer_history.visit(open.active_slot.*);
+    journal_noted_gen.* = open.harness.editor().history.generation();
+    lsp_snapshot_version.* = -1;
+    if (request.status_message) |message| message.* = "buffer closed";
 }
 
 fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extensions_mod.Runtime, path: []const u8) !*highlight_mod.Highlighter {
@@ -2872,7 +3119,6 @@ fn ensureSchemeClient(
     };
     slot.* = client;
     _ = client.ping() catch 0;
-    status_message.* = "starting scheme repl…";
     return client;
 }
 
@@ -2892,7 +3138,6 @@ fn ensureClojureClient(
     };
     slot.* = client;
     _ = client.ping() catch 0;
-    status_message.* = "starting Clojure repl…";
     return client;
 }
 
@@ -3577,6 +3822,16 @@ fn startShellCommand(terminal: *terminal_mod.Terminal, command: []const u8, cwd:
     terminal.focused = false;
 }
 
+fn shellCommandFailureMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.TooManyTabs => "terminal tab limit reached — close a terminal tab",
+        error.TooManyProcesses => "terminal process limit reached",
+        error.InvalidCwd => "shell working directory is unavailable",
+        error.CommandTooLarge => "shell command is too long",
+        else => "could not start shell command",
+    };
+}
+
 fn inactiveBufferIndexForSlot(buffers: *const buffers_mod.Buffers, slot: usize) ?usize {
     for (buffers.items.items, 0..) |buffer, index| {
         if (buffer.tab_slot == slot) return index;
@@ -3733,22 +3988,11 @@ test "a missing file-picker query creates an empty file" {
 /// so changing directories never corrupts Ctrl-P's cache.
 fn restartTreeRefresh(
     tree: *file_tree_mod.FileTree,
-    scan: *picker_mod.FileScan,
+    scan: *tree_scan_mod.Scanner,
     history: *const TreeHistory,
-    refresh_id: *file_tree_mod.RefreshId,
     refresh_active: *bool,
 ) !void {
-    if (refresh_active.*) {
-        _ = tree.cancelRefresh(refresh_id.*);
-        refresh_active.* = false;
-    }
-    const next_id = try tree.beginRefresh(history.current());
-    errdefer {
-        _ = tree.cancelRefresh(next_id);
-        refresh_active.* = false;
-    }
-    try scan.rescanRoot(history.current());
-    refresh_id.* = next_id;
+    try scan.request(tree, history.current());
     refresh_active.* = true;
 }
 
@@ -3872,6 +4116,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var extensions = try extensions_mod.Runtime.init(allocator);
     defer extensions.deinit();
     var options = requested_options;
+    // Resolve the initial view and file once, before the frame loop. Later
+    // file switches already use absolute paths in openFileInSession.
+    var cwd_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var cwd_dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
+    defer cwd_dir.close(io);
+    const cwd_len = try cwd_dir.realPath(io, &cwd_buffer);
+    const initial_cwd = cwd_buffer[0..cwd_len];
+    const initial_file_path = if (options.file_path) |path| try std.fs.path.resolve(allocator, &.{ initial_cwd, path }) else null;
+    defer if (initial_file_path) |path| allocator.free(path);
+    options.file_path = initial_file_path;
     if (extensions.font_size) |size| {
         if (options.font_px == (RunOptions{}).font_px) options.font_px = size;
     }
@@ -3949,13 +4203,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     }
     var file_tree = file_tree_mod.FileTree.init(allocator);
     defer file_tree.deinit();
-    const initial_tree_path = try std.fs.path.resolve(allocator, &.{"."});
-    var tree_history = try TreeHistory.init(allocator, initial_tree_path);
+    var tree_history = try TreeHistory.init(allocator, initial_cwd);
     defer tree_history.deinit();
-    allocator.free(initial_tree_path);
-    var tree_refresh_id = file_tree.beginRefresh(tree_history.current()) catch 0;
-    var tree_refresh_active = tree_refresh_id != 0;
+    var tree_refresh_active = false;
     var file_tree_width_px: f32 = file_tree_panel_width_px;
+    var tree_control_hovered: u8 = 0;
+    var last_tree_click_path: [file_tree_mod.max_path_bytes]u8 = undefined;
+    var last_tree_click_len: usize = 0;
 
     const project_root = projectRootForPath(options.file_path orelse ".");
     var terminal = try terminal_mod.Terminal.init(allocator, .{});
@@ -4080,8 +4334,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     defer picker.deinit();
     var scan = try picker_mod.FileScan.create(allocator, io, ".", true);
     defer scan.destroy();
-    var tree_scan = try picker_mod.FileScan.create(allocator, io, tree_history.current(), true);
+    var tree_scan = try tree_scan_mod.Scanner.create(allocator, io);
     defer tree_scan.destroy();
+    try restartTreeRefresh(&file_tree, tree_scan, &tree_history, &tree_refresh_active);
     // Project-wide text search (M-c). Same worker discipline as `scan`:
     // the walk and per-file matching run off the frame thread and stream
     // in through per-frame `poll` chunks.
@@ -4103,16 +4358,23 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var status_select_drag = false;
     var status_selection_start: usize = 0;
     var status_selection_end: usize = 0;
+    const initial_binary_kind = if (options.file_path) |path|
+        probeBinary(io, path) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        }
+    else
+        null;
     // Path of the document actually in the buffer. Starts as the session's
     // --file and follows a picker-opened file, so the status bar never names
     // a file the buffer no longer holds. Owned when it differs from options.
-    var open_path: ?[]const u8 = options.file_path;
+    var open_path: ?[]const u8 = if (initial_binary_kind == null) options.file_path else null;
     var open_path_owned: ?[]u8 = null;
     defer if (open_path_owned) |owned| allocator.free(owned);
     // The initial untitled editor sits after real files. Real files receive
     // monotonic slots; switching only changes which slot is active.
-    var active_tab_slot: usize = if (options.file_path != null) 0 else std.math.maxInt(usize);
-    var next_tab_slot: usize = if (options.file_path != null) 1 else 0;
+    var active_tab_slot: usize = if (open_path != null) 0 else std.math.maxInt(usize);
+    var next_tab_slot: usize = if (open_path != null) 1 else 0;
     var buffer_history = try BufferHistory.init(allocator, active_tab_slot);
     defer buffer_history.deinit();
     var picker_accepts: u64 = 0;
@@ -4174,7 +4436,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // Syntax highlighter (Phase 3): owns the tree-sitter parser + worker
     // thread. The frame thread only observes mutations, feeds the request
     // ring, and drains token results — it never parses (decision #12).
-    var highlight = try createSyntax(allocator, io, &extensions, options.file_path orelse "");
+    var highlight = try createSyntax(allocator, io, &extensions, if (initial_binary_kind == null) options.file_path orelse "" else "");
     defer highlight.destroy();
     highlight.observe(h.editor());
 
@@ -4221,13 +4483,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var close_confirm_gen: ?u64 = null;
     var close_prompt_open = false;
     var close_prompt_choice: ClosePromptChoice = .yes;
+    var close_prompt_kind: ClosePromptKind = .quit;
     var close_save_then_quit = false;
+    // Buffer kill (Meta+Shift+K) with unsaved work: Yes saves and closes
+    // after the save lands, No closes immediately through a forced
+    // `.buffer_close`. See `applyBufferCloseChoice`.
+    var buffer_close_after_save = false;
+    var buffer_close_force = false;
     var save_requested = false;
     var explicit_saves: u64 = 0;
     var unsaved_close_discards: u64 = 0;
     var save_warning_reported = false;
 
-    if (options.file_path) |path| {
+    if (initial_binary_kind) |format| {
+        const notice = try binaryNotice(allocator, io, options.file_path.?, format);
+        defer allocator.free(notice);
+        try h.editor().insertText(notice);
+        try h.editor().cursorTo(0);
+        try h.refreshDisplay();
+        highlight.provideFullSource(try allocator.dupe(u8, notice));
+        read_only = true;
+    } else if (options.file_path) |path| {
         const loaded = persistence_mod.load(
             allocator,
             io,
@@ -4295,6 +4571,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // server binary can be spawned. Everything below runs through the
     // client's non-blocking API; the frame thread never waits on the server.
     const lsp_debounce_ns: u64 = 300 * std.time.ns_per_ms;
+    // Keep server traffic responsive, but wait longer before showing the
+    // resulting underlines. This gives a user time to finish a short edit
+    // without a diagnostic flashing under the character they just typed.
+    const lsp_diagnostic_delay_ns: u64 = 650 * std.time.ns_per_ms;
     // How often the open file's identity is re-checked. Fast enough that an
     // agent's write lands while the user is still looking at it, slow enough
     // that the syscall never shows up in a frame budget.
@@ -4321,7 +4601,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         lsp_language = if (extensions.language(path)) |language| language.name else null;
         if (isPythonPath(path)) {
             python_tooling.ensure();
-            status_message = "installing Python tools…";
         } else {
             lsp_client = startLanguageServer(
                 allocator,
@@ -4672,7 +4951,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             &file_tree,
                             tree_scan,
                             &tree_history,
-                            &tree_refresh_id,
                             &tree_refresh_active,
                         ) catch {
                             status_message = "entry created; tree refresh failed";
@@ -4829,8 +5107,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         status_message = "shell command is empty or too long";
                                         continue;
                                     };
-                                    startShellCommand(&terminal, entry.text, project_root) catch {
-                                        status_message = "could not start shell command";
+                                    startShellCommand(&terminal, entry.text, project_root) catch |err| {
+                                        status_message = shellCommandFailureMessage(err);
                                         continue;
                                     };
                                     status_message = "shell command started";
@@ -4967,6 +5245,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .font_reset => try events.append(allocator, .font_reset),
                                         .open_file => try events.append(allocator, .picker_files),
                                         .open_buffers => try events.append(allocator, .picker_buffers),
+                                        .buffer_close => try events.append(allocator, .buffer_close),
                                         .run_shell_command => try events.append(allocator, .run_shell_command),
                                         .run_last_shell_command => try events.append(allocator, .run_last_shell_command),
                                         .toggle_modal => {
@@ -5042,7 +5321,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .completion_dismiss => close_prompt_open = false,
                     .newline => {
                         close_prompt_open = false;
-                        if (close_prompt_choice == .yes) {
+                        if (close_prompt_kind == .buffer_close) {
+                            try applyBufferCloseChoice(
+                                close_prompt_choice,
+                                journal,
+                                &save_requested,
+                                &buffer_close_after_save,
+                                &buffer_close_force,
+                                &events,
+                                allocator,
+                                &status_message,
+                            );
+                        } else if (close_prompt_choice == .yes) {
                             if (journal != null) {
                                 save_requested = true;
                                 close_save_then_quit = true;
@@ -5069,7 +5359,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             if (closePromptChoiceAt(rect, chrome_layout_font_px, px, py)) |choice| {
                                 close_prompt_choice = choice;
                                 close_prompt_open = false;
-                                if (choice == .yes) {
+                                if (close_prompt_kind == .buffer_close) {
+                                    try applyBufferCloseChoice(
+                                        choice,
+                                        journal,
+                                        &save_requested,
+                                        &buffer_close_after_save,
+                                        &buffer_close_force,
+                                        &events,
+                                        allocator,
+                                        &status_message,
+                                    );
+                                } else if (choice == .yes) {
                                     if (journal != null) {
                                         save_requested = true;
                                         close_save_then_quit = true;
@@ -5417,6 +5718,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .quit = &quit_command,
                     .confirm_discard = &close_confirm_gen,
                     .status_message = &status_message,
+                    .clipboard = &platform,
                 };
                 var consumed = true;
                 switch (event) {
@@ -5681,7 +5983,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             if (terminal.isVisible()) @as(f32, 184) else 0;
                         if (py >= tree_list_bottom) continue;
                         const tree_layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
-                        const tree_line_height = lineHeight(tree_layout_font_px);
+                        const tree_line_height = tree_style.rowHeight(tree_layout_font_px);
                         const tile_top = tree_top_now + tree_line_height;
                         if (py >= tile_top and py < tile_top + tree_line_height) {
                             // The connect prompt lives on this row while it
@@ -5720,15 +6022,23 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             continue;
                         }
                         if (py >= tree_bottom - tree_line_height) continue;
-                        const list_top = tree_top_now + 3 * tree_line_height;
+                        const list_top = tree_top_now + tree_style.header_rows * tree_line_height;
                         if (py < list_top) continue;
                         const row = @as(usize, @intFromFloat(@floor((py - list_top) / tree_line_height)));
                         if (file_tree.visibleChildAt(row)) |node_id| {
                             if (file_tree.node(node_id)) |node| {
                                 file_tree.selected = node_id;
                                 if (node.kind == .directory) {
-                                    _ = file_tree.toggleExpanded(node_id);
-                                    if (mouse.clicks > 1) try events.append(allocator, .tree_open_directory);
+                                    const disclosure_end = tree_style.indent(file_tree.depth(node_id), tree_style.iconScale(@floatFromInt(tree_layout_font_px))) + 14 * tree_style.iconScale(@floatFromInt(tree_layout_font_px));
+                                    if (mouse.clicks == 2 and px > disclosure_end and std.mem.eql(u8, last_tree_click_path[0..last_tree_click_len], node.path)) {
+                                        // Handle this before another queued click changes selection.
+                                        try events.insert(allocator, event_index + 1, .tree_open_directory);
+                                        last_tree_click_len = 0;
+                                    } else {
+                                        _ = file_tree.toggleExpanded(node_id);
+                                        @memcpy(last_tree_click_path[0..node.path.len], node.path);
+                                        last_tree_click_len = node.path.len;
+                                    }
                                 } else {
                                     const entry = picker_mod.Entry{ .text = node.path };
                                     try picker.show(.files, &[_]picker_mod.Entry{entry});
@@ -5789,9 +6099,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const tree_bottom = statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px) -
                             if (terminal.isVisible()) @as(f32, 184) else 0;
                         const tree_layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
-                        const tree_line_height = lineHeight(tree_layout_font_px);
-                        const list_top = tree_top + 3 * tree_line_height;
+                        const tree_line_height = tree_style.rowHeight(tree_layout_font_px);
+                        const list_top = tree_top + tree_style.header_rows * tree_line_height;
                         const list_bottom = tree_bottom - tree_line_height;
+                        tree_control_hovered = 0;
+                        if (file_tree.isVisible() and px >= content_left_px and px < content_left_px + file_tree_width_px) {
+                            if (py >= tree_top + tree_line_height and py < tree_top + 2 * tree_line_height) {
+                                tree_control_hovered = if (px - content_left_px < file_tree_width_px * 0.5) 1 else 2;
+                            } else if (py >= tree_top + 2 * tree_line_height and py < tree_top + 3 * tree_line_height) {
+                                tree_control_hovered = 3 + @as(u8, @intFromFloat((px - content_left_px) / (file_tree_width_px * 0.25)));
+                            }
+                        }
                         if (file_tree.isVisible() and px < content_left_px + file_tree_width_px and
                             py >= list_top and py < list_bottom)
                         {
@@ -5942,8 +6260,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         continue;
                     }
                     const command = shell_history.items[shell_history.items.len - 1];
-                    startShellCommand(&terminal, command, project_root) catch {
-                        status_message = "could not start shell command";
+                    startShellCommand(&terminal, command, project_root) catch |err| {
+                        status_message = shellCommandFailureMessage(err);
                         continue;
                     };
                     status_message = "last shell command started";
@@ -5987,13 +6305,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         &file_tree,
                         tree_scan,
                         &tree_history,
-                        &tree_refresh_id,
                         &tree_refresh_active,
                     ) catch {
                         status_message = "could not open parent directory";
                         continue;
                     };
-                    status_message = "opened parent directory";
+                    status_message = "loading directory…";
                 },
                 .tree_navigate_forward => {
                     if (!tree_history.forward()) continue;
@@ -6001,13 +6318,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         &file_tree,
                         tree_scan,
                         &tree_history,
-                        &tree_refresh_id,
                         &tree_refresh_active,
                     ) catch {
                         status_message = "could not reopen directory";
                         continue;
                     };
-                    status_message = "reopened directory";
+                    status_message = "loading directory…";
                 },
                 .tree_open_directory => {
                     const selected_id = file_tree.selectedId() orelse continue;
@@ -6018,13 +6334,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         &file_tree,
                         tree_scan,
                         &tree_history,
-                        &tree_refresh_id,
                         &tree_refresh_active,
                     ) catch {
                         status_message = "could not open directory";
                         continue;
                     };
-                    status_message = "opened directory";
+                    status_message = "loading directory…";
                 },
                 .tree_create_file, .tree_create_directory => {
                     const directory = event == .tree_create_directory;
@@ -6106,26 +6421,26 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     try picker.show(.workspaces, &entries);
                 },
                 .buffer_close => {
+                    const force = buffer_close_force;
+                    buffer_close_force = false;
                     if (terminal.focused or terminal.visible) {
                         if (terminal.activeTabId()) |tab| {
                             terminal.closeTab(tab) catch {
                                 status_message = "cannot close terminal tab";
                             };
                         }
-                    } else if (unsaved) {
-                        status_message = "save the buffer before closing its tab";
-                    } else if (buffers.items.items.len == 0) {
-                        status_message = "cannot close the last buffer";
+                    } else if (unsaved and !force) {
+                        // Killing a buffer with unsaved work asks first:
+                        // Yes saves and closes, No closes discarding.
+                        close_prompt_open = true;
+                        close_prompt_choice = .yes;
+                        close_prompt_kind = .buffer_close;
                     } else {
-                        const target = buffers.items.items[0].path orelse {
-                            status_message = "cannot activate an untitled buffer";
-                            continue;
-                        };
-                        const closing_slot = active_tab_slot;
-                        const outcome = try openFileInSession(.{
+                        try closeActiveBuffer(.{
+                            // `path` is overwritten by closeActiveBuffer.
                             .allocator = allocator,
                             .io = io,
-                            .path = target,
+                            .path = "",
                             .buffer_index = 0,
                             .harness = &h,
                             .highlight = &highlight,
@@ -6146,28 +6461,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .python_environment = if (python_environment) |*environment| environment else null,
                             .python_tools = &python_tooling,
                             .status_message = &status_message,
-                        });
-                        if (outcome == .opened) {
-                            var closed_index: usize = 0;
-                            while (closed_index < buffers.items.items.len and
-                                buffers.items.items[closed_index].tab_slot != closing_slot)
-                            {
-                                closed_index += 1;
-                            }
-                            if (closed_index >= buffers.items.items.len) return error.InvalidBufferState;
-                            var closed = buffers.items.orderedRemove(closed_index);
-                            if (closed.journal) |old_journal| old_journal.destroy();
-                            closed.highlight.destroy();
-                            closed.state.deinit();
-                            if (closed.path) |path| allocator.free(path);
-                            buffer_history.remove(closing_slot);
-                            try buffer_history.visit(active_tab_slot);
-                            journal_noted_gen = h.editor().history.generation();
-                            lsp_snapshot_version = -1;
-                            status_message = "buffer closed";
-                        } else {
-                            status_message = "could not close buffer";
-                        }
+                        }, active_tab_slot, &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
                     }
                 },
                 .scheme_eval_form, .scheme_eval_buffer, .scheme_expand_form, .scheme_describe => {
@@ -6562,6 +6856,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         else
                             steppedFontPx(current, direction);
                     }
+                    if (!workspace_slots[active_workspace].tree_width_manual) {
+                        file_tree_width_px = autoFileTreeWidth(&file_tree, paneFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
+                        workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+                    }
                 },
                 .hunk_previous => edit_controller.navigate(-1),
                 .hunk_next => edit_controller.navigate(1),
@@ -6875,7 +7173,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
         if (scheme_client) |sc| scheme_events: while (sc.nextEvent()) |event| {
             switch (event) {
-                .ready => status_message = "scheme repl ready",
+                .ready => {},
                 .exited => {
                     status_message = "scheme interpreter exited";
                     sc.deinit();
@@ -6912,7 +7210,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         };
         if (clojure_client) |cc| clojure_events: while (cc.nextEvent()) |event| {
             switch (event) {
-                .ready => status_message = "Clojure repl ready",
+                .ready => {},
                 .exited => {
                     status_message = "Clojure interpreter exited";
                     cc.deinit();
@@ -7070,6 +7368,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             quit_requested = false;
             close_prompt_open = true;
             close_prompt_choice = .yes;
+            close_prompt_kind = .quit;
             close_confirm_gen = null;
         }
         const active_generation = h.editor().history.generation();
@@ -7097,9 +7396,43 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     explicit_saves += 1;
                     if (open_path) |p| source_stamp = persistence_mod.sourceStamp(io, p);
                     try extensions.invoke("file_saved", true, &h, open_path, &events, allocator);
+                    if (buffer_close_after_save) {
+                        // The save landed, so the close needs no decision.
+                        // Run it here: an event appended after the queue was
+                        // drained would sit below the next frame's `pre`
+                        // index and never dispatch.
+                        buffer_close_after_save = false;
+                        try closeActiveBuffer(.{
+                            // `path` is overwritten by closeActiveBuffer.
+                            .allocator = allocator,
+                            .io = io,
+                            .path = "",
+                            .buffer_index = 0,
+                            .harness = &h,
+                            .highlight = &highlight,
+                            .buffers = &buffers,
+                            .extensions = &extensions,
+                            .journal = &journal,
+                            .unsaved = &unsaved,
+                            .lsp = &lsp_client,
+                            .lsp_language = &lsp_language,
+                            .lsp_phase = &lsp_phase,
+                            .read_only = &read_only,
+                            .source_stamp = &source_stamp,
+                            .open_path = &open_path,
+                            .open_path_owned = &open_path_owned,
+                            .active_slot = &active_tab_slot,
+                            .next_slot = &next_tab_slot,
+                            .project_root = project_root,
+                            .python_environment = if (python_environment) |*environment| environment else null,
+                            .python_tools = &python_tooling,
+                            .status_message = &status_message,
+                        }, active_tab_slot, &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
+                    }
                 } else |err| {
                     quit_requested = false;
                     close_save_then_quit = false;
+                    buffer_close_after_save = false;
                     status_message = if (err == error.AlreadyOpenElsewhere)
                         "save conflict — another nitro session is saving; try again"
                     else
@@ -7281,26 +7614,28 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // The tree has its own root and worker generation. A picker scan is
         // deliberately not reused here: the picker walks the project root,
         // while this stream follows the directory shown in the tree.
-        if (try tree_scan.poll()) |fresh| {
-            const tree_entries = try arena.alloc(file_tree_mod.ScanEntry, fresh.len);
-            for (fresh, 0..) |path, i| {
-                tree_entries[i] = .{ .path = path, .kind = .file };
-            }
-            if (tree_refresh_active) _ = file_tree.appendScanBatch(tree_refresh_id, tree_entries) catch {};
+        if (file_tree.revision != tree_scan.requested_revision) {
+            try restartTreeRefresh(&file_tree, tree_scan, &tree_history, &tree_refresh_active);
         }
-        if (tree_refresh_active and tree_scan.complete()) {
-            _ = file_tree.finishRefresh(tree_refresh_id) catch {};
+        if (tree_scan.poll(&file_tree)) |success| {
             tree_refresh_active = false;
-            if (!workspace_slots[active_workspace].tree_width_manual) {
-                file_tree_width_px = autoFileTreeWidth(
-                    &file_tree,
-                    paneFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px),
-                );
-                workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+            if (success) {
+                if (std.mem.eql(u8, status_message, "loading directory…")) status_message = "";
+                if (!workspace_slots[active_workspace].tree_width_manual) {
+                    file_tree_width_px = autoFileTreeWidth(&file_tree, paneFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
+                    workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+                }
+            } else {
+                status_message = "could not read directory; previous tree retained";
+                if (file_tree.rootPath()) |root| {
+                    for (tree_history.paths.items, 0..) |path, i| {
+                        if (std.mem.eql(u8, root, path)) {
+                            tree_history.index = i;
+                            break;
+                        }
+                    }
+                }
             }
-        } else if (tree_refresh_active and tree_scan.failed) {
-            _ = file_tree.cancelRefresh(tree_refresh_id);
-            tree_refresh_active = false;
         }
 
         // Cursor targets are computed from the complete logical cursor line
@@ -7434,14 +7769,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         status_message = "Python tools ready, but Pyright could not start";
                     } else {
                         lsp_language = if (extensions.language(path)) |language| language.name else null;
-                        status_message = "Python tools ready — Pyright starting";
                     }
                 },
                 .failed => {
                     lsp_phase = .failed;
                     status_message = "Python tools install failed — need uv, npm, and network";
                 },
-                .idle, .installing => {},
+                .installing => status_message = "installing Python tools…",
+                .idle, .checking => {},
             }
         };
 
@@ -7597,32 +7932,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 if (c.latestDiagnostics()) |d| {
                     if (d.version != null and
                         d.version.? == c.doc_version and
-                        d.version.? != lsp_snapshot_version)
+                        d.version.? != lsp_snapshot_version and
+                        frame_start -| lsp_dirty_since_ns >= lsp_diagnostic_delay_ns)
                     {
                         const spans = try presentedDiagnosticSpans(allocator, c.doc, &c.index, d.items, if (open_path) |path| isPythonPath(path) else false);
                         allocator.free(diag_spans);
                         diag_spans = spans;
                         diag_gen = lsp_synced_gen;
                         lsp_snapshot_version = d.version.?;
-                        if (d.items.len != 0) {
-                            const diagnostic = d.items[0];
-                            const severity = switch (diagnostic.severity orelse 1) {
-                                1 => "error",
-                                2 => "warning",
-                                3 => "info",
-                                else => "hint",
-                            };
-                            status_message = std.fmt.bufPrint(
-                                &lsp_status_buffer,
-                                "LSP {s} line {d}: {s}",
-                                .{ severity, diagnostic.range.start.line + 1, diagnostic.message },
-                            ) catch "LSP diagnostic available";
-                            lsp_toast_severity = switch (diagnostic.severity orelse 1) {
-                                1 => 1,
-                                2 => 2,
-                                else => 3,
-                            };
-                        }
                     }
                 }
             } // server_alive
@@ -7761,13 +8078,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .find_total = find.matchCount(),
             .close_prompt_open = close_prompt_open,
             .close_prompt_choice = close_prompt_choice,
+            .close_prompt_kind = close_prompt_kind,
             .pane_count = pane_tree.paneCount(),
             .pane_active_id = pane_tree.activeId(),
             .pane_active_kind = pane_tree.activeKind(),
             .pane_fullscreen = pane_tree.isFullscreen(),
             .tree_selected = file_tree.selectedId() orelse 0,
             .tree_hovered = if (file_tree.hovered_row) |hovered| hovered + 1 else 0,
-            .tree_generation = if (file_tree.hasRefresh()) tree_refresh_id else 0,
+            .tree_control_hovered = tree_control_hovered,
+            .tree_generation = file_tree.revision,
+            .tree_loading = tree_refresh_active,
+            .tree_visible = file_tree.isVisible(),
             .tree_view_path = tree_history.current(),
             .tree_history_index = tree_history.index,
             .tree_history_len = tree_history.paths.items.len,
@@ -7840,6 +8161,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 external_check_ns,
                 caret_blink,
             );
+            if (tree_refresh_active) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             continue;
         }
 
@@ -8237,7 +8559,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         .w = secondary_cursor_width,
                         .h = line_h_px,
                     },
-                    cursor_color,
+                    caret_color,
                 );
             }
         }
@@ -8335,7 +8657,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         if (!terminal.focused and blink_visible_now) {
             batcher.quad(
                 .{ .x = caret.x, .y = caret.y, .w = primary_cursor_width, .h = line_h_px },
-                cursor_color,
+                caret_color,
             );
         }
 
@@ -8487,21 +8809,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const tree_h = panel_bottom - panel_top - terminal_h;
             const tree_font_px = paneFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
             const tree_layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
-            const tree_line_h_px = lineHeight(tree_layout_font_px);
+            const tree_line_h_px = tree_style.rowHeight(tree_layout_font_px);
+            const label_baseline = baselineOffset(tree_layout_font_px) + 4;
+            const icon_scale = tree_style.iconScale(tree_font_px);
             font.setPixelHeight(tree_font_px);
             batcher.pushScissor(.{ .x = 0, .y = panel_top, .w = left_panel_w, .h = tree_h });
-            batcher.quad(.{ .x = 0, .y = panel_top, .w = left_panel_w, .h = tree_h }, picker_panel_color);
-            // A wide grab strip makes the divider discoverable and forgiving
-            // at HiDPI, while the center line keeps the boundary crisp.
-            batcher.quad(.{ .x = left_panel_w - 4, .y = panel_top, .w = 8, .h = tree_h }, status_bar_color);
-            batcher.quad(.{ .x = left_panel_w - 1, .y = panel_top, .w = 2, .h = tree_h }, picker_border_color);
-            // Row 0 — panel hint, right-aligned like a keyboard hint. While
-            // the connect prompt is open it teaches the submit and cancel
-            // keys instead; both fit even the minimum auto-sized panel.
-            const panel_hint: []const u8 = if (remote_connect_prompt.kind != null) "Enter · Esc" else "M-e";
+            batcher.quad(.{ .x = 0, .y = panel_top, .w = left_panel_w, .h = tree_h }, tree_style.background);
+            batcher.quad(.{ .x = left_panel_w - 1, .y = panel_top, .w = 1, .h = tree_h }, tree_style.border);
+
+            // Quiet title and a separate keycap establish the panel hierarchy.
+            font.setPixelHeight(tree_font_px * 0.78);
+            _ = try drawText(arena, &batcher, &font, if (remote_connect_prompt.kind != null) "CONNECT" else "EXPLORER", 16, panel_top + label_baseline - 2, tree_style.muted);
+            const panel_hint: []const u8 = if (remote_connect_prompt.kind != null) "Enter / Esc" else "M-e";
             const hint_cps = try shape.decode(arena, panel_hint);
             const hint_width = try shape.runWidth(&font, hint_cps, &.{});
-            _ = try drawText(arena, &batcher, &font, panel_hint, left_panel_w - 10 - hint_width, panel_top + baselineOffset(tree_layout_font_px), picker_detail_color);
+            tree_style.rounded(&batcher, .{ .x = left_panel_w - hint_width - 24, .y = panel_top + 7, .w = hint_width + 12, .h = tree_line_h_px - 14 }, tree_style.surface);
+            _ = try drawText(arena, &batcher, &font, panel_hint, left_panel_w - hint_width - 18, panel_top + label_baseline - 2, tree_style.muted);
 
             var configured_kind: ?remote_workspace_mod.Kind = null;
             var remote_failed = false;
@@ -8509,105 +8832,106 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 configured_kind = workspace.target.kind();
                 remote_failed = workspace.state == .failed;
             }
-            const ssh_selected = remote_connect_prompt.kind == .ssh or configured_kind == .ssh;
-            const docker_selected = remote_connect_prompt.kind == .docker or configured_kind == .docker;
             const connections_top = panel_top + tree_line_h_px;
             if (remote_connect_prompt.kind != null) {
-                // The prompt replaces the connections row in place: the
-                // target being typed reads like any other panel text, and
-                // the hint row above carries the submit/cancel keys.
-                batcher.pushScissor(.{ .x = 10, .y = connections_top, .w = left_panel_w - 20, .h = tree_line_h_px });
-                _ = try drawText(arena, &batcher, &font, remote_connect_prompt.text(), 10, connections_top + baselineOffset(tree_layout_font_px), if (remote_connect_prompt.failed) status_modified_color else text_color);
-                batcher.popScissor();
+                tree_style.rounded(&batcher, .{ .x = 10, .y = connections_top + 2, .w = left_panel_w - 20, .h = tree_line_h_px - 4 }, tree_style.selected);
+                try drawTreeLabel(arena, &batcher, &font, remote_connect_prompt.text(), 18, connections_top, left_panel_w - 18, tree_line_h_px, label_baseline - 2, if (remote_connect_prompt.failed) status_modified_color else cursor_color);
             } else {
-                // Row 1 — connections. Two quiet dot-and-label buttons
-                // sharing the row; selection speaks the file rows' language
-                // (inset fill + accent) instead of drawn borders.
                 const half_w = left_panel_w * 0.5;
-                const Connection = struct { label: []const u8, x: f32, active: bool };
-                const buttons = [_]Connection{
-                    .{ .label = "SSH", .x = 0, .active = ssh_selected },
-                    .{ .label = "Docker", .x = half_w, .active = docker_selected },
-                };
-                for (buttons) |btn| {
-                    if (btn.active) batcher.quad(.{ .x = btn.x + 2, .y = connections_top + 2, .w = half_w - 6, .h = tree_line_h_px - 4 }, picker_selected_color);
-                    const dot_x = btn.x + 12;
-                    const dot_y = connections_top + tree_line_h_px * 0.5 - 2;
-                    if (btn.active and !remote_failed) {
-                        batcher.quad(.{ .x = dot_x, .y = dot_y, .w = 5, .h = 5 }, cursor_color);
-                    } else {
-                        batcher.quad(.{ .x = dot_x, .y = dot_y, .w = 5, .h = 1 }, picker_detail_color);
-                        batcher.quad(.{ .x = dot_x, .y = dot_y + 4, .w = 5, .h = 1 }, picker_detail_color);
-                        batcher.quad(.{ .x = dot_x, .y = dot_y, .w = 1, .h = 5 }, picker_detail_color);
-                        batcher.quad(.{ .x = dot_x + 4, .y = dot_y, .w = 1, .h = 5 }, picker_detail_color);
-                    }
-                    _ = try drawText(arena, &batcher, &font, btn.label, btn.x + 24, connections_top + baselineOffset(tree_layout_font_px), if (btn.active and !remote_failed) cursor_color else picker_detail_color);
+                for ([_][]const u8{ "SSH", "Docker" }, 0..) |label, i| {
+                    const kind: remote_workspace_mod.Kind = if (i == 0) .ssh else .docker;
+                    const active = configured_kind == kind;
+                    const hovered = tree_control_hovered == i + 1;
+                    const x = @as(f32, @floatFromInt(i)) * half_w;
+                    const button = batcher_mod.Rect{ .x = x + 10, .y = connections_top + 3, .w = half_w - 20, .h = tree_line_h_px - 6 };
+                    tree_style.rounded(&batcher, button, if (hovered or active) tree_style.accent else .{ 77, 98, 130, 255 });
+                    tree_style.rounded(&batcher, .{ .x = button.x + 1.5, .y = button.y + 1.5, .w = button.w - 3, .h = button.h - 4 }, if (hovered or active) tree_style.selected else .{ 39, 51, 70, 255 });
+                    const label_cps = try shape.decode(arena, label);
+                    const label_w = try shape.runWidth(&font, label_cps, &.{});
+                    _ = try drawText(arena, &batcher, &font, label, x + (half_w - label_w) * 0.5, connections_top + label_baseline - 2, cursor_color);
+                    if (active) tree_style.rounded(&batcher, .{ .x = x + 15, .y = connections_top + tree_line_h_px * 0.5 - 3, .w = 6, .h = 6 }, if (remote_failed) status_modified_color else ime_color);
                 }
-
-                // Row 2 — one merged actions row: creation icons in the left
-                // quadrants, history arrows in the right ones. No divider
-                // lines, no background bands; each icon is centered inside
-                // the quadrant its click hit-test uses.
-                const actions_top = panel_top + 2 * tree_line_h_px;
-                const quarter_w = left_panel_w * 0.25;
-                const icon_cy = actions_top + tree_line_h_px * 0.5;
-                // Page-plus: a clean 9x12 page outline with the plus beside it.
-                const page_x = quarter_w * 0.5 - 9;
-                const page_y = icon_cy - 6;
-                batcher.quad(.{ .x = page_x, .y = page_y, .w = 9, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = page_x, .y = page_y + 11, .w = 9, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = page_x, .y = page_y, .w = 1, .h = 12 }, picker_detail_color);
-                batcher.quad(.{ .x = page_x + 8, .y = page_y, .w = 1, .h = 12 }, picker_detail_color);
-                batcher.quad(.{ .x = page_x + 12, .y = icon_cy, .w = 7, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = page_x + 15, .y = icon_cy - 3, .w = 1, .h = 7 }, picker_detail_color);
-                // Folder-plus: a tabbed 15x10 folder outline, plus in the face.
-                const folder_x = quarter_w * 1.5 - 8;
-                const folder_y = icon_cy - 7;
-                batcher.quad(.{ .x = folder_x + 1, .y = folder_y, .w = 6, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = folder_x, .y = folder_y + 2, .w = 15, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = folder_x, .y = folder_y + 2, .w = 1, .h = 11 }, picker_detail_color);
-                batcher.quad(.{ .x = folder_x, .y = folder_y + 12, .w = 15, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = folder_x + 14, .y = folder_y + 2, .w = 1, .h = 11 }, picker_detail_color);
-                batcher.quad(.{ .x = folder_x + 4, .y = folder_y + 7, .w = 7, .h = 1 }, picker_detail_color);
-                batcher.quad(.{ .x = folder_x + 7, .y = folder_y + 4, .w = 1, .h = 7 }, picker_detail_color);
-                // History arrows in the right quadrants.
-                const arrow_cps = try shape.decode(arena, "←");
-                const arrow_w = try shape.runWidth(&font, arrow_cps, &.{});
-                const arrow_y = actions_top + baselineOffset(tree_layout_font_px);
-                _ = try drawText(arena, &batcher, &font, "←", quarter_w * 2.5 - arrow_w * 0.5, arrow_y, if (tree_history.canBack()) text_color else picker_detail_color);
-                _ = try drawText(arena, &batcher, &font, "→", quarter_w * 3.5 - arrow_w * 0.5, arrow_y, if (tree_history.canForward()) text_color else picker_detail_color);
             }
+
+            const actions_top = panel_top + 2 * tree_line_h_px;
+            const quarter_w = left_panel_w * 0.25;
+            const icon_cy = actions_top + tree_line_h_px * 0.5;
+            for (0..4) |i| {
+                const cx = quarter_w * (@as(f32, @floatFromInt(i)) + 0.5);
+                const enabled = remote_connect_prompt.kind == null and switch (i) {
+                    2 => tree_history.canBack(),
+                    3 => tree_history.canForward(),
+                    else => true,
+                };
+                const hovered = tree_control_hovered == i + 3 and enabled;
+                if (hovered) tree_style.rounded(&batcher, .{ .x = cx - quarter_w * 0.45, .y = actions_top + 3, .w = quarter_w * 0.9, .h = tree_line_h_px - 6 }, tree_style.hover);
+                const color = if (!enabled) tree_style.border else if (hovered) tree_style.accent else tree_style.muted;
+                switch (i) {
+                    0 => {
+                        tree_style.page(&batcher, cx - 13 * icon_scale, icon_cy, icon_scale, color);
+                        tree_style.plus(&batcher, cx + 10 * icon_scale, icon_cy, icon_scale, color);
+                    },
+                    1 => {
+                        tree_style.folder(&batcher, cx - 14 * icon_scale, icon_cy, icon_scale, color);
+                        tree_style.plus(&batcher, cx + 11 * icon_scale, icon_cy, icon_scale, color);
+                    },
+                    else => {
+                        font.setPixelHeight(tree_font_px);
+                        _ = try drawText(arena, &batcher, &font, if (i == 2) "←" else "→", cx - tree_font_px * 0.3, actions_top + label_baseline, color);
+                    },
+                }
+            }
+            // Project identity stays visible when a directory becomes the root.
+            const root_top = panel_top + 3 * tree_line_h_px;
+            batcher.quad(.{ .x = 16, .y = root_top, .w = left_panel_w - 32, .h = 1 }, tree_style.border);
+            tree_style.folder(&batcher, 17, root_top + tree_line_h_px * 0.5, icon_scale, tree_style.accent);
+            font.setPixelHeight(tree_font_px * 0.88);
+            const root_name = std.fs.path.basename(file_tree.rootPath() orelse tree_history.current());
+            try drawTreeLabel(arena, &batcher, &font, if (root_name.len == 0) "/" else root_name, 17 + 24 * icon_scale, root_top, left_panel_w - 18, tree_line_h_px, label_baseline - 1, cursor_color);
+            font.setPixelHeight(tree_font_px);
 
             const footer_top = panel_top + tree_h - tree_line_h_px;
             var row: usize = 0;
             while (row < @min(file_tree.visibleChildCount(), 64)) : (row += 1) {
                 const id = file_tree.visibleChildAt(row) orelse break;
                 const path = file_tree.name(id) orelse continue;
-                const row_top = panel_top + @as(f32, @floatFromInt(row + 3)) * tree_line_h_px;
+                const node = file_tree.node(id).?;
+                const row_top = panel_top + @as(f32, @floatFromInt(row + tree_style.header_rows)) * tree_line_h_px;
                 if (row_top + tree_line_h_px > footer_top) break;
-                const hovered = file_tree.hovered_row != null and file_tree.hovered_row.? == row and
-                    file_tree.selectedId() != id;
-                if (hovered) batcher.quad(.{ .x = 2, .y = row_top + 2, .w = left_panel_w - 4, .h = tree_line_h_px - 2 }, picker_hover_color);
-                if (file_tree.selectedId() == id) {
-                    batcher.quad(.{ .x = 2, .y = row_top + 2, .w = left_panel_w - 4, .h = tree_line_h_px - 2 }, picker_selected_color);
-                    batcher.quad(.{ .x = 2, .y = row_top + 2, .w = 3, .h = tree_line_h_px - 2 }, cursor_color);
+                const selected = file_tree.selectedId() == id;
+                const active_file = if (open_path) |active| std.mem.eql(u8, active, node.path) else false;
+                const hovered = file_tree.hovered_row == row;
+                if (selected or active_file or hovered) {
+                    tree_style.rounded(&batcher, .{ .x = 8, .y = row_top + 2, .w = left_panel_w - 16, .h = tree_line_h_px - 4 }, if (selected or active_file) tree_style.selected else tree_style.hover);
                 }
+                if (selected or active_file) tree_style.rounded(&batcher, .{ .x = 8, .y = row_top + 10, .w = 3, .h = tree_line_h_px - 20 }, tree_style.accent);
                 const depth = file_tree.depth(id);
-                const indent = 10 + @as(f32, @floatFromInt(depth)) * 24;
+                const indent = tree_style.indent(depth, icon_scale);
                 var level: usize = 1;
                 while (level < depth) : (level += 1) {
-                    const guide_x = 18 + @as(f32, @floatFromInt(level)) * 24;
-                    batcher.quad(.{ .x = guide_x, .y = row_top, .w = 1, .h = tree_line_h_px }, picker_border_color);
+                    batcher.quad(.{ .x = tree_style.indent(level, icon_scale) + 4, .y = row_top, .w = 1, .h = tree_line_h_px }, tree_style.border);
                 }
-                const node = file_tree.node(id).?;
+                const cy = row_top + tree_line_h_px * 0.5;
                 if (node.kind == .directory) {
-                    _ = try drawText(arena, &batcher, &font, if (node.expanded) "−" else "+", indent, row_top + baselineOffset(tree_layout_font_px), cursor_color);
-                }
-                _ = try drawText(arena, &batcher, &font, path, indent + 20, row_top + baselineOffset(tree_layout_font_px), if (file_tree.selectedId() == id or node.kind == .directory) cursor_color else text_color);
+                    tree_style.chevron(&batcher, indent, cy, icon_scale, node.expanded, tree_style.muted);
+                    tree_style.folder(&batcher, indent + 14 * icon_scale, cy, icon_scale, tree_style.accent);
+                } else tree_style.page(&batcher, indent + 14 * icon_scale, cy, icon_scale, tree_style.fileColor(path));
+                const label_right = left_panel_w - (if (active_file and unsaved) @as(f32, 30) else 18);
+                try drawTreeLabel(arena, &batcher, &font, path, indent + 38 * icon_scale, row_top, label_right, tree_line_h_px, label_baseline, if (selected or active_file or node.kind == .directory) cursor_color else text_color);
+                if (active_file and unsaved) tree_style.rounded(&batcher, .{ .x = left_panel_w - 23, .y = cy - 3, .w = 6, .h = 6 }, status_modified_color);
             }
-            var tree_footer: [32]u8 = undefined;
-            const footer = std.fmt.bufPrint(&tree_footer, "{d} Files", .{file_tree.visibleChildCount()}) catch "Files";
-            _ = try drawText(arena, &batcher, &font, footer, 10, footer_top + baselineOffset(tree_layout_font_px), picker_detail_color);
+            if (file_tree.visibleChildCount() == 0) {
+                const empty_top = panel_top + tree_style.header_rows * tree_line_h_px;
+                if (empty_top + tree_line_h_px <= footer_top) {
+                    font.setPixelHeight(tree_font_px * 0.85);
+                    _ = try drawText(arena, &batcher, &font, if (tree_refresh_active) "Loading files…" else "This folder is empty", 18, empty_top + label_baseline, tree_style.muted);
+                }
+            }
+            batcher.quad(.{ .x = 16, .y = footer_top, .w = left_panel_w - 32, .h = 1 }, tree_style.border);
+            font.setPixelHeight(tree_font_px * 0.78);
+            var tree_footer: [48]u8 = undefined;
+            const footer = std.fmt.bufPrint(&tree_footer, "{d} items{s}", .{ file_tree.visibleChildCount(), if (tree_refresh_active) " · loading…" else "" }) catch "Files";
+            _ = try drawText(arena, &batcher, &font, footer, 16, footer_top + label_baseline - 2, tree_style.muted);
             batcher.popScissor();
             font.setPixelHeight(editor_font_px);
         }
@@ -8779,7 +9103,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .y = terminal_output_y + @as(f32, @floatFromInt(cursor_row)) * terminal_line_h + 3,
                                         .w = @max(@as(f32, 2), cursor_width_px),
                                         .h = @max(@as(f32, 1), terminal_line_h - 6),
-                                    }, cursor_color);
+                                    }, caret_color);
                                 }
                             }
                         }
@@ -8796,25 +9120,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const toast_cps = try shape.decode(arena, status_message);
             const toast_text_width = try shape.runWidth(&font, toast_cps, &.{});
             const rect = toastRect(viewport_w, chrome_layout_font_px, toast_text_width, contentTopPxShown(chrome_layout_font_px, metrics_shown));
-            // Pointer identity: a message printed into the LSP buffer is the
-            // diagnostic toast and takes its recorded severity; every other
-            // producer is a neutral string literal.
-            const toast_severity: u8 = if (status_message.ptr == &lsp_status_buffer) lsp_toast_severity else 0;
-            const edge_color = if (toast_severity != 0) severityColor(toast_severity) else picker_border_color;
             batcher.quad(
                 .{ .x = rect.x - 1, .y = rect.y - 1, .w = rect.w + 2, .h = rect.h + 2 },
-                edge_color,
+                picker_border_color,
             );
             batcher.quad(
                 .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h },
                 picker_panel_color,
             );
-            if (toast_severity != 0) {
-                batcher.quad(
-                    .{ .x = rect.x, .y = rect.y, .w = 5, .h = rect.h },
-                    severityColor(toast_severity),
-                );
-            }
             if (status_selection_start != status_selection_end and status_message.len != 0) {
                 const selected_start = @min(status_selection_start, status_selection_end);
                 const selected_end = @max(status_selection_start, status_selection_end);
@@ -9032,7 +9345,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 arena,
                 &batcher,
                 &font,
-                "Save File ?",
+                if (close_prompt_kind == .buffer_close) "Save Changes ?" else "Save File ?",
                 prompt.x + picker_pad_px,
                 prompt.y + picker_pad_px + baselineOffset(chrome_layout_font_px),
                 cursor_color,
@@ -9217,6 +9530,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 external_check_ns,
                 caret_blink,
             );
+            if (tree_refresh_active) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             continue;
         }
         platform.idle_wait_ms = 0;
@@ -9301,7 +9615,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     "No LSP configured for this file";
             } else if (wait_for_python_tools) {
                 lsp_phase = .initializing;
-                status_message = "installing Python tools…";
+                if (python_tooling.status() == .installing) {
+                    status_message = "installing Python tools…";
+                }
             }
         }
 
@@ -9758,6 +10074,117 @@ test "a parked buffer adopts a file rewritten while it was in the background" {
     try testing.expectEqualStrings(local, restored);
 }
 
+test "buffer close prompt decisions save with a journal and discard without" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &directory);
+    const path = try std.mem.concat(a, u8, &.{ directory[0..len], "/kill.txt" });
+    defer a.free(path);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "kill.txt", .data = "" });
+    const digest: persistence_mod.ContentHash = undefined;
+    const journal = try persistence_mod.Journal.create(a, testing.io, path, digest, false);
+    defer journal.destroy();
+
+    var events: std.ArrayList(harness_mod.InputEvent) = .empty;
+    defer events.deinit(a);
+    var save_requested = false;
+    var close_after_save = false;
+    var close_force = false;
+    var message: []const u8 = "";
+
+    // Yes with a journal: save, then close once the save lands.
+    try applyBufferCloseChoice(.yes, journal, &save_requested, &close_after_save, &close_force, &events, a, &message);
+    try testing.expect(save_requested);
+    try testing.expect(close_after_save);
+    try testing.expect(!close_force);
+    try testing.expectEqual(@as(usize, 0), events.items.len);
+
+    // Yes without a journal: nothing to save, the buffer stays open.
+    save_requested = false;
+    close_after_save = false;
+    try applyBufferCloseChoice(.yes, null, &save_requested, &close_after_save, &close_force, &events, a, &message);
+    try testing.expect(!save_requested);
+    try testing.expect(!close_after_save);
+    try testing.expectEqualStrings("this buffer cannot be saved", message);
+
+    // No: close now, discarding, through one forced .buffer_close event.
+    try applyBufferCloseChoice(.no, journal, &save_requested, &close_after_save, &close_force, &events, a, &message);
+    try testing.expect(close_force);
+    try testing.expect(!close_after_save);
+    try testing.expectEqual(@as(usize, 1), events.items.len);
+    try testing.expect(events.items[0] == .buffer_close);
+}
+
+test "closeActiveBuffer refuses without a parked buffer and kills the active one" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &directory);
+    const first = try std.mem.concat(a, u8, &.{ directory[0..len], "/first.txt" });
+    defer a.free(first);
+    const second = try std.mem.concat(a, u8, &.{ directory[0..len], "/second.txt" });
+    defer a.free(second);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.txt", .data = "first" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "second.txt", .data = "second" });
+
+    var h = harness_mod.Harness.init(a);
+    defer h.deinit();
+    var buffers = buffers_mod.Buffers.init(a);
+    defer buffers.deinit();
+    var syntax = try highlight_mod.Highlighter.create(a, false);
+    defer syntax.destroy();
+    var journal: ?*persistence_mod.Journal = null;
+    defer if (journal) |j| j.destroy();
+    var runtime = try extensions_mod.Runtime.initWithConfig(a, false);
+    defer runtime.deinit();
+    var path: ?[]const u8 = null;
+    var owned: ?[]u8 = null;
+    defer if (owned) |p| a.free(p);
+    var dirty = false;
+    var lsp: ?*lsp_mod.client.Client = null;
+    var language: ?[]const u8 = null;
+    var phase: LspPhase = .initializing;
+    var read_only = false;
+    var stamp: ?persistence_mod.SourceStamp = null;
+    var active_slot: usize = std.math.maxInt(usize);
+    var next_slot: usize = 0;
+    var noted_gen: u64 = 0;
+    var snapshot_version: i64 = 5;
+    var message: []const u8 = "";
+    var history = try BufferHistory.init(a, active_slot);
+    defer history.deinit();
+    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = first, .harness = &h, .highlight = &syntax, .buffers = &buffers, .active_slot = &active_slot, .next_slot = &next_slot, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned, .status_message = &message };
+    // Nothing parked: the last buffer cannot close.
+    try closeActiveBuffer(request, active_slot, &history, &noted_gen, &snapshot_version);
+    try testing.expectEqualStrings("cannot close the last buffer", message);
+
+    // Opening `first` parks the untitled start buffer; opening `second` parks
+    // `first`. Killing `second` activates `first` and destroys its entry.
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    const first_slot = active_slot;
+
+    // Park `first` by opening `second`, then kill `second`.
+    request.path = second;
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    try testing.expectEqual(@as(usize, 2), buffers.items.items.len);
+    noted_gen = h.editor().history.generation();
+    try closeActiveBuffer(request, active_slot, &history, &noted_gen, &snapshot_version);
+    try testing.expectEqualStrings("buffer closed", message);
+    // The untitled start buffer remains parked; `first` is foreground again.
+    try testing.expectEqual(@as(usize, 1), buffers.items.items.len);
+    try testing.expectEqual(@as(usize, std.math.maxInt(usize)), buffers.items.items[0].tab_slot);
+    try testing.expectEqual(noted_gen, h.editor().history.generation());
+    try testing.expectEqualStrings(first, path.?);
+    try testing.expectEqual(first_slot, active_slot);
+    try testing.expectEqual(@as(i64, -1), snapshot_version);
+    const shown = try h.editor().buffer.bytes(a);
+    defer a.free(shown);
+    try testing.expectEqualStrings("first", shown);
+}
+
 test "tree history supplies parent back and forward navigation" {
     var history = try TreeHistory.init(testing.allocator, "/tmp/project/src");
     defer history.deinit();
@@ -10019,6 +10446,11 @@ test "state fingerprint is stable across identical summaries and field-sensitive
         blk: {
             var s = base;
             s.close_prompt_choice = .no; // moving from Yes to No redraws
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.close_prompt_kind = .buffer_close; // the kill prompt's title differs
             break :blk s;
         },
         blk: {
@@ -10949,4 +11381,26 @@ test "create prompt supports readline editing and UTF-8 boundaries" {
     try testing.expectEqualStrings("new_cfé.p", prompt.text());
     prompt.close();
     try testing.expect(prompt.kind == null);
+}
+
+test "repeated folder toggles invalidate idle frames even when selection does not move" {
+    var tree = file_tree_mod.FileTree.init(testing.allocator);
+    defer tree.deinit();
+    const refresh = try tree.beginRefresh("/project");
+    try tree.appendScanEntry(refresh, .{ .path = "child/file.txt", .kind = .file });
+    try tree.finishRefresh(refresh);
+    const child = tree.lookup("/project/child").?;
+    tree.selected = child;
+    var summary = FrameStateSummary{ .tree_selected = child, .tree_generation = tree.revision };
+    const closed = stateFingerprint(summary);
+    _ = tree.toggleExpanded(child);
+    summary.tree_generation = tree.revision;
+    const opened = stateFingerprint(summary);
+    try testing.expect(closed != opened);
+    _ = tree.toggleExpanded(child);
+    summary.tree_generation = tree.revision;
+    try testing.expect(opened != stateFingerprint(summary));
+    const visible = stateFingerprint(summary);
+    summary.tree_visible = false;
+    try testing.expect(visible != stateFingerprint(summary));
 }

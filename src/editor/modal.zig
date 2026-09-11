@@ -84,7 +84,10 @@ pub const Effect = union(enum) {
     select_clear,
     /// Operate on the independent ranges of a visual block. The ranges and
     /// register text are borrowed and consumed synchronously by the runner.
-    block_operator: struct { ranges: []const Range, operator: u8 },
+    block_operator: struct { ranges: []const Range, operator: u8, text: []const u8 },
+    /// Copy the selected text to the editor's unnamed register and system
+    /// clipboard, leaving the document unchanged.
+    yank: struct { range: Range, text: []const u8 },
 
     pub const Range = struct { start: usize, end: usize };
     pub const Insert = struct { at: usize, text: []const u8 };
@@ -1058,7 +1061,7 @@ pub const Modal = struct {
         }
         self.register_linewise = false;
         self.mode = if (operator == 'c') .insert else .normal;
-        return .{ .block_operator = .{ .ranges = ranges, .operator = operator } };
+        return .{ .block_operator = .{ .ranges = ranges, .operator = operator, .text = self.register.items } };
     }
 
     /// Fills the register and produces the operator's effect.
@@ -1082,7 +1085,7 @@ pub const Modal = struct {
         self.register_linewise = linewise;
         return switch (operator) {
             'd' => .{ .delete = clamped },
-            'y' => .{ .move = clamped.start },
+            'y' => .{ .yank = .{ .range = clamped, .text = self.register.items } },
             'c' => blk: {
                 self.mode = .insert;
                 // `cc` keeps the line itself: vim leaves you on an empty line
@@ -1153,7 +1156,11 @@ fn press(modal: *Modal, text: []const u8, cursor: usize, keys: []const u8) !Effe
     var at = cursor;
     for (keys) |ch| {
         last = try modal.key(.{ .text = text, .cursor = at }, ch);
-        if (last == .move) at = last.move;
+        switch (last) {
+            .move => |target| at = target,
+            .yank => |yank| at = yank.range.start,
+            else => {},
+        }
     }
     return last;
 }
@@ -1274,7 +1281,7 @@ test "yank fills the register without changing the document, then p pastes" {
     const text = "alpha\nbeta\n";
 
     const yy = try press(&modal, text, 0, "yy");
-    try testing.expectEqual(@as(usize, 0), yy.move); // cursor only
+    try testing.expectEqual(@as(usize, 0), yy.yank.range.start); // cursor only
     try testing.expectEqualStrings("alpha\n", modal.register.items);
 
     // Linewise paste goes after the current line.
@@ -1338,6 +1345,7 @@ fn pressSelecting(modal: *Modal, text: []const u8, cursor: usize, keys: []const 
         last = try modal.key(.{ .text = text, .cursor = at, .anchor = anchor }, ch);
         switch (last) {
             .move => |target| at = target,
+            .yank => |yank| at = yank.range.start,
             .select_anchor => anchor = at,
             .select_clear => anchor = null,
             else => {},
@@ -1398,7 +1406,7 @@ test "V selects whole lines and yanks them linewise" {
     const text = "alpha\nbeta\ngamma\n";
 
     const effect = try pressSelecting(&modal, text, 7, "Vy");
-    try testing.expectEqual(@as(usize, 6), effect.move); // cursor to range start
+    try testing.expectEqual(@as(usize, 6), effect.yank.range.start); // cursor to range start
     try testing.expectEqualStrings("beta\n", modal.register.items);
     try testing.expect(modal.register_linewise);
     try testing.expectEqual(Mode.normal, modal.mode);

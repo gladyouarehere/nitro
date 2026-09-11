@@ -260,7 +260,7 @@ pub fn action(name: []const u8) ?InputEvent {
         "inline ai prompt",    "chat",                "toggle file tree",      "toggle terminal", "new terminal tab",
         "fullscreen pane",     "split pane vertical", "split pane horizontal", "close pane",      "focus pane left",
         "focus pane down",     "focus pane up",       "focus pane right",      "swap pane left",  "swap pane down",
-        "swap pane up",        "swap pane right",
+        "close buffer",        "swap pane up",        "swap pane right",
     };
     const values = [_]InputEvent{
         .save,                 .picker_files,        .undo,                  .redo,            .completion_request,
@@ -269,7 +269,7 @@ pub fn action(name: []const u8) ?InputEvent {
         .agent_inline_request, .chat_request,        .file_tree_toggle,      .terminal_toggle, .terminal_new_tab,
         .pane_fullscreen,      .pane_split_vertical, .pane_split_horizontal, .pane_close,      .pane_focus_left,
         .pane_focus_down,      .pane_focus_up,       .pane_focus_right,      .pane_swap_left,  .pane_swap_down,
-        .pane_swap_up,         .pane_swap_right,
+        .buffer_close,         .pane_swap_up,        .pane_swap_right,
     };
     inline for (names, values) |n, value| if (std.mem.eql(u8, name, n)) return value;
     return null;

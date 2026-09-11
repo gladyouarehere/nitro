@@ -211,6 +211,23 @@ pub const Tab = struct {
         @memcpy(self.title_buf[0..self.title_len], tab_title[0..self.title_len]);
     }
 
+    /// Reuse a completed process tab for another short-lived command. Shell
+    /// commands are intentionally kept visible after they exit, but they
+    /// should not consume one of the finite tab slots forever.
+    fn resetForProcess(self: *Tab, tab_title: []const u8, process: Process) void {
+        self.setTitle(tab_title);
+        self.open = true;
+        self.process = process;
+        self.exited = null;
+        self.input.discardAll();
+        self.output.discardAll();
+        self.scrollback_ring.discardAll();
+        self.ansi_state = .normal;
+        self.line_cells = 0;
+        self.carriage_returned = false;
+        self.scrollback_generation +%= 1;
+    }
+
     pub fn title(self: *const Tab) []const u8 {
         return self.title_buf[0..self.title_len];
     }
@@ -525,8 +542,25 @@ pub const Terminal = struct {
 
     pub fn openProcessTab(self: *Terminal, request: SpawnRequest) !usize {
         const adapter = self.adapter orelse return error.AdapterUnavailable;
+        var reusable: ?usize = null;
+        for (self.tabs.items) |tab| {
+            if (tab.process == null and (tab.exited != null or !tab.open)) {
+                reusable = tab.id;
+                break;
+            }
+        }
+        if (reusable == null and self.tabs.items.len >= self.config.max_tabs) return error.TooManyTabs;
         const process = try adapter.spawnFn(adapter.ctx, request);
         errdefer adapter.closeFn(adapter.ctx, process);
+        if (reusable) |id| {
+            if (self.tabs.items[id].open) {
+                try self.selectTab(id);
+            } else {
+                try self.reopenTab(id);
+            }
+            self.tabs.items[id].resetForProcess(request.title, process);
+            return id;
+        }
         const id = try self.openTab(request.title);
         self.tabs.items[id].process = process;
         return id;
