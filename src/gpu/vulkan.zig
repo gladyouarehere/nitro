@@ -60,6 +60,8 @@ const c = @cImport({
     @cInclude("vulkan/vulkan.h");
 });
 const sdl = @cImport({
+    // See src/platform/sdl.zig: translate-c + SIZE_MAX ui64 suffix issue.
+    @cDefine("SIZE_MAX", "((size_t)-1)");
     @cInclude("SDL3/SDL.h");
     @cInclude("SDL3/SDL_vulkan.h");
 });
@@ -146,24 +148,12 @@ fn pipelineReplacementRequired(
         (current_format != selected_format or current_encoding != selected_encoding);
 }
 
-/// How linear light reaches the attachment. The fragment shaders always emit
-/// linear light; this picks who applies the transfer function, and is passed
-/// to both fragment stages as specialization constant 0.
-pub const OutputEncoding = enum(u32) {
-    /// The attachment encodes for us: an `_SRGB` format applies the sRGB OETF
-    /// in hardware, and an scRGB float attachment stores linear light as-is.
-    /// Hardware blending therefore happens in linear light — the physically
-    /// correct composite for coverage-weighted text and alpha fades.
-    passthrough = 0,
-    /// Legacy `_UNORM` + SRGB_NONLINEAR attachment: no hardware transfer
-    /// function exists, so the fragment shader applies the OETF and blending
-    /// happens in encoded space, exactly as it did before HDR support landed.
-    srgb_encode = 1,
-};
+// Shared seam types live in types.zig so the Windows D3D12 backend (dx12.zig)
+// and this backend present them identically through src/gpu/root.zig.
+pub const types = @import("types.zig");
 
-/// What the caller asked for. `on` is a hard requirement so a verification run
-/// cannot silently pass in SDR; `auto` takes HDR when the surface offers it.
-pub const HdrRequest = enum { off, auto, on };
+pub const OutputEncoding = types.OutputEncoding;
+pub const HdrRequest = types.HdrRequest;
 
 /// A negotiated swapchain output configuration.
 pub const Output = struct {
@@ -175,13 +165,8 @@ pub const Output = struct {
     hdr: bool,
 };
 
-/// scRGB defines 1.0 as the 80 cd/m² SDR reference white, so an SDR-authored
-/// UI reaches `nits` by scaling linear light by nits/80. Values above 1.0 are
-/// legal scRGB signal above that reference — this is the HDR headroom.
-pub const scrgb_reference_nits: f32 = 80.0;
-
-/// BT.2408 reference level for graphics/UI white in an HDR container.
-pub const default_sdr_white_nits: f32 = 203.0;
+pub const scrgb_reference_nits = types.scrgb_reference_nits;
+pub const default_sdr_white_nits = types.default_sdr_white_nits;
 
 fn isSrgbFormat(format: c.VkFormat) bool {
     return switch (format) {
@@ -376,7 +361,7 @@ pub fn clampSharpen(value: f32) f32 {
 /// does, which is what "soft" looks like; 0.4 interpolates onto FreeType's
 /// balance. Higher is available and deliberately not the default — past this
 /// the text is HARDER than a hinted renderer, which is a different lie.
-pub const default_text_sharpen: f32 = 0.4;
+pub const default_text_sharpen = types.default_text_sharpen;
 
 /// The one push constant range. Declared over every stage that reads the
 /// block: `vkCmdPushConstants` must name all stages of every range it covers,
@@ -646,38 +631,11 @@ const GpuAllocator = struct {
 // Renderer
 // ---------------------------------------------------------------------------
 
-/// Latency-overlay feed — honest measurements for the current frame.
-pub const FrameStats = struct {
-    /// Fence wait + swapchain acquire: the CPU throttle point.
-    acquire_wait_ns: u64,
-    /// Command recording + queue submit (CPU-side frame cost).
-    submit_ns: u64,
-    /// CLOCK_MONOTONIC timestamp sampled immediately after submit succeeds.
-    submit_end_ns: u64,
-};
+pub const FrameStats = types.FrameStats;
 
-/// Renderer configuration chosen by the caller before the device exists.
-pub const Options = struct {
-    hdr: HdrRequest = .off,
-    /// Display level for SDR white in an HDR container (cd/m²). Ignored in
-    /// SDR, where the attachment already defines the range.
-    sdr_white_nits: f32 = default_sdr_white_nits,
-    /// Coverage sharpening for analytic text, in [0,1]. 0 is exact area.
-    text_sharpen: f32 = default_text_sharpen,
-    /// Allocate depth attachments and build the mesh pipeline. Off by default:
-    /// the 2D editor must not pay a screen-sized depth image, a second
-    /// pipeline, or a depth clear for a capability it never uses.
-    depth: bool = false,
-};
+pub const Options = types.Options;
 
-/// What the depth-tested pass draws this frame. The mesh itself was uploaded
-/// once (`uploadMesh`); only the camera moves, so a scene is 80 bytes.
-pub const Scene = struct {
-    /// Camera matrix from core/math — reverse-Z, Vulkan y-down clip space.
-    view_projection: math.Mat4,
-    /// World-space direction toward the light.
-    light: [3]f32 = .{ 0.42, 0.80, 0.43 },
-};
+pub const Scene = types.Scene;
 
 /// The mesh pass's own push constant block, matching `PC` in mesh.vert.
 /// A separate, smaller block than the 2D one: the passes share no state, and
@@ -716,59 +674,10 @@ pub fn pickDepthFormat(supported: [depth_format_candidates.len]bool) ?c.VkFormat
     return null;
 }
 
-/// What the swapchain actually negotiated. Reported verbatim: a request for
-/// HDR that the surface did not offer must never read as HDR output.
-pub const OutputStats = struct {
-    format: u32,
-    color_space: u32,
-    hdr: bool,
-    encoding: OutputEncoding,
-    luminance_scale: f32,
-    sdr_white_nits: f32,
-    /// The mastering volume actually reached the compositor.
-    metadata_set: bool,
-    /// VK_EXT_swapchain_colorspace / VK_EXT_hdr_metadata availability.
-    colorspace_ext: bool,
-    metadata_ext: bool,
-};
-
-/// Fence-completed occlusion evidence for the depth pass. A depth-tested
-/// draw that silently produced nothing — wrong winding, an inverted compare,
-/// a mesh address reading zeroes — still costs the same on the CPU and still
-/// validates clean. This is the number that would catch it.
-pub const SceneStats = struct {
-    /// Samples that passed the depth test across `frames` measured frames.
-    samples_passed: u64,
-    frames: u64,
-    /// True when the count is exact (`occlusionQueryPrecise`); otherwise the
-    /// spec only promises non-zero for "something passed".
-    precise: bool,
-};
-
-/// Falsifiable evidence for the bindless path: what the pipeline layout
-/// declares, and how much of the address table the shaders actually received.
-pub const BindlessStats = struct {
-    /// Descriptor sets in the layout — and therefore bound per frame.
-    descriptor_sets: u32,
-    /// Push constant bytes pushed per command buffer (the whole block).
-    push_constant_bytes: u32,
-    /// Non-zero addresses in a frame slot's table, out of its field count.
-    /// 3/3 once the immutable outline table is uploaded.
-    resources_resolved: u32,
-    resources_total: u32,
-};
-
-/// Fence-completed GPU timestamp evidence for analytic text preparation and
-/// rendering. Totals deliberately stay raw: callers can report averages
-/// without losing the measured sample count or observed overlap duration.
-pub const AnalyticStats = struct {
-    compute_ns: u64,
-    graphics_ns: u64,
-    overlap_ns: u64,
-    overlap_frames: u64,
-    samples: u64,
-    independent_queue: bool,
-};
+pub const OutputStats = types.OutputStats;
+pub const SceneStats = types.SceneStats;
+pub const BindlessStats = types.BindlessStats;
+pub const AnalyticStats = types.AnalyticStats;
 
 // ---------------------------------------------------------------------------
 // Device-loss fault injection (risk #5 verification)

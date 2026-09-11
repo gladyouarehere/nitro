@@ -17,7 +17,7 @@ const mesh_mod = @import("../ui/mesh.zig");
 const batcher_mod = @import("../ui/batcher.zig");
 const platform_mod = @import("../platform/sdl.zig");
 const harness_mod = @import("../core/harness.zig");
-const renderer_mod = @import("../gpu/vulkan.zig");
+const renderer_mod = @import("../gpu/root.zig");
 const outline_mod = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
 

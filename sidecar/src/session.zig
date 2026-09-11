@@ -45,7 +45,30 @@ pub const max_concurrent_requests: usize = 8;
 const max_response_bytes: usize = 16 * 1024 * 1024;
 
 /// Upper bound for tests waiting on asynchronous worker output.
+const Fd = if (@import("builtin").os.tag == .windows) ?std.posix.fd_t else std.posix.fd_t;
+const no_fd: Fd = if (@import("builtin").os.tag == .windows) null else 0;
+
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
 const poll_deadline_ms: i64 = 10_000;
+
+// Windows bindings std 0.16 does not export (kernel32.zig / ws2_32.zig are
+// minimal). WAIT_OBJECT_0 == 0; WriteFile/shutdown return nonzero (BOOL) on
+// success / zero on failure respectively.
+extern "kernel32" fn WriteFile(
+    handle: std.os.windows.HANDLE,
+    buffer: [*]const u8,
+    bytes_to_write: std.os.windows.DWORD,
+    bytes_written: ?*std.os.windows.DWORD,
+    overlapped: ?*anyopaque,
+) callconv(.winapi) std.os.windows.BOOL;
+
+extern "kernel32" fn WaitForSingleObject(
+    handle: std.os.windows.HANDLE,
+    milliseconds: std.os.windows.DWORD,
+) callconv(.winapi) std.os.windows.DWORD;
+
+extern "ws2_32" fn shutdown(socket: usize, how: c_int) callconv(.winapi) c_int;
 
 // ---------------------------------------------------------------------------
 // Output sink
@@ -105,7 +128,7 @@ pub const Out = struct {
             };
             return;
         }
-        self.broken = !writeAllFd(std.posix.STDOUT_FILENO, bytes);
+        self.broken = !writeAllFd(stdoutFd(), bytes);
     }
 };
 
@@ -121,7 +144,28 @@ fn msg_id_matches(msg: protocol.ServerMessage, id: i64) bool {
 /// Full write to a raw fd (raw syscall, matching src/lsp/client.zig's
 /// transport conventions — Zig 0.16 removed std.posix.write).
 /// Returns false when the peer is gone.
-fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) bool {
+fn stdoutFd() Fd {
+    if (@import("builtin").os.tag == .windows)
+        return std.os.windows.peb().ProcessParameters.hStdOutput;
+    return std.posix.STDOUT_FILENO;
+}
+
+/// Full write to a raw descriptor: POSIX uses the raw write(2) syscall
+/// (matching src/lsp/client.zig's transport conventions — Zig 0.16 removed
+/// std.posix.write); Windows uses WriteFile on the blocking pipe handle.
+/// Returns false when the peer is gone.
+fn writeAllFd(fd: Fd, bytes: []const u8) bool {
+    if (@import("builtin").os.tag == .windows) {
+        var sent: usize = 0;
+        while (sent < bytes.len) {
+            var written: std.os.windows.DWORD = 0;
+            if (!WriteFile(fd.?, bytes.ptr + sent, @intCast(bytes.len - sent), &written, null).toBool())
+                return false;
+            if (written == 0) return false;
+            sent += written;
+        }
+        return true;
+    }
     var sent: usize = 0;
     while (sent < bytes.len) {
         const rc = std.os.linux.write(fd, bytes.ptr + sent, bytes.len - sent);
@@ -139,8 +183,20 @@ fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) bool {
     return true;
 }
 
-/// Wall-clock milliseconds via the Linux vDSO (matches src/lsp/client.zig).
+/// Wall-clock milliseconds (Linux vDSO realtime; Windows QPC monotonic —
+/// monotonic is sufficient for the chunk pacing and capture timestamps this
+/// feeds).
 fn nowMs() i64 {
+    if (@import("builtin").os.tag == .windows) {
+        var frequency: std.os.windows.LARGE_INTEGER = undefined;
+        var counter: std.os.windows.LARGE_INTEGER = undefined;
+        _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&frequency).toBool();
+        _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&counter).toBool();
+        if (frequency <= 0) return 0;
+        const c = @as(u64, @intCast(counter));
+        const f = @as(u64, @intCast(frequency));
+        return @intCast((c / f) * std.time.ns_per_s / std.time.ns_per_ms + (c % f) * std.time.ns_per_s / f / std.time.ns_per_ms);
+    }
     var ts: std.os.linux.timespec = undefined;
     if (std.os.linux.clock_gettime(.REALTIME, &ts) != 0) return 0;
     return @as(i64, @intCast(ts.sec)) * std.time.ms_per_s +
@@ -148,6 +204,10 @@ fn nowMs() i64 {
 }
 
 fn sleepMs(ms: u64) void {
+    if (@import("builtin").os.tag == .windows) {
+        Sleep(@intCast(ms));
+        return;
+    }
     var req: std.os.linux.timespec = .{
         .sec = @intCast(ms / std.time.ms_per_s),
         .nsec = @intCast(@rem(ms, std.time.ms_per_s) * std.time.ns_per_ms),
@@ -155,11 +215,6 @@ fn sleepMs(ms: u64) void {
     var rem: std.os.linux.timespec = undefined;
     _ = std.os.linux.nanosleep(&req, &rem);
 }
-
-// ---------------------------------------------------------------------------
-// Session
-// ---------------------------------------------------------------------------
-
 const Slot = struct {
     state: enum { free, running } = .free,
     id: i64 = 0,
@@ -167,7 +222,7 @@ const Slot = struct {
     cancel: std.atomic.Value(bool) = .init(false),
     /// The provider socket fd while the request is in flight; guarded by
     /// Session.mutex. 0 = not yet registered / already torn down.
-    fd: std.posix.fd_t = 0,
+    fd: Fd = no_fd,
 };
 
 const WorkerArgs = struct {
@@ -383,7 +438,7 @@ pub const Session = struct {
     /// returns immediately. Unknown, stale, or already-finished ids are
     /// dropped without side effects.
     fn cancelRequest(self: *Session, id: i64) void {
-        var fd: std.posix.fd_t = 0;
+        var fd: Fd = no_fd;
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -391,12 +446,17 @@ pub const Session = struct {
                 if (slot.state != .running or slot.id != id) continue;
                 slot.cancel.store(true, .seq_cst);
                 fd = slot.fd;
-                slot.fd = 0;
+                slot.fd = no_fd;
                 break;
             }
         }
-        if (fd != 0) {
-            _ = std.os.linux.shutdown(fd, std.os.linux.SHUT.RDWR);
+        if (fd != no_fd) {
+            if (@import("builtin").os.tag == .windows) {
+                // SD_BOTH: the parked provider read returns immediately.
+                _ = shutdown(@intFromPtr(fd.?), 2); // SD_BOTH
+            } else {
+                _ = std.os.linux.shutdown(fd, std.os.linux.SHUT.RDWR);
+            }
         }
     }
 
@@ -561,7 +621,6 @@ pub const Session = struct {
             abandon(&req);
             return failOwned(gpa, .connect_failed, "provider request write failed");
         };
-
         var redirect_buf: [1024]u8 = undefined;
         var response = req.receiveHead(&redirect_buf) catch |err| {
             abandon(&req);
@@ -740,8 +799,18 @@ const FakeServer = struct {
     /// Signals the accept loop, joins it, and frees. The accept loop polls
     /// the listener fd with a timeout (a thread parked in blocking accept()
     /// is not reliably woken by close()), so shutdown latency is bounded.
+    /// Windows exception: std.Io sockets are raw AFD handles on which
+    /// WaitForSingleObject, WSAPoll and select all fail (the NT-native socket
+    /// layer bypasses winsock), so the accept is blocking and `stop` wakes it
+    /// with one loopback connect before joining.
     fn stop(self: *FakeServer) void {
         self.stopping.store(true, .seq_cst);
+        if (@import("builtin").os.tag == .windows) {
+            var wake_addr = self.listener.socket.address;
+            if (std.Io.net.IpAddress.connect(&wake_addr, self.io, .{ .mode = .stream })) |wake| {
+                wake.close(self.io);
+            } else |_| {}
+        }
         self.accept_thread.join();
         self.listener.deinit(self.io);
         self.gpa.destroy(self);
@@ -752,6 +821,18 @@ const FakeServer = struct {
     }
 
     fn acceptLoop(self: *FakeServer) void {
+        if (@import("builtin").os.tag == .windows) {
+            // AFD handles: no waitable/readiness API; a blocking accept is
+            // the only mechanism, woken by the loopback connect in `stop`.
+            while (!self.stopping.load(.seq_cst)) {
+                const stream = self.listener.accept(self.io) catch {
+                    if (self.stopping.load(.seq_cst)) return;
+                    continue;
+                };
+                self.serve(stream);
+            }
+            return;
+        }
         const fd = self.listener.socket.handle;
         while (!self.stopping.load(.seq_cst)) {
             var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -761,13 +842,17 @@ const FakeServer = struct {
                 if (self.stopping.load(.seq_cst)) return;
                 continue;
             };
-            const t = std.Thread.spawn(.{}, serveConnection, .{ self.gpa, self.io, stream }) catch {
-                var copy = stream;
-                copy.close(self.io);
-                continue;
-            };
-            t.detach();
+            self.serve(stream);
         }
+    }
+
+    fn serve(self: *FakeServer, stream: std.Io.net.Stream) void {
+        const t = std.Thread.spawn(.{}, serveConnection, .{ self.gpa, self.io, stream }) catch {
+            var copy = stream;
+            copy.close(self.io);
+            return;
+        };
+        t.detach();
     }
 
     fn serveConnection(gpa: Allocator, io: std.Io, stream: std.Io.net.Stream) void {
@@ -1114,6 +1199,9 @@ test "junk SSE frames are ignored; the stream still terminates exactly once" {
 }
 
 test "cancel mid-stream: prompt single terminal, session stays healthy" {
+    // AF_UNIX socketpair below is a Linux raw syscall wrapper; other hosts
+    // would need an Io socket pair.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var harness = try Harness.start();
     defer harness.stop();
     const fake = try FakeServer.start(testing.allocator, testing.io);

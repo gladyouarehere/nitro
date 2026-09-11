@@ -268,7 +268,16 @@ fn walkPaths(
                     capped = true;
                     break;
                 }
-                try paths.append(allocator, try allocator.dupe(u8, entry.path));
+                const copy = try allocator.dupe(u8, entry.path);
+                // Display convention: forward slashes on every platform
+                // (Windows' walker yields backslashes). Linux filenames may
+                // legally contain a backslash, so this is Windows-only.
+                if (@import("builtin").os.tag == .windows) {
+                    for (copy) |*c| {
+                        if (c.* == '\\') c.* = '/';
+                    }
+                }
+                try paths.append(allocator, copy);
                 if (progress) |counter| counter.store(@intCast(paths.items.len), .monotonic);
             },
             else => {},
@@ -297,7 +306,13 @@ const idle_poll_max_ns: u64 = 50 * std.time.ns_per_ms;
 
 /// Clock sleep without an Io instance (worker-thread idle wait); the raw
 /// syscall, so no libc dependency rides along.
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
 fn sleepNs(ns: u64) void {
+    if (@import("builtin").os.tag == .windows) {
+        Sleep(@intCast(ns / 1_000_000));
+        return;
+    }
     var request: std.os.linux.timespec = .{
         .sec = @intCast(ns / std.time.ns_per_s),
         .nsec = @intCast(ns % std.time.ns_per_s),

@@ -86,10 +86,46 @@ pub const Clock = struct {
     }
 };
 
-/// Wall-clock milliseconds via the Linux vDSO (0.16 removed the old
-/// std.time.milliTimestamp direct entry point; the Io clock needs an Io
-/// handle the worker does not otherwise use).
+/// kernel32 bindings std 0.16 does not export (kernel32.zig is minimal):
+/// WAIT_OBJECT_0 == 0 means the handle is signaled. OVERLAPPED layout per
+/// winbase.h; only ever passed as null (no overlapped IO on these pipes).
+const Overlapped = extern struct {
+    internal: usize,
+    internal_high: usize,
+    anon: extern union {
+        offset: extern struct { lo: u32, hi: u32 },
+        pointer: ?*anyopaque,
+    },
+    h_event: ?std.os.windows.HANDLE,
+};
+
+extern "kernel32" fn WaitForSingleObject(
+    handle: std.os.windows.HANDLE,
+    milliseconds: std.os.windows.DWORD,
+) callconv(.winapi) std.os.windows.DWORD;
+
+extern "kernel32" fn WriteFile(
+    handle: std.os.windows.HANDLE,
+    buffer: [*]const u8,
+    bytes_to_write: std.os.windows.DWORD,
+    bytes_written: ?*std.os.windows.DWORD,
+    overlapped: ?*Overlapped,
+) callconv(.winapi) std.os.windows.BOOL;
+
+extern "kernel32" fn ReadFile(
+    handle: std.os.windows.HANDLE,
+    buffer: [*]u8,
+    bytes_to_read: std.os.windows.DWORD,
+    bytes_read: ?*std.os.windows.DWORD,
+    overlapped: ?*Overlapped,
+) callconv(.winapi) std.os.windows.BOOL;
+
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
 fn realTimeMs() i64 {
+    if (@import("builtin").os.tag == .windows) {
+        return @intCast(@divTrunc(types_monotonicNowNs(), std.time.ns_per_ms));
+    }
     var ts: std.os.linux.timespec = undefined;
     const rc = std.os.linux.clock_gettime(.REALTIME, &ts);
     if (rc != 0) return 0;
@@ -97,9 +133,12 @@ fn realTimeMs() i64 {
         @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
 }
 
-/// Blocking sleep for worker idle time and test polling (0.16 moved
-/// std.Thread.sleep behind Io; Linux-first project, use the raw syscall).
+/// Blocking sleep for worker idle time and test polling.
 fn sleepMs(ms: i64) void {
+    if (@import("builtin").os.tag == .windows) {
+        Sleep(@intCast(@max(ms, 0)));
+        return;
+    }
     var req: std.os.linux.timespec = .{
         .sec = @divTrunc(ms, std.time.ms_per_s),
         .nsec = @rem(ms, std.time.ms_per_s) * std.time.ns_per_ms,
@@ -108,7 +147,36 @@ fn sleepMs(ms: i64) void {
     _ = std.os.linux.nanosleep(&req, &rem);
 }
 
+fn monotonicNowNsWindows() u64 {
+    var frequency: std.os.windows.LARGE_INTEGER = undefined;
+    var counter: std.os.windows.LARGE_INTEGER = undefined;
+    _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&frequency).toBool();
+    _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&counter).toBool();
+    if (frequency <= 0) return 0;
+    // counter * ns_per_s overflows u64 once QPC crosses ~30 min of uptime
+    // at a 10 MHz frequency; split whole seconds from remainder.
+    const c = @as(u64, @intCast(counter));
+    const f = @as(u64, @intCast(frequency));
+    return (c / f) * std.time.ns_per_s + (c % f) * std.time.ns_per_s / f;
+}
+
+fn types_monotonicNowNs() u64 {
+    if (@import("builtin").os.tag == .windows) return monotonicNowNsWindows();
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// Readiness wait on one descriptor. POSIX: poll(2). Windows: a handle wait
+/// — anonymous pipes signal when readable/writable, which is the only
+/// readiness this transport needs.
 fn pollOne(fd: std.posix.fd_t, events: i16, timeout_ms: i32) !i16 {
+    if (@import("builtin").os.tag == .windows) {
+        const timeout: std.os.windows.DWORD = if (timeout_ms < 0) 0xFFFFFFFF else @intCast(timeout_ms);
+        // WAIT_OBJECT_0 (0) = signaled; anything else (WAIT_TIMEOUT, abandoned
+        // mutex) reads as "not ready".
+        return if (WaitForSingleObject(fd, timeout) == 0) 1 else 0;
+    }
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
     const n = try std.posix.poll(&fds, timeout_ms);
     if (n == 0) return 0;
@@ -138,6 +206,10 @@ pub const PipeTransport = struct {
     /// calling it. The read side stays open until the server closes it,
     /// which the worker reports as `.server_exited`.
     pub fn closeWrite(self: *PipeTransport) void {
+        if (@import("builtin").os.tag == .windows) {
+            std.os.windows.CloseHandle(self.out_fd);
+            return;
+        }
         _ = std.os.linux.close(self.out_fd);
     }
 
@@ -147,6 +219,17 @@ pub const PipeTransport = struct {
 
     fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
         const self: *PipeTransport = @ptrCast(@alignCast(ctx));
+        if (@import("builtin").os.tag == .windows) {
+            var offset: usize = 0;
+            while (offset < bytes.len) {
+                var written: std.os.windows.DWORD = 0;
+                if (!WriteFile(self.out_fd, bytes[offset..].ptr, @intCast(bytes.len - offset), &written, null).toBool())
+                    return error.WriteFailed;
+                if (written == 0) return error.BrokenPipe;
+                offset += written;
+            }
+            return;
+        }
         var sent: usize = 0;
         while (sent < bytes.len) {
             // Zig 0.16 removed std.posix.write; Linux-first project, so use
@@ -164,10 +247,18 @@ pub const PipeTransport = struct {
             }
         }
     }
-
     /// Waits up to `wait_ms` for readable data; 0 = nothing arrived.
     fn read(ctx: *anyopaque, buf: []u8) anyerror!usize {
         const self: *PipeTransport = @ptrCast(@alignCast(ctx));
+        if (@import("builtin").os.tag == .windows) {
+            const ready = try pollOne(self.in_fd, 0, self.wait_ms);
+            if (ready == 0) return 0;
+            var got: std.os.windows.DWORD = 0;
+            if (!ReadFile(self.in_fd, buf.ptr, @intCast(buf.len), &got, null).toBool())
+                return error.EndOfStream; // server closed stdout (or failed)
+            if (got == 0) return error.EndOfStream; // server closed stdout
+            return got;
+        }
         const ready = try pollOne(self.in_fd, std.posix.POLL.IN, self.wait_ms);
         if (ready == 0) return 0;
         const n = try std.posix.read(self.in_fd, buf);
@@ -734,7 +825,13 @@ pub const Client = struct {
     pub fn spawn(self: *Client, argv: []const []const u8) !void {
         std.debug.assert(self.child == null and self.io_threaded == null);
         self.io_threaded = std.Io.Threaded.init(self.gpa, .{
-            .environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } },
+            .environ = if (@import("builtin").os.tag == .windows)
+                // Windows: no CRT environ array to hand over; the Io instance
+                // then scans nothing, which only disables optional env
+                // features (NO_COLOR, ZIG_PROGRESS detection).
+                .empty
+            else
+                .{ .block = .{ .slice = std.mem.span(std.c.environ) } },
         });
         errdefer {
             if (self.io_threaded) |*io| io.deinit();
@@ -743,14 +840,20 @@ pub const Client = struct {
 
         var environment = std.process.Environ.Map.init(self.gpa);
         defer environment.deinit();
-        var environment_index: usize = 0;
-        while (std.c.environ[environment_index]) |entry| : (environment_index += 1) {
-            const value = std.mem.span(entry);
-            if (std.mem.indexOfScalar(u8, value, '=')) |split| try environment.put(value[0..split], value[split + 1 ..]);
+        var pass_environment = false;
+        if (@import("builtin").os.tag != .windows) {
+            var environment_index: usize = 0;
+            while (std.c.environ[environment_index]) |entry| : (environment_index += 1) {
+                const value = std.mem.span(entry);
+                if (std.mem.indexOfScalar(u8, value, '=')) |split| try environment.put(value[0..split], value[split + 1 ..]);
+            }
+            pass_environment = true;
         }
         var child = try std.process.spawn(self.io_threaded.?.io(), .{
             .argv = argv,
-            .environ_map = &environment,
+            // Windows: no environ_map inherits the parent environment, which
+            // is what the POSIX copy above reproduces.
+            .environ_map = if (pass_environment) &environment else null,
             .stdin = .pipe,
             .stdout = .pipe,
             // Servers log freely to stderr; in the editor that would scribble
@@ -1865,6 +1968,7 @@ test "server-to-client requests are answered with MethodNotFound" {
 }
 
 test "spawn /bin/cat: framed echo does not crash, stdin EOF yields server_exited" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // no /bin/cat
     const gpa = std.heap.page_allocator; // thread-safe, shared with the worker
     var client = try Client.init(gpa, "file:///cat.zig", "zig");
     defer client.deinit();

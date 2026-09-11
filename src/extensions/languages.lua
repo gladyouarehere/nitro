@@ -8,7 +8,24 @@ local function language(name, extensions, server, syntax)
   editor.language(name, syntax)
 end
 
+-- Grammar paths: system .so packages on POSIX; user-installed .dll files
+-- under %LOCALAPPDATA%/nitro/tree-sitter on Windows, where a missing grammar
+-- degrades to plain text (nil) instead of a broken path.
 local function tree_sitter(name)
+  if package.config:sub(1, 1) == "\\" then
+    local grammar = (os.getenv("LOCALAPPDATA") or "") .. "/nitro/tree-sitter/libtree-sitter-" .. name .. ".dll"
+    local file = io.open(grammar, "r")
+    if file then
+      file:close()
+      return {
+        grammar = grammar,
+        symbol = "tree_sitter_" .. name:gsub("-", "_"),
+        -- System query directories do not exist on Windows; keep the vendored
+        -- C fallback instead of pointing at a path that cannot exist.
+      }
+    end
+    return nil
+  end
   return {
     grammar = "/usr/lib/libtree-sitter-" .. name .. ".so",
     symbol = "tree_sitter_" .. name:gsub("-", "_"),

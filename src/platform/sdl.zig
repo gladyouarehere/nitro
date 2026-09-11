@@ -8,6 +8,11 @@ const std = @import("std");
 const harness = @import("../core/harness.zig");
 
 pub const c = @cImport({
+    // Zig 0.16's translate-c for the msvc target expands SIZE_MAX through an
+    // MSVC-specific macro chain that ends in a `ui64` integer suffix clang
+    // rejects (SDL_SIZE_MAX hits it inside SDL_stdinc.h inline helpers).
+    // Predefining the standard macro keeps every downstream expansion plain.
+    @cDefine("SIZE_MAX", "((size_t)-1)");
     @cInclude("SDL3/SDL.h");
 });
 
@@ -253,15 +258,19 @@ pub const Platform = struct {
     pub const PumpResult = struct { quit: bool, resized: bool };
 
     /// SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS), a "nitro" 1280x800
-    /// RESIZABLE | HIGH_PIXEL_DENSITY | VULKAN window, and text input
-    /// started. The renderer attaches a Vulkan surface to `window()`.
+    /// RESIZABLE | HIGH_PIXEL_DENSITY window, and text input started. The
+    /// renderer attaches its GPU surface to `window()`: a Vulkan surface on
+    /// Linux, a plain HWND (via the window's Win32 properties) on Windows,
+    /// where D3D12 must NOT receive the SDL_WINDOW_VULKAN flag.
     pub fn init(allocator: std.mem.Allocator) !Platform {
         if (!c.SDL_Init(c.SDL_INIT_VIDEO | c.SDL_INIT_EVENTS)) {
             std.log.err("SDL_Init failed: {s}", .{std.mem.span(c.SDL_GetError())});
             return error.SdlInit;
         }
         errdefer c.SDL_Quit();
-        const win = c.SDL_CreateWindow("nitro", 1280, 800, c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY | c.SDL_WINDOW_VULKAN) orelse {
+        var flags: c.SDL_WindowFlags = c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        if (@import("builtin").os.tag != .windows) flags |= c.SDL_WINDOW_VULKAN;
+        const win = c.SDL_CreateWindow("nitro", 1280, 800, flags) orelse {
             std.log.err("SDL_CreateWindow failed: {s}", .{std.mem.span(c.SDL_GetError())});
             return error.SdlWindow;
         };
@@ -280,7 +289,8 @@ pub const Platform = struct {
         c.SDL_Quit();
     }
 
-    /// The SDL window, for SDL_Vulkan_CreateSurface in the renderer.
+    /// The SDL window, for surface creation in the renderer (Vulkan surface
+    /// on Linux; HWND from the window's Win32 properties on Windows).
     pub fn window(self: *const Platform) *anyopaque {
         return @ptrCast(self.window_ptr);
     }

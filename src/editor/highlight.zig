@@ -171,7 +171,13 @@ const idle_poll_min_ns: u64 = 50_000; // 50µs
 const idle_poll_max_ns: u64 = 2_000_000; // 2ms
 
 /// Clock sleep without an Io instance (worker-thread idle wait).
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
 fn sleepNs(ns: u64) void {
+    if (@import("builtin").os.tag == .windows) {
+        Sleep(@intCast(@max(ns / 1_000_000, 1)));
+        return;
+    }
     const req: std.c.timespec = .{
         .sec = @intCast(ns / std.time.ns_per_s),
         .nsec = @intCast(ns % std.time.ns_per_s),
@@ -243,8 +249,15 @@ pub const Highlighter = struct {
         };
         self.parser = ts.ts_parser_new() orelse return error.ParserInitFailed;
         errdefer ts.ts_parser_delete(self.parser);
-        errdefer if (self.library) |*lib| lib.close();
-        const language = if (grammar.library) |path| blk: {
+        errdefer if (@import("builtin").os.tag != .windows) if (self.library) |*lib| lib.close();
+        const language = if (@import("builtin").os.tag == .windows) blk: {
+            // Zig 0.16's std.DynLib has no Windows backend, so runtime grammar
+            // packages are unavailable there; degrade to the vendored C
+            // grammar (the languages.lua Windows catalog already returns null
+            // for missing DLLs, so this only defends against user configs).
+            _ = grammar.library;
+            break :blk tree_sitter_c() orelse return error.LanguageMissing;
+        } else if (grammar.library) |path| blk: {
             self.library = try std.DynLib.open(path);
             const symbol = grammar.symbol orelse return error.LanguageMissing;
             const entry = self.library.?.lookup(*const fn () callconv(.c) ?*const ts.TSLanguage, symbol) orelse return error.LanguageMissing;
@@ -258,7 +271,7 @@ pub const Highlighter = struct {
             grammar.query.ptr,
             @intCast(grammar.query.len),
             &error_offset,
-            &query_error_type,
+            @ptrCast(&query_error_type),
         ) orelse {
             std.debug.print(
                 "tree-sitter: highlights query failed to compile at byte {d} ({s})\n",
@@ -299,7 +312,7 @@ pub const Highlighter = struct {
         ts.ts_query_cursor_delete(self.query_cursor);
         ts.ts_query_delete(self.query);
         ts.ts_parser_delete(self.parser);
-        if (self.library) |*lib| lib.close();
+        if (@import("builtin").os.tag != .windows) if (self.library) |*lib| lib.close();
         self.allocator.destroy(self);
     }
 

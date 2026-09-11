@@ -119,7 +119,7 @@
 
 const std = @import("std");
 const platform_mod = @import("../platform/sdl.zig");
-const renderer_mod = @import("../gpu/vulkan.zig");
+const renderer_mod = @import("../gpu/root.zig");
 const batcher_mod = @import("../ui/batcher.zig");
 const capture_mod = @import("../gpu/capture.zig");
 const picker_mod = @import("picker.zig");
@@ -203,7 +203,7 @@ pub const RunOptions = struct {
     ai_provider: ai_protocol.Provider = .llama_cpp,
     ai_model: ?[]const u8 = null,
     ai_base_url: ?[]const u8 = null,
-    sidecar_path: []const u8 = "./zig-out/bin/sidecar",
+    sidecar_path: []const u8 = if (@import("builtin").os.tag == .windows) "zig-out/bin/sidecar.exe" else "./zig-out/bin/sidecar",
     /// Process environment handed to the spawned sidecar child (the Io spawn
     /// layer gives a child an empty environment unless one is provided).
     child_environ: ?*const std.process.Environ.Map = null,
@@ -260,8 +260,19 @@ pub fn languageIdForPath(path: []const u8) ?[]const u8 {
 /// `file://` URI for a path, absolute against the process cwd (the server was
 /// spawned with the same cwd, so relative references resolve identically).
 /// Caller owns the result.
-pub fn fileUriFor(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+pub fn fileUriFor(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     var cwd_buf: [4096]u8 = undefined;
+    if (@import("builtin").os.tag == .windows) {
+        // Windows: resolve the cwd through the Io abstraction (no POSIX
+        // getcwd). A `file:///C:/…` URI form is what clangd-type servers
+        // expect on this platform.
+        const absolute = (path.len >= 3 and path[1] == ':') or
+            (path.len > 0 and path[0] == '/');
+        if (absolute) return std.fmt.allocPrint(allocator, "file:///{s}", .{path});
+        const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch 0;
+        if (cwd_len == 0) return std.fmt.allocPrint(allocator, "file:///{s}", .{path});
+        return std.fmt.allocPrint(allocator, "file:///{s}/{s}", .{ cwd_buf[0..cwd_len], path });
+    }
     // The raw syscall returns the length INCLUDING the NUL terminator, so the
     // slice has to stop one byte short. It did not, and the NUL went into the
     // URI: clangd reported "Failed to find compilation database for
@@ -507,7 +518,16 @@ pub const font_read_limit: std.Io.Limit = .limited(64 * 1024 * 1024);
 /// column lines up, and the stems of a face drawn for code are heavier than a
 /// UI sans at the same size, which is most of what "crisp" means at 20px.
 /// DejaVuSans is last only so a machine with none of the others still opens.
-pub const font_candidates = [_][]const u8{
+pub const font_candidates: []const []const u8 = if (@import("builtin").os.tag == .windows) &.{
+    "C:/Windows/Fonts/consola.ttf",
+    "C:/Windows/Fonts/CascadiaCode.ttf",
+    "C:/Windows/Fonts/CascadiaMono.ttf",
+    "C:/Windows/Fonts/CascadiaCodePL.ttf",
+    "C:/Windows/Fonts/CascadiaMonoPL.ttf",
+    // Last resort only so a machine with none of the others still fails with
+    // the honest "font not found" error rather than a confusing index.
+    "C:/Windows/Fonts/DejaVuSansMono.ttf",
+} else &.{
     "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
     "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
@@ -1745,7 +1765,7 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         const client = request.lsp.* orelse break :reuse;
         const wanted = language orelse break :reuse;
         if (scratch or !client.server_alive or !serverServes(client, wanted)) break :reuse;
-        const new_uri = fileUriFor(request.allocator, path) catch break :reuse;
+        const new_uri = fileUriFor(request.allocator, request.io, path) catch break :reuse;
         defer request.allocator.free(new_uri);
         // Order matters: the server must be told to forget the old document
         // before it is told about the new one.
@@ -1759,7 +1779,7 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         return .opened;
     }
     if (request.lsp.*) |client| deinitClient(client, request.allocator);
-    request.lsp.* = if (scratch) null else startLanguageServer(request.allocator, request.extensions, path);
+    request.lsp.* = if (scratch) null else startLanguageServer(request.allocator, request.io, request.extensions, path);
     request.lsp_language.* = if (language) |lang| lang.name else null;
     request.lsp_phase.* = .initializing;
 
@@ -1797,11 +1817,17 @@ fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extension
     }
     return highlight_mod.Highlighter.createGrammar(allocator, true, .{ .query = "" });
 }
+/// UCRT `_access` (the POSIX `access` symbol is not exported by the UCRT, so
+/// std.c.access does not link under the msvc ABI).
+extern "c" fn _access(path: [*:0]const u8, mode: c_int) c_int;
 
-fn startLanguageServer(allocator: std.mem.Allocator, extensions: *extensions_mod.Runtime, path: []const u8) ?*lsp_mod.client.Client {
+/// Alias so the Windows-only branch reads without shadowing std.c.access.
+const crtAccess = _access;
+
+fn startLanguageServer(allocator: std.mem.Allocator, io: std.Io, extensions: *extensions_mod.Runtime, path: []const u8) ?*lsp_mod.client.Client {
     const language = extensions.language(path) orelse return null;
     if (language.server.len == 0) return null;
-    const uri = fileUriFor(allocator, path) catch return null;
+    const uri = fileUriFor(allocator, io, path) catch return null;
     defer allocator.free(uri);
     const client = allocator.create(lsp_mod.client.Client) catch return null;
     client.* = lsp_mod.client.Client.init(allocator, uri, language.name) catch {
@@ -1818,8 +1844,18 @@ fn startLanguageServer(allocator: std.mem.Allocator, extensions: *extensions_mod
         return null;
     };
     defer allocator.free(managed);
-    if (std.mem.indexOfScalar(u8, language.server[0], '/') == null) {
-        if (std.c.access(managed, 1) == 0) argv[0] = managed;
+    if (@import("builtin").os.tag == .windows) {
+        // UCRT exports _access, not the POSIX `access` name (std.c.access
+        // therefore does not link on msvc); existence check only.
+        if (std.mem.indexOfScalar(u8, language.server[0], '\\') == null and
+            std.mem.indexOfScalar(u8, language.server[0], '/') == null)
+        {
+            if (crtAccess(managed.ptr, 0) == 0) argv[0] = managed;
+        }
+    } else {
+        if (std.mem.indexOfScalar(u8, language.server[0], '/') == null) {
+            if (std.c.access(managed, 1) == 0) argv[0] = managed;
+        }
     }
     client.spawn(argv) catch |err| {
         std.debug.print("nitro: {s} language server unavailable ({s}); install {s} or configure editor.language\n", .{ language.name, @errorName(err), language.server[0] });
@@ -2684,7 +2720,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var lsp_diag_frames: u64 = 0;
     defer allocator.free(diag_spans);
     defer if (lsp_client) |c| deinitClient(c, allocator);
-    if (open_path) |path| lsp_client = startLanguageServer(allocator, &extensions, path);
+    if (open_path) |path| lsp_client = startLanguageServer(allocator, io, &extensions, path);
     // AI sidecar (Phase 4): explicit configuration enables real requests.
     // The child pipes are owned by a worker; the frame thread touches only
     // fixed SPSC events. A dead sidecar disables completion for this session.

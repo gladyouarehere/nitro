@@ -75,3 +75,40 @@ Pinned by hash per GOAL.md risk #10 ("all C deps pinned by hash").
   (src/tree_sitter/parser.h)
 - Why vendored: decision #7; C grammar only, per the Phase 3 scope (no Zig
   grammar port).
+
+## SDL3 (Windows devel)
+
+- Source URL: https://github.com/libsdl-org/SDL/releases
+- Release: `release-3.4.14` (matches the Linux system package version)
+- Archive: https://github.com/libsdl-org/SDL/releases/download/release-3.4.14/SDL3-devel-3.4.14-VC.zip
+- Archive sha256: `2fe279e70d426e9c644b625acb3083eb3cfb263a92f2c5718aff18d24a8b6e96`
+- Extracted: 2026-09-11
+- What is vendored: `include/SDL3/*.h` (86 headers) into `vendor/SDL3/include/`,
+  the x64 MSVC import library `SDL3.lib` and the runtime `SDL3.dll` into
+  `vendor/SDL3/lib/x64/`, plus the upstream `LICENSE.txt`. Everything else in
+  the archive (x86 binaries, cmake configs, pdbs) is NOT vendored.
+- Built by: build.zig coreModule on Windows — include path `vendor/SDL3/include`,
+  library path `vendor/SDL3/lib/x64`, `linkSystemLibrary("SDL3")`. The install
+  step copies `vendor/SDL3/lib/x64/SDL3.dll` next to nitro.exe.
+- Why vendored: there is no system SDL3 on Windows hosts; the devel zip is the
+  official redistributable (import lib + headers + DLL), pinned by hash per
+  GOAL.md risk #10.
+
+## Lua 5.4.9 (Windows static build)
+
+- Source URL: https://www.lua.org/ftp/
+- Release: `lua-5.4.9`
+- Tarball: https://www.lua.org/ftp/lua-5.4.9.tar.gz
+- Tarball sha256: `2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6`
+- Extracted: 2026-09-11
+- What is vendored: the core C sources (`src/*.c` minus `lua.c`, `luac.c`,
+  `onelua.c`) into `vendor/lua-5.4.9/src/`, and all `src/*.h` headers into
+  `vendor/lua-5.4.9/include/lua5.4/` — the `lua5.4/` directory level keeps
+  src/editor/extensions.zig's `@cInclude("lua5.4/lua.h")` identical to the
+  Linux system layout. The MIT-style upstream license is in the tarball's
+  `COPYRIGHT` (per-file headers).
+- Built by: build.zig coreModule on Windows — every core TU with `-std=c11`,
+  statically linked into nitro. On Linux the system `liblua5.4` is used and
+  these sources are untouched.
+- Why vendored: no system Lua package exists on Windows hosts; pinned by hash
+  per GOAL.md risk #10.

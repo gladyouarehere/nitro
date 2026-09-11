@@ -432,7 +432,13 @@ fn boundaryAtOrBefore(document: []const u8, offset: usize) usize {
     return at;
 }
 
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
 fn sleepMs(ms: usize) void {
+    if (@import("builtin").os.tag == .windows) {
+        Sleep(@intCast(ms));
+        return;
+    }
     var req: std.os.linux.timespec = .{
         .sec = @intCast(ms / std.time.ms_per_s),
         .nsec = @intCast((ms % std.time.ms_per_s) * std.time.ns_per_ms),

@@ -8,3 +8,4 @@ node_modules/
 *.nitro-wal
 *.nitro-wal.tmp-*
 *.nitro-tmp-*
+.downloads/

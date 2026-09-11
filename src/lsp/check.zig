@@ -3,6 +3,8 @@ const std = @import("std");
 const extensions = @import("../editor/extensions.zig");
 const client_mod = @import("client.zig");
 
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, expect_diagnostics: bool) !void {
     var runtime = try extensions.Runtime.initWithConfig(allocator, false);
     defer runtime.deinit();
@@ -61,8 +63,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, expect_di
             std.debug.print("PASS {s}: initialize -> open -> {s} -> close\n", .{ language.name, if (expect_diagnostics) "diagnostics -> change -> diagnostics cleared" else "hover response" });
             return;
         }
-        var pause: std.os.linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
-        _ = std.os.linux.nanosleep(&pause, null);
+        if (@import("builtin").os.tag == .windows) {
+            Sleep(10);
+        } else {
+            var pause: std.os.linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+            _ = std.os.linux.nanosleep(&pause, null);
+        }
     }
     std.debug.print("FAIL {s}: initialized={} feature={} cleared={}\n", .{ language.name, initialized, got_feature, cleared });
     return error.LanguageServerTimedOut;

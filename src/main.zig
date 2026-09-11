@@ -72,17 +72,24 @@ fn isLoginProvider(name: []const u8) bool {
 fn runAuthSidecar(init: std.process.Init, command: []const u8, provider: ?[]const u8) !void {
     const executable_dir = try std.process.executableDirPathAlloc(init.io, init.gpa);
     defer init.gpa.free(executable_dir);
-    const sidecar_path = try std.fs.path.join(init.gpa, &.{ executable_dir, "sidecar" });
-    defer init.gpa.free(sidecar_path);
+    const sidecar_basename = if (@import("builtin").os.tag == .windows) "sidecar.exe" else "sidecar";
+    const sidecar_path = try std.fs.path.join(init.gpa, &.{ executable_dir, sidecar_basename });
 
-    var child_environ = std.process.Environ.Map.init(init.gpa);
-    defer child_environ.deinit();
-    try child_environ.putPosixBlock(init.minimal.environ.block.view());
     const argv: []const []const u8 = if (provider) |name|
         &.{ sidecar_path, command, name }
     else
         &.{ sidecar_path, command };
-    var child = try std.process.spawn(init.io, .{ .argv = argv, .environ_map = &child_environ });
+    var child_environ = std.process.Environ.Map.init(init.gpa);
+    defer child_environ.deinit();
+    var spawn_options: std.process.SpawnOptions = .{ .argv = argv };
+    if (@import("builtin").os.tag == .windows) {
+        // A child with no environ_map inherits the parent environment, which
+        // is what the POSIX path below reproduces via the raw block.
+    } else {
+        try child_environ.putPosixBlock(init.minimal.environ.block.view());
+        spawn_options.environ_map = &child_environ;
+    }
+    var child = try std.process.spawn(init.io, spawn_options);
     const term = try child.wait(init.io);
     switch (term) {
         .exited => |code| if (code != 0) std.process.exit(code),
@@ -91,7 +98,8 @@ fn runAuthSidecar(init: std.process.Init, command: []const u8, provider: ?[]cons
 }
 
 pub fn main(init: std.process.Init) !void {
-    var args = init.minimal.args.iterate();
+    var args = try init.minimal.args.iterateAllocator(init.gpa);
+    defer args.deinit();
     _ = args.next(); // program name
     const sub = args.next() orelse {
         _ = try editor.run.run(init.gpa, init.io, .{});
@@ -460,9 +468,16 @@ pub fn main(init: std.process.Init) !void {
         // The sidecar child must see this process's environment (provider
         // API keys): the Io spawn layer hands children an empty environment
         // unless one is installed explicitly.
-        var child_environ = std.process.Environ.Map.init(init.gpa);
+        var child_environ = if (@import("builtin").os.tag == .windows)
+            // Windows native environ is a global block (no .view()); createMap
+            // decodes the process environment on every native OS.
+            try std.process.Environ.createMap(init.minimal.environ, init.gpa)
+        else blk: {
+            var m = std.process.Environ.Map.init(init.gpa);
+            try m.putPosixBlock(init.minimal.environ.block.view());
+            break :blk m;
+        };
         defer child_environ.deinit();
-        try child_environ.putPosixBlock(init.minimal.environ.block.view());
         options.child_environ = &child_environ;
         // RunStats are printed by run() itself on exit.
         _ = try editor.run.run(init.gpa, init.io, options);
