@@ -262,15 +262,105 @@ match).
   block's bytes 32..55 (the three Vulkan pointer slots) are never read by
   the D3D12 shaders and need not be written, but pushing all 14 values keeps
   the CPU packer identical to the Vulkan path.
-- The three tables are bound as ROOT DESCRIPTORS, not descriptor tables:
-  `SetGraphicsRootShaderResourceView(t0 outlines / t1 prepared / t2 jobs)`;
-  compute uses `SetComputeRootShaderResourceView` + `SetComputeRootUnorderedAccessView`.
-  Buffer VA + size; `ByteAddressBuffer`/`RWByteAddressBuffer`/`StructuredBuffer`
-  all bind this way. The RS flags are `DATA_STATIC_WHILE_SET_AT_EXECUTE`
-  hints — safe to rebind per frame/draw.
+- SUPERSEDED by the shipped backend (2026-09-12): root signatures containing
+  SRV/UAV ROOT DESCRIPTORS are rejected by this machine's D3D12 runtime at
+  `CreateRootSignature` (E_NOINTERFACE; standalone C probes on RTX 5070 and
+  WARP, all shape/flag variants). The shipped backend binds the three buffers
+  as DESCRIPTOR TABLES out of one shader-visible CBV/SRV/UAV heap —
+  `SetGraphicsRootDescriptorTable` / `SetComputeRootDescriptorTable` with
+  heap-start + slot offsets, at the same t0/t1/t2/u0 registers. Raw and
+  structured SRV views additionally require the buffer to live in a DEFAULT
+  heap with ALLOW_UNORDERED_ACCESS (an UPLOAD-heap raw view poisons the
+  device), so outlines/mesh-vertices/jobs are DEFAULT-placed and staged with
+  `CopyBufferRegion`. Known issues: §7.
 - The text pipeline's VS reads jobs (t2) and PS reads prepared (t1); outlines
   (t0) is bound for signature uniformity only.
 - `glyph_cs` dispatch: `Dispatch(jobs.count, 1, 1)`, threadgroup 64.
 - The 2D pipelines need no vertex binding for the mesh pass and vice versa —
   the two root signatures are separate PSO-level signatures (14+3 vs 20+1
   root params), mirroring the split Vulkan push blocks.
+
+## 7. Known issues and open work (2026-09-12)
+
+Ordered by how much they matter, not by when they were found. Every "verified
+on this host" claim means Windows 11 build 26200, RTX 5070 (driver 32.0.16.1664)
+and/or WARP — nothing else has ever run this backend.
+
+1. **Input→submit latency is above the Linux reference.** Frame p99 is at par
+   (1.44ms RTX vs 1.29–4.54ms Vulkan ReleaseFast), but input-process→submit
+   p99 measured 5.84–6.01ms over the smoke's small sample window (n=19) versus
+   the Vulkan reference's 1.29–4.54ms over a full 120-sample window. The
+   submit path has not been profiled. Suspicion, not evidence: per-slot fence
+   waits on the compute queue, the waitable-swapchain acquire wait, or
+   command-allocator reset behavior. Needs a ReleaseFast run with the full
+   120-sample window before any conclusion.
+2. **No present-timing equivalent.** Vulkan used `VK_GOOGLE_display_timing`;
+   D3D12 has no wired replacement (candidates: `IDXGISwapChain::GetFrameStatistics`,
+   DXGI_FRAME_STATISTICS, or a PresentMon-style ETW consumer). Submit→photon
+   is therefore vblank-math only, and the overlay correctly labels it an
+   estimate — but the latency MEASUREMENT story that decision #3 rests on has
+   no D3D12 half yet.
+3. **Debug layer not installed on this host.** `D3D12GetDebugInterface`
+   returns 0x887a002d ("Graphics Tools" optional feature absent). All runtime
+   debugging was done without validation message text — the same class of
+   proof as running Vulkan without validation layers. Install Graphics Tools
+   and re-run the smokes once before trusting any future "validation clean"
+   claim.
+4. **Root descriptors rejected by this machine's runtime** (the reason the
+   Vulkan bindless-by-device-address design maps to descriptor tables here).
+   E_NOINTERFACE at `CreateRootSignature`, machine-specific and unexplained.
+   Unverified on any other machine. If a different Windows host accepts them,
+   the tables design still works — no action required, only a lost
+   micro-optimization. If a FUTURE driver version rejects descriptor tables
+   instead, there is no third binding form in the code.
+5. **Frame pacing / idle skipping measured on Vulkan only.** `paceFrame` and
+   the fingerprint skip are backend-independent, but every number in
+   PROGRESS.md (119 fps while typing, 1.2% idle core) is from the Vulkan
+   path. The DXGI mapping (SyncInterval 0 + ALLOW_TEARING, waitable object,
+   MaxFrameLatency 1) has not been through a long interactive session; tearing
+   behavior on displays/without tearing support is untested. DXGI also has no
+   MAILBOX analogue: tearing-off degrades to plain vsync (SyncInterval 1),
+   never to "replace the pending frame".
+6. **Resize path unexercised.** The swapchain-rebuild-on-resize machinery
+   exists (mirroring vulkan.zig) but no smoke resized a window. Vulkan's
+   "resize = one allowed stutter" is unproven on D3D12; so is per-monitor-DPI
+   (HIGH_PIXEL_DENSITY) behavior on Windows.
+7. **HDR display-side proof missing** (same debt as the Vulkan port): the
+   negotiation, colour space and `SetHDRMetaData` run, but both displays here
+   stayed in SDR mode. Additionally, `--hdr auto` on an SDR desktop negotiates
+   scRGB and lets DWM tone-map — visually unverified (over-bright expected,
+   same caveat as the Vulkan auto path). HDR10/PQ remains deliberately not a
+   direct path (hardware blending would run in PQ space).
+8. **IME (risk #9) unverified on Windows.** SDL text-event plumbing is
+   compiled, but Windows IME (TSF) composition, candidate-window positioning
+   and dead keys have never been exercised. This is where hand-rolled editors
+   quietly rot — same standing mitigation as the fcitx5 item.
+9. **Credential privacy is weaker on Windows.** The auth store's
+   `privatePermissions()` returns `.default_file` on Windows (the mode-0600
+   guarantee is a POSIX mode bit). A Windows port should restrict the ACL
+   (owner-only DACL) or document the difference loudly. Unrestricted-until-
+   someone-notices is not a security posture.
+10. **Grammar packs and LSP unverified on Windows.** Runtime-dlopen'd
+    tree-sitter grammars resolve to `%LOCALAPPDATA%\nitro\tree-sitter\*.dll`
+    and degrade to plain text when missing (C highlighting is compiled in and
+    works); `tools/lsp/install.sh` is bash; no Windows language server has
+    been driven through `lsp-check`.
+11. **AI streaming + persistence flows unexercised on D3D12.** The
+    `--stream`/`--edit`/`morph`/`ghost`/`stream` demos and the explicit-save /
+    external-write-follow / WAL-recovery paths are Windows-guarded and unit-
+    tested, but no end-to-end D3D12 run has driven a streamed AI edit with
+    animation, a window resize, or an external rewrite of an open file.
+12. **Maintenance debt: hand-pinned COM declarations.** This host's
+    out-of-process translate-c crashes translating d3d12.h (access violation;
+    zig 0.16.0 toolchain bug — SDL3 headers translate fine), so dx12.zig
+    carries a hand-pinned namespace of ~600 declarations with hand-verified
+    GUIDs and vtables. Adding a new D3D12/DXGI API means extending that
+    namespace manually and checking every struct layout against the SDK
+    headers on disk. When zig 0.16.x fixes the translate-c crash, the pinned
+    namespace can be regenerated from @cImport.
+13. **Test coverage gap on Windows.** 33 tests SKIP on Windows (POSIX mode
+    bits, `/bin/cat` spawn, symlink refusal). None of them have Windows-
+    equivalent replacements: file-permission semantics, symlink handling and
+    the cross-platform spawn path are untested there. A Windows CI host would
+    also currently be the only machine able to run `zig build test` for the
+    D3D12 tree.

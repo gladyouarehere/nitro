@@ -149,6 +149,31 @@
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
 
+## 2026-09-12 — Windows/D3D12 known-issues documentation pass
+- Phase: Windows port follow-up — Goal: requested directly ("write everything in the documentation the problems with dx12 still to solve etc")
+- Did: wrote the open-problems inventory into all three documentation homes:
+  `src/gpu/shaders/D3D12-NOTES.md` §7 (13 ranked items with evidence) and a
+  corrected §6 (the root-descriptor binding note is superseded — the shipped
+  backend binds descriptor tables out of one shader-visible heap, DEFAULT-heap
+  staging required for raw/structured SRVs); GOAL.md gained a "Verification
+  debt — Windows/D3D12 port" subsection with the headline items; AGENTS.md and
+  DEPENDENCIES.md already carry the Windows build recipe from the previous
+  entry. Headline items: input→submit p99 gap (5.84–6.01ms vs 1.29–4.54ms
+  reference, submit path unprofiled), no present-timing API (submit→photon
+  stays an estimate), debug layer absent on this host (no validation
+  messages), machine-specific rejection of root descriptors, Vulkan-only
+  pacing/idle/resize numbers, TSF IME untested, Windows auth-store privacy
+  gap (no owner-only ACL), grammar packs + LSP + AI streaming flows
+  unexercised on D3D12, 33 POSIX-only test skips without Windows equivalents,
+  hand-pinned COM declarations as maintenance debt pending a translate-c fix.
+- Changed/deleted: `src/gpu/shaders/D3D12-NOTES.md`, `GOAL.md`, `PROGRESS.md`.
+- Verified: doc-only change — no code paths touched; the §6 rewrite is
+  anchored in the shipped dx12.zig behavior and the C-probe evidence from the
+  same day.
+- Notes/deviations: none — the D3D12 runtime's root-descriptor rejection and
+  the CreateSwapChainForHwnd queue-pDevice requirement remain
+  machine-specific observations, not upstream-confirmed behavior.
+
 ## 2026-09-12 — REVISION + Windows port: native build, D3D12 renderer backend
 - Phase: outside the numbered roadmap — Goal: requested directly ("i want to make this editor running on windows too, so we need a dx12 backend"). REVISION rationale: GOAL.md's non-goals said "macOS/Windows ports (renderer seam + SDL3_gpu fallback slot exist for the day this changes)"; the user invoked exactly that seam for Windows. The seam decision (decision #3) held — the port is a new backend behind `gpu/root.zig`, not a rewrite; only the renderer swaps.
 - Did: native Windows build (x86_64-windows-msvc default on Windows hosts; Linux glibc-2.43 pin untouched) with vendored SDL3 3.4.14 win64 devel + Lua 5.4.9 (static, 32 TUs) and the same tree-sitter/stb TUs as Linux; comptime renderer seam in `gpu/root.zig` (dx12 on Windows / vulkan on Linux) over shared `gpu/types.zig`; complete D3D12 backend `src/gpu/dx12.zig` (~5.6k lines) mirroring vulkan.zig: debug layer, adapter pick + `NITRO_D3D12_WARP=1` software device, flip-model swapchain (waitable, MaxFrameLatency 1, SyncInterval 0 + ALLOW_TEARING where supported), SDR = B8G8R8A8_UNORM + RGB_FULL_G22_NONE_P709 + in-shader sRGB encode (`*_srgb.cso`), HDR = R16G16B16A16_FLOAT + scRGB + SetHDRMetaData, direct + COMPUTE queues with per-slot fence waits (compute/graphics overlap preserved), one shader-visible CBV/SRV/UAV heap with descriptor-table bindings (root descriptors are rejected by this machine's D3D12 runtime — verified with standalone C probes), committed .cso blobs compiled by SDK dxc (SM 6.3, signed), analytic glyph compute prepass on the compute queue, frozen 20-byte Vertex input layout, mesh pipeline D32_FLOAT reverse-Z GREATER CW-front, occlusion + timestamp queries resolved into per-frame readback for the same analytic/scene stats, capture via pre-Present placed-footprint readback copy, device-loss recovery (device-scoped recreate, re-upload, `device_lost_recoveries++`, `error.DeviceLost`) with the NITRO_FAULT_DEVICE_LOST/SITE/REPEAT fault injector ported semantics-exact. Windows runtime guards: fonts (Segoe/Cascadia/Consolas), %APPDATA%/%LOCALAPPDATA% config + server-bin paths, Win32 Sleep/WriteFile/ReadFile/WaitForSingleObject/shutdown externs, UCRT `_access`, per-process environ maps for the sidecar child. Fixed on the way: a QPC→ns overflow after ~30 min uptime (4 copies), zig 0.16 std bugs hit on Windows (dirOpenFileWtf16 opens `follow_symlinks=false` handles ASYNCHRONOUS while reporting nonblocking=false — persistence now corrects the flag; write-only temp opens break stat → WAL temps open read+write; AFD socket handles have NO winsock readiness API — sidecar fake-server accept loop is blocking with a wake-connect shutdown, OAuth callback waits via a bounded helper-thread accept), picker paths normalized to `/` on Windows.

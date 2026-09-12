@@ -278,6 +278,39 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [ ] Golden-frame visual regression in the test suite — `--capture` now makes this possible and
       nothing uses it yet; every visual claim is checked by hand at the time it is made
 
+### Verification debt — Windows/D3D12 port (2026-09-12)
+
+The D3D12 backend renders and verifies end to end on ONE machine (Windows 11
+26200, RTX 5070 driver 32.0.16.1664, plus WARP). Full detail per item:
+`src/gpu/shaders/D3D12-NOTES.md` §7. The headline items:
+
+- [ ] Input→submit p99 above the Linux reference (5.84–6.01ms, n=19 vs
+      1.29–4.54ms at 120 samples): submit path unprofiled; measure ReleaseFast
+      with the full window before concluding
+- [ ] No present-timing API wired (no `GetFrameStatistics`/ETW analogue of
+      `VK_GOOGLE_display_timing`) — submit→photon stays an estimate
+- [ ] Debug layer unavailable on this host ("Graphics Tools" absent) — every
+      runtime claim so far is validation-layer-less
+- [ ] Root descriptors rejected by this runtime (E_NOINTERFACE, probed) —
+      descriptor tables are the shipped binding; behavior on other
+      machines/drivers unknown in both directions
+- [ ] Frame pacing / idle-skip numbers are Vulkan-only; DXGI has no MAILBOX
+      analogue (tearing-off degrades to vsync); resize path unexercised;
+      per-monitor DPI unverified
+- [ ] IME (TSF) composition, candidate positioning, dead keys — untested
+- [ ] Auth-store privacy is `.default_file` on Windows (no owner-only ACL) —
+      the mode-0600 guarantee is POSIX-only
+- [ ] Grammar packs (dlopen .dll), `tools/lsp/install.sh` (bash), LSP servers
+      — none driven on Windows; C highlighting (compiled-in tree-sitter)
+      works
+- [ ] AI streaming demos, explicit-save/WAL recovery, external-write follow —
+      unit-tested but never driven end to end on D3D12
+- [ ] 33 tests SKIP on Windows (POSIX mode bits, `/bin/cat`, symlink refusal)
+      with no Windows-equivalent replacements; only one Windows host exists
+- [ ] Display-side HDR (shared with the Vulkan debt above): negotiation and
+      metadata run; nothing has been SEEN in HDR; `--hdr auto` on an SDR
+      desktop tone-maps scRGB via DWM, visually unverified
+
 ## Non-goals (until further notice)
 
 - macOS port (the Windows port shipped 2026-09-12 behind the `gpu/root.zig` seam with a raw D3D12
