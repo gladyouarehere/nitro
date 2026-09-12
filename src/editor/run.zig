@@ -102,12 +102,13 @@
 //!    selected. While open the bar owns the keyboard, one notch below the
 //!    picker, and its open/query/count state rides the frame summary.
 //!
-//! 9. Latency overlay (risk #4 honesty): rolling 120-frame ring of full
-//!    frame times (p50/p99/max) and an input-process->submit window recorded
-//!    ONLY on frames whose pump appended >= 1 event. Its start is taken after
-//!    the SDL pump and its endpoint is the successful vkQueueSubmit return.
-//!    The photon number is pure vblank estimation — 1/vsync_hz minus the
-//!    measured acquire wait, floored at 0 — and is labeled "est".
+//! 9. Latency overlay (risk #4 honesty): rolling 120-frame rings of full
+//!    frame times (p50/p99/max) and event-bearing input-process->submit
+//!    samples. The input start is taken after the SDL pump and its endpoint
+//!    is the successful renderer submit return. Photon timing uses the
+//!    renderer's DXGI/Vulkan display sample when one is available; otherwise
+//!    it is pure vblank estimation — 1/vsync_hz minus measured acquire wait,
+//!    floored at 0 — and is labeled "est".
 //! 10. Renderer.draw dispatches visible outline preparation on compute, then
 //!    renders exact analytic coverage (resize -> explicit recreate; device loss
 //!    -> the renderer recovers internally, drops the frame, and re-uploads the
@@ -352,6 +353,15 @@ pub const RunStats = struct {
     input_sample_count: u64,
     /// Display refresh used for the photon estimate.
     vsync_hz: f32,
+    /// Measured submit→display-sync p99 over the rolling window
+    /// (D3D12 GetFrameStatistics) and how many samples it holds. Zero
+    /// samples keep the stats line unchanged for hosts without present
+    /// statistics.
+    photon_sync_p99_ns: u64 = 0,
+    photon_sync_samples: u64 = 0,
+    /// Presents whose statistics arrived unusable or skipped (no
+    /// measurement exists for them).
+    photon_sync_misses: u64 = 0,
     /// Completed device-loss recoveries (destroy + re-init) the renderer
     /// performed this session — risk #5 evidence. Zero unless the driver
     /// reset or the fault injector fired.
@@ -1229,15 +1239,19 @@ pub const ScriptAction = union(enum) {
     key: harness_mod.InputEvent,
     /// One codepoint of typed text, borrowed from the script string.
     text: []const u8,
+    /// Window resize to the given point size — the scripted way to drive the
+    /// swapchain-rebuild path (SDL queues a size-changed event the next pump
+    /// picks up; draw rebuilds the swapchain before rendering).
+    resize: [2]u32,
     /// An idle frame — lets animations settle between actions.
     wait,
 };
 
 /// Parses a `--script` specification: `|`-separated tokens, where `type:TEXT`
 /// types TEXT one codepoint per frame, `wait` idles a frame, `wait:N` idles N,
-/// and anything else is a key name (`enter`, `C-s`, `M-x`). Returns actions in
-/// order, one per frame. The returned slice borrows `spec`.
-///
+/// `resize:WxH` resizes the window, and anything else is a key name (`enter`,
+/// `C-s`, `M-x`). Returns actions in order, one per frame. The returned slice
+/// borrows `spec`.
 /// `bindings` are the extension keybinds, consulted first exactly as `pump`
 /// does, so a scripted key reaches whatever the user's config bound it to.
 pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8, bindings: []const platform_mod.Binding) ![]ScriptAction {
@@ -1261,6 +1275,15 @@ pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8, bindings: []c
             const count = std.fmt.parseInt(u32, token["wait:".len..], 10) catch
                 return error.InvalidScript;
             for (0..count) |_| try actions.append(allocator, .wait);
+            continue;
+        }
+        if (std.mem.startsWith(u8, token, "resize:")) {
+            const size_spec = token["resize:".len..];
+            const sep = std.mem.indexOfScalar(u8, size_spec, 'x') orelse return error.InvalidScript;
+            const w = std.fmt.parseInt(u32, size_spec[0..sep], 10) catch return error.InvalidScript;
+            const h = std.fmt.parseInt(u32, size_spec[sep + 1 ..], 10) catch return error.InvalidScript;
+            if (w == 0 or h == 0) return error.InvalidScript;
+            try actions.append(allocator, .{ .resize = .{ w, h } });
             continue;
         }
         if (std.mem.eql(u8, token, "wait")) {
@@ -1992,7 +2015,32 @@ pub fn formatFrameLine(buf: []u8, p50_ns: u64, p99_ns: u64, max_ns: u64) []const
     }) catch buf[0..0];
 }
 
-pub fn formatInputLine(buf: []u8, p99_ns: u64, sample_count: u64, photon_ms: f32, hz: f32) []const u8 {
+pub fn formatInputLine(
+    buf: []u8,
+    p99_ns: u64,
+    sample_count: u64,
+    photon_ms: f32,
+    hz: f32,
+    measured_photon_ns: u64,
+    measured_samples: u64,
+) []const u8 {
+    // A measured submit→photon (present statistics) outranks the vblank
+    // estimate; the estimate exists for hosts that cannot measure and is
+    // always labeled est.
+    if (measured_samples > 0 and measured_photon_ns > 0) {
+        if (sample_count == 0) {
+            return std.fmt.bufPrint(
+                buf,
+                "input-process->submit p99 n/a (n=0) | photon {d:.2}ms (measured, n={d})",
+                .{ nsToMs(measured_photon_ns), measured_samples },
+            ) catch buf[0..0];
+        }
+        return std.fmt.bufPrint(
+            buf,
+            "input-process->submit p99 {d:.2}ms (measured, n={d}) | photon {d:.2}ms (measured, n={d})",
+            .{ nsToMs(p99_ns), sample_count, nsToMs(measured_photon_ns), measured_samples },
+        ) catch buf[0..0];
+    }
     if (sample_count == 0) {
         return std.fmt.bufPrint(buf, "input-process->submit p99 n/a (n=0) | photon ~{d:.2}ms (est @ {d:.0}Hz)", .{
             photon_ms, hz,
@@ -2034,6 +2082,22 @@ pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
     // invocation's line is byte-identical to what it was before staging
     // existed. A truncated tail keeps the head rather than losing the line.
     var end = head.len;
+    if (stats.photon_sync_samples != 0) {
+        const tail = std.fmt.bufPrint(
+            buf[end..],
+            " photon_measured p99={d:.2}ms(n={d})",
+            .{ nsToMs(stats.photon_sync_p99_ns), stats.photon_sync_samples },
+        ) catch return buf[0..end];
+        end += tail.len;
+        if (stats.photon_sync_misses != 0) {
+            const miss_tail = std.fmt.bufPrint(
+                buf[end..],
+                " missed={d}",
+                .{stats.photon_sync_misses},
+            ) catch return buf[0..end];
+            end += miss_tail.len;
+        }
+    }
     if (stats.analytic_curves != 0) {
         const compute_avg = if (stats.analytic_gpu_samples == 0)
             0
@@ -2813,6 +2877,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var previous_animation_ns = blink_reset_ns;
     var frame_ring: LatencyRing = .{};
     var input_ring: LatencyRing = .{};
+    // Measured submit→display-sync samples (present statistics) and the
+    // newest value the overlay shows. D3D12 feeds this via GetFrameStatistics;
+    // a backend without present statistics leaves the ring empty and the
+    // overlay on the labeled estimate.
+    var photon_ring: LatencyRing = .{};
+    var last_photon_ns: u64 = 0;
+    var photon_samples_seen: u64 = 0;
+    var photon_scratch: [latency_window]u64 = undefined;
     var meter: InputProcessSubmitMeter = .{};
     var scratch: [latency_window]u64 = undefined;
     var persistence_warning_reported = false;
@@ -2867,6 +2939,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         allocator,
                         try platform_mod.insertTextEvent(allocator, &text_buf, text),
                     ),
+                    .resize => |size| {
+                        _ = platform_mod.c.SDL_SetWindowSize(
+                            sdlWindow(&platform),
+                            @intCast(size[0]),
+                            @intCast(size[1]),
+                        );
+                    },
                     .wait => {},
                 }
                 script_cursor += 1;
@@ -4809,6 +4888,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 @intCast(input_ring.len),
                 photonEstimateMs(vsync_hz, last_stats.acquire_wait_ns),
                 vsync_hz,
+                last_photon_ns,
+                @intCast(photon_ring.len),
             )),
         };
         for (overlay_lines, 0..) |line, i| {
@@ -4926,11 +5007,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
 
         // -- 11. measure ----------------------------------------------------
-        const submit_end_ns = renderer.stats().submit_end_ns;
+        const frame_stats = renderer.stats();
+        const submit_end_ns = frame_stats.submit_end_ns;
         const frame_end = nowNs(io);
         frames += 1;
         frame_ring.record(frame_end - frame_start);
         if (meter.onSubmit(submit_end_ns)) |delta| input_ring.record(delta);
+        // Fresh measured submit→photon: the renderer keeps the newest value
+        // sticky and bumps a cumulative counter; the counter delta is the
+        // one-sample-per-measurement record trigger.
+        if (frame_stats.present_sync_samples != photon_samples_seen) {
+            photon_samples_seen = frame_stats.present_sync_samples;
+            if (frame_stats.present_sync_ns != 0) {
+                photon_ring.record(frame_stats.present_sync_ns);
+                last_photon_ns = frame_stats.present_sync_ns;
+            }
+        }
 
         // Pace the next frame to the display. MAILBOX never blocks the
         // presenter, so an animation — a moving caret, a blink, an insert
@@ -4962,9 +5054,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
 
     const frame_p = ringPercentiles(&frame_ring, &scratch);
     const input_p = ringPercentiles(&input_ring, &scratch);
+    const photon_p = ringPercentiles(&photon_ring, &photon_scratch);
     const analytic = renderer.analyticStats();
     const bindless = renderer.bindlessStats();
     const output = renderer.outputStats();
+    const final_stats = renderer.stats();
     const stats: RunStats = .{
         .frames = frames,
         .frame_p50_ns = frame_p.p50_ns,
@@ -4973,6 +5067,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         .input_process_to_submit_p99_ns = input_p.p99_ns,
         .input_sample_count = @intCast(input_ring.len),
         .vsync_hz = vsync_hz,
+        .photon_sync_p99_ns = photon_p.p99_ns,
+        .photon_sync_samples = @intCast(photon_ring.len),
+        .photon_sync_misses = final_stats.present_sync_misses,
         .device_lost_recoveries = renderer.device_lost_recoveries,
         .captured_frame = captured_frame,
         .stream_revealed_bytes = stream_revealed,
@@ -5796,16 +5893,75 @@ test "overlay lines render exact expected substrings" {
     try testing.expectEqualStrings("frame p50 1.50ms p99 9.99ms max 20.00ms", frame_line);
 
     var input_buf: [128]u8 = undefined;
-    const input_line = formatInputLine(&input_buf, 1_000_000, 7, photonEstimateMs(200.0, 0), 200.0);
+    const input_line = formatInputLine(&input_buf, 1_000_000, 7, photonEstimateMs(200.0, 0), 200.0, 0, 0);
     try testing.expectEqualStrings(
         "input-process->submit p99 1.00ms (measured, n=7) | photon ~5.00ms (est @ 200Hz)",
         input_line,
     );
-    const empty_input_line = formatInputLine(&input_buf, 99_000_000, 0, photonEstimateMs(200.0, 0), 200.0);
+    const empty_input_line = formatInputLine(&input_buf, 99_000_000, 0, photonEstimateMs(200.0, 0), 200.0, 0, 0);
     try testing.expectEqualStrings(
         "input-process->submit p99 n/a (n=0) | photon ~5.00ms (est @ 200Hz)",
         empty_input_line,
     );
+}
+test "the overlay shows a measured photon when present statistics feed it" {
+    var input_buf: [128]u8 = undefined;
+    const line = formatInputLine(&input_buf, 1_000_000, 7, photonEstimateMs(200.0, 0), 200.0, 4_020_000, 113);
+    try testing.expectEqualStrings(
+        "input-process->submit p99 1.00ms (measured, n=7) | photon 4.02ms (measured, n=113)",
+        line,
+    );
+    // Measured photon with no input samples still reports the photon half.
+    const idle = formatInputLine(&input_buf, 0, 0, photonEstimateMs(200.0, 0), 200.0, 4_020_000, 113);
+    try testing.expectEqualStrings(
+        "input-process->submit p99 n/a (n=0) | photon 4.02ms (measured, n=113)",
+        idle,
+    );
+    // A zero newest value (never measured) keeps the estimate labeled est.
+    const est = formatInputLine(&input_buf, 1_000_000, 7, photonEstimateMs(200.0, 0), 200.0, 0, 5);
+    try testing.expectEqualStrings(
+        "input-process->submit p99 1.00ms (measured, n=7) | photon ~5.00ms (est @ 200Hz)",
+        est,
+    );
+}
+
+test "the stats line grows the photon segment only for measured presents" {
+    var stats: RunStats = .{
+        .frames = 360,
+        .frame_p50_ns = 500_000,
+        .frame_p99_ns = 1_190_000,
+        .frame_max_ns = 2_000_000,
+        .input_process_to_submit_p99_ns = 650_000,
+        .input_sample_count = 120,
+        .vsync_hz = 200,
+        .photon_sync_p99_ns = 4_020_000,
+        .photon_sync_samples = 113,
+        .analytic_curves = 100,
+        .analytic_zoom = 1.0,
+        .analytic_gpu_compute_ns = 1,
+        .analytic_gpu_graphics_ns = 1,
+        .analytic_gpu_samples = 1,
+    };
+    var buf: [512]u8 = undefined;
+    const line = formatRunStatsLine(&buf, stats);
+    try testing.expect(std.mem.indexOf(u8, line, " photon_measured p99=4.02ms(n=113)") != null);
+    // The segment sits between the head and the analytic segment.
+    try testing.expect(std.mem.indexOf(u8, line, "photon_measured").? <
+        std.mem.indexOf(u8, line, "analytic_curves").?);
+    stats.photon_sync_misses = 7;
+    const missed = formatRunStatsLine(&buf, stats);
+    try testing.expect(std.mem.indexOf(u8, missed, " photon_measured p99=4.02ms(n=113) missed=7") != null);
+    const none: RunStats = .{
+        .frames = 360,
+        .frame_p50_ns = 500_000,
+        .frame_p99_ns = 1_190_000,
+        .frame_max_ns = 2_000_000,
+        .input_process_to_submit_p99_ns = 650_000,
+        .input_sample_count = 120,
+        .vsync_hz = 200,
+    };
+    const plain = formatRunStatsLine(&buf, none);
+    try testing.expect(std.mem.indexOf(u8, plain, "photon_measured") == null);
 }
 
 test "close protocol exits clean, warns once per generation, discards on repeat" {
@@ -6187,4 +6343,17 @@ test "currentLineRange targets the cursor's line, excluding its newline" {
     try testing.expectEqual(ByteRange{ .start = 0, .end = 0 }, currentLineRange("", 0));
     // A cursor sitting exactly on a newline belongs to the line it ends.
     try testing.expectEqual(ByteRange{ .start = 0, .end = 2 }, currentLineRange("ab\ncd", 2));
+}
+test "parseScript expands wait counts and rejects malformed resize" {
+    // A wait count expands to that many idle frames; resize parses width and
+    // height independently and rejects missing, zero, or non-numeric values.
+    const actions = try parseScript(testing.allocator, "wait:3|resize:900x600", &.{});
+    defer testing.allocator.free(actions);
+    try testing.expectEqual(@as(usize, 4), actions.len);
+    try testing.expectEqual(@as(u32, 900), actions[3].resize[0]);
+    try testing.expectEqual(@as(u32, 600), actions[3].resize[1]);
+    for (actions[0..3]) |action| try testing.expect(std.meta.activeTag(action) == .wait);
+    try testing.expectError(error.InvalidScript, parseScript(testing.allocator, "resize:900", &.{}));
+    try testing.expectError(error.InvalidScript, parseScript(testing.allocator, "resize:0x600", &.{}));
+    try testing.expectError(error.InvalidScript, parseScript(testing.allocator, "resize:axb", &.{}));
 }

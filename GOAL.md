@@ -284,27 +284,37 @@ The D3D12 backend renders and verifies end to end on ONE machine (Windows 11
 26200, RTX 5070 driver 32.0.16.1664, plus WARP). Full detail per item:
 `src/gpu/shaders/D3D12-NOTES.md` §7. The headline items:
 
-- [ ] Input→submit p99 above the Linux reference (5.84–6.01ms, n=19 vs
-      1.29–4.54ms at 120 samples): submit path unprofiled; measure ReleaseFast
-      with the full window before concluding
-- [ ] No present-timing API wired (no `GetFrameStatistics`/ETW analogue of
-      `VK_GOOGLE_display_timing`) — submit→photon stays an estimate
+- [x] Input→submit p99 rechecked with a full window: ReleaseFast 1800-frame
+      typing on RTX 5070 measured frame p99 1.18ms and input-process→submit
+      p99 1.43ms over n=120. The earlier 5.84–6.01ms n=19 result was the
+      cold-start maximum, not a steady-state submit regression; see D3D12-NOTES §7.
+- [ ] Present timing is wired through `GetLastPresentCount` plus
+      `IDXGISwapChainMedia::GetFrameStatisticsMedia`/base
+      `GetFrameStatistics`, but this FLIP_DISCARD runtime supplies DISJOINT or
+      zeroed statistics in most probes. One sample was accepted; stable
+      display-side proof or a PresentMon/ETW path remains.
 - [ ] Debug layer unavailable on this host ("Graphics Tools" absent) — every
       runtime claim so far is validation-layer-less
 - [ ] Root descriptors rejected by this runtime (E_NOINTERFACE, probed) —
       descriptor tables are the shipped binding; behavior on other
       machines/drivers unknown in both directions
-- [ ] Frame pacing / idle-skip numbers are Vulkan-only; DXGI has no MAILBOX
-      analogue (tearing-off degrades to vsync); resize path unexercised;
-      per-monitor DPI unverified
+- [ ] Frame pacing / idle-skip is shared code but not interactively benchmarked
+      on D3D12. `NITRO_D3D12_VSYNC=1` measured 300 frames at p50 4.16ms /
+      p99 4.51ms; default tearing uses the waitable object and SyncInterval 0.
+      DXGI has no MAILBOX analogue; tearing-off degrades to vsync.
+- [x] Resize path exercised with `run --frames 400 --script
+      "wait:30|resize:900x600|wait:120" --capture resize_capture.png`;
+      swapchain rebuilt and the capture was 900x600 (frame p99 1.85ms,
+      max 9.49ms). Per-monitor DPI remains unverified.
 - [ ] IME (TSF) composition, candidate positioning, dead keys — untested
 - [ ] Auth-store privacy is `.default_file` on Windows (no owner-only ACL) —
       the mode-0600 guarantee is POSIX-only
 - [ ] Grammar packs (dlopen .dll), `tools/lsp/install.sh` (bash), LSP servers
       — none driven on Windows; C highlighting (compiled-in tree-sitter)
       works
-- [ ] AI streaming demos, explicit-save/WAL recovery, external-write follow —
-      unit-tested but never driven end to end on D3D12
+- [ ] AI/persistence is only partially driven on D3D12: reviewed `--edit`
+      committed a hunk and file `--save-frame` persisted bytes, while live
+      sidecar/provider, external-write follow, and WAL recovery remain.
 - [ ] 33 tests SKIP on Windows (POSIX mode bits, `/bin/cat`, symlink refusal)
       with no Windows-equivalent replacements; only one Windows host exists
 - [ ] Display-side HDR (shared with the Vulkan debt above): negotiation and

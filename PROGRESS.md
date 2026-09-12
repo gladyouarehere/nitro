@@ -2,16 +2,24 @@
 
 ## Current Status
 
-- **Phase:** 6 — Editor depth (2026-09-09). Search/replace, cursor
-  navigation, file/session resilience, incremental LSP sync, and idle work
-  elimination are now implemented and verified on-device.
-- **Completed this session:** modal `:s` substitution and non-modal `Ctrl+F`
-  find bar; sticky goal-column vertical movement; kernel-validated session-lock
-  re-take; background picker scanning; incremental `textDocument/didChange`;
-  and pre-layout skipping of idle layout/batch work.
+- **Phase:** 6 — Editor depth (2026-09-12). Search/replace, cursor
+  navigation, file/session resilience, incremental LSP sync, idle work
+  elimination, and the Windows/D3D12 renderer follow-up are implemented or
+  explicitly tracked below.
+- **Completed this session:** D3D12 present-statistics plumbing with honest
+  measured/estimated photon labeling; scripted resize coverage; full-window
+  latency recheck; and Windows device-loss, streamed-edit, and explicit-save
+  smokes.
 - **Remaining roadmap items:** the agent workspace view, visual block mode, and
   selection surviving undo. Grid-fitting remains deliberately absent; the
   verification-debt items remain host/display dependent.
+-
+  **Windows/D3D12 status:** input→submit is 1.43ms p99 over n=120 on the
+  reference RTX 5070 smoke; resize and device-loss recovery are verified.
+  DXGI display timing is wired but this runtime supplies too few usable samples
+  for stable photon proof. Graphics Tools, HDR display mode, Windows IME,
+  owner-only auth ACL, Windows LSP/provider flows, and cross-machine coverage
+  remain open.
 - **Working code:** `text/outline.zig` pre-extracts every font line,
   quadratic, and cubic segment once into a flat immutable curve table.
   Shaping returns exact fractional metrics at any scale. The editor emits a
@@ -148,6 +156,35 @@
 
 ## Log
 > Newest first. Append-only — see AGENTS.md rule 5 for entry format. Fix mistakes with a new entry.
+
+## 2026-09-12 — D3D12 latency and presentation verification
+- Phase: Windows/D3D12 port follow-up — Goal: resolve the DX12 open issues
+- Did: profiled the apparent input→submit regression and found the old n=19
+  result was a cold-start percentile artifact; added DXGI present-count stamps
+  with `IDXGISwapChainMedia`/base `GetFrameStatistics` fallback and explicit
+  measured-versus-estimated photon reporting; added scripted resize parsing and
+  smoke coverage.
+- Changed/deleted: `src/gpu/dx12.zig`, `src/gpu/types.zig`,
+  `src/editor/run.zig`, `src/gpu/shaders/D3D12-NOTES.md`, `GOAL.md`, and
+  `PROGRESS.md`.
+- Verified: `zig build` and `zig build -Doptimize=ReleaseFast` exited 0;
+  `zig build test --summary all` passed **413/446** with 33 documented Windows
+  skips; 1800-frame ReleaseFast typing measured frame p99 1.18ms and
+  input-process→submit p99 1.43ms over n=120; `NITRO_D3D12_VSYNC=1` measured
+  300 frames at p50 4.16ms / p99 4.51ms; scripted
+  `wait:30|resize:900x600|wait:120` rebuilt the swapchain and produced a
+  visually verified 900x600 capture (frame p99 1.85ms, max 9.49ms);
+  `NITRO_FAULT_DEVICE_LOST=100` completed with
+  `device_lost_recoveries=1`; reviewed `--edit` completed with
+  `accepted=1` and `arena_growths=0`; file-backed `--save-frame` completed
+  with `explicit_saves=1` and read back 33 saved bytes.
+- Notes/deviations: DXGI media-interface QI was refused for this FLIP_DISCARD
+  swapchain; base statistics returned DISJOINT or zeroed counters in most
+  probes, so the overlay remains an estimate until an accepted sample exists.
+  One file smoke accepted a 10.68ms sample (`n=1`) and reported the remaining
+  unavailable frames as misses. The debug layer still reports 0x887a002d
+  because Graphics Tools is absent; installing that optional feature requires
+  administrator rights.
 
 ## 2026-09-12 — Windows/D3D12 known-issues documentation pass
 - Phase: Windows port follow-up — Goal: requested directly ("write everything in the documentation the problems with dx12 still to solve etc")

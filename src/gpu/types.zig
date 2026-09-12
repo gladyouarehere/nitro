@@ -49,6 +49,17 @@ pub const FrameStats = struct {
     submit_ns: u64,
     /// Monotonic timestamp sampled immediately after submit succeeds.
     submit_end_ns: u64,
+    /// Newest measured submit→display-sync interval, sticky until the next
+    /// measurement replaces it (0 = never measured). D3D12: GetFrameStatistics
+    /// SyncQPCTime minus the recorded submit_end_ns — both endpoints on the
+    /// QPC-derived clock monotonicNowNs produces on Windows. Vulkan leaves 0
+    /// until VK_GOOGLE_display_timing feeds the same seam.
+    present_sync_ns: u64 = 0,
+    /// Cumulative accepted measurements; callers detect freshness by count.
+    present_sync_samples: u64 = 0,
+    /// Stamps skipped past or rejected by the sanity bound — presents for
+    /// which no trustworthy measurement exists.
+    present_sync_misses: u64 = 0,
 };
 
 /// Renderer configuration chosen by the caller before the device exists.

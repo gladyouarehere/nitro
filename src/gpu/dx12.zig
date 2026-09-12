@@ -30,6 +30,11 @@
 //! (DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG) destroys all device-scoped state,
 //! recreates it, and asks the caller to upload immutable outlines again.
 //! NITRO_FAULT_DEVICE_LOST[_SITE/_REPEAT] exercises the same recovery path.
+//! DXGI frame statistics are sampled after Present through
+//! IDXGISwapChainMedia when available, with IDXGISwapChain's
+//! GetFrameStatistics fallback. The runtime may return DISJOINT or no usable
+//! timestamp, so run.zig keeps the photon number explicitly labeled as
+//! measured only when a sample was accepted and otherwise reports vblank math.
 //!
 //! Resources are bound through ONE shader-visible CBV/SRV/UAV descriptor
 //! heap: every buffer a shader reads gets an SRV (or, for the compute
@@ -1909,6 +1914,23 @@ pub const struct_DXGI_FRAME_STATISTICS = extern struct {
     SyncQPCTime: LARGE_INTEGER = @import("std").mem.zeroes(LARGE_INTEGER),
     SyncGPUTime: LARGE_INTEGER = @import("std").mem.zeroes(LARGE_INTEGER),
 };
+/// DXGI 1.3 per-frame composition statistics (IDXGISwapChainMedia::
+/// GetFrameStatisticsMedia — a separate interface QI'd off the swapchain,
+/// NOT a member of IDXGISwapChain3 despite the media-sounding name). Same
+/// sync clock as the base struct plus how the frame was composed.
+pub const struct_DXGI_FRAME_STATISTICS_MEDIA = extern struct {
+    PresentCount: UINT = 0,
+    PresentRefreshCount: UINT = 0,
+    SyncRefreshCount: UINT = 0,
+    SyncQPCTime: LARGE_INTEGER = @import("std").mem.zeroes(LARGE_INTEGER),
+    SyncGPUTime: LARGE_INTEGER = @import("std").mem.zeroes(LARGE_INTEGER),
+    /// DXGI_FRAME_PRESENTATION_MODE (composed=0 / overlay=1 / none=2 /
+    /// composition failure=3).
+    CompositionMode: UINT = 0,
+    ApprovedPresentDuration: UINT = 0,
+};
+
+pub const DXGI_FRAME_STATISTICS_MEDIA = struct_DXGI_FRAME_STATISTICS_MEDIA;
 
 pub const DXGI_FRAME_STATISTICS = struct_DXGI_FRAME_STATISTICS;
 
@@ -2438,6 +2460,27 @@ pub const IDXGISwapChain4Vtbl = struct_IDXGISwapChain4Vtbl;
 pub const struct_IDXGISwapChain4 = extern struct {
     lpVtbl: [*c]IDXGISwapChain4Vtbl = null,
 };
+/// dxgi1_3 media-composition interface (query from any swapchain; see the
+/// IID comment above). GetFrameStatisticsMedia is its only member we call —
+/// it is NOT a member of IDXGISwapChain3, whose vtable ends with
+/// SetColorSpace1/ResizeBuffers1 (a slot confusion here would call
+/// ResizeBuffers1 with media-argument shapes).
+pub const struct_IDXGISwapChainMediaVtbl = extern struct {
+    QueryInterface: ?*const fn (This: [*c]IDXGISwapChainMedia, riid: [*c]const IID, ppvObject: [*c]?*anyopaque) callconv(.c) HRESULT = null,
+    AddRef: ?*const fn (This: [*c]IDXGISwapChainMedia) callconv(.c) ULONG = null,
+    Release: ?*const fn (This: [*c]IDXGISwapChainMedia) callconv(.c) ULONG = null,
+    GetFrameStatisticsMedia: ?*const fn (This: [*c]IDXGISwapChainMedia, stats: [*c]DXGI_FRAME_STATISTICS_MEDIA) callconv(.c) HRESULT = null,
+    SetPresentDuration: ?*const fn (This: [*c]IDXGISwapChainMedia, duration: UINT) callconv(.c) HRESULT = null,
+    CheckPresentDurationSupport: ?*const fn (This: [*c]IDXGISwapChainMedia, desired: UINT, closest_smaller: [*c]UINT, closest_larger: [*c]UINT) callconv(.c) HRESULT = null,
+};
+
+pub const IDXGISwapChainMediaVtbl = struct_IDXGISwapChainMediaVtbl;
+
+pub const struct_IDXGISwapChainMedia = extern struct {
+    lpVtbl: [*c]IDXGISwapChainMediaVtbl = null,
+};
+
+pub const IDXGISwapChainMedia = struct_IDXGISwapChainMedia;
 
 pub const IDXGIFactory5 = struct_IDXGIFactory5;
 
@@ -2766,6 +2809,8 @@ const IID_IDXGISwapChain = guid(0x310d36a0, 0xd2e7, 0x4c0a, 0xaa, 0x04, 0x6a, 0x
 const IID_IDXGISwapChain2 = guid(0xa8be2ac4, 0x199f, 0x4946, 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7);
 const IID_IDXGISwapChain3 = guid(0x94d99bdb, 0xf1f8, 0x4ab0, 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1);
 const IID_IDXGISwapChain4 = guid(0x3d585d5a, 0xbd4a, 0x489e, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb);
+/// From dxgi1_3.h: MIDL_INTERFACE("dd95b90b-f05f-4f6a-bd65-25bfb264bd84").
+const IID_IDXGISwapChainMedia = guid(0xdd95b90b, 0xf05f, 0x4f6a, 0xbd, 0x65, 0x25, 0xbf, 0xb2, 0x64, 0xbd, 0x84);
 const IID_IDXGIOutput = guid(0xae02eedb, 0xc735, 0x4690, 0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa);
 const IID_IDXGIOutput6 = guid(0x068346e8, 0xaaec, 0x4b84, 0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1);
 
@@ -3260,6 +3305,9 @@ const Dev = struct {
     /// GPU timestamp period (ns per tick); 0 disables timestamp evidence.
     timestamp_period_ns: f64 = 0,
 
+    /// Optional dxgi1_3 media-composition interface for present statistics;
+    /// absent when the runtime QI refuses it.
+    media_swapchain: ?*c.IDXGISwapChainMedia = null,
     /// One reusable auto-reset event for all fence waits.
     event: ?*anyopaque = null,
     /// GPU-idle fence for the one-shot wait/capture paths.
@@ -3416,6 +3464,28 @@ pub const scrgb_reference_nits = types.scrgb_reference_nits;
 pub const default_sdr_white_nits = types.default_sdr_white_nits;
 pub const default_text_sharpen = types.default_text_sharpen;
 pub const monotonicNowNs = types.monotonicNowNs;
+/// QPC ticks → nanoseconds on the same domain `types.monotonicNowNs` uses on
+/// Windows (RtlQueryPerformanceCounter-derived): identical integer split, so
+/// a SyncQPCTime and a recorded submit_end_ns are directly subtractable.
+fn qpcTicksToNs(counter: i64, frequency: u64) u64 {
+    if (frequency == 0 or counter <= 0) return 0;
+    const ticks: u64 = @intCast(counter);
+    return (ticks / frequency) * std.time.ns_per_s +
+        (ticks % frequency) * std.time.ns_per_s / frequency;
+}
+
+/// One presented frame awaiting its display-sync statistics: DXGI's own
+/// PresentCount (authoritative even across discarded/failed frames) plus the
+/// submit timestamp the measured photon interval starts from.
+const PresentStamp = struct {
+    count: u64 = 0,
+    submit_end_ns: u64 = 0,
+};
+
+/// Sanity bound for a measured submit→sync interval. DXGI composing out of a
+/// mode change can report QPC values that are not this frame's; anything this
+/// large is corrupt statistics, not latency, and counts as a miss instead.
+const photon_sync_max_ns: u64 = 200 * std.time.ns_per_ms;
 
 pub const Renderer = struct {
     gpa: std.mem.Allocator,
@@ -3474,6 +3544,23 @@ pub const Renderer = struct {
     last_acquire_wait_ns: u64 = 0,
     last_submit_ns: u64 = 0,
     last_submit_end_ns: u64 = 0,
+    /// Measured submit→display-sync interval for the newest completed
+    /// present (GetFrameStatistics SyncQPCTime), sticky until the next
+    /// measurement replaces it; 0 = never measured. Read through stats().
+    present_sync_ns: u64 = 0,
+    /// Cumulative accepted measurements — run.zig detects freshness by count.
+    present_sync_samples: u64 = 0,
+    /// Stamps that were skipped past (stats jumped) or failed the sanity
+    /// bound; no measurement exists for them.
+    present_sync_misses: u64 = 0,
+    /// FIFO of presented frames awaiting their sync statistics. DXGI may
+    /// report statistics several frames late, so retain the complete rolling
+    /// measurement window rather than assuming the one-frame waitable depth.
+    present_stamps: [120]PresentStamp = @splat(.{}),
+    present_stamp_head: u8 = 0,
+    present_stamp_len: u8 = 0,
+    /// QPC frequency captured once (initDevice) for SyncQPCTime conversion.
+    qpc_frequency: u64 = 0,
 
     /// Successfully presented frames since process start; survives a device
     /// loss, and is the "frame N" the fault injector arms against.
@@ -3563,6 +3650,11 @@ pub const Renderer = struct {
         try checkHr(CreateDXGIFactory1(&IID_IDXGIFactory5, @ptrCast(&factory)));
         r.factory = factory;
         // Tearing support decides the present mode (factory-scoped query).
+        // NITRO_D3D12_VSYNC=1 opts out of tearing: SyncInterval 1 presents
+        // and no ALLOW_TEARING flag. It is useful for display-statistics
+        // experiments, but this host may still return DISJOINT or zeroed
+        // statistics; the default tearing path therefore keeps the estimate
+        // until a DXGI sample is actually accepted.
         var tearing: c.BOOL = 0;
         const tearing_hr = factory.?.*.lpVtbl.*.CheckFeatureSupport.?(
             factory.?,
@@ -3570,7 +3662,7 @@ pub const Renderer = struct {
             &tearing,
             @sizeOf(c.BOOL),
         );
-        r.tearing_supported = tearing_hr >= 0 and tearing != 0;
+        r.tearing_supported = tearing_hr >= 0 and tearing != 0 and !envFlag("NITRO_D3D12_VSYNC");
 
         // -- adapter pick -----------------------------------------------
         if (envFlag("NITRO_D3D12_WARP")) {
@@ -3613,6 +3705,9 @@ pub const Renderer = struct {
             .acquire_wait_ns = self.last_acquire_wait_ns,
             .submit_ns = self.last_submit_ns,
             .submit_end_ns = self.last_submit_end_ns,
+            .present_sync_ns = self.present_sync_ns,
+            .present_sync_samples = self.present_sync_samples,
+            .present_sync_misses = self.present_sync_misses,
         };
     }
 
@@ -3906,14 +4001,95 @@ pub const Renderer = struct {
             // frame (the draw-start extent check catches it regardless).
             self.swapchain_dirty = true;
         } else if (pres < 0) {
-
             return mapHrError(pres);
+        } else {
+            // A queued present gets a DXGI-owned count + the submit
+            // timestamp; GetFrameStatistics later names that count with the
+            // QPC instant the frame reached the display (pollPresentStats).
+            self.stampPresent();
         }
 
         self.last_backbuffer_index = image_index;
         self.has_presented_image = true;
         self.frames_presented += 1;
+        self.pollPresentStats();
         self.frame_index = (self.frame_index + 1) % frames_in_flight;
+    }
+    /// Records (GetLastPresentCount, submit_end_ns) for the present that just
+    /// queued. GetLastPresentCount is DXGI's own counter, so it stays correct
+    /// across discards and mode changes that would desync a private counter.
+    fn stampPresent(self: *Renderer) void {
+        const swap = self.dev.swapchain orelse return;
+        var count: c.UINT = 0;
+        if (swap.*.lpVtbl.*.GetLastPresentCount.?(swap, &count) < 0 or count == 0) return;
+        if (self.present_stamp_len == @as(u8, self.present_stamps.len)) {
+            _ = self.popPresentStamp();
+            self.present_sync_misses += 1;
+        }
+        self.present_stamps[(@as(usize, self.present_stamp_head) + @as(usize, self.present_stamp_len)) % self.present_stamps.len] =
+            .{ .count = count, .submit_end_ns = self.last_submit_end_ns };
+        self.present_stamp_len += 1;
+    }
+    fn popPresentStamp(self: *Renderer) ?PresentStamp {
+        if (self.present_stamp_len == 0) return null;
+        const stamp = self.present_stamps[self.present_stamp_head];
+        self.present_stamp_head = @intCast((@as(usize, self.present_stamp_head) + 1) % self.present_stamps.len);
+        self.present_stamp_len -= 1;
+        return stamp;
+    }
+
+    fn pollPresentStats(self: *Renderer) void {
+        if (self.qpc_frequency == 0) return;
+
+        // Media-composition statistics live on the optional dxgi1_3
+        // IDXGISwapChainMedia interface. Plain GetFrameStatistics is the
+        // fallback for runtimes that do not expose the media interface.
+        var present_count: c.UINT = 0;
+        var sync_qpc: i64 = 0;
+        if (self.dev.media_swapchain) |media| {
+            var media_stats: c.DXGI_FRAME_STATISTICS_MEDIA = .{};
+            const media_hr = media.*.lpVtbl.*.GetFrameStatisticsMedia.?(
+                media,
+                &media_stats,
+            );
+            if (media_hr >= 0 and media_stats.PresentCount != 0 and
+                media_stats.SyncQPCTime.QuadPart > 0)
+            {
+                present_count = media_stats.PresentCount;
+                sync_qpc = media_stats.SyncQPCTime.QuadPart;
+            }
+        }
+        if (present_count == 0 or sync_qpc <= 0) {
+            const swap = self.dev.swapchain orelse return;
+            var frame_stats: c.DXGI_FRAME_STATISTICS = .{};
+            const frame_hr = swap.*.lpVtbl.*.GetFrameStatistics.?(swap, &frame_stats);
+            if (frame_hr < 0 or frame_stats.PresentCount == 0 or
+                frame_stats.SyncQPCTime.QuadPart <= 0)
+                return;
+            present_count = frame_stats.PresentCount;
+            sync_qpc = frame_stats.SyncQPCTime.QuadPart;
+        }
+
+        const sync_ns = qpcTicksToNs(sync_qpc, self.qpc_frequency);
+        var matched_ns: u64 = 0;
+        var matched = false;
+        while (self.present_stamp_len > 0) {
+            const stamp = self.present_stamps[self.present_stamp_head];
+            if (stamp.count > present_count) break;
+            if (stamp.count == present_count and !matched) {
+                matched_ns = sync_ns -| stamp.submit_end_ns;
+                matched = true;
+            } else if (stamp.count != present_count) {
+                self.present_sync_misses += 1;
+            }
+            _ = self.popPresentStamp();
+        }
+        if (matched and matched_ns <= photon_sync_max_ns) {
+            self.present_sync_ns = matched_ns;
+            self.present_sync_samples += 1;
+        } else if (matched) {
+            self.present_sync_misses += 1;
+        }
     }
 
     // ------------------------------------------------------------------ //
@@ -4340,6 +4516,10 @@ pub const Renderer = struct {
         // post-recovery compute interval with graphics ticks from the device
         // that was just lost. (Mirror of vulkan.zig.)
         self.previous_graphics = .{ 0, 0 };
+        // A rebuilt swapchain restarts PresentCount at 1: stamps from the
+        // dead swapchain can never be matched again.
+        self.present_stamp_head = 0;
+        self.present_stamp_len = 0;
         self.dev = .{};
         errdefer self.deinitDevice();
         const dev = &self.dev;
@@ -4402,6 +4582,14 @@ pub const Renderer = struct {
             std.time.ns_per_s / @as(f64, @floatFromInt(freq))
         else
             0;
+        // QPC frequency for GetFrameStatistics SyncQPCTime conversion —
+        // one read per device lifetime, shared by every later frame. The Rtl
+        // call returns an NTSTATUS where 0 is success and writes the output
+        // regardless (the same convention types.monotonicNowNs relies on),
+        // so only the value is checked.
+        var qf: std.os.windows.LARGE_INTEGER = undefined;
+        _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&qf);
+        if (qf > 0) self.qpc_frequency = @intCast(qf);
 
         dev.event = CreateEventW(null, 0, 0, null);
         if (dev.event == null) return error.EventCreationFailed;
@@ -4974,6 +5162,17 @@ pub const Renderer = struct {
             dev.swapchain = null;
         }
         dev.swapchain = @ptrCast(sc_base.?);
+        // Best-effort media-composition interface: present statistics live
+        // here (dxgi1_3 IDXGISwapChainMedia), not on IDXGISwapChain3. A
+        // runtime that refuses the QI leaves the measured-photon path
+        // dormant and the overlay on its labeled estimate.
+        var scm: ?*c.IDXGISwapChainMedia = null;
+        if (dev.swapchain.?.*.lpVtbl.*.QueryInterface.?(
+            dev.swapchain.?,
+            &IID_IDXGISwapChainMedia,
+            @ptrCast(&scm),
+        ) >= 0 and scm != null)
+            dev.media_swapchain = scm;
 
         // -- waitable object pacing ---------------------------------------
         var sc4: ?*c.IDXGISwapChain4 = null;
@@ -5134,6 +5333,8 @@ pub const Renderer = struct {
         const dev = &self.dev;
         release(dev.swapchain4);
         dev.swapchain4 = null;
+        release(dev.media_swapchain);
+        dev.media_swapchain = null;
         if (dev.waitable) |waitable| _ = CloseHandle(waitable);
         release(dev.swapchain3);
         dev.swapchain3 = null;

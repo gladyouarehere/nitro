@@ -286,26 +286,31 @@ Ordered by how much they matter, not by when they were found. Every "verified
 on this host" claim means Windows 11 build 26200, RTX 5070 (driver 32.0.16.1664)
 and/or WARP — nothing else has ever run this backend.
 
-1. **Input→submit latency is above the Linux reference.** Frame p99 is at par
-   (1.44ms RTX vs 1.29–4.54ms Vulkan ReleaseFast), but input-process→submit
-   p99 measured 5.84–6.01ms over the smoke's small sample window (n=19) versus
-   the Vulkan reference's 1.29–4.54ms over a full 120-sample window. The
-   submit path has not been profiled. Suspicion, not evidence: per-slot fence
-   waits on the compute queue, the waitable-swapchain acquire wait, or
-   command-allocator reset behavior. Needs a ReleaseFast run with the full
-   120-sample window before any conclusion.
-2. **No present-timing equivalent.** Vulkan used `VK_GOOGLE_display_timing`;
-   D3D12 has no wired replacement (candidates: `IDXGISwapChain::GetFrameStatistics`,
-   DXGI_FRAME_STATISTICS, or a PresentMon-style ETW consumer). Submit→photon
-   is therefore vblank-math only, and the overlay correctly labels it an
-   estimate — but the latency MEASUREMENT story that decision #3 rests on has
-   no D3D12 half yet.
+1. **Input→submit latency has no steady-state regression on this host.**
+   A ReleaseFast 1800-frame typing smoke filled the 120-sample window:
+   frame p99 1.18ms, input-process→submit p99 1.43ms, `n=120`
+   (Windows 11 26200, RTX 5070). The earlier 5.84–6.01ms result used only
+   `n=19`, so its p99 was the cold-start maximum; a component probe put the
+   first-frame wall cost at 5.56ms while renderer record/submit work stayed
+   sub-millisecond. No submit-path fix was justified by the evidence. Repeat
+   the full-window measurement on another driver before generalizing.
+2. **Present timing is wired but not consistently supplied by this runtime.**
+   After `Present`, the backend records DXGI's `GetLastPresentCount` with the
+   successful submit timestamp, then polls `IDXGISwapChainMedia::
+   GetFrameStatisticsMedia` when QI succeeds and falls back to
+   `IDXGISwapChain::GetFrameStatistics`. Accepted samples are exposed as
+   `photon_measured p99=...`; all other frames retain the explicitly labeled
+   vblank estimate. On this FLIP_DISCARD swapchain the media QI was refused;
+   base statistics returned DISJOINT or zeroed counters in normal and
+   `NITRO_D3D12_VSYNC=1` probes, although one file smoke accepted one sample
+   (`10.68ms`, `n=1`). A stable display-side measurement still needs a
+   compositor/PresentMon ETW proof on a host that supplies the statistics.
 3. **Debug layer not installed on this host.** `D3D12GetDebugInterface`
    returns 0x887a002d ("Graphics Tools" optional feature absent). All runtime
    debugging was done without validation message text — the same class of
    proof as running Vulkan without validation layers. Install Graphics Tools
-   and re-run the smokes once before trusting any future "validation clean"
-   claim.
+   with administrator rights and re-run the smokes before trusting any future
+   "validation clean" claim.
 4. **Root descriptors rejected by this machine's runtime** (the reason the
    Vulkan bindless-by-device-address design maps to descriptor tables here).
    E_NOINTERFACE at `CreateRootSignature`, machine-specific and unexplained.
@@ -313,18 +318,20 @@ and/or WARP — nothing else has ever run this backend.
    the tables design still works — no action required, only a lost
    micro-optimization. If a FUTURE driver version rejects descriptor tables
    instead, there is no third binding form in the code.
-5. **Frame pacing / idle skipping measured on Vulkan only.** `paceFrame` and
-   the fingerprint skip are backend-independent, but every number in
-   PROGRESS.md (119 fps while typing, 1.2% idle core) is from the Vulkan
-   path. The DXGI mapping (SyncInterval 0 + ALLOW_TEARING, waitable object,
-   MaxFrameLatency 1) has not been through a long interactive session; tearing
-   behavior on displays/without tearing support is untested. DXGI also has no
-   MAILBOX analogue: tearing-off degrades to plain vsync (SyncInterval 1),
-   never to "replace the pending frame".
-6. **Resize path unexercised.** The swapchain-rebuild-on-resize machinery
-   exists (mirroring vulkan.zig) but no smoke resized a window. Vulkan's
-   "resize = one allowed stutter" is unproven on D3D12; so is per-monitor-DPI
-   (HIGH_PIXEL_DENSITY) behavior on Windows.
+5. **Frame pacing / idle skipping is code-shared but not interactively
+   benchmarked on D3D12.** The scripted `--frames` path intentionally
+   disables pacing and idle skipping. `NITRO_D3D12_VSYNC=1` exercised the
+   waitable-object SyncInterval-1 mode for 300 frames: frame p50 4.16ms,
+   p99 4.51ms at the reported 240Hz. The default path is SyncInterval 0 +
+   ALLOW_TEARING with MaxFrameLatency 1; tearing-off degrades to plain vsync,
+   never to a MAILBOX replacement. A long interactive Windows session and
+   behavior on displays without tearing support remain open.
+6. **Resize path is verified once; DPI behavior remains open.** The smoke
+   `run --frames 400 --script "wait:30|resize:900x600|wait:120"
+   --capture resize_capture.png` rebuilt the swapchain and produced a
+   900x600 capture. It measured frame p99 1.85ms and max 9.49ms; the one
+   resize rebuild stutter is within the allowed exception. Per-monitor-DPI
+   (`HIGH_PIXEL_DENSITY`) behavior on Windows still needs a real display.
 7. **HDR display-side proof missing** (same debt as the Vulkan port): the
    negotiation, colour space and `SetHDRMetaData` run, but both displays here
    stayed in SDR mode. Additionally, `--hdr auto` on an SDR desktop negotiates
@@ -345,11 +352,15 @@ and/or WARP — nothing else has ever run this backend.
     and degrade to plain text when missing (C highlighting is compiled in and
     works); `tools/lsp/install.sh` is bash; no Windows language server has
     been driven through `lsp-check`.
-11. **AI streaming + persistence flows unexercised on D3D12.** The
-    `--stream`/`--edit`/`morph`/`ghost`/`stream` demos and the explicit-save /
-    external-write-follow / WAL-recovery paths are Windows-guarded and unit-
-    tested, but no end-to-end D3D12 run has driven a streamed AI edit with
-    animation, a window resize, or an external rewrite of an open file.
+11. **AI streaming + persistence is only partially exercised on D3D12.**
+    `--edit "replace dx12 line" --edit-all --edit-decisions ar` ran 1600
+    frames and committed its reviewed hunk (`accepted=1`, arena growth 0).
+    A file-backed `--save-frame` smoke completed with `explicit_saves=1` and
+    read the saved bytes back. The offline `--stream` GPU smoke rendered its
+    18-byte reveal but intentionally ended before commit; the headless
+    `morph`, `ghost`, and `stream` invariants pass. External-write follow,
+    WAL recovery, and a live sidecar/provider request still need a dedicated
+    Windows run.
 12. **Maintenance debt: hand-pinned COM declarations.** This host's
     out-of-process translate-c crashes translating d3d12.h (access violation;
     zig 0.16.0 toolchain bug — SDL3 headers translate fine), so dx12.zig
