@@ -87,13 +87,14 @@ trap 'hyprctl reload >/dev/null 2>&1; hyprctl configerrors >/dev/null 2>&1' EXIT
 # parallel arrays (name + script) instead of one delimiter-ambiguous row. The
 # leading wait in each script covers routing settle: the dispatcher runs on
 # wall time while frames are presented one per ~8.3ms.
-SCENE_NAMES=(editor tree picker search tree_zoom tree_parent tree_forward)
-SCENE_SCRIPTS=("" "wait:200|click:30,148|move:45,170|wait:280" "M-q|wait:600" "M-c|type:gamma|wait:500" "wait:200|click:30,148|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|wait:280" "wait:200|click:87,113|wait:280" "wait:200|click:87,113|wait:100|click:122,113|wait:280")
+SCENE_NAMES=(editor tree tree_header picker search tree_zoom tree_parent tree_forward)
+SCENE_SCRIPTS=("" "wait:200|click:30,148|wait:280|move:45,170|wait:280" "wait:200|click:60,60|wait:480" "M-q|wait:600" "M-c|type:gamma|wait:500" "wait:200|click:30,148|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|C-S-plus|wait:280" "wait:200|click:87,113|wait:280" "wait:200|click:87,113|wait:100|click:122,113|wait:280")
 FRAMES=1400
 CAP=1340
 # Crop below the live performance strip and tabs, down to the clock bar.
-# Include the entire sidebar header and footer so visual checks cover its
-# project identity, controls, expanded directory, hover, and selected file.
+# The main band covers project identity, controls, expanded directories,
+# hover, and selection; the compact tree_header crop covers the top row that
+# now belongs to Explorer alongside the document tabs.
 CROP_W=2560; CROP_H=1434; CROP_X=0; CROP_Y=136
 fail=0
 i=0
@@ -127,18 +128,20 @@ print('%dx%d' % struct.unpack('>II', d[16:24]))")
   fi
   # -strip: ImageMagick embeds per-file creation timestamps in tEXt chunks,
   # which would make byte-identical pixels hash differently every run.
-  crop_y=$CROP_Y; crop_h=$CROP_H
+  crop_x=$CROP_X; crop_y=$CROP_Y; crop_w=$CROP_W; crop_h=$CROP_H
+  # The reclaimed row alongside the document tabs has its own compact golden,
+  # proving the Explorer fills the former dead/decorative cap area without
+  # admitting the live metrics to the main comparison band.
+  if [ "$scene" = tree_header ]; then crop_x=0; crop_y=98; crop_w=280; crop_h=38; fi
   # Ten shared zoom steps reach 68px: the metrics/tabs end at 424 and
   # the clock bar starts at 1494. Keep live text out of this golden too.
   if [ "$scene" = tree_zoom ]; then crop_y=424; crop_h=1070; fi
-  magick "$WORK/run/$scene.png" -strip -crop ${CROP_W}x${crop_h}+${CROP_X}+${crop_y} +repage "$WORK/run/$scene.crop.png"
-  # Mask the blinking document caret in every scene that leaves the
-  # document exposed. Tree focus does not stop the document caret's phase.
+  magick "$WORK/run/$scene.png" -strip -crop ${crop_w}x${crop_h}+${crop_x}+${crop_y} +repage "$WORK/run/$scene.crop.png"
+  # The editor scene deliberately owns focus, so mask its blinking caret.
+  # Tree-focused scenes now verify that the document caret is absent.
   case "$scene" in
-    editor|tree|tree_parent|tree_forward)
+    editor)
       magick "$WORK/run/$scene.crop.png" -fill '#101116' -draw 'rectangle 288,0 299,29' -strip "$WORK/run/$scene.crop.png" ;;
-    tree_zoom)
-      magick "$WORK/run/$scene.crop.png" -fill '#101116' -draw 'rectangle 488,0 529,101' -strip "$WORK/run/$scene.crop.png" ;;
   esac
   if [ "$UPDATE" != 1 ]; then
     mkdir -p "$WORK/fail"; cp "$WORK/run/$scene.crop.png" "$WORK/fail/$scene.crop.png" 2>/dev/null || true

@@ -53,12 +53,24 @@ fi
 passed=0 failed=0 skipped=0 failures=()
 for check in "${checks[@]}"; do
   IFS=: read -r fixture server feature <<<"$check"
+  unavailable=0
+  unavailable_reason=""
   if ! command -v "$server" >/dev/null 2>&1; then
+    unavailable=1
+    unavailable_reason="$server is not installed"
+  # Arch's rust-analyzer launcher can be present while its selected Rust
+  # toolchain is absent.  Treat that the same as any other unavailable server
+  # instead of reporting a misleading editor/LSP failure.
+  elif [[ "$server" == rust-analyzer ]] && ! timeout 3s "$server" --version >/dev/null 2>&1; then
+    unavailable=1
+    unavailable_reason="$server is installed but its Rust toolchain is unavailable"
+  fi
+  if (( unavailable )); then
     if (( strict )); then
-      printf 'FAIL %-12s %s is not installed\n' "$fixture" "$server"
-      failures+=("$fixture ($server missing)"); failed=$((failed + 1))
+      printf 'FAIL %-12s %s\n' "$fixture" "$unavailable_reason"
+      failures+=("$fixture ($unavailable_reason)"); failed=$((failed + 1))
     else
-      printf 'SKIP %-12s %s is not installed\n' "$fixture" "$server"
+      printf 'SKIP %-12s %s\n' "$fixture" "$unavailable_reason"
       skipped=$((skipped + 1))
     fi
     continue

@@ -903,6 +903,13 @@
 
 ## Log
 
+## 2026-09-17 — Include every remaining project change in publication
+- Phase: 6.1 — Goal: publish the complete project worktree
+- Did: corrected the previous publication scope after the user explicitly requested committing every project change. Included the remaining Git housekeeping, LSP/visual scripts, all eight existing screenshot baselines, and the Python/Scheme files alongside the previously committed editor implementation.
+- Changed/deleted: `.gitignore`, `.gitattributes`, `tools/lsp/test.sh`, `tools/visual/regress.sh`, eight `tools/visual/golden/*.png` files, `main.py`, `hello.scm`, `was.scm`, and this log; no files deleted or excluded from the remaining non-ignored project changes.
+- Verified: `git diff --check` — clean; `bash -n tools/lsp/test.sh tools/visual/regress.sh` — passed; `python3 -` syntax/PNG probe — `ast.parse` accepted `main.py`, all eight PNG signatures and IHDR dimensions matched their existing scene sizes. `git ls-remote origin refs/heads/main` — confirmed the configured Codeberg destination still points to `1e42bd0b8e46c6d04bbfd7c34f27348c37526c9c`. The implementation and its dependencies already passed 594 runnable tests and Linux/Windows release builds as recorded below.
+- Notes/deviations: the previous automatic approval review rejected pushing commit `3c072d75` over destination/payload verification; the user subsequently clarified authorization for all project changes, and the configured remote was checked directly before retrying. The screenshot files are committed as they stood; existing stale-golden failures remain documented in the scrolling implementation entry. No code or hot-path changes were introduced during this publication correction.
+
 ## 2026-09-17 — Prepare hover-scrolling fix and its dependencies for publication
 - Phase: 6.1 — Goal: workspace surfaces and language depth
 - Did: fetched `origin/main` and prepared the pointer-scrolling implementation together with its existing source/build dependencies so a clean checkout contains the completion, document-preview, Windows renderer/terminal, startup, and installation code it uses. The user explicitly confirmed including those dependencies.

@@ -8,6 +8,10 @@ node_modules/
 *.nitro-wal
 *.nitro-wal.tmp-*
 *.nitro-tmp-*
-
 # Python tool caches from ruff/black formatting runs.
 .ruff_cache/
+
+# Local dependency/toolchain bootstraps are reproducible downloads, not
+# repository inputs. Redistributable runtime assets live under vendor/.
+.downloads/
+.tools/
