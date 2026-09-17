@@ -49,7 +49,7 @@ pub const Vertex = extern struct {
 /// Pixel-space rectangle, y-down: `x`/`y` top-left, `w`/`h` extents.
 pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
 
-pub const Pipeline = enum { solid, text };
+pub const Pipeline = enum { solid, text, image };
 
 /// One draw call: a coalesced run of quads sharing pipeline and scissor,
 /// drawn as `indices[first_index .. first_index + index_count]`.
@@ -61,7 +61,11 @@ pub const DrawOp = struct {
 };
 
 /// Frozen frame output of `finish`.
+pub const image_capacity_bytes = 16 * 1024 * 1024;
+pub const Image = struct { width: u32, height: u32, pixels: []const u32, id: u64 };
+
 pub const Batch = struct {
+    image: ?Image = null,
     ops: []const DrawOp,
     vertices: []const Vertex,
     indices: []const u16,
@@ -92,6 +96,7 @@ pub const Batcher = struct {
     ops: std.ArrayList(DrawOp) = .empty,
     glyphs: std.ArrayList(GlyphJob) = .empty,
     curve_count: u32 = 0,
+    image_source: ?Image = null,
     scissor_stack: [max_scissor_depth]Rect = undefined,
     scissor_len: usize = 0,
 
@@ -130,6 +135,7 @@ pub const Batcher = struct {
         self.ops.clearRetainingCapacity();
         self.glyphs.clearRetainingCapacity();
         self.curve_count = 0;
+        self.image_source = null;
         self.scissor_len = 0;
         self.op_open = false;
         self.op_pipeline = .solid;
@@ -141,6 +147,15 @@ pub const Batcher = struct {
     /// Solid quad: uv = (0, 0) on every corner.
     pub fn quad(self: *Batcher, r: Rect, color: [4]u8) void {
         self.emit(.solid, r, .{ .u0 = 0, .v0 = 0, .u1 = 0, .v1 = 0 }, color);
+    }
+
+    /// One document bitmap per batch; pixels remain worker-owned through draw.
+    pub fn image(self: *Batcher, r: Rect, source: Image) void {
+        std.debug.assert(source.pixels.len == @as(usize, source.width) * source.height);
+        std.debug.assert(source.pixels.len * 4 + 8 <= image_capacity_bytes);
+        if (self.image_source) |previous| std.debug.assert(previous.id == source.id);
+        self.image_source = source;
+        self.emit(.image, r, .{ .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1 }, .{ 255, 255, 255, 255 });
     }
 
     /// Exact outline instance. Compute transforms its curves once, shared by
@@ -213,6 +228,7 @@ pub const Batcher = struct {
         hashSpan(&hasher, Vertex, self.vertices.items, from.vertices, to.vertices);
         hashSpan(&hasher, u16, self.indices.items, from.indices, to.indices);
         hashSpan(&hasher, GlyphJob, self.glyphs.items, from.glyphs, to.glyphs);
+        if (self.image_source) |source| hasher.update(std.mem.asBytes(&source.id));
         return hasher.final();
     }
 
@@ -272,6 +288,7 @@ pub const Batcher = struct {
         // Flush any coalesced op still open at end of frame.
         self.closeOp();
         const batch: Batch = .{
+            .image = self.image_source,
             .ops = try self.ops.toOwnedSlice(self.allocator),
             .vertices = try self.vertices.toOwnedSlice(self.allocator),
             .indices = try self.indices.toOwnedSlice(self.allocator),
@@ -283,11 +300,12 @@ pub const Batcher = struct {
         self.op_first = 0;
         self.op_index_count = 0;
         self.curve_count = 0;
+        self.image_source = null;
         return batch;
     }
 
     /// The scissor quads emitted right now are clipped by.
-    fn activeScissor(self: *const Batcher) Rect {
+    pub fn activeScissor(self: *const Batcher) Rect {
         return if (self.scissor_len > 0)
             self.scissor_stack[self.scissor_len - 1]
         else
@@ -640,4 +658,20 @@ test "10k quads in one finish: sane counts, no index overflow" {
     // index 39999 — the largest value the u16 batch ever carries.
     try testing.expectEqual(@as(u16, 0), batch.indices[0]);
     try testing.expectEqual(@as(u16, 39_999), batch.indices[batch.indices.len - 1]);
+}
+
+test "document image metadata survives finish and resets for subsequent frames" {
+    var b = Batcher.init(testing.allocator);
+    defer b.deinit();
+    const pixels = [2]u32{ 0xff0000ff, 0xff00ff00 };
+    b.image(.{ .x = 20, .y = 30, .w = 200, .h = 100 }, .{ .width = 2, .height = 1, .pixels = &pixels, .id = 41 });
+    const batch = try b.finish();
+    defer testing.allocator.free(batch.ops);
+    defer testing.allocator.free(batch.vertices);
+    defer testing.allocator.free(batch.indices);
+    defer testing.allocator.free(batch.glyphs);
+    try testing.expectEqual(@as(u64, 41), batch.image.?.id);
+    try testing.expectEqual(Pipeline.image, batch.ops[0].pipeline);
+    try testing.expectEqual([2]f32{ 1, 1 }, batch.vertices[2].uv);
+    try testing.expect(b.image_source == null);
 }

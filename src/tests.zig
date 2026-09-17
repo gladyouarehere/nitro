@@ -10,6 +10,7 @@ test {
     _ = @import("text/root.zig");
     _ = @import("ui/root.zig");
     _ = @import("editor/root.zig");
+    _ = @import("editor/lsp_completion.zig");
     _ = @import("lsp/root.zig");
     _ = @import("ai/root.zig");
     _ = @import("ai/client.zig");

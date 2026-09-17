@@ -905,6 +905,12 @@ fn openRegularFile(io: std.Io, path: []const u8) !std.Io.File {
         .allow_directory = false,
         .follow_symlinks = false,
     });
+    // zig 0.16.0 std bug (Io/Threaded.zig dirOpenFileWtf16): with
+    // follow_symlinks=false the NT handle is opened .IO = .ASYNCHRONOUS but
+    // the File is reported nonblocking=false, so a synchronous read returns
+    // PENDING and hits `unreachable`. The handle IS asynchronous — record it
+    // so reads take the APC path.
+    if (builtin.os.tag == .windows) file.flags.nonblocking = true;
     errdefer file.close(io);
     const stat = try file.stat(io);
     if (stat.kind != .file) return error.UnsupportedSourceType;
@@ -1081,16 +1087,19 @@ fn requireSourceUnchanged(
 }
 
 fn privatePermissions() std.Io.File.Permissions {
+    if (@import("builtin").os.tag == .windows) return .default_file;
     if (std.posix.mode_t != u0) return .fromMode(0o600);
     return .default_file;
 }
 
 fn restrictedWalPermissions(source: std.Io.File.Permissions) std.Io.File.Permissions {
+    if (@import("builtin").os.tag == .windows) return source;
     if (std.posix.mode_t != u0) return .fromMode(source.toMode() & 0o600);
     return source;
 }
 
 fn permissionsWithoutPrivilegeBits(source: std.Io.File.Permissions) std.Io.File.Permissions {
+    if (@import("builtin").os.tag == .windows) return source;
     if (std.posix.mode_t != u0)
         return .fromMode(source.toMode() & ~@as(std.posix.mode_t, 0o6000));
     return source;
@@ -1101,6 +1110,11 @@ fn restrictExistingWal(
     wal_path: []const u8,
     permissions: std.Io.File.Permissions,
 ) !void {
+    // On Windows the requested permissions ARE the source's (the
+    // restrictedWalPermissions guard above passes them through; NT ACLs have
+    // no mode bits to narrow), and narrowing needs WRITE_DAC on a read-only
+    // handle — an API-level failure for a semantic no-op. Skip it.
+    if (@import("builtin").os.tag == .windows) return;
     var wal = openRegularFile(io, wal_path) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
@@ -1153,6 +1167,7 @@ fn writeSyncedTemp(
 ) !FileIdentity {
     const cwd = std.Io.Dir.cwd();
     var file = try cwd.createFile(io, tmp_path, .{
+        .read = true,
         .exclusive = true,
         .permissions = permissions,
     });
@@ -1172,6 +1187,7 @@ fn writeSourceTemp(
 ) !FileIdentity {
     const cwd = std.Io.Dir.cwd();
     var file = try cwd.createFile(io, tmp_path, .{
+        .read = true,
         .exclusive = true,
         .permissions = privatePermissions(),
     });
@@ -1218,7 +1234,13 @@ fn syncParent(io: std.Io, path: []const u8) !void {
     };
 }
 
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
 fn sleepNs(ns: u64) void {
+    if (builtin.os.tag == .windows) {
+        Sleep(@intCast(ns / 1_000_000));
+        return;
+    }
     var request: std.os.linux.timespec = .{
         .sec = @intCast(ns / std.time.ns_per_s),
         .nsec = @intCast(ns % std.time.ns_per_s),
@@ -1403,7 +1425,7 @@ test "persistence refuses source and temporary symlinks" {
 }
 
 test "persistence checkpoint preserves source mode" {
-    if (std.posix.mode_t == u0) return error.SkipZigTest;
+    if (@import("builtin").os.tag == .windows or std.posix.mode_t == u0) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1433,7 +1455,7 @@ test "persistence checkpoint preserves source mode" {
 }
 
 test "persistence ownership fallback strips only set-id mode bits" {
-    if (std.posix.mode_t == u0) return error.SkipZigTest;
+    if (@import("builtin").os.tag == .windows or std.posix.mode_t == u0) return error.SkipZigTest;
 
     const group_writable = permissionsWithoutPrivilegeBits(.fromMode(0o640));
     try std.testing.expectEqual(

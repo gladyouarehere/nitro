@@ -15,6 +15,7 @@
 #   glslang              AGENTS.md shader regen (glslangValidator -> pinned .spv)
 #   vulkan-validation-layers  the debug renderer picks the layer up automatically
 #   vulkan-tools         vulkaninfo, for confirming the ICD/driver matrix
+#   libx11/libxext/...   X11 headers plus runtime-loaded backend libraries
 #
 # SDL3, Lua 5.4, tree-sitter and stb_truetype are vendored in vendor/ and
 # compiled by zig; they are not system packages any more.
@@ -52,10 +53,18 @@ readonly ZIG_PREFIX="${ZIG_PREFIX:-$HOME/langs}"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 readonly FONT_PATH='/usr/share/fonts/TTF/DejaVuSans.ttf'
-# Required at runtime. Nothing system-provided is needed to BUILD: SDL3,
-# Lua 5.4, tree-sitter, stb and the Vulkan headers are vendored in vendor/
-# and compiled by zig, and libvulkan.so.1 is dlopened at startup.
+# Required to build and run. SDL3 itself is vendored, but compiling its X11
+# backend needs the X11 extension headers; those same packages provide the
+# libraries SDL dlopens only when the X11 backend is selected.
 readonly -a PKGS_CORE=(
+  poppler # pdfinfo/pdftoppm for native PDF viewing
+  libx11
+  libxext
+  libxcursor
+  libxi
+  libxfixes
+  libxrandr
+  libxss
   ttf-dejavu
 )
 readonly -a PKGS_DEV=(

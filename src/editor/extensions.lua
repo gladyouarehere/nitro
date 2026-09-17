@@ -1,6 +1,13 @@
 -- Public extension API v1. The host calls only protected Lua entry points.
 editor = { api_version = 1, settings = { vim = false, caret_blink = true }, _commands = {}, _bindings = {}, _languages = {}, _events = {} }
-editor._server_bin = (os.getenv("XDG_DATA_HOME") or ((os.getenv("HOME") or "") .. "/.local/share")) .. "/nitro/lsp/node_modules/.bin/"
+-- Data root: XDG on POSIX; %LOCALAPPDATA% on Windows. Lua's package.config
+-- first byte is the platform directory separator, which is the portable way
+-- to tell the two apart.
+if package.config:sub(1, 1) == "\\" then
+  editor._server_bin = (os.getenv("LOCALAPPDATA") or "") .. "/nitro/lsp/node_modules/.bin/"
+else
+  editor._server_bin = (os.getenv("XDG_DATA_HOME") or ((os.getenv("HOME") or "") .. "/.local/share")) .. "/nitro/lsp/node_modules/.bin/"
+end
 local pending = {}
 local function action(kind, text)
   pending[#pending + 1] = { kind = kind, text = text }
@@ -12,7 +19,19 @@ function editor.command(name, callback)
 end
 function editor.bind(keys, command, options)
   assert(type(keys) == "string" and type(command) == "string", "bind(keys, command_name)")
-  editor._bindings[#editor._bindings + 1] = { keys = keys, command = command, mode = (options or {}).mode or "any" }
+  options = options or {}
+  local vim_mode = options.vim_mode or options.mode or "any"
+  if vim_mode == "general" then vim_mode = "any" end
+  local language = options.language or "any"
+  if language == "general" then language = "any" end
+  editor._bindings[#editor._bindings + 1] = {
+    keys = keys,
+    command = command,
+    vim_mode = vim_mode,
+    -- Keep the original field for configs/tools written against API v1.
+    mode = vim_mode,
+    language = language,
+  }
 end
 function editor.on(event, callback)
   assert(event == "file_opened" or event == "file_saved", "unknown event: " .. tostring(event))
@@ -56,7 +75,12 @@ editor.command("split pane horizontal", function() editor.run("split pane horizo
 editor.command("close pane", function() editor.run("close pane") end)
 -- Trusted, explicitly installed local packages. No project directory auto-loading.
 function editor._load_config()
-  local root = os.getenv("XDG_CONFIG_HOME") or ((os.getenv("HOME") or "") .. "/.config")
+  local root
+  if package.config:sub(1, 1) == "\\" then
+    root = os.getenv("APPDATA")
+  else
+    root = os.getenv("XDG_CONFIG_HOME") or ((os.getenv("HOME") or "") .. "/.config")
+  end
   local directory = root .. "/nitro"
   package.path = directory .. "/?.lua;" .. directory .. "/plugins/?.lua;" .. directory .. "/plugins/?/init.lua;" .. package.path
   local path = directory .. "/init.lua"

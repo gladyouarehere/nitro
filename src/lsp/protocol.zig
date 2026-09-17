@@ -89,11 +89,31 @@ pub const CompletionItem = struct {
     kind: ?u8 = null,
     detail: ?[]u8 = null,
     insert_text: ?[]u8 = null, // insertText; callers fall back to label
+    filter_text: ?[]u8 = null,
+    sort_text: ?[]u8 = null,
+    /// Original server order, retained as the final context-aware tie-break.
+    server_rank: u32 = 0,
+    text_edit: ?CompletionTextEdit = null,
 
     pub fn deinit(self: *CompletionItem, gpa: Allocator) void {
         gpa.free(self.label);
         if (self.detail) |d| gpa.free(d);
         if (self.insert_text) |t| gpa.free(t);
+        if (self.filter_text) |t| gpa.free(t);
+        if (self.sort_text) |t| gpa.free(t);
+        if (self.text_edit) |*edit| edit.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+/// The useful subset of CompletionItem.textEdit. InsertReplaceEdit is
+/// normalized to its `replace` range, which is the range Tab must replace.
+pub const CompletionTextEdit = struct {
+    range: Range,
+    new_text: []u8,
+
+    pub fn deinit(self: *CompletionTextEdit, gpa: Allocator) void {
+        gpa.free(self.new_text);
         self.* = undefined;
     }
 };
@@ -146,7 +166,7 @@ pub const Definition = union(enum) {
 };
 
 /// Request kinds the client tracks (used for response correlation).
-pub const Kind = enum { initialize, hover, completion, definition };
+pub const Kind = enum { initialize, hover, completion, definition, references };
 
 pub const FailureReason = enum {
     timeout, // our deadline expired before the response arrived
@@ -177,6 +197,7 @@ pub const Payload = union(enum) {
     hover: ?Hover, // null = well-formed response, server has no hover
     completion: []CompletionItem,
     definition: Definition,
+    references: []Location,
 
     pub fn deinit(self: *Payload, gpa: Allocator) void {
         switch (self.*) {
@@ -189,6 +210,10 @@ pub const Payload = union(enum) {
                 gpa.free(items);
             },
             .definition => |*definition| definition.deinit(gpa),
+            .references => |items| {
+                for (items) |*item| item.deinit(gpa);
+                gpa.free(items);
+            },
         }
         self.* = undefined;
     }
@@ -243,6 +268,9 @@ pub const client_capabilities = .{
             },
         },
         .definition = .{
+            .dynamicRegistration = false,
+        },
+        .references = .{
             .dynamicRegistration = false,
         },
     },
@@ -566,7 +594,7 @@ pub fn parseCompletionItems(gpa: Allocator, result: std.json.Value) ParseError![
         const o = entry.object;
         const label = (try dupString(gpa, o.get("label"))) orelse continue; // required
         errdefer gpa.free(label);
-        var item = CompletionItem{ .label = label };
+        var item = CompletionItem{ .label = label, .server_rank = @intCast(items.items.len) };
         errdefer item.deinit(gpa);
         item.kind = blk: {
             const raw = getInt(o.get("kind")) orelse break :blk null;
@@ -575,9 +603,42 @@ pub fn parseCompletionItems(gpa: Allocator, result: std.json.Value) ParseError![
         };
         item.detail = try dupString(gpa, o.get("detail"));
         item.insert_text = try dupString(gpa, o.get("insertText"));
+        item.filter_text = try dupString(gpa, o.get("filterText"));
+        item.sort_text = try dupString(gpa, o.get("sortText"));
+        if (o.get("textEdit")) |raw_edit| {
+            if (raw_edit == .object) {
+                const edit = raw_edit.object;
+                const range_value = edit.get("replace") orelse edit.get("range");
+                const new_text = edit.get("newText");
+                if (range_value != null and new_text != null and new_text.? == .string) {
+                    item.text_edit = .{
+                        .range = try requiredRange(range_value),
+                        .new_text = try gpa.dupe(u8, new_text.?.string),
+                    };
+                }
+            }
+        }
         try items.append(gpa, item);
     }
     return items.toOwnedSlice(gpa);
+}
+
+/// Parses textDocument/references. The protocol permits null as an empty
+/// result; every returned URI remains owned by the response.
+pub fn parseReferences(gpa: Allocator, result: std.json.Value) ParseError![]Location {
+    if (result == .null) return gpa.alloc(Location, 0);
+    if (result != .array) return error.InvalidLsp;
+    var locations = try gpa.alloc(Location, result.array.items.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (locations[0..initialized]) |*location| location.deinit(gpa);
+        gpa.free(locations);
+    }
+    for (result.array.items) |entry| {
+        locations[initialized] = try parseLocation(gpa, entry);
+        initialized += 1;
+    }
+    return locations;
 }
 /// Parses a successful response body for `kind`. `result` must be the
 /// response object's "result" member.
@@ -590,6 +651,7 @@ pub fn parseSuccessResponse(gpa: Allocator, kind: Kind, id: i64, doc_version: i6
         } },
         .completion => .{ .completion = try parseCompletionItems(gpa, result) },
         .definition => .{ .definition = try parseDefinition(gpa, result) },
+        .references => .{ .references = try parseReferences(gpa, result) },
     };
     return .{ .id = id, .kind = kind, .doc_version = doc_version, .payload = payload };
 }
@@ -715,7 +777,7 @@ test "parseCompletionItems: bare array, wrapped object, item fields" {
     const a = arena.allocator();
 
     const items = try parseCompletionItems(testing.allocator, try parse(a,
-        \\[{"label":"foo","kind":3,"detail":"fn foo()","insertText":"foo"},
+        \\[{"label":"foo","kind":3,"detail":"fn foo()","insertText":"foo","filterText":"f-o-o","sortText":"001","textEdit":{"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}},"newText":"foobar"}},
         \\ {"label":"bar","kind":99},
         \\ {"kind":2,"detail":"no label"}]
     ));
@@ -728,6 +790,12 @@ test "parseCompletionItems: bare array, wrapped object, item fields" {
     try testing.expectEqual(@as(?u8, 3), items[0].kind);
     try testing.expectEqualStrings("fn foo()", items[0].detail.?);
     try testing.expectEqualStrings("foo", items[0].insert_text.?);
+    try testing.expectEqualStrings("f-o-o", items[0].filter_text.?);
+    try testing.expectEqualStrings("001", items[0].sort_text.?);
+    try testing.expectEqual(@as(u32, 0), items[0].server_rank);
+    try testing.expectEqualStrings("foobar", items[0].text_edit.?.new_text);
+    try testing.expectEqual(@as(u32, 1), items[0].text_edit.?.range.start.line);
+    try testing.expectEqual(@as(u32, 5), items[0].text_edit.?.range.end.character);
     try testing.expect(items[1].kind == null); // kind out of range dropped
 
     const wrapped = try parseCompletionItems(testing.allocator, try parse(a, "{\"items\":[{\"label\":\"x\"}]}"));
@@ -736,6 +804,28 @@ test "parseCompletionItems: bare array, wrapped object, item fields" {
         testing.allocator.free(wrapped);
     }
     try testing.expectEqual(@as(usize, 1), wrapped.len);
+}
+
+test "parseReferences owns locations and accepts null" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const locations = try parseReferences(testing.allocator, try parse(a,
+        \\[{"uri":"file:///one.py","range":{"start":{"line":3,"character":4},"end":{"line":3,"character":8}}},
+        \\ {"uri":"file:///two.py","range":{"start":{"line":9,"character":1},"end":{"line":9,"character":5}}}]
+    ));
+    defer {
+        for (locations) |*location| location.deinit(testing.allocator);
+        testing.allocator.free(locations);
+    }
+    try testing.expectEqual(@as(usize, 2), locations.len);
+    try testing.expectEqualStrings("file:///two.py", locations[1].uri);
+    try testing.expectEqual(@as(u32, 9), locations[1].range.start.line);
+
+    const empty = try parseReferences(testing.allocator, .null);
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(@as(usize, 0), empty.len);
 }
 
 test "parseSuccessResponse and parseFailure round trip through client structs" {

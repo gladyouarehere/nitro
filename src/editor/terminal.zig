@@ -5,6 +5,7 @@
 //! nonblocking callbacks; the model only invokes those callbacks from
 //! `pump`/`flushInput`, so a renderer or event loop can choose when work runs.
 const std = @import("std");
+const Scroll = @import("surface_scroll.zig").Scroll;
 
 pub const default_max_tabs: usize = 9;
 pub const default_scrollback_bytes: usize = 64 * 1024;
@@ -180,6 +181,8 @@ pub const Tab = struct {
     line_cells: usize = 0,
     carriage_returned: bool = false,
     scrollback_generation: u64 = 0,
+    /// Distance from the newest output, in pixels. Zero follows live output.
+    scroll: Scroll = .{},
 
     fn init(allocator: std.mem.Allocator, id: usize, tab_title: []const u8, config: Config) !Tab {
         var tab = Tab{
@@ -222,6 +225,7 @@ pub const Tab = struct {
         self.input.discardAll();
         self.output.discardAll();
         self.scrollback_ring.discardAll();
+        self.scroll.spring.snap(0);
         self.ansi_state = .normal;
         self.line_cells = 0;
         self.carriage_returned = false;
@@ -252,6 +256,44 @@ pub const Tab = struct {
     /// number copied. No allocation is performed.
     pub fn copyScrollback(self: *const Tab, dst: []u8) usize {
         return self.scrollback_ring.peek(dst);
+    }
+
+    pub fn scrollbackLineCount(self: *const Tab) usize {
+        var count: usize = 1;
+        for (0..self.scrollback_ring.length) |index| {
+            if (self.scrollbackByte(index) == '\n') count += 1;
+        }
+        return count;
+    }
+
+    fn scrollbackByte(self: *const Tab, index: usize) u8 {
+        return self.scrollback_ring.storage[(self.scrollback_ring.head + index) % self.scrollback_ring.storage.len];
+    }
+
+    /// Copies only the requested logical rows, including ring wraparound.
+    /// Unlike a byte tail, this can reach the entire retained history. Long
+    /// lines are clipped to dst, with a UTF-8-safe end, never allocated.
+    pub fn copyScrollbackRows(self: *const Tab, dst: []u8, first: usize, rows: usize) usize {
+        var row: usize = 0;
+        var n: usize = 0;
+        for (0..self.scrollback_ring.length) |index| {
+            const byte = self.scrollbackByte(index);
+            if (row >= first and row - first < rows) {
+                if (n == dst.len) {
+                    while (n > 0 and dst[n - 1] & 0xc0 == 0x80) n -= 1;
+                    if (n > 0 and dst[n - 1] >= 0xc0) n -= 1;
+                    return n;
+                }
+                // The oldest retained bytes can start inside a UTF-8 glyph.
+                if (n != 0 or byte & 0xc0 != 0x80) {
+                    dst[n] = byte;
+                    n += 1;
+                }
+            }
+            if (byte == '\n') row += 1;
+            if (row >= first + rows) break;
+        }
+        return n;
     }
 
     /// Copies the newest available scrollback bytes into `dst` without
@@ -816,6 +858,34 @@ test "input and output queues use nonblocking adapter callbacks" {
     try std.testing.expectEqual(@as(usize, 4), fake.writes);
     terminal.deinit();
     try std.testing.expectEqual(@as(usize, 1), fake.closed);
+}
+
+test "scrollback viewport reaches old rows across ring wrap and preserves tab offsets" {
+    var terminal = try Terminal.init(std.testing.allocator, .{ .scrollback_bytes = 24 });
+    defer terminal.deinit();
+    const first = try terminal.openTab("one");
+    const second = try terminal.openTab("two");
+    const tab = try terminal.tabAt(first);
+    tab.scrollback_ring.pushDroppingOldest("discard\n000\n111\n222\n333\n444\n");
+    try std.testing.expectEqual(@as(usize, 7), tab.scrollbackLineCount());
+    var output: [32]u8 = undefined;
+    const n = tab.copyScrollbackRows(&output, 1, 2);
+    try std.testing.expectEqualStrings("000\n111\n", output[0..n]);
+    tab.scroll.wheel(-2, 30, 210, 60);
+    try std.testing.expectEqual(@as(f32, 150), tab.scroll.spring.target);
+    try std.testing.expectEqual(@as(f32, 0), (try terminal.tabAt(second)).scroll.spring.target);
+}
+
+test "scrollback viewport clips partial UTF-8 bytes after eviction" {
+    var terminal = try Terminal.init(std.testing.allocator, .{ .scrollback_bytes = 4 });
+    defer terminal.deinit();
+    const id = try terminal.openTab("one");
+    const tab = try terminal.tabAt(id);
+    tab.scrollback_ring.pushDroppingOldest("αβ\nx\n");
+    var output: [8]u8 = undefined;
+    const n = tab.copyScrollbackRows(&output, 0, 3);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(output[0..n]));
+    try std.testing.expectEqualStrings("\nx\n", output[0..n]);
 }
 
 test "scrollback retains a bounded newest tail" {

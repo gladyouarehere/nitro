@@ -35,9 +35,25 @@ pub fn processEnv(environ: *const std.process.Environ) Env {
     return .{ .ctx = @constCast(environ), .getFn = processGet };
 }
 
+/// Windows variant: the raw Environ block is WTF-16 (PEB) with no byte view,
+/// so copy it into a Map once and serve lookups from that. The returned map
+/// is heap-allocated and intentionally never freed — the sidecar process is
+/// short-lived.
+pub fn processEnvOwned(environ: *const std.process.Environ, gpa: Allocator) !Env {
+    const map = try gpa.create(std.process.Environ.Map);
+    errdefer gpa.destroy(map);
+    map.* = try std.process.Environ.createMap(environ.*, gpa);
+    return .{ .ctx = map, .getFn = processGetMap };
+}
+
 fn processGet(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
     const environ: *const std.process.Environ = @ptrCast(@alignCast(ctx.?));
     return environ.getPosix(name);
+}
+
+fn processGetMap(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+    const map: *const std.process.Environ.Map = @ptrCast(@alignCast(ctx.?));
+    return map.get(name);
 }
 
 pub const LoginProvider = enum {
@@ -199,6 +215,7 @@ fn wipeCredential(maybe: ?Credential) void {
 }
 
 fn privatePermissions() std.Io.File.Permissions {
+    if (@import("builtin").os.tag == .windows) return .default_file;
     if (std.posix.mode_t != u0) return .fromMode(0o600);
     return .default_file;
 }
@@ -364,8 +381,13 @@ fn listenCallback(io: std.Io, preferred_port: u16, exact: bool) !std.Io.net.Serv
 }
 
 fn openBrowser(io: std.Io, child_env: *const std.process.Environ.Map, url: []const u8) !void {
+    const argv: []const []const u8 = if (@import("builtin").os.tag == .windows)
+        // Explorer delegates HTTP(S) URLs to the user's default browser.
+        &.{ "explorer.exe", url }
+    else
+        &.{ "xdg-open", url };
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "xdg-open", url },
+        .argv = argv,
         .environ_map = child_env,
         .stdin = .ignore,
         .stdout = .ignore,
@@ -378,15 +400,58 @@ fn openBrowser(io: std.Io, child_env: *const std.process.Environ.Map, url: []con
     }
 }
 
+/// One blocking accept, run in a helper thread: std.Io sockets on Windows
+/// are raw AFD handles on which WaitForSingleObject, WSAPoll and select all
+/// fail (the NT-native socket layer bypasses winsock), so there is no
+/// readiness API with a timeout — the timeout is enforced by the caller.
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
+const AcceptSlot = struct {
+    stream: ?std.Io.net.Stream = null,
+    done: std.atomic.Value(bool) = .init(false),
+};
+fn acceptOnce(io: std.Io, listener: *std.Io.net.Server, slot: *AcceptSlot) void {
+    slot.stream = listener.accept(io) catch null;
+    slot.done.store(true, .release);
+}
+
 fn waitForCode(gpa: Allocator, io: std.Io, listener: *std.Io.net.Server, callback_path: []const u8, expected_state: ?*const [43]u8) ![]u8 {
     const deadline = realTimeMs() + callback_timeout_ms;
     while (true) {
         const remaining = deadline - realTimeMs();
         if (remaining <= 0) return error.LoginTimedOut;
-        var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&fds, @intCast(@min(remaining, callback_timeout_ms))) == 0) return error.LoginTimedOut;
-
-        var stream = try listener.accept(io);
+        var slot: AcceptSlot = .{};
+        var helper: std.Thread = undefined;
+        if (@import("builtin").os.tag == .windows) {
+            helper = std.Thread.spawn(.{}, acceptOnce, .{ io, listener, &slot }) catch
+                return error.LoginTimedOut;
+            while (!slot.done.load(.acquire)) {
+                if (realTimeMs() >= deadline) {
+                    // Wake the blocking AFD accept with one loopback
+                    // connection before joining. The helper borrows this
+                    // stack's listener and slot, so it must never outlive us.
+                    var wake_addr = listener.socket.address;
+                    if (std.Io.net.IpAddress.connect(&wake_addr, io, .{ .mode = .stream })) |wake| {
+                        wake.close(io);
+                    } else |_| {}
+                    helper.join();
+                    if (slot.stream) |timed_out_stream| {
+                        var stream_copy = timed_out_stream;
+                        stream_copy.close(io);
+                    }
+                    return error.LoginTimedOut;
+                }
+                Sleep(20);
+            }
+            helper.join();
+        } else {
+            var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (try std.posix.poll(&fds, @intCast(@min(remaining, callback_timeout_ms))) == 0) return error.LoginTimedOut;
+        }
+        var stream = if (@import("builtin").os.tag == .windows)
+            slot.stream orelse return error.LoginTimedOut
+        else
+            try listener.accept(io);
         defer stream.close(io);
         var recv_buf: [16 * 1024]u8 = undefined;
         var send_buf: [4096]u8 = undefined;
@@ -751,6 +816,16 @@ fn jwtAccountId(arena: Allocator, token: []const u8) ?[]const u8 {
 }
 
 fn realTimeMs() i64 {
+    if (@import("builtin").os.tag == .windows) {
+        var frequency: std.os.windows.LARGE_INTEGER = undefined;
+        var counter: std.os.windows.LARGE_INTEGER = undefined;
+        _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&frequency).toBool();
+        _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&counter).toBool();
+        if (frequency <= 0) return 0;
+        const c = @as(u64, @intCast(counter));
+        const f = @as(u64, @intCast(frequency));
+        return @intCast((c / f) * std.time.ns_per_s / std.time.ns_per_ms + (c % f) * std.time.ns_per_s / f / std.time.ns_per_ms);
+    }
     var ts: std.os.linux.timespec = undefined;
     const rc = std.os.linux.clock_gettime(.REALTIME, &ts);
     if (rc != 0) return 0;
@@ -824,7 +899,7 @@ test "auth store is private, round trips credentials, and logout removes one pro
     defer store.deinit();
     try testing.expectEqual(@as(?Credential, null), store.get(.openrouter));
     try testing.expect(store.get(.chatgpt) != null);
-    if (std.posix.mode_t != u0) {
+    if (@import("builtin").os.tag != .windows and std.posix.mode_t != u0) {
         var file = try std.Io.Dir.cwd().openFile(testing.io, path, .{});
         defer file.close(testing.io);
         const stat = try file.stat(testing.io);

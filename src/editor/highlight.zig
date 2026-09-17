@@ -185,7 +185,13 @@ const idle_poll_min_ns: u64 = 50_000; // 50µs
 const idle_poll_max_ns: u64 = 2_000_000; // 2ms
 
 /// Clock sleep without an Io instance (worker-thread idle wait).
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
 fn sleepNs(ns: u64) void {
+    if (@import("builtin").os.tag == .windows) {
+        Sleep(@intCast(@max(ns / 1_000_000, 1)));
+        return;
+    }
     const req: std.c.timespec = .{
         .sec = @intCast(ns / std.time.ns_per_s),
         .nsec = @intCast(ns % std.time.ns_per_s),
@@ -257,8 +263,12 @@ pub const Highlighter = struct {
         };
         self.parser = ts.ts_parser_new() orelse return error.ParserInitFailed;
         errdefer ts.ts_parser_delete(self.parser);
-        errdefer if (self.library) |*lib| lib.close();
+        errdefer if (@import("builtin").os.tag != .windows) if (self.library) |*lib| lib.close();
         const language = if (grammar.library) |path| blk: {
+            // Zig 0.16's std.DynLib has no Windows backend. The four shipped
+            // grammars below remain native built-ins on every platform; only
+            // user-supplied dynamic grammar packages are unavailable here.
+            if (@import("builtin").os.tag == .windows) return error.LanguageMissing;
             self.library = try std.DynLib.open(path);
             const symbol = grammar.symbol orelse return error.LanguageMissing;
             const entry = self.library.?.lookup(*const fn () callconv(.c) ?*const ts.TSLanguage, symbol) orelse return error.LanguageMissing;
@@ -277,7 +287,7 @@ pub const Highlighter = struct {
             grammar.query.ptr,
             @intCast(grammar.query.len),
             &error_offset,
-            &query_error_type,
+            @ptrCast(&query_error_type),
         ) orelse {
             std.debug.print(
                 "tree-sitter: highlights query failed to compile at byte {d} ({s})\n",
@@ -318,7 +328,7 @@ pub const Highlighter = struct {
         ts.ts_query_cursor_delete(self.query_cursor);
         ts.ts_query_delete(self.query);
         ts.ts_parser_delete(self.parser);
-        if (self.library) |*lib| lib.close();
+        if (@import("builtin").os.tag != .windows) if (self.library) |*lib| lib.close();
         self.allocator.destroy(self);
     }
 

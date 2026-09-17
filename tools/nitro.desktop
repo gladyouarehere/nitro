@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Nitro
+Comment=Code editor
+Exec=nitro %f
+Icon=text-editor
+Terminal=false
+Categories=Development;
+MimeType=application/pdf;text/markdown;text/plain;
+StartupWMClass=nitro

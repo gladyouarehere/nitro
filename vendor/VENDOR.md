@@ -39,22 +39,48 @@ Pinned by hash per GOAL.md risk #10 ("all C deps pinned by hash").
 - Fetched: 2026-09-09
 - What is vendored: `include/`, `src/`, `wayland-protocols/` (the protocol XMLs
   SDL ships), plus two committed GENERATIONS:
-  1. `build_config/SDL_build_config.h` — produced once by cmake configure
-     (Wayland video only, X11/OpenGL/EGL/audio/joystick/haptic/HIDAPI/camera/
-     dialog/power/sensor off, libdecor off, `SDL_WAYLAND_SHARED=ON` so
-     libwayland-client/libxkbcommon are dlopened at runtime, `SDL_STATIC=ON`).
+  1. `build_config/SDL_build_config.h` — produced once by cmake configure and
+     extended 2026-09-11 with the matching Linux X11 feature definitions
+     (Wayland + X11 video, OpenGL/EGL/audio/joystick/haptic/HIDAPI/camera/
+     dialog/power/sensor off, libdecor off; both display stacks are dlopened,
+     `SDL_STATIC=ON`).
   2. `wayland-generated/` — client headers + `private-code` for all 22
      bundled protocol XMLs via `wayland-scanner client-header|private-code`
      (names match SDL's includes: `wayland.xml` → `wayland-client-protocol.h`).
-- Built by: `build.zig` compiles the cmake-selected 253-file list
-  (`build_sdl3_sources.zig`, generated from `compile_commands.json` of the same
-  configure) directly into nitro with `-DUSING_GENERATED_CONFIG_H`. The editor
-  no longer links `libSDL3.so` and `sdl3`/`pkgconf` are not build requirements.
+- Built by: `build.zig` compiles the cmake-selected 253-file list plus all 22
+  X11 backend translations (275 files total in `build_sdl3_sources.zig`)
+  directly into nitro with `-DUSING_GENERATED_CONFIG_H`. The editor does not
+  link `libSDL3.so`; `sdl3`/`pkgconf` are not build requirements, while X11
+  extension headers are.
 - Regeneration: unpack the pinned tarball, run the cmake configure above with
   `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, copy the generated
-  `SDL_build_config.h`, regenerate the protocol translations from the
-  in-tree XMLs, and regenerate `build_sdl3_sources.zig` from
-  `compile_commands.json`.
+  `SDL_build_config.h`, regenerate the protocol translations from the in-tree
+  XMLs, regenerate the base `build_sdl3_sources.zig` from
+  `compile_commands.json`, then retain the 22 `src/video/x11/*.c` entries and
+  dynamic-X11 feature definitions documented above.
+
+## SDL3 Windows devel/runtime
+
+- Source URL: https://github.com/libsdl-org/SDL/releases
+- Release: `release-3.4.14`
+- Archive: https://github.com/libsdl-org/SDL/releases/download/release-3.4.14/SDL3-devel-3.4.14-VC.zip
+- Archive sha256: `2fe279e70d426e9c644b625acb3083eb3cfb263a92f2c5718aff18d24a8b6e96`
+- Extracted: 2026-09-12
+- What is vendored: the 86 public `include/SDL3/*.h` headers, x64
+  `lib/x64/SDL3.lib` import library, `bin/SDL3.dll`, and upstream
+  `LICENSE.txt`, isolated under `vendor/SDL3-windows-3.4.14/`. x86 binaries,
+  CMake metadata, examples, and PDBs are excluded.
+- Key binary sha256: `SDL3.dll`
+  `9fa7bcb4c3667bfe4cf5e5b740a1da708151af0d499c2d0afee50c9874ba181c`;
+  `SDL3.lib`
+  `237e514cf888a996fe088338dffaa25a9f6bdc1a0952e898fa4df00a0967d182`.
+- Built by: Windows `coreModule` compiles against these headers/import library;
+  the install step copies the DLL beside `nitro.exe`. Linux deliberately keeps
+  its independently pinned 3.2.16 source build so header/runtime versions never
+  mix across platforms.
+- Why vendored: this official zlib-licensed redistributable is the only
+  non-system Windows runtime DLL Nitro needs; pinning it makes a clean checkout
+  buildable without an SDL installation.
 
 ## tree-sitter (runtime)
 
@@ -158,8 +184,7 @@ Pinned by hash per GOAL.md risk #10 ("all C deps pinned by hash").
   (src/tree_sitter/parser.h).
 - Why vendored: Python syntax highlighting must work without requiring the
   optional Arch `tree-sitter-python` package.
-
-
+## Lua 5.4.9
 
 - Source URL: https://www.lua.org/ftp/lua-5.4.9.tar.gz
 - Release: `5.4.9`
@@ -167,5 +192,19 @@ Pinned by hash per GOAL.md risk #10 ("all C deps pinned by hash").
 - What is vendored: `src/` headers and C implementation under
   `vendor/lua54/src/`; the command-line interpreter and compiler front ends
   are intentionally excluded.
-- Built by: `build.zig` compiles the Lua runtime sources with `LUA_USE_LINUX`
-  and links them directly into nitro. The editor no longer links `liblua5.4.so`.
+- Built by: `build.zig` compiles the Lua runtime sources directly into Nitro,
+  defining `LUA_USE_LINUX` only on Linux. The editor never links a host Lua DLL.
+
+## MD4C — native Markdown document preview
+
+- Source: https://github.com/mity/md4c/tree/release-0.5.2 (MIT).
+- Version: `release-0.5.2`, fetched 2026-09-17 from the tag's raw `src/` files.
+- Vendored: `md4c.[ch]`, `entity.[ch]`, and `LICENSE.md` in `vendor/md4c/`.
+  Both operating systems compile the parser and entity decoder into Nitro;
+  parsing and native layout run on the document worker.
+- SHA-256:
+  - `md4c.c`: `52e39843b96b64d0281bf795128bcc88c9c4dc52d7436737e9f4306648dc4590`
+  - `md4c.h`: `4efd19bf7ec270691d5b4189f496886e421768a814b5e817eb945aa85e859f18`
+  - `entity.c`: `69d9362cd3b61261c3ed9d9f226ae1c66a3209f9db03805b1d114841ee3a6c1f`
+  - `entity.h`: `7d021cb683c0e7643df6ce0db51d75f8cbc313be9ec754cb4dc18c40ebaa400b`
+  - `LICENSE.md`: `d30937367d5413e7eaa218b1640b8946ff76fd34d97152f6979fd96169d5d0fc`

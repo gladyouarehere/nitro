@@ -1,6 +1,6 @@
 	# nitro — Agent Handbook
 
-**nitro** is a Linux-first, GPU-owned, AI-native code editor: Zig + SDL3 (window/input/IME) + raw Vulkan (rendering).
+**nitro** is a Linux-first, GPU-owned, AI-native code editor: Zig + SDL3 (window/input/IME) + raw Vulkan on Linux / D3D12 on Windows.
 Mission: make Cursor look like software from 20 years ago. Fluid streaming AI edits, <5ms p99 input-to-photon,
 every layer owned by us. Full context: **GOAL.md** (what to build, why, decisions), **PROGRESS.md** (what exists).
 
@@ -58,19 +58,31 @@ Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without in
 ```
 
 ```sh
-zig build                        # build editor (./zig-out/bin/nitro) + sidecar (./zig-out/bin/sidecar)
-zig build -Doptimize=ReleaseFast # release
+zig build                        # local editor + sidecar; native Linux also installs to /usr/local (sudo if needed)
+zig build -Doptimize=ReleaseFast # release; same native Linux system installation
+zig build -Dsystem-install=false # local artifacts only
+zig build --prefix /tmp/nitro-stage # custom prefixes disable automatic system installation
+zig build test-install           # installer integration checks in a disposable prefix; no sudo
 zig build test                   # unit tests (use --summary all — silent on success); NOTE: leaves zig-out/bin empty
-                                 #   (build.zig deletes the install destinations at configure time so a Debug<->ReleaseFast
-                                 #   switch can never leave the other mode's binary installed — build before launching)
+                                 #   (build.zig clears local install destinations at configure time; system installation is untouched)
+nitro                                           # launch the system-installed editor from any directory
+nitro .                                         # open the caller's current directory
+nitro myproject/src                             # open that directory as the startup workspace
+nitro myproject/src/main.c                       # open main.c; Explorer starts in src; Back opens myproject
+nitro /absolute/path/main.c                      # absolute file/directory paths also work
+nitro README.md                                  # editable Markdown with a top-right Preview/Source toggle
+nitro manual.pdf                                 # read-only PDF pages, page/zoom controls, scrolling
+nitro -- -filename                              # -- ends option parsing for filenames beginning with -
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
+SDL_VIDEODRIVER=x11 ./zig-out/bin/nitro run --frames 300 --type "…" # force X11 (uses XWayland inside a Wayland session)
 ./zig-out/bin/nitro run --vim                    # start in modal (vim-style) editing
 ./zig-out/bin/nitro run --frames N --script "C-p|type:ve.c|enter|wait:20"  # scripted keys, one action per presented frame
 ./zig-out/bin/nitro run --frames N --script "click:80,190|down:470,240|move:390,240|up:390,240" # pointer gestures in logical window coordinates
+./zig-out/bin/nitro run --frames N --script "wheel:80,250,0,-3|wait:120" # pointer x,y + wheel x,y; hover scrolls without changing focus
 ./zig-out/bin/nitro run --frames N --capture out.png [--capture-frame M]   # write a presented frame as a PNG, read back from the swapchain
 ./zig-out/bin/nitro run --frames N --window WxH …        # pin the logical window size (goldens; pair with the floating routing rule)
-tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual regression: 7 deterministic scenes on a generated /tmp fixture,
+tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual regression: 8 deterministic scenes on a generated /tmp fixture,
                                                         #   crops live regions (perf strip, clock) and hashes the band vs tools/visual/golden/*.png
 ./zig-out/bin/nitro run --frames 900 --zoom 2.75 --type "…"  # fractional analytic-outline zoom smoke
 ./zig-out/bin/nitro run --frames 900 --hdr auto --type "…"   # scRGB HDR swapchain when the surface offers one (silently SDR otherwise)
@@ -97,12 +109,42 @@ tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual re
 ./zig-out/bin/sidecar                            # stdio JSON-lines AI daemon, protocol v1 (src/ai) — driven by the editor; probe manually by piping JSON lines
 ```
 
+Native Linux builds copy `nitro` and `sidecar` into `/usr/local/lib/nitro/`,
+link `/usr/local/bin/nitro` to the editor, and install the application-menu entry
+at `/usr/local/share/applications/nitro.desktop`. Compilation stays unprivileged;
+only the completed installation step uses sudo, and unchanged builds skip that
+step's writes and password prompt. `-Dsystem-prefix=PATH` changes this destination.
+Explicit `-Dtarget`, custom `--prefix`, and `DESTDIR` disable automatic system
+installation unless `-Dsystem-install=true` is passed; system installation is
+supported only for native Linux targets. Both authentication commands and AI
+requests resolve the sidecar beside the actual executable, including symlink
+launches. `--sidecar PATH` remains an explicit override for AI requests.
+
+Positional file/folder launches accept the same editor options as `nitro run`,
+for example `nitro myproject/src/main.c --frames 600 --capture launch.png`.
+The requested directory, or a file's parent, becomes the startup working
+directory before editor workers begin; the file picker, search, terminals, and
+Explorer therefore start there together. Relative `--capture` and `--sidecar`
+paths still resolve from the caller's original directory. Back opens the parent
+shown in Explorer and Forward returns to the previous directory while the
+opened document stays in its pane. Reserved subcommand names can be opened as
+paths using `./name` or `-- name`.
+
+Windows x64 (PowerShell; downloads the pinned Zig archive on first use, verifies its SHA-256,
+then builds `nitro.exe`, `sidecar.exe`, and copies the vendored `SDL3.dll` beside them):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_windows.ps1
+powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -Doptimize=ReleaseFast
+.\zig-out\bin\nitro.exe
+```
+
 Note: `--edit-decisions` only injects a decision after a presented frame actually drew a hunk's
 inline controls on screen — an off-screen selected hunk receives no decision until review
 scroll-follow brings it into view.
 
 Keybinds (interactive): arrows move the cursor (Up/Down keep the byte column); Ctrl+Alt+Up/Down add a cursor on the adjacent line at the same byte column, and Ctrl+Alt+Backspace removes the newest secondary cursor. While multiple cursors exist, ordinary typing, deletion, newline, movement and Home/End apply to every cursor; undo/redo remains one transaction.
-Mouse input: left-click places the caret, left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
+Mouse input: left-click places the caret, left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Wheel/trackpad input scrolls the surface under the pointer (Explorer, document/preview, AI pane, terminal, picker, or completions) without changing keyboard focus; clicking changes focus. Explorer keeps its header/footer fixed and every expanded row is reachable; terminal history scrolls independently per tab. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
 Click and drag columns use the editor pane's font scale and convert logical mouse coordinates to drawable pixels once; shared chrome sizing never affects text hit testing.
 Ctrl+= / Ctrl+- / Ctrl+0 scale the current pane's font at runtime (exact outlines, no re-upload);
 hold Shift with those chords to scale every pane and the shared tabs/status/overlay chrome in the
@@ -110,8 +152,13 @@ active workspace;
 Meta+Q opens the fuzzy file picker and Alt+X (M-x) the command palette — inside
 either, Ctrl+P/Ctrl+N and the arrows move the selection, Enter accepts, Escape
 closes. In the file picker, Enter on a non-empty query with no existing match
-creates that filename and opens the empty file. Ctrl+Space requests a ghost completion; Tab accepts it when visible and otherwise inserts
-literal tabs. `editor.settings.tab_width` sets their display width (1..16, default 4),
+creates that filename and opens the empty file. Language-server completions open automatically after
+100ms of typing silence (Python waits for Pyright's first analysis result); Ctrl+Space requests one
+immediately. Suggestions use the file picker's subsequence fuzzy ranking, with LSP semantic order
+breaking near ties, so `sip` can find `SaveIfPositive` while locals and in-scope symbols stay favored.
+Ctrl+P/Ctrl+N or the arrows move through suggestions, Tab accepts the selected item, Escape dismisses,
+and Enter always inserts a newline. When no LSP suggestion is visible, Tab accepts AI ghost text if
+present and otherwise inserts a literal tab. `editor.settings.tab_width` sets its display width (1..16, default 4),
 and a language's `tab_width` overrides it. Python Enter and normal-mode `o` use
 logical statement structure, preserving the complete indentation even when the
 caret is inside its prefix; suite colons add one tab. Escape dismisses;
@@ -128,8 +175,9 @@ the managed Pyright server. The first Python file opened in a Nitro session
 starts a background provisioning pass for Pyright, Ruff, and Black when they are
 missing; the editor remains interactive while it runs, and the server starts
 automatically when ready. In M-x, `lsp status` reports startup/readiness,
-`lsp restart` reopens the configured server, and `lsp goto definition` requests
-the current symbol's definition. `./install_arch_packages.sh` remains the
+`lsp restart` reopens the configured server, F12 / `lsp goto definition` opens
+the current symbol's definition, and Shift+F12 / `lsp find references` opens all
+local-file references in the fuzzy picker. `./install_arch_packages.sh` remains the
 one-command fresh-machine setup for all shipped servers, formatters, grammars,
 and evaluator runtimes.
 LSP diagnostics render only as severity-colored underlines in the document;
@@ -139,6 +187,21 @@ shout at the user. Status toasts are reserved for editor actions and failures:
 they are a banner at the top right under the buffer tabs, fade after about
 three seconds, drag-selecting their text copies the selection, and the copy
 glyph copies the complete message.
+PDFs open directly in a read-only page viewer from CLI paths, the tree, or the
+picker. The top-right toolbar contains previous/next page, current page/count,
+and zoom controls. Wheel/trackpad scrolling and arrow keys pan the page; `j`/`k`
+also scroll vertically. Poppler's `pdfinfo` and `pdftoppm` run on a cancellable
+worker; the Arch installer includes `poppler`. Markdown (`.md`/`.markdown`,
+case insensitive) starts as source. Its top-right **Preview** button switches to
+native rendered Markdown, and **Source** switches back. Unsaved text, undo,
+cursor, and source scroll stay intact; preview mode/scroll belong to the buffer.
+The vendored MD4C parser and native layout run on the worker, with visible
+cached primitives composed by the owned GPU renderer. Headings, bold/italic,
+links, lists/tasks, quotes, fenced/indented code, tables, rules, and entities
+render; image embeds show their alt text and HTML remains literal. Preview is
+limited to 4 MiB; PDF pages rasterize to a maximum 1600-pixel long edge. Viewing
+never journals or saves PDF bytes, and typing in a preview does not edit text.
+
 Binary files opened from the tree or picker are detected from a bounded UTF-8/
 format probe before syntax highlighting. Nitro opens a read-only text notice
 with the path and detected format instead of parsing executable bytes; on
@@ -156,7 +219,8 @@ Multiple Nitro processes may open the same file writable. Saves acquire a short-
 per-file lock only for the atomic WAL/checkpoint; a concurrent save reports a
 non-modal conflict without discarding local text. External saves are adopted
 automatically within the file-follow interval, with one undo step and no prompt.
-The Meta-e file tree reserves its sidebar width from the document viewport, so text, carets, selection geometry, and mouse hit testing begin to its right. The slate sidebar has an Explorer heading and shortcut keycap, rounded SSH/Docker connection buttons, page-plus/folder-plus creation controls and back/forward arrows, then the current project name. Its roomier rows use disclosure chevrons, blue folders, restrained file-type colors, indentation guides, and rounded hover/selection backgrounds. Icons and indentation scale with the sidebar font; SSH/Docker have outlined, raised button surfaces. The active file is highlighted and shows a dot when modified; long names end in an ellipsis. Clicking a directory expands/collapses it, double-clicking its name/icon opens it, and clicking a file opens that file. Disclosure-chevron clicks always toggle. A dedicated lazy worker reads only the root and expanded directories, including empty folders, then swaps the complete root and rows together; failed navigation retains the previous tree and reports an error. Expansion and visibility participate in idle redraw detection. The footer reports visible items (including directories). The connection prompt replaces the SSH/Docker row; creation controls open the centered filename prompt with Ctrl+A/B/D/E/F readline editing. The sidebar auto-sizes within 280–480 drawable pixels and remains manually resizable per workspace; M-q also creates a missing filename and opens it.
+The Meta-e file tree reserves its sidebar width from the document viewport, so text, carets, selection geometry, and mouse hit testing begin to its right. The slate sidebar has an Explorer heading and shortcut keycap, raised SSH/Docker connection tiles with terminal/container marks, conventional back/forward arrows followed by inset page-plus/folder-plus creation controls, then the current project name. Its roomier rows use analytic disclosure triangles, blue folders, restrained file-type colors, indentation guides, and rounded hover/selection backgrounds. Icons and indentation scale with the sidebar font. The active file is highlighted and shows a dot when modified; long names end in an ellipsis. Clicking a directory expands/collapses it, double-clicking its name/icon opens it, and single-clicking a file opens one replaceable preview. The preview is pinned into the buffer list only by double-clicking it or by the first edit; clicking another file first replaces it. Disclosure-triangle clicks always toggle. A dedicated lazy worker reads only the root and expanded directories, including empty folders, then swaps the complete root and rows together; failed navigation retains the previous tree and reports an error. Expansion and visibility participate in idle redraw detection. The footer reports visible items (including directories). The connection prompt replaces the SSH/Docker row; opening a tile preloads the latest target for that kind, and Ctrl-P/Ctrl-N cycle separate in-session SSH or Docker histories. Creation controls open the centered filename prompt with Ctrl+A/B/D/E/F readline editing. The sidebar auto-sizes within 280–480 drawable pixels and remains manually resizable per workspace; M-q also creates a missing filename and opens it with document focus, ready to type. Only the current keyboard owner presents focus chrome: the tree receives a theme-blue outline, while the document caret, secondary carets, IME target, and completion panel are absent whenever another surface owns input.
+The file tree begins alongside the buffer-tab row, filling the sidebar from the top chrome edge while document tabs and content retain their own geometry.
 Interactive sessions hide the top performance strip to keep editor space clear. Scripted `run --frames N` sessions retain it for deterministic captures and diagnostics; exit-time `RunStats` remain available for automated checks. The bottom bar contains only spaced workspace chips on the left, local time on the right, and the current basename centered when those edge groups leave room. Top buffer tabs have padded labels, explicit boundaries, an active underline, and ellipses for clipped names or overflow.
 Meta+W opens the same fuzzy picker over open buffers; Meta+O and Meta+I move backward and forward
 through the visited-buffer history. Meta+1…9 switches editor workspaces. A workspace's first visit deep-clones the
@@ -165,8 +229,9 @@ fullscreen state, layout undo history, file-tree presentation, selected terminal
 tab, terminal visibility/focus, and pane-local font scales. Pane mutations never cross workspace slots.
 `M-x switch workspace` opens the same nine-slot selector. Ctrl+T creates a terminal
 tab; terminal and clean-buffer closing remains available from M-x. M-m opens
-the detected `$SHELL` (falling back through installed shells), focuses its terminal
-pane, and draws a terminal caret there. Meta+Q, M-x, and Meta-e are Nitro
+the detected `$SHELL` on Linux (falling back through installed shells) or a ConPTY-backed
+system PowerShell on Windows (falling back to `cmd.exe`), focuses its terminal pane,
+and draws a terminal caret there. Meta+Q, M-x, and Meta-e are Nitro
 commands; shell line editing chords Ctrl+A/B/D/E/F and Meta+B/D/F/Backspace are
 forwarded to the focused terminal, while workspace switching, pane focus, and
 history in the fuzzy picker before starting the command in a bash terminal;
@@ -202,7 +267,10 @@ configuration and explicit editor events — never on the frame path, never in
 drawing. `src/editor/extensions.lua` is the whole public API (`editor.settings`,
 `editor.command`, `editor.bind`, `editor.on`, `editor.language`), documented for
 users in `EXTENDING.md`; deliberately none of it is named after vim's autocmd
-vocabulary. Callbacks return a list of requested actions, which the runner
+vocabulary. Every built-in M-x name is accepted unchanged by `editor.bind` and
+`editor.run`; bindings independently scope by registered language and Vim state,
+with omitted/`general` scopes applying everywhere and more-specific scopes winning.
+Callbacks return a list of requested actions, which the runner
 applies through the command layer like any other mutation, so an extension edit
 is undoable and cannot corrupt UTF-8. Every Lua entry point goes through
 `nitro_lua_call` (`src/editor/lua_budget.c`), which arms a count hook and errors
@@ -411,23 +479,23 @@ Regenerate the committed SPIR-V blobs after editing `src/gpu/shaders/*.glsl`
 
 ```sh
 cd src/gpu/shaders
-for s in quad.vert text.vert glyph.comp quad_text.frag quad_solid.frag mesh.vert mesh.frag; do
+for s in quad.vert text.vert glyph.comp quad_text.frag quad_solid.frag mesh.vert mesh.frag image.frag; do
   glslangValidator -V --target-env vulkan1.3 -o $s.spv $s
 done
 ```
 
 Resource model (2026-09-06): **bindless via buffer device address**. The pipeline layout declares
 zero descriptor sets; every buffer a shader reads arrives as a 64-bit address in the shared push
-constant block (56 bytes: screen transform 0, output scale 16, then `outlines` 32, `jobs` 40,
-`prepared` 48 — the same offsets the GLSL `PC` blocks declare, guarded by a test that reads the
+constant block (64 bytes: screen transform 0, output scale 16, then `outlines` 32, `jobs` 40,
+`prepared` 48, `pixels` 56 — the same offsets the GLSL `PC` blocks declare, guarded by a test that reads the
 member offsets out of the committed SPIR-V). Adding a GPU buffer means a field in
 `vulkan.Resources` plus a member in the shader block; there is no set layout, pool size, descriptor
 write, or per-frame bind to update. Buffers that need an address are allocated with
 `storage_usage` (STORAGE_BUFFER | SHADER_DEVICE_ADDRESS), and every memory pool carries
 `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT` because pools are bump-shared. `bufferDeviceAddress` is a
 hard device requirement — `chooseDevice` rejects a device without it, there is no descriptor
-fallback. `run` reports `bindless=bda descriptor_sets=0 push_bytes=56 resources=N/3`; a
-`resources` count below 3/3 means an address never reached the shaders.
+fallback. `run` reports `bindless=bda descriptor_sets=0 push_bytes=64 resources=N/4`; a
+`resources` count below 4/4 means an address never reached the shaders.
 
 3D pass (2026-09-06): depth is a genuine **per-pass toggle** (decision #4). `Renderer.Options.depth`
 is off for the editor, which therefore allocates no depth image, builds no mesh pipeline and renders
@@ -467,18 +535,20 @@ nitro/
 ├── PROGRESS.md        # work log
 ├── DEPENDENCIES.md    # measured host deps + linker recipe
 ├── install_arch_packages.sh  # provision an Arch host (pacman deps + pinned zig)
-├── vendor/            # hash-pinned: Vulkan-Headers, stb_truetype, tree-sitter + C/Python/Scheme/Clojure grammars (see vendor/VENDOR.md)
+├── build_windows.ps1  # checksum-verified Zig bootstrap + dependency-free Windows build
+├── tools/             # install-system.sh, test-install-system.sh, nitro.desktop; visual/language verification tools
+├── vendor/            # hash-pinned: Vulkan-Headers, SDL3 Windows devel/runtime, stb, Lua, tree-sitter + grammars
 ├── src/
 │   ├── main.zig       # dispatch: default=editor, run, stream, ghost, replay, version
 │   ├── core/          # headless harness: input queue → editor core → display list; SPSC primitive; math.zig (Vec3/Mat4/Camera)
-│   ├── gpu/           # raw Vulkan 1.3 renderer + shaders/ (GLSL sources + pinned .spv)
+│   ├── gpu/           # comptime renderer seam; raw Vulkan + GLSL/SPIR-V on Linux, raw D3D12 + HLSL/DXIL on Windows
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
 │   ├── text/          # stb_truetype outline extraction, identity shaper, line layout
-│   ├── ui/            # solid + analytic-glyph batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
+│   ├── ui/            # solid + analytic-glyph + document-image batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
 │   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (M-q / M-x), palette.zig,
-│   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig, terminal.zig + terminal_runtime.zig,
-│   │                  #   python_env.zig + python_tools.zig, formatter.zig
+│   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig, terminal.zig + Linux PTY / Windows ConPTY transports,
+│   │                  #   python_env.zig + python_tools.zig, formatter.zig, document.zig + markdown_view.zig
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI, Scheme, and Clojure clients). `setDocument`
 │   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client

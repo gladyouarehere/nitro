@@ -55,6 +55,7 @@ pub const Diagnostics = protocol.Diagnostics;
 pub const Definition = protocol.Definition;
 pub const Location = protocol.Location;
 pub const LocationLink = protocol.LocationLink;
+pub const CompletionItem = protocol.CompletionItem;
 pub const FailureReason = protocol.FailureReason;
 
 pub const send_capacity = 64;
@@ -89,10 +90,46 @@ pub const Clock = struct {
     }
 };
 
-/// Wall-clock milliseconds via the Linux vDSO (0.16 removed the old
-/// std.time.milliTimestamp direct entry point; the Io clock needs an Io
-/// handle the worker does not otherwise use).
+/// kernel32 bindings std 0.16 does not export (kernel32.zig is minimal):
+/// WAIT_OBJECT_0 == 0 means the handle is signaled. OVERLAPPED layout per
+/// winbase.h; only ever passed as null (no overlapped IO on these pipes).
+const Overlapped = extern struct {
+    internal: usize,
+    internal_high: usize,
+    anon: extern union {
+        offset: extern struct { lo: u32, hi: u32 },
+        pointer: ?*anyopaque,
+    },
+    h_event: ?std.os.windows.HANDLE,
+};
+
+extern "kernel32" fn WaitForSingleObject(
+    handle: std.os.windows.HANDLE,
+    milliseconds: std.os.windows.DWORD,
+) callconv(.winapi) std.os.windows.DWORD;
+
+extern "kernel32" fn WriteFile(
+    handle: std.os.windows.HANDLE,
+    buffer: [*]const u8,
+    bytes_to_write: std.os.windows.DWORD,
+    bytes_written: ?*std.os.windows.DWORD,
+    overlapped: ?*Overlapped,
+) callconv(.winapi) std.os.windows.BOOL;
+
+extern "kernel32" fn ReadFile(
+    handle: std.os.windows.HANDLE,
+    buffer: [*]u8,
+    bytes_to_read: std.os.windows.DWORD,
+    bytes_read: ?*std.os.windows.DWORD,
+    overlapped: ?*Overlapped,
+) callconv(.winapi) std.os.windows.BOOL;
+
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
 fn realTimeMs() i64 {
+    if (@import("builtin").os.tag == .windows) {
+        return @intCast(@divTrunc(types_monotonicNowNs(), std.time.ns_per_ms));
+    }
     var ts: std.os.linux.timespec = undefined;
     const rc = std.os.linux.clock_gettime(.REALTIME, &ts);
     if (rc != 0) return 0;
@@ -100,9 +137,12 @@ fn realTimeMs() i64 {
         @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
 }
 
-/// Blocking sleep for worker idle time and test polling (0.16 moved
-/// std.Thread.sleep behind Io; Linux-first project, use the raw syscall).
+/// Blocking sleep for worker idle time and test polling.
 fn sleepMs(ms: i64) void {
+    if (@import("builtin").os.tag == .windows) {
+        Sleep(@intCast(@max(ms, 0)));
+        return;
+    }
     var req: std.os.linux.timespec = .{
         .sec = @divTrunc(ms, std.time.ms_per_s),
         .nsec = @rem(ms, std.time.ms_per_s) * std.time.ns_per_ms,
@@ -111,7 +151,36 @@ fn sleepMs(ms: i64) void {
     _ = std.os.linux.nanosleep(&req, &rem);
 }
 
+fn monotonicNowNsWindows() u64 {
+    var frequency: std.os.windows.LARGE_INTEGER = undefined;
+    var counter: std.os.windows.LARGE_INTEGER = undefined;
+    _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&frequency).toBool();
+    _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&counter).toBool();
+    if (frequency <= 0) return 0;
+    // counter * ns_per_s overflows u64 once QPC crosses ~30 min of uptime
+    // at a 10 MHz frequency; split whole seconds from remainder.
+    const c = @as(u64, @intCast(counter));
+    const f = @as(u64, @intCast(frequency));
+    return (c / f) * std.time.ns_per_s + (c % f) * std.time.ns_per_s / f;
+}
+
+fn types_monotonicNowNs() u64 {
+    if (@import("builtin").os.tag == .windows) return monotonicNowNsWindows();
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// Readiness wait on one descriptor. POSIX: poll(2). Windows: a handle wait
+/// — anonymous pipes signal when readable/writable, which is the only
+/// readiness this transport needs.
 fn pollOne(fd: std.posix.fd_t, events: i16, timeout_ms: i32) !i16 {
+    if (@import("builtin").os.tag == .windows) {
+        const timeout: std.os.windows.DWORD = if (timeout_ms < 0) 0xFFFFFFFF else @intCast(timeout_ms);
+        // WAIT_OBJECT_0 (0) = signaled; anything else (WAIT_TIMEOUT, abandoned
+        // mutex) reads as "not ready".
+        return if (WaitForSingleObject(fd, timeout) == 0) 1 else 0;
+    }
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
     const n = try std.posix.poll(&fds, timeout_ms);
     if (n == 0) return 0;
@@ -141,6 +210,10 @@ pub const PipeTransport = struct {
     /// calling it. The read side stays open until the server closes it,
     /// which the worker reports as `.server_exited`.
     pub fn closeWrite(self: *PipeTransport) void {
+        if (@import("builtin").os.tag == .windows) {
+            std.os.windows.CloseHandle(self.out_fd);
+            return;
+        }
         _ = std.os.linux.close(self.out_fd);
     }
 
@@ -150,6 +223,17 @@ pub const PipeTransport = struct {
 
     fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
         const self: *PipeTransport = @ptrCast(@alignCast(ctx));
+        if (@import("builtin").os.tag == .windows) {
+            var offset: usize = 0;
+            while (offset < bytes.len) {
+                var written: std.os.windows.DWORD = 0;
+                if (!WriteFile(self.out_fd, bytes[offset..].ptr, @intCast(bytes.len - offset), &written, null).toBool())
+                    return error.WriteFailed;
+                if (written == 0) return error.BrokenPipe;
+                offset += written;
+            }
+            return;
+        }
         var sent: usize = 0;
         while (sent < bytes.len) {
             // Zig 0.16 removed std.posix.write; Linux-first project, so use
@@ -167,10 +251,18 @@ pub const PipeTransport = struct {
             }
         }
     }
-
     /// Waits up to `wait_ms` for readable data; 0 = nothing arrived.
     fn read(ctx: *anyopaque, buf: []u8) anyerror!usize {
         const self: *PipeTransport = @ptrCast(@alignCast(ctx));
+        if (@import("builtin").os.tag == .windows) {
+            const ready = try pollOne(self.in_fd, 0, self.wait_ms);
+            if (ready == 0) return 0;
+            var got: std.os.windows.DWORD = 0;
+            if (!ReadFile(self.in_fd, buf.ptr, @intCast(buf.len), &got, null).toBool())
+                return error.EndOfStream; // server closed stdout (or failed)
+            if (got == 0) return error.EndOfStream; // server closed stdout
+            return got;
+        }
         const ready = try pollOne(self.in_fd, std.posix.POLL.IN, self.wait_ms);
         if (ready == 0) return 0;
         const n = try std.posix.read(self.in_fd, buf);
@@ -484,6 +576,11 @@ pub const Worker = struct {
                 .textDocument = .{ .uri = uri },
                 .position = .{ .line = p.line, .character = p.character },
             }),
+            .references => try protocol.encodeRequest(self.gpa, p.id, "textDocument/references", .{
+                .textDocument = .{ .uri = uri },
+                .position = .{ .line = p.line, .character = p.character },
+                .context = .{ .includeDeclaration = true },
+            }),
         };
         if (!self.trackPending(.{
             .id = p.id,
@@ -693,7 +790,7 @@ pub const Client = struct {
     request_timeout_ms: i64 = 5_000,
     next_request_id: i64 = 1,
     /// Latest issued request id per kind; ids start at 1 so 0 means none.
-    latest_request: [4]i64 = @splat(0),
+    latest_request: [5]i64 = @splat(0),
     server_alive: bool = true,
 
     // Drained results, owned by the client until taken by the caller.
@@ -741,7 +838,13 @@ pub const Client = struct {
     pub fn spawn(self: *Client, argv: []const []const u8) !void {
         std.debug.assert(self.child == null and self.io_threaded == null);
         self.io_threaded = std.Io.Threaded.init(self.gpa, .{
-            .environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } },
+            .environ = if (@import("builtin").os.tag == .windows)
+                // Windows: no CRT environ array to hand over; the Io instance
+                // then scans nothing, which only disables optional env
+                // features (NO_COLOR, ZIG_PROGRESS detection).
+                .empty
+            else
+                .{ .block = .{ .slice = std.mem.span(std.c.environ) } },
         });
         errdefer {
             if (self.io_threaded) |*io| io.deinit();
@@ -750,14 +853,20 @@ pub const Client = struct {
 
         var environment = std.process.Environ.Map.init(self.gpa);
         defer environment.deinit();
-        var environment_index: usize = 0;
-        while (std.c.environ[environment_index]) |entry| : (environment_index += 1) {
-            const value = std.mem.span(entry);
-            if (std.mem.indexOfScalar(u8, value, '=')) |split| try environment.put(value[0..split], value[split + 1 ..]);
+        var pass_environment = false;
+        if (@import("builtin").os.tag != .windows) {
+            var environment_index: usize = 0;
+            while (std.c.environ[environment_index]) |entry| : (environment_index += 1) {
+                const value = std.mem.span(entry);
+                if (std.mem.indexOfScalar(u8, value, '=')) |split| try environment.put(value[0..split], value[split + 1 ..]);
+            }
+            pass_environment = true;
         }
         var child = try std.process.spawn(self.io_threaded.?.io(), .{
             .argv = argv,
-            .environ_map = &environment,
+            // Windows: no environ_map inherits the parent environment, which
+            // is what the POSIX copy above reproduces.
+            .environ_map = if (pass_environment) &environment else null,
             .stdin = .pipe,
             .stdout = .pipe,
             // Servers log freely to stderr; in the editor that would scribble
@@ -1084,6 +1193,12 @@ pub const Client = struct {
         return self.sendRequest(.definition, pos);
     }
 
+    /// Requests all references at an LSP UTF-16 position, including the
+    /// declaration so a single result remains useful.
+    pub fn references(self: *Client, pos: Position) !i64 {
+        return self.sendRequest(.references, pos);
+    }
+
     fn sendRequest(self: *Client, kind: Kind, pos: Position) !i64 {
         const id = self.next_request_id;
         self.next_request_id += 1;
@@ -1298,6 +1413,8 @@ const FakeServer = struct {
     completion_respond: bool = true,
     definition_result_json: ?[]const u8 = null,
     definition_respond: bool = true,
+    references_result_json: ?[]const u8 = null,
+    references_respond: bool = true,
     diagnostics_on_change: ?[]const u8 = null, // raw diagnostics array
     diagnostics_version_override: ?i64 = null,
     /// Overrides the whole initialize result; defaults to a capability
@@ -1306,6 +1423,7 @@ const FakeServer = struct {
     // Observation.
     last_hover: ?Position = null,
     last_definition: ?Position = null,
+    last_references: ?Position = null,
     last_change_version: ?i64 = null,
     /// contentChanges of the last didChange, parsed into plain records.
     last_changes: std.ArrayList(RecordedChange) = .empty,
@@ -1484,6 +1602,15 @@ const FakeServer = struct {
             };
             if (self.definition_respond) {
                 try self.respond(id.?, self.definition_result_json orelse "null");
+            }
+        } else if (std.mem.eql(u8, method.string, "textDocument/references")) {
+            const pos = obj.get("params").?.object.get("position").?.object;
+            self.last_references = .{
+                .line = @intCast(pos.get("line").?.integer),
+                .character = @intCast(pos.get("character").?.integer),
+            };
+            if (self.references_respond) {
+                try self.respond(id.?, self.references_result_json orelse "[]");
             }
         } else if (std.mem.eql(u8, method.string, "$/cancelRequest")) {
             try self.cancelled.append(self.gpa, obj.get("params").?.object.get("id").?.integer);
@@ -1667,6 +1794,34 @@ test "definition: UTF-16 position and owned location flow through poll" {
     try testing.expectEqual(@as(usize, 1), response.payload.definition.locations.len);
     try testing.expectEqualStrings("file:///target.zig", response.payload.definition.locations[0].uri);
     try testing.expectEqual(@as(u32, 4), response.payload.definition.locations[0].range.start.line);
+}
+
+test "references: position and owned locations flow through poll" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    server.references_result_json =
+        "[{\"uri\":\"file:///one.py\",\"range\":{\"start\":{\"line\":4,\"character\":2},\"end\":{\"line\":4,\"character\":6}}}]";
+    var client = try Client.init(testing.allocator, "file:///test.py", "python");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+
+    try client.openDocument("value");
+    const id = try client.references(.{ .line = 2, .character = 7 });
+    _ = try client.worker.?.pump();
+    try server.serve();
+    try testing.expectEqual(Position{ .line = 2, .character = 7 }, server.last_references.?);
+    _ = try client.worker.?.pump();
+    try client.poll();
+
+    var response = client.nextResponse().?;
+    defer response.deinit(testing.allocator);
+    try testing.expectEqual(id, response.id);
+    try testing.expectEqual(Kind.references, response.kind);
+    try testing.expectEqual(@as(usize, 1), response.payload.references.len);
+    try testing.expectEqualStrings("file:///one.py", response.payload.references[0].uri);
+    try testing.expectEqual(@as(u32, 4), response.payload.references[0].range.start.line);
 }
 
 test "stale definition response is dropped after document version changes" {
@@ -1944,6 +2099,7 @@ test "server-to-client requests are answered with MethodNotFound" {
 }
 
 test "spawn /bin/cat: framed echo does not crash, stdin EOF yields server_exited" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // no /bin/cat
     const gpa = std.heap.page_allocator; // thread-safe, shared with the worker
     var client = try Client.init(gpa, "file:///cat.zig", "zig");
     defer client.deinit();

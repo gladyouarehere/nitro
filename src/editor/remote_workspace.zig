@@ -442,7 +442,10 @@ pub const Workspace = struct {
 
     pub fn displayName(self: *const Workspace, buffer: []u8) ![]const u8 {
         return switch (self.target) {
-            .ssh => |ssh| std.fmt.bufPrint(buffer, "ssh://{s}:{d}{s}", .{ ssh.host, ssh.port, ssh.remote_root }) catch error.InvalidHost,
+            .ssh => |ssh| if (ssh.user) |user|
+                std.fmt.bufPrint(buffer, "ssh://{s}@{s}:{d}{s}", .{ user, ssh.host, ssh.port, ssh.remote_root }) catch error.InvalidHost
+            else
+                std.fmt.bufPrint(buffer, "ssh://{s}:{d}{s}", .{ ssh.host, ssh.port, ssh.remote_root }) catch error.InvalidHost,
             .docker => |docker| std.fmt.bufPrint(buffer, "docker://{s}{s}", .{ docker.container, docker.remote_root }) catch error.InvalidContainer,
         };
     }
@@ -562,6 +565,14 @@ test "parses SSH and Docker targets without retaining credentials" {
     defer docker.deinit(std.testing.allocator);
     try std.testing.expectEqual(Kind.docker, docker.kind());
     try std.testing.expectError(error.CredentialsNotAllowed, parseTarget(std.testing.allocator, "ssh://u:p@example.org/work"));
+}
+
+test "displayName keeps the SSH user when reopening a connection prompt" {
+    const target = try parseTarget(std.testing.allocator, "ssh://dev@example.org:2222/work/tree");
+    var workspace = Workspace.init(std.testing.allocator, target);
+    defer workspace.deinit();
+    var buffer: [max_request_path]u8 = undefined;
+    try std.testing.expectEqualStrings("ssh://dev@example.org:2222/work/tree", try workspace.displayName(&buffer));
 }
 
 test "rejects traversal and malformed targets" {

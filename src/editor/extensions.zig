@@ -3,6 +3,7 @@ const std = @import("std");
 const Harness = @import("../core/harness.zig").Harness;
 const InputEvent = @import("../core/harness.zig").InputEvent;
 const commands = @import("commands.zig");
+const palette = @import("palette.zig");
 pub const c = @cImport({
     @cInclude("lua.h");
     @cInclude("lauxlib.h");
@@ -19,7 +20,12 @@ pub const Language = struct {
     query: []const u8,
     query_file: ?[]const u8,
 };
-pub const Binding = struct { keys: []const u8, command: []const u8, mode: []const u8 };
+pub const Binding = struct {
+    keys: []const u8,
+    command: []const u8,
+    vim_mode: []const u8,
+    language: []const u8,
+};
 
 test "tab width has global and language defaults independent of tab bytes" {
     var runtime = try Runtime.initWithConfig(std.testing.allocator, false);
@@ -146,7 +152,12 @@ pub const Runtime = struct {
         _ = c.lua_getfield(l, 1, "_bindings");
         for (1..c.lua_rawlen(l, 2) + 1) |i| {
             _ = c.lua_rawgeti(l, 2, @intCast(i));
-            try self.bindings.append(a, .{ .keys = try self.field(-1, "keys"), .command = try self.field(-1, "command"), .mode = try self.field(-1, "mode") });
+            try self.bindings.append(a, .{
+                .keys = try self.field(-1, "keys"),
+                .command = try self.field(-1, "command"),
+                .vim_mode = try self.field(-1, "vim_mode"),
+                .language = try self.field(-1, "language"),
+            });
             c.lua_settop(l, 2);
         }
         c.lua_settop(l, 1);
@@ -253,23 +264,26 @@ fn string(l: *c.lua_State, index: c_int) []const u8 {
     return ptr[0..length];
 }
 pub fn action(name: []const u8) ?InputEvent {
+    if (palette.find(name)) |command| return palette.inputEvent(command.action);
+    // API-v1 compatibility aliases. New built-ins use their exact M-x name
+    // through the palette lookup above.
     const names = .{
-        "save file",           "open file",           "undo",                  "redo",            "request completion",
-        "lsp goto definition", "lsp status",          "lsp restart",           "ai edit line",    "increase font size",
-        "decrease font size",  "reset font size",     "commands",              "open buffers",    "find",
-        "inline ai prompt",    "chat",                "toggle file tree",      "toggle terminal", "new terminal tab",
-        "fullscreen pane",     "split pane vertical", "split pane horizontal", "close pane",      "focus pane left",
-        "focus pane down",     "focus pane up",       "focus pane right",      "swap pane left",  "swap pane down",
-        "close buffer",        "swap pane up",        "swap pane right",
+        "save file",           "open file",           "undo",                "redo",                  "request completion",
+        "lsp goto definition", "lsp find references", "lsp status",          "lsp restart",           "ai edit line",
+        "increase font size",  "decrease font size",  "reset font size",     "commands",              "open buffers",
+        "find",                "inline ai prompt",    "chat",                "toggle file tree",      "toggle terminal",
+        "new terminal tab",    "fullscreen pane",     "split pane vertical", "split pane horizontal", "close pane",
+        "focus pane left",     "focus pane down",     "focus pane up",       "focus pane right",      "swap pane left",
+        "swap pane down",      "close buffer",        "swap pane up",        "swap pane right",
     };
     const values = [_]InputEvent{
-        .save,                 .picker_files,        .undo,                  .redo,            .completion_request,
-        .goto_definition,      .lsp_status,          .lsp_restart,           .edit_request,    .font_increase,
-        .font_decrease,        .font_reset,          .palette,               .picker_buffers,  .find_open,
-        .agent_inline_request, .chat_request,        .file_tree_toggle,      .terminal_toggle, .terminal_new_tab,
-        .pane_fullscreen,      .pane_split_vertical, .pane_split_horizontal, .pane_close,      .pane_focus_left,
-        .pane_focus_down,      .pane_focus_up,       .pane_focus_right,      .pane_swap_left,  .pane_swap_down,
-        .buffer_close,         .pane_swap_up,        .pane_swap_right,
+        .save,             .picker_files,         .undo,                .redo,                  .completion_request,
+        .goto_definition,  .find_references,      .lsp_status,          .lsp_restart,           .edit_request,
+        .font_increase,    .font_decrease,        .font_reset,          .palette,               .picker_buffers,
+        .find_open,        .agent_inline_request, .chat_request,        .file_tree_toggle,      .terminal_toggle,
+        .terminal_new_tab, .pane_fullscreen,      .pane_split_vertical, .pane_split_horizontal, .pane_close,
+        .pane_focus_left,  .pane_focus_down,      .pane_focus_up,       .pane_focus_right,      .pane_swap_left,
+        .pane_swap_down,   .buffer_close,         .pane_swap_up,        .pane_swap_right,
     };
     inline for (names, values) |n, value| if (std.mem.eql(u8, name, n)) return value;
     return null;
@@ -317,7 +331,31 @@ test "language packages override defaults and preserve server arguments" {
     const language_config = runtime.language("sample.py").?;
     try std.testing.expectEqualStrings("custom", language_config.name);
     try std.testing.expectEqualStrings("--stdio", language_config.server[1]);
-    try std.testing.expectEqualStrings("normal", runtime.bindings.items[0].mode);
+    try std.testing.expectEqualStrings("normal", runtime.bindings.items[0].vim_mode);
+    try std.testing.expectEqualStrings("any", runtime.bindings.items[0].language);
+}
+
+test "bindings preserve independent language and Vim scopes" {
+    const a = std.testing.allocator;
+    var runtime = try Runtime.initWithConfig(a, false);
+    defer runtime.deinit();
+    try runtime.evaluate(
+        \\editor.bind("g", "lsp goto definition", {language="go", vim_mode="normal"})
+        \\editor.bind("Ctrl+K", "open chat", {mode="general"})
+    );
+    try runtime.catalog();
+    const scoped = runtime.bindings.items[0];
+    try std.testing.expectEqualStrings("normal", scoped.vim_mode);
+    try std.testing.expectEqualStrings("go", scoped.language);
+    const general = runtime.bindings.items[1];
+    try std.testing.expectEqualStrings("any", general.vim_mode);
+    try std.testing.expectEqualStrings("any", general.language);
+}
+
+test "every M-x built-in resolves for editor bind and run" {
+    for (palette.commands) |command| {
+        try std.testing.expect(action(command.name) != null);
+    }
 }
 
 test "runaway Lua callbacks stop at an instruction budget" {

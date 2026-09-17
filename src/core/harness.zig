@@ -43,6 +43,7 @@ pub const InputEvent = union(enum) {
     undo,
     redo,
     goto_definition,
+    find_references,
     lsp_status,
     lsp_restart,
     completion_request,
@@ -84,6 +85,9 @@ pub const InputEvent = union(enum) {
     font_increase_all,
     font_decrease_all,
     font_reset_all,
+    /// Named-command actions that do not otherwise have a core input event.
+    quit,
+    toggle_modal,
     palette,
     picker_files,
     /// Ctrl+F: the non-modal find bar. Runner-intercepted like the picker.
@@ -136,7 +140,13 @@ pub const InputEvent = union(enum) {
 
 pub const MousePoint = struct { x: f32, y: f32 };
 pub const MouseButton = struct { x: f32, y: f32, button: u8, clicks: u8 = 1 };
-pub const MouseWheel = struct { x: f32, y: f32 };
+pub const MouseWheel = struct {
+    x: f32,
+    y: f32,
+    /// Pointer location in logical window coordinates at the wheel event.
+    mouse_x: f32 = 0,
+    mouse_y: f32 = 0,
+};
 
 pub const DisplayCursor = struct {
     line: usize,
@@ -266,6 +276,7 @@ pub const Harness = struct {
             // editor runner. The headless harness deliberately treats them
             // as non-mutating events.
             .goto_definition,
+            .find_references,
             .lsp_status,
             .lsp_restart,
             .completion_request,
@@ -282,6 +293,8 @@ pub const Harness = struct {
             .font_increase_all,
             .font_decrease_all,
             .font_reset_all,
+            .quit,
+            .toggle_modal,
             .palette,
             .picker_files,
             .tree_create_file,

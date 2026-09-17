@@ -1,5 +1,60 @@
 # DEPENDENCIES — Phase 0 (measured on this machine, CachyOS x86_64)
 
+## Windows x64 — self-contained build
+
+Run `powershell -ExecutionPolicy Bypass -File .\build_windows.ps1` from the
+repository root. On first use it downloads the official Zig 0.16.0 Windows
+archive into ignored `.downloads/`, verifies SHA-256
+`68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e`,
+and extracts it under ignored `.tools/`; subsequent builds are offline. The
+Windows target defaults to `x86_64-windows-gnu`, using Zig's bundled MinGW
+CRT and system import definitions, so Visual Studio and the Windows SDK are
+not required.
+
+SDL 3.4.14 headers, x64 import library, and redistributable `SDL3.dll` are
+vendored under `vendor/SDL3-windows-3.4.14/`; the install step places the DLL
+beside `nitro.exe` and `sidecar.exe`. Lua 5.4.9, stb, tree-sitter, and all four
+built-in grammars and MD4C 0.5.2 compile from the existing vendored sources. The signed DXIL
+shader blobs are committed under `src/gpu/shaders/`, so DXC and Graphics Tools
+are not build requirements. D3D12, DXGI, Kernel32, User32, GDI32, and Winsock
+are operating-system components. In other words: PowerShell plus a normal
+D3D12-capable Windows installation is sufficient to build and launch Nitro;
+the bootstrap supplies the compiler and the repository supplies the runtime
+DLL that is not part of Windows.
+
+Terminal tabs use the operating-system ConPTY API (Kernel32) and therefore
+require Windows 10 version 1809 / Windows Server 2019 or newer. They prefer the
+system `WindowsPowerShell\\v1.0\\powershell.exe` and fall back to the system
+`cmd.exe`; neither is searched from the project directory. One-shot shell
+commands use PowerShell's base64 UTF-16LE command form so quotes and trailing
+backslashes survive the Win32 command-line parser exactly.
+
+An already-installed Zig can produce the same artifacts with `zig build` on
+Windows, or can cross-build them from Linux with
+`zig build -Dtarget=x86_64-windows-gnu`. The latter type-checks and links the
+Windows application but cannot replace on-device D3D12 runtime verification.
+
+## Linux build and system installation
+
+`zig build` keeps the editor and sidecar under `zig-out/bin/` and, for a native
+Linux build, also installs them under `/usr/local/lib/nitro/`. The command
+`/usr/local/bin/nitro` links to that installed editor, and
+`/usr/local/share/applications/nitro.desktop` adds an application-menu entry.
+The installation copies complete binaries and replaces them by rename, so an
+already-running editor can continue using its original executable.
+
+Compilation runs as the current user; the final installer requests sudo only
+when destination directories require administrator access. Repeated builds
+with identical installed files require neither writes nor another password.
+Use `zig build -Dsystem-install=false` for local development, or
+`-Dsystem-prefix=PATH` to change the system installation prefix. A custom
+`--prefix`, `DESTDIR`, or explicit cross target disables the automatic system
+copy. Windows builds keep their existing local executable/DLL installation.
+
+`zig build test-install` tests the installer under a temporary prefix without
+administrator access. These integration checks also run under `zig build test`;
+test steps do not update the system installation.
+
 ## Zig toolchain
 
 Installed and on PATH: **zig 0.16.0** (`zig version`). Not from the Arch `zig`
@@ -27,12 +82,16 @@ target/linker recipe; revisit when zig or GCC updates fix the sframe relocation.
 ## SDL3
 
 SDL 3.2.16 is vendored under `vendor/SDL3/` and compiled statically into the
-editor by `build.zig` (config header + wayland protocol generations pinned in
-`vendor/VENDOR.md`). The `sdl3` and `pkgconf` packages are no longer needed to
-build. At runtime the vendored SDL dlopens only what every Wayland desktop
-already ships: `libwayland-client.so.0`, `libwayland-cursor.so.0`,
-`libxkbcommon.so.0`, and (optionally, for screensaver/dialog plumbing)
-`libdbus-1.so.3`.
+editor by `build.zig` (config header + Wayland protocol generations pinned in
+`vendor/VENDOR.md`). The `sdl3` and `pkgconf` packages are not needed. Both
+Wayland and X11 video drivers are compiled in and selected by SDL from the
+session; `SDL_VIDEODRIVER=wayland|x11` can force either one. Wayland dlopens
+`libwayland-client.so.0`, `libwayland-cursor.so.0`, and `libxkbcommon.so.0`.
+X11 dlopens `libX11.so.6` plus the available Xext, Xcursor, Xi, Xfixes, Xrandr,
+and Xss modules; its Vulkan path uses `VK_KHR_xlib_surface`, with an XCB
+fallback through `libX11-xcb.so.1`. The corresponding Arch packages are build
+requirements because SDL's vendored X11 C sources include their headers.
+`libdbus-1.so.3` remains optional platform plumbing.
 
 ## Lua 5.4
 
@@ -101,14 +160,13 @@ master at the last commit touching the file; sha256 recorded in
 
 ## Fonts — required at runtime
 
-`src/editor/run.zig` hard-codes the default `font_path`
-`/usr/share/fonts/TTF/DejaVuSans.ttf`, and the `src/text/outline.zig` +
-`src/text/shape.zig` fixtures read the same path (they `error.SkipZigTest`
-when it is missing, so a font-less machine silently loses glyph coverage from
-the suite instead of failing). On Arch that file belongs to **`ttf-dejavu`**
-(`pacman -Qoq` → `ttf-dejavu 2.37+18+g9b5d1b2f-8`). This is a hard dependency
-for the windowed editor: without it the font load fails at startup. It was
-missing from this document until 2026-09-04.
+Linux resolves the first installed face from JetBrains Mono, DejaVu Sans Mono,
+Liberation Mono, then DejaVu Sans. On Arch, **`ttf-dejavu`** provides the hard
+fallback (`pacman -Qoq` → `ttf-dejavu 2.37+18+g9b5d1b2f-8`). The outline and
+shape fixtures skip their font coverage when DejaVu is absent. Windows resolves
+Consolas first, then Cascadia variants from `C:/Windows/Fonts`; these are
+normal system fonts, so the Windows package does not need to ship another font
+binary.
 
 ## Pin policy
 
@@ -138,16 +196,19 @@ display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
 
 Package set and the reason each one is needed:
 
-Editor build requirements: **zig 0.16.0 and a font** (`ttf-dejavu`). SDL3, Lua,
-tree-sitter and stb are vendored and compiled from `vendor/`. The full
-provisioner also installs Clang and Make to build its pinned Chez runtime.
+Editor build requirements: **zig 0.16.0, a font** (`ttf-dejavu`), and the X11
+header packages (`libx11`, `libxext`, `libxcursor`, `libxi`, `libxfixes`,
+`libxrandr`, `libxss`). SDL3, Lua, tree-sitter and stb sources are vendored and
+compiled from `vendor/`. The full provisioner also installs Clang and Make to
+build its pinned Chez runtime.
 
 Runtime requirements (the machine's, not shippable): the Vulkan loader
 (`libvulkan.so.1` — dlopened at startup, also pulled in by any GPU driver
-package), a GPU driver ICD, and the Wayland compositor stack
-(`libwayland-client.so.0`, `libwayland-cursor.so.0`, `libxkbcommon.so.0`,
-`libdbus-1.so.3` — dlopened by vendored SDL at runtime, present on every
-Wayland desktop).
+package), a GPU driver ICD, and either the Wayland compositor stack
+(`libwayland-client.so.0`, `libwayland-cursor.so.0`, `libxkbcommon.so.0`) or
+the X11 stack listed above. `libdbus-1.so.3` is optional. These are dlopened by
+vendored SDL at runtime, so the binary itself remains linked only to glibc and
+libm.
 
 Dev-only: `glslang` (shader regen), `vulkan-validation-layers` (debug layer),
 `vulkan-tools` (vulkaninfo). Language packages are runtime/editor tooling, not
@@ -155,8 +216,9 @@ optional development extras.
 
 Deliberately NOT packages: `vulkan-headers`, stb_truetype, the tree-sitter
 runtime, Lua 5.4, and SDL3 are vendored and hash-pinned in `vendor/` and
-compiled by zig itself. Clang and Make are installed for the pinned Chez
-runtime build; the editor links against zig's bundled glibc (see below).
+compiled by zig itself. X11 packages are the exception for platform headers
+and runtime modules. Clang and Make are installed for the pinned Chez runtime
+build; the editor links against zig's bundled glibc (see below).
 
 NVIDIA caveat: `nvidia-utils` ships the Vulkan ICD but **not** the kernel
 module; the matching module package (`nvidia-open-dkms`, `nvidia-dkms`, …) is
@@ -175,12 +237,11 @@ host crt files; `-Dtarget` override still wins. The editor links SDL3 +
 Vulkan + stb and runs (see PROGRESS.md 2026-09-04 platform entry).
 
 **Current host ABI note (2026-09-09):** this machine has glibc 2.44 while
-Zig 0.16.0's bundled target stubs stop at glibc 2.43. The remaining system
-SDL3/Vulkan libraries may carry newer versioned references, so `build.zig`
+Zig 0.16.0's bundled target stubs stop at glibc 2.43. `build.zig` therefore
 enables `linker_allow_shlib_undefined` on the compile steps; the host dynamic
-loader resolves those references at runtime. Lua 5.4 is vendored and no longer
-depends on `liblua5.4.so`. A deployment target still needs compatible system
-graphics libraries until the planned SDL3/Wayland/Vulkan source migration lands.
+loader resolves platform references at runtime. SDL3 and Lua 5.4 are vendored,
+the Vulkan loader and Wayland/X11 libraries are dlopened, and the resulting
+ReleaseFast binary has only glibc and libm in its `DT_NEEDED` list.
 
 ## Verification transcript
 
@@ -287,3 +348,19 @@ $ readelf -d /tmp/hello2 | grep NEEDED
 $ /tmp/hello2
 6
 ```
+
+## Document viewing (2026-09-17)
+
+Markdown preview uses the hash-pinned MIT-licensed MD4C parser and entity
+decoder in `vendor/md4c/`; no system Markdown library or browser is required.
+PDF viewing uses Poppler's `pdfinfo` and `pdftoppm` executables on PATH. The
+Arch/CachyOS installer includes `poppler` by default; this host has Poppler
+26.08.0. Windows builds remain self-contained for text/Markdown; PDF viewing
+requires a separately installed Poppler exposing those executables on PATH.
+Missing tools, damaged documents, and password-protected PDFs produce an
+in-pane explanation while the editor remains usable.
+
+Both GPU backends add a document-image pipeline over fixed 16 MiB per-slot
+buffers (plus staging on D3D12). The Vulkan push block extends to 64 bytes
+with `pixels` at byte 56; no descriptor sets are introduced. No shader compiler
+is required to build; SPIR-V/DXIL artifacts are pinned next to their sources.

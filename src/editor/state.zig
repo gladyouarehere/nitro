@@ -35,6 +35,13 @@ pub const EditorState = struct {
         /// the usual editor behavior on redo.
         redo_selection: ?SelectionSeam = null,
     };
+    /// Presentation belongs to the buffer and survives tab/workspace switches.
+    markdown_preview: bool = false,
+    document_scroll: f32 = 0,
+    document_scroll_x: f32 = 0,
+    pdf_page: u32 = 1,
+    pdf_pages: u32 = 1,
+    pdf_zoom: f32 = 1,
     tabs_for_indent: bool = false,
     undo_seams: std.ArrayList(Seam) = .empty,
     redo_seams: std.ArrayList(Seam) = .empty,
@@ -433,7 +440,12 @@ pub const EditorState = struct {
                 try replacement.appendSlice(self.allocator, text[old_line..leading]);
                 try replacement.appendSlice(self.allocator, if (self.tabs_for_indent) "\t" else "    ");
             } else if (new_leading_len > 0) {
-                try replacement.appendSlice(self.allocator, text[old_line .. old_line + new_leading_len]);
+                // A leading tab is the unit being removed. Keep the bytes
+                // after it; slicing the prefix would turn "\t  code" into
+                // "\t code" instead of preserving the two spaces.
+                const keep_start = if (old_leading_len > 0 and text[old_line] == '\t') old_line + 1 else old_line;
+                const keep_end = if (old_leading_len > 0 and text[old_line] == '\t') leading else old_line + new_leading_len;
+                try replacement.appendSlice(self.allocator, text[keep_start..keep_end]);
             }
             try replacement.appendSlice(self.allocator, text[leading..old_end]);
             new_line += (if (direction > 0) old_leading_len + added else new_leading_len) + old_end - leading;
@@ -837,6 +849,24 @@ test "tab indentation stays atomic through deletion and indent commands" {
     try expectState(&s, "\t\tvalue", 2);
     try s.indentLines(.{ .start = 0, .end = 7 }, -1);
     try expectState(&s, "\tvalue", 1);
+}
+
+test "outdent preserves mixed indentation after a leading tab" {
+    var s = EditorState.init(std.testing.allocator);
+    defer s.deinit();
+    try s.insertText("\t  first\n\t\tsecond\n");
+    try s.cursorTo(3);
+    try s.indentLines(.{ .start = 0, .end = 18 }, -1);
+    try expectState(&s, "  first\n\tsecond\n", 2);
+}
+
+test "Python-style outdent also removes the tab, not its prefix" {
+    var s = EditorState.init(std.testing.allocator);
+    defer s.deinit();
+    s.tabs_for_indent = true;
+    try s.insertText("\t  first\n");
+    try s.indentLines(.{ .start = 0, .end = 9 }, -1);
+    try expectState(&s, "  first\n", 8);
 }
 
 test "moveCursor steps codepoints with clamping; cursorTo clamps and snaps" {

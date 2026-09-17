@@ -62,6 +62,7 @@ pub const Font = struct {
 
     /// Flat GPU-uploadable buffer of pre-extracted curves for all glyphs.
     curves: []const Curve,
+    curve_base: u32 = 0,
 
     /// Indexed directly by glyph index (0 .. num_glyphs - 1).
     glyph_units: []const FontUnitGlyph,
@@ -214,6 +215,33 @@ pub const Font = struct {
         };
     }
 
+    /// Precomputed synthetic oblique outlines, sharing no mutable arrays.
+    /// Shear is baked once; frame glyph lookup uses ordinary analytic jobs.
+    pub fn italicVariant(self: *const Font, allocator: std.mem.Allocator) !Font {
+        var variant = self.*;
+        variant.allocator = allocator;
+        const curves = try allocator.dupe(Curve, self.curves);
+        errdefer allocator.free(curves);
+        const units = try allocator.dupe(FontUnitGlyph, self.glyph_units);
+        variant.curves = curves;
+        variant.glyph_units = units;
+        variant.curve_base = @intCast(self.curves.len);
+        for (units) |*unit| {
+            const width = unit.x1 - unit.x0;
+            const extra = (unit.y1 - unit.y0) * 0.2;
+            if (width <= 0) continue;
+            const ratio = extra / width;
+            for (curves[unit.curve_first..][0..unit.curve_count]) |*curve| {
+                inline for (.{ "p0", "p1", "p2", "p3" }) |field| {
+                    var point = &@field(curve, field);
+                    point[0] = (point[0] + ratio * (1 - point[1])) / (1 + ratio);
+                }
+            }
+            unit.x1 += extra;
+        }
+        return variant;
+    }
+
     pub fn deinit(self: *Font) void {
         self.allocator.free(self.curves);
         self.allocator.free(self.glyph_units);
@@ -249,7 +277,7 @@ pub const Font = struct {
         return .{
             .codepoint = codepoint,
             .id = glyph_index,
-            .curve_first = u.curve_first,
+            .curve_first = self.curve_base + u.curve_first,
             .curve_count = u.curve_count,
             .bearing_x = u.x0 * self.scale,
             .bearing_y = u.y1 * self.scale,

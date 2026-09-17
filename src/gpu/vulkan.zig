@@ -1,16 +1,19 @@
 //! Raw Vulkan 1.3 renderer: solid quads and atlas-free analytic Bezier text.
 //!
 //! Two frame slots own persistent-mapped vertices/indices/glyph jobs, a
-//! device-local prepared-curve buffer, two command buffers and a fence.
-//! Waiting that fence protects ALL slot reuse, including compute resources:
-//! graphics waits compute_done at FRAGMENT_SHADER before sampling coefficients.
+//! device-local prepared-curve buffer, command buffers and a fence. Waiting
+//! that fence protects ALL slot reuse, including compute resources. With an
+//! independent compute queue, graphics waits compute_done at FRAGMENT_SHADER
+//! before sampling coefficients. When compute and graphics are the same queue,
+//! preparation is recorded at the head of the graphics command buffer and a
+//! COMPUTE_SHADER→FRAGMENT_SHADER memory barrier replaces the extra submission.
 //! Immutable font curves and jobs are read-only on their consumer queues;
 //! cross-family buffers use CONCURRENT sharing (no ownership-transfer stalls).
 //! Compute transforms each visible glyph's exact curves into screen-local
 //! polynomial coefficients and conservative bounds once, instead of once per
 //! fragment. Compute N is independent of graphics N-1. Prefer a dedicated
 //! compute family, otherwise a second graphics-family queue; single-queue
-//! hardware remains correct but cannot promise overlap.
+//! hardware uses one fused submission and correctly reports no overlap.
 //!
 //! Timestamp queries bracket compute and fragment→graphics-complete intervals.
 //! Fence-completed results measure actual intersections with previous graphics;
@@ -60,6 +63,8 @@ const outline = @import("../text/outline.zig");
 const c = @import("vulkan_c.zig").c;
 const vk = @import("vulkan_load.zig");
 const sdl = @cImport({
+    // See src/platform/sdl.zig: translate-c + SIZE_MAX ui64 suffix issue.
+    @cDefine("SIZE_MAX", "((size_t)-1)");
     @cInclude("SDL3/SDL.h");
     @cInclude("SDL3/SDL_vulkan.h");
 });
@@ -149,24 +154,12 @@ fn pipelineReplacementRequired(
         (current_format != selected_format or current_encoding != selected_encoding);
 }
 
-/// How linear light reaches the attachment. The fragment shaders always emit
-/// linear light; this picks who applies the transfer function, and is passed
-/// to both fragment stages as specialization constant 0.
-pub const OutputEncoding = enum(u32) {
-    /// The attachment encodes for us: an `_SRGB` format applies the sRGB OETF
-    /// in hardware, and an scRGB float attachment stores linear light as-is.
-    /// Hardware blending therefore happens in linear light — the physically
-    /// correct composite for coverage-weighted text and alpha fades.
-    passthrough = 0,
-    /// Legacy `_UNORM` + SRGB_NONLINEAR attachment: no hardware transfer
-    /// function exists, so the fragment shader applies the OETF and blending
-    /// happens in encoded space, exactly as it did before HDR support landed.
-    srgb_encode = 1,
-};
+// Shared seam types live in types.zig so the Windows D3D12 backend (dx12.zig)
+// and this backend present them identically through src/gpu/root.zig.
+pub const types = @import("types.zig");
 
-/// What the caller asked for. `on` is a hard requirement so a verification run
-/// cannot silently pass in SDR; `auto` takes HDR when the surface offers it.
-pub const HdrRequest = enum { off, auto, on };
+pub const OutputEncoding = types.OutputEncoding;
+pub const HdrRequest = types.HdrRequest;
 
 /// A negotiated swapchain output configuration.
 pub const Output = struct {
@@ -178,13 +171,8 @@ pub const Output = struct {
     hdr: bool,
 };
 
-/// scRGB defines 1.0 as the 80 cd/m² SDR reference white, so an SDR-authored
-/// UI reaches `nits` by scaling linear light by nits/80. Values above 1.0 are
-/// legal scRGB signal above that reference — this is the HDR headroom.
-pub const scrgb_reference_nits: f32 = 80.0;
-
-/// BT.2408 reference level for graphics/UI white in an HDR container.
-pub const default_sdr_white_nits: f32 = 203.0;
+pub const scrgb_reference_nits = types.scrgb_reference_nits;
+pub const default_sdr_white_nits = types.default_sdr_white_nits;
 
 fn isSrgbFormat(format: c.VkFormat) bool {
     return switch (format) {
@@ -315,6 +303,7 @@ pub const Resources = extern struct {
     jobs: u64 = 0,
     /// This frame slot's prepared coefficients (compute writes, fragment reads).
     prepared: u64 = 0,
+    pixels: u64 = 0,
 };
 
 /// Push constants, matching the `PC` blocks in quad.vert, text.vert,
@@ -379,7 +368,7 @@ pub fn clampSharpen(value: f32) f32 {
 /// does, which is what "soft" looks like; 0.4 interpolates onto FreeType's
 /// balance. Higher is available and deliberately not the default — past this
 /// the text is HARDER than a hinted renderer, which is a different lie.
-pub const default_text_sharpen: f32 = 0.4;
+pub const default_text_sharpen = types.default_text_sharpen;
 
 /// The one push constant range. Declared over every stage that reads the
 /// block: `vkCmdPushConstants` must name all stages of every range it covers,
@@ -649,38 +638,11 @@ const GpuAllocator = struct {
 // Renderer
 // ---------------------------------------------------------------------------
 
-/// Latency-overlay feed — honest measurements for the current frame.
-pub const FrameStats = struct {
-    /// Fence wait + swapchain acquire: the CPU throttle point.
-    acquire_wait_ns: u64,
-    /// Command recording + queue submit (CPU-side frame cost).
-    submit_ns: u64,
-    /// CLOCK_MONOTONIC timestamp sampled immediately after submit succeeds.
-    submit_end_ns: u64,
-};
+pub const FrameStats = types.FrameStats;
 
-/// Renderer configuration chosen by the caller before the device exists.
-pub const Options = struct {
-    hdr: HdrRequest = .off,
-    /// Display level for SDR white in an HDR container (cd/m²). Ignored in
-    /// SDR, where the attachment already defines the range.
-    sdr_white_nits: f32 = default_sdr_white_nits,
-    /// Coverage sharpening for analytic text, in [0,1]. 0 is exact area.
-    text_sharpen: f32 = default_text_sharpen,
-    /// Allocate depth attachments and build the mesh pipeline. Off by default:
-    /// the 2D editor must not pay a screen-sized depth image, a second
-    /// pipeline, or a depth clear for a capability it never uses.
-    depth: bool = false,
-};
+pub const Options = types.Options;
 
-/// What the depth-tested pass draws this frame. The mesh itself was uploaded
-/// once (`uploadMesh`); only the camera moves, so a scene is 80 bytes.
-pub const Scene = struct {
-    /// Camera matrix from core/math — reverse-Z, Vulkan y-down clip space.
-    view_projection: math.Mat4,
-    /// World-space direction toward the light.
-    light: [3]f32 = .{ 0.42, 0.80, 0.43 },
-};
+pub const Scene = types.Scene;
 
 /// The mesh pass's own push constant block, matching `PC` in mesh.vert.
 /// A separate, smaller block than the 2D one: the passes share no state, and
@@ -719,59 +681,10 @@ pub fn pickDepthFormat(supported: [depth_format_candidates.len]bool) ?c.VkFormat
     return null;
 }
 
-/// What the swapchain actually negotiated. Reported verbatim: a request for
-/// HDR that the surface did not offer must never read as HDR output.
-pub const OutputStats = struct {
-    format: u32,
-    color_space: u32,
-    hdr: bool,
-    encoding: OutputEncoding,
-    luminance_scale: f32,
-    sdr_white_nits: f32,
-    /// The mastering volume actually reached the compositor.
-    metadata_set: bool,
-    /// VK_EXT_swapchain_colorspace / VK_EXT_hdr_metadata availability.
-    colorspace_ext: bool,
-    metadata_ext: bool,
-};
-
-/// Fence-completed occlusion evidence for the depth pass. A depth-tested
-/// draw that silently produced nothing — wrong winding, an inverted compare,
-/// a mesh address reading zeroes — still costs the same on the CPU and still
-/// validates clean. This is the number that would catch it.
-pub const SceneStats = struct {
-    /// Samples that passed the depth test across `frames` measured frames.
-    samples_passed: u64,
-    frames: u64,
-    /// True when the count is exact (`occlusionQueryPrecise`); otherwise the
-    /// spec only promises non-zero for "something passed".
-    precise: bool,
-};
-
-/// Falsifiable evidence for the bindless path: what the pipeline layout
-/// declares, and how much of the address table the shaders actually received.
-pub const BindlessStats = struct {
-    /// Descriptor sets in the layout — and therefore bound per frame.
-    descriptor_sets: u32,
-    /// Push constant bytes pushed per command buffer (the whole block).
-    push_constant_bytes: u32,
-    /// Non-zero addresses in a frame slot's table, out of its field count.
-    /// 3/3 once the immutable outline table is uploaded.
-    resources_resolved: u32,
-    resources_total: u32,
-};
-
-/// Fence-completed GPU timestamp evidence for analytic text preparation and
-/// rendering. Totals deliberately stay raw: callers can report averages
-/// without losing the measured sample count or observed overlap duration.
-pub const AnalyticStats = struct {
-    compute_ns: u64,
-    graphics_ns: u64,
-    overlap_ns: u64,
-    overlap_frames: u64,
-    samples: u64,
-    independent_queue: bool,
-};
+pub const OutputStats = types.OutputStats;
+pub const SceneStats = types.SceneStats;
+pub const BindlessStats = types.BindlessStats;
+pub const AnalyticStats = types.AnalyticStats;
 
 // ---------------------------------------------------------------------------
 // Device-loss fault injection (risk #5 verification)
@@ -896,6 +809,8 @@ const Frame = struct {
     vertices: ?GpuAllocator.BufferAlloc = null,
     indices: ?GpuAllocator.BufferAlloc = null,
     jobs: ?GpuAllocator.BufferAlloc = null,
+    pixels: ?GpuAllocator.BufferAlloc = null,
+    image_id: ?u64 = null,
     curves: ?GpuAllocator.BufferAlloc = null,
     compute_command: c.VkCommandBuffer = null,
     compute_done: c.VkSemaphore = null,
@@ -924,6 +839,7 @@ const Dev = struct {
     pipe_layout: c.VkPipelineLayout = null,
     pipe_solid: c.VkPipeline = null,
     pipe_text: c.VkPipeline = null,
+    pipe_image: c.VkPipeline = null,
     /// Depth-tested 3D pass (decision #4). All null/absent unless
     /// `Options.depth` asked for it.
     pipe_layout_mesh: c.VkPipelineLayout = null,
@@ -1032,6 +948,7 @@ pub const Renderer = struct {
     // Embedded SPIR-V (the orchestrator compiles shaders/*.glsl with
     // glslangValidator into these paths before any build).
     const quad_vert_spv align(4) = @embedFile("shaders/quad.vert.spv").*;
+    const image_frag_spv align(4) = @embedFile("shaders/image.frag.spv").*;
     const quad_solid_frag_spv align(4) = @embedFile("shaders/quad_solid.frag.spv").*;
     const quad_text_frag_spv align(4) = @embedFile("shaders/quad_text.frag.spv").*;
     const text_vert_spv align(4) = @embedFile("shaders/text.vert.spv").*;
@@ -1369,6 +1286,7 @@ pub const Renderer = struct {
             .outlines = if (self.dev.outlines) |b| b.address else 0,
             .jobs = if (frame.jobs) |b| b.address else 0,
             .prepared = if (frame.curves) |b| b.address else 0,
+            .pixels = if (frame.pixels) |b| b.address else 0,
         };
     }
 
@@ -1546,10 +1464,51 @@ pub const Renderer = struct {
         const ix = frame.indices orelse return error.FrameBufferNotMapped;
         const idst = ix.mapped orelse return error.FrameBufferNotMapped;
         @memcpy(idst[@intCast(ix.offset)..][0..ibytes.len], ibytes);
+        if (batch.image) |image| {
+            if (frame.image_id == null or frame.image_id.? != image.id) {
+                const pixels = frame.pixels orelse return error.FrameBuffersMissing;
+                const bytes = std.mem.sliceAsBytes(image.pixels);
+                if (bytes.len + 8 > batcher.image_capacity_bytes) return error.BatchTooLarge;
+                const target = pixels.mapped.?[@intCast(pixels.offset)..];
+                const dimensions = [2]u32{ image.width, image.height };
+                @memcpy(target[0..8], std.mem.asBytes(&dimensions));
+                @memcpy(target[8..][0..bytes.len], bytes);
+                frame.image_id = image.id;
+            }
+        }
         const jobs = std.mem.sliceAsBytes(batch.glyphs);
         const dst = frame.jobs orelse return error.FrameBuffersMissing;
         if (jobs.len > 16384 * @sizeOf(batcher.GlyphJob)) return error.BatchTooLarge;
         @memcpy(dst.mapped.?[@intCast(dst.offset)..][0..jobs.len], jobs);
+    }
+
+    /// Records analytic-outline preparation into either the independent
+    /// compute command buffer or, on a shared queue, the head of the graphics
+    /// command buffer. Keeping this byte-identical between both paths avoids a
+    /// slow fallback becoming a subtly different renderer.
+    fn recordGlyphPreparation(
+        dev: *const Dev,
+        frame: *const Frame,
+        command: c.VkCommandBuffer,
+        pc: *const PushConstants,
+        glyph_count: usize,
+    ) void {
+        if (dev.timestamp_bits != 0) {
+            vk.vkCmdResetQueryPool(command, frame.queries, 0, 2);
+            vk.vkCmdWriteTimestamp(command, u(c.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT), frame.queries, 0);
+        }
+        vk.vkCmdBindPipeline(command, u(c.VK_PIPELINE_BIND_POINT_COMPUTE), dev.compute_pipeline);
+        vk.vkCmdPushConstants(
+            command,
+            dev.pipe_layout,
+            push_constant_stages,
+            0,
+            @sizeOf(PushConstants),
+            @ptrCast(pc),
+        );
+        if (glyph_count != 0) vk.vkCmdDispatch(command, @intCast(glyph_count), 1, 1);
+        if (dev.timestamp_bits != 0)
+            vk.vkCmdWriteTimestamp(command, u(c.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT), frame.queries, 1);
     }
 
     fn recordAndSubmit(
@@ -1573,45 +1532,53 @@ pub const Renderer = struct {
             self.options.text_sharpen,
             self.resourcesFor(frame),
         );
-        const compute = frame.compute_command;
-        try check(vk.vkResetCommandBuffer(compute, 0));
-        try check(vk.vkBeginCommandBuffer(compute, &.{
-            .sType = u(c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO),
-            .flags = u(c.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
-        }));
-        if (dev.timestamp_bits != 0) {
-            vk.vkCmdResetQueryPool(compute, frame.queries, 0, 2);
-            vk.vkCmdWriteTimestamp(compute, u(c.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT), frame.queries, 0);
+        const independent_compute = dev.compute_queue != dev.graphics_queue;
+        if (independent_compute) {
+            const compute = frame.compute_command;
+            try check(vk.vkResetCommandBuffer(compute, 0));
+            try check(vk.vkBeginCommandBuffer(compute, &.{
+                .sType = u(c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO),
+                .flags = u(c.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+            }));
+            recordGlyphPreparation(dev, frame, compute, &pc, batch.glyphs.len);
+            try check(vk.vkEndCommandBuffer(compute));
+            try check(vk.vkQueueSubmit(dev.compute_queue, 1, &.{
+                .sType = u(c.VK_STRUCTURE_TYPE_SUBMIT_INFO),
+                .commandBufferCount = 1,
+                .pCommandBuffers = &frame.compute_command,
+                .signalSemaphoreCount = 1,
+                .pSignalSemaphores = &frame.compute_done,
+            }, null));
         }
-        vk.vkCmdBindPipeline(compute, u(c.VK_PIPELINE_BIND_POINT_COMPUTE), dev.compute_pipeline);
-        // The whole block is pushed, not just the compute half: a push must
-        // name every stage of the range it covers, and one value keeps the
-        // two command buffers reading identical bytes.
-        vk.vkCmdPushConstants(
-            compute,
-            dev.pipe_layout,
-            push_constant_stages,
-            0,
-            @sizeOf(PushConstants),
-            @ptrCast(&pc),
-        );
-        if (batch.glyphs.len != 0) vk.vkCmdDispatch(compute, @intCast(batch.glyphs.len), 1, 1);
-        if (dev.timestamp_bits != 0)
-            vk.vkCmdWriteTimestamp(compute, u(c.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT), frame.queries, 1);
-        try check(vk.vkEndCommandBuffer(compute));
-        try check(vk.vkQueueSubmit(dev.compute_queue, 1, &.{
-            .sType = u(c.VK_STRUCTURE_TYPE_SUBMIT_INFO),
-            .commandBufferCount = 1,
-            .pCommandBuffers = &frame.compute_command,
-            .signalSemaphoreCount = 1,
-            .pSignalSemaphores = &frame.compute_done,
-        }, null));
 
         try check(vk.vkResetCommandBuffer(cmd, 0));
         try check(vk.vkBeginCommandBuffer(cmd, &.{
             .sType = u(c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO),
             .flags = u(c.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
         }));
+
+        if (!independent_compute) {
+            recordGlyphPreparation(dev, frame, cmd, &pc, batch.glyphs.len);
+            if (batch.glyphs.len != 0) {
+                const prepared_barrier = c.VkMemoryBarrier{
+                    .sType = u(c.VK_STRUCTURE_TYPE_MEMORY_BARRIER),
+                    .srcAccessMask = u(c.VK_ACCESS_SHADER_WRITE_BIT),
+                    .dstAccessMask = u(c.VK_ACCESS_SHADER_READ_BIT),
+                };
+                vk.vkCmdPipelineBarrier(
+                    cmd,
+                    u(c.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                    u(c.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
+                    0,
+                    1,
+                    &prepared_barrier,
+                    0,
+                    null,
+                    0,
+                    null,
+                );
+            }
+        }
 
         if (dev.timestamp_bits != 0) {
             vk.vkCmdResetQueryPool(cmd, frame.queries, 2, 2);
@@ -1773,13 +1740,22 @@ pub const Renderer = struct {
         vk.vkCmdBindVertexBuffers(cmd, 0, 1, one(c.VkBuffer, vtx.buffer), one(c.VkDeviceSize, 0));
         vk.vkCmdBindIndexBuffer(cmd, idx.buffer, 0, u(c.VK_INDEX_TYPE_UINT16));
 
+        var bound_pipeline: ?batcher.Pipeline = null;
+        var bound_scissor: ?batcher.Rect = null;
         for (batch.ops) |op| {
-            vk.vkCmdBindPipeline(cmd, u(c.VK_PIPELINE_BIND_POINT_GRAPHICS), switch (op.pipeline) {
-                .solid => dev.pipe_solid,
-                .text => dev.pipe_text,
-            });
-            const scissor = [_]c.VkRect2D{scissorRect(op.scissor, dev.extent)};
-            vk.vkCmdSetScissor(cmd, 0, 1, &scissor);
+            if (bound_pipeline == null or bound_pipeline.? != op.pipeline) {
+                vk.vkCmdBindPipeline(cmd, u(c.VK_PIPELINE_BIND_POINT_GRAPHICS), switch (op.pipeline) {
+                    .solid => dev.pipe_solid,
+                    .text => dev.pipe_text,
+                    .image => dev.pipe_image,
+                });
+                bound_pipeline = op.pipeline;
+            }
+            if (bound_scissor == null or !std.meta.eql(bound_scissor.?, op.scissor)) {
+                const scissor = [_]c.VkRect2D{scissorRect(op.scissor, dev.extent)};
+                vk.vkCmdSetScissor(cmd, 0, 1, &scissor);
+                bound_scissor = op.scissor;
+            }
             vk.vkCmdDrawIndexed(cmd, op.index_count, 1, op.first_index, 0, 0);
         }
 
@@ -1844,21 +1820,33 @@ pub const Renderer = struct {
         }
         try check(vk.vkEndCommandBuffer(cmd));
 
-        const wait_stage = [_]c.VkPipelineStageFlags{
+        const wait_stages = [_]c.VkPipelineStageFlags{
             u(c.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT),
             u(c.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT),
         };
         const waits = [_]c.VkSemaphore{ frame.image_available, frame.compute_done };
-        const submit_info = c.VkSubmitInfo{
-            .sType = u(c.VK_STRUCTURE_TYPE_SUBMIT_INFO),
-            .waitSemaphoreCount = waits.len,
-            .pWaitSemaphores = &waits,
-            .pWaitDstStageMask = &wait_stage,
-            .commandBufferCount = 1,
-            .pCommandBuffers = one(c.VkCommandBuffer, cmd),
-            .signalSemaphoreCount = 1,
-            .pSignalSemaphores = one(c.VkSemaphore, dev.present_ready[image_index]),
-        };
+        const submit_info = if (independent_compute)
+            c.VkSubmitInfo{
+                .sType = u(c.VK_STRUCTURE_TYPE_SUBMIT_INFO),
+                .waitSemaphoreCount = waits.len,
+                .pWaitSemaphores = &waits,
+                .pWaitDstStageMask = &wait_stages,
+                .commandBufferCount = 1,
+                .pCommandBuffers = one(c.VkCommandBuffer, cmd),
+                .signalSemaphoreCount = 1,
+                .pSignalSemaphores = one(c.VkSemaphore, dev.present_ready[image_index]),
+            }
+        else
+            c.VkSubmitInfo{
+                .sType = u(c.VK_STRUCTURE_TYPE_SUBMIT_INFO),
+                .waitSemaphoreCount = 1,
+                .pWaitSemaphores = one(c.VkSemaphore, frame.image_available),
+                .pWaitDstStageMask = one(c.VkPipelineStageFlags, u(c.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)),
+                .commandBufferCount = 1,
+                .pCommandBuffers = one(c.VkCommandBuffer, cmd),
+                .signalSemaphoreCount = 1,
+                .pSignalSemaphores = one(c.VkSemaphore, dev.present_ready[image_index]),
+            };
         try check(if (self.faultFires(.submit))
             device_lost_result
         else
@@ -2309,6 +2297,7 @@ pub const Renderer = struct {
                 @intCast(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
             );
             frame.jobs = try dev.allocator.allocBuffer(16384 * @sizeOf(batcher.GlyphJob), storage_usage, u(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+            frame.pixels = try dev.allocator.allocBuffer(batcher.image_capacity_bytes, storage_usage, u(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
             frame.curves = try dev.allocator.allocBuffer(batcher.max_frame_curves * 64, storage_usage, u(c.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
             try check(vk.vkAllocateCommandBuffers(dev.device, &.{
                 .sType = u(c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO),
@@ -2358,6 +2347,7 @@ pub const Renderer = struct {
 
         if (dev.pipe_solid != null) vk.vkDestroyPipeline(dev.device, dev.pipe_solid, null);
         if (dev.pipe_text != null) vk.vkDestroyPipeline(dev.device, dev.pipe_text, null);
+        if (dev.pipe_image != null) vk.vkDestroyPipeline(dev.device, dev.pipe_image, null);
         if (dev.pipe_mesh != null) vk.vkDestroyPipeline(dev.device, dev.pipe_mesh, null);
         if (dev.pipe_layout != null) vk.vkDestroyPipelineLayout(dev.device, dev.pipe_layout, null);
         if (dev.pipe_layout_mesh != null)
@@ -2369,6 +2359,7 @@ pub const Renderer = struct {
             if (frame.indices) |ix| vk.vkDestroyBuffer(dev.device, ix.buffer, null);
             if (frame.jobs) |buffer| vk.vkDestroyBuffer(dev.device, buffer.buffer, null);
             if (frame.curves) |buffer| vk.vkDestroyBuffer(dev.device, buffer.buffer, null);
+            if (frame.pixels) |buffer| vk.vkDestroyBuffer(dev.device, buffer.buffer, null);
             if (frame.compute_done != null) vk.vkDestroySemaphore(dev.device, frame.compute_done, null);
             if (frame.queries != null) vk.vkDestroyQueryPool(dev.device, frame.queries, null);
             if (frame.occlusion != null) vk.vkDestroyQueryPool(dev.device, frame.occlusion, null);
@@ -2387,6 +2378,7 @@ pub const Renderer = struct {
     const PipelineSet = struct {
         solid: c.VkPipeline,
         text: c.VkPipeline,
+        image: c.VkPipeline,
         /// Null unless `Options.depth` built the 3D pass.
         mesh: c.VkPipeline = null,
     };
@@ -2411,14 +2403,18 @@ pub const Renderer = struct {
         errdefer vk.vkDestroyPipeline(dev.device, solid, null);
         const text = try self.createQuadPipeline(text_vert, text_mod, format, encoding);
         errdefer vk.vkDestroyPipeline(dev.device, text, null);
-        if (!self.options.depth) return .{ .solid = solid, .text = text };
+        const image_mod = try createShaderModule(dev.device, &image_frag_spv);
+        defer vk.vkDestroyShaderModule(dev.device, image_mod, null);
+        const image = try self.createQuadPipeline(vert_mod, image_mod, format, encoding);
+        errdefer vk.vkDestroyPipeline(dev.device, image, null);
+        if (!self.options.depth) return .{ .solid = solid, .text = text, .image = image };
 
         const mesh_vert = try createShaderModule(dev.device, &mesh_vert_spv);
         defer vk.vkDestroyShaderModule(dev.device, mesh_vert, null);
         const mesh_frag = try createShaderModule(dev.device, &mesh_frag_spv);
         defer vk.vkDestroyShaderModule(dev.device, mesh_frag, null);
         const mesh = try self.createMeshPipeline(mesh_vert, mesh_frag, format, encoding);
-        return .{ .solid = solid, .text = text, .mesh = mesh };
+        return .{ .solid = solid, .text = text, .image = image, .mesh = mesh };
     }
 
     /// The depth-tested pass: no vertex input state at all (mesh.vert pulls
@@ -2548,6 +2544,7 @@ pub const Renderer = struct {
         const dev = &self.dev;
         vk.vkDestroyPipeline(dev.device, pipelines.solid, null);
         vk.vkDestroyPipeline(dev.device, pipelines.text, null);
+        vk.vkDestroyPipeline(dev.device, pipelines.image, null);
         if (pipelines.mesh != null) vk.vkDestroyPipeline(dev.device, pipelines.mesh, null);
     }
 
@@ -2555,12 +2552,15 @@ pub const Renderer = struct {
         const dev = &self.dev;
         const old_solid = dev.pipe_solid;
         const old_text = dev.pipe_text;
+        const old_image = dev.pipe_image;
         const old_mesh = dev.pipe_mesh;
         dev.pipe_solid = replacement.solid;
         dev.pipe_text = replacement.text;
+        dev.pipe_image = replacement.image;
         dev.pipe_mesh = replacement.mesh;
         if (old_solid != null) vk.vkDestroyPipeline(dev.device, old_solid, null);
         if (old_text != null) vk.vkDestroyPipeline(dev.device, old_text, null);
+        if (old_image != null) vk.vkDestroyPipeline(dev.device, old_image, null);
         if (old_mesh != null) vk.vkDestroyPipeline(dev.device, old_mesh, null);
     }
 
@@ -3199,7 +3199,7 @@ test "push constants keep the screen transform and carry the luminance scale" {
     // Screen transform, output scale, then the bindless address table. The
     // range the pipeline layout declares must cover all of it or neither the
     // scale nor a resource pointer reaches the shader.
-    try testing.expectEqual(@as(usize, 56), @sizeOf(PushConstants));
+    try testing.expectEqual(@as(usize, 64), @sizeOf(PushConstants));
     try testing.expectEqual(@as(usize, 0), @offsetOf(PushConstants, "screen"));
     try testing.expectEqual(@as(usize, 16), @offsetOf(PushConstants, "output"));
     try testing.expectEqual(@as(usize, 32), @offsetOf(PushConstants, "resources"));
@@ -3228,13 +3228,14 @@ test "push constants keep the screen transform and carry the luminance scale" {
     try testing.expect(default_text_sharpen > 0 and default_text_sharpen <= 0.5);
 }
 
-test "the bindless address table is three 8-byte pointers at 32/40/48" {
-    try testing.expectEqual(@as(usize, 24), @sizeOf(Resources));
+test "the bindless address table is four 8-byte pointers at 32/40/48/56" {
+    try testing.expectEqual(@as(usize, 32), @sizeOf(Resources));
     try testing.expectEqual(@as(usize, 8), @alignOf(Resources));
     const base = @offsetOf(PushConstants, "resources");
     try testing.expectEqual(@as(usize, 32), base + @offsetOf(Resources, "outlines"));
     try testing.expectEqual(@as(usize, 40), base + @offsetOf(Resources, "jobs"));
     try testing.expectEqual(@as(usize, 48), base + @offsetOf(Resources, "prepared"));
+    try testing.expectEqual(@as(usize, 56), base + @offsetOf(Resources, "pixels"));
 }
 
 /// Push-constant member offsets read straight out of a SPIR-V module, in
@@ -3322,6 +3323,8 @@ test "committed SPIR-V reads the address table at the offsets PushConstants writ
     const outlines: u32 = @intCast(base + @offsetOf(Resources, "outlines"));
     const jobs: u32 = @intCast(base + @offsetOf(Resources, "jobs"));
     const prepared: u32 = @intCast(base + @offsetOf(Resources, "prepared"));
+    const pixels: u32 = @intCast(base + @offsetOf(Resources, "pixels"));
+    try testing.expectEqualSlices(u32, &.{ screen, output, pixels }, spvPushConstantOffsets(&Renderer.image_frag_spv).slice());
 
     // Compute takes the whole table; each graphics stage declares only the
     // members it dereferences, at their explicit offsets in the same block.

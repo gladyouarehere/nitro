@@ -2,6 +2,122 @@
 
 ## Current Status
 
+- **Scrolling under the pointer (2026-09-17):** wheel/trackpad input now scrolls
+  Explorer, document/preview, AI, terminal history, picker, or completions by
+  pointer position without changing keyboard focus. Explorer rows scroll under
+  fixed header/footer chrome, the final row can be opened, and keyboard tree
+  navigation reveals hidden selections. A bounded preorder iterator keeps deep
+  scrolling practical; terminal offsets belong to individual tabs. All 594
+  runnable tests and Linux/Windows release builds pass. Warmed 120-input runs
+  measured input-process→submit p99 1.76ms (tree), 3.17ms (terminal), 3.92ms
+  (AI), and 2.60ms (4,097-entry tree). The verified editor and sidecar are now
+  installed under `/usr/local`; restart existing Nitro sessions to use them.
+  Existing icon/sidebar goldens remain stale: the installed editor from before
+  this fix reproduced the editor mismatch, and its frame matches the new build
+  pixel-for-pixel. Golden files were preserved.
+- **PDF and Markdown presentation (2026-09-17):** PDFs open as read-only
+  rendered pages with page/count controls, zoom, and smooth scrolling/panning.
+  `.md` and `.markdown` expose a top-right Preview/Source button; the native
+  preview renders headings, emphasis, code, lists/tasks, quotes, links, tables,
+  rules, and entities while retaining the editable buffer and undo history.
+  Layout/parsing and Poppler execution stay on a cancellable, sleeping worker;
+  visible cached drawing uses fixed-capacity GPU resources. Image embeds show
+  alt-text placeholders and HTML remains literal. All 586 runnable tests pass
+  with one expected Windows-only skip, the Windows x64 cross-build passes, and
+  Linux captures verify toggling, page changes, tab return, read-only behavior,
+  resize, and device-loss recovery. Warmed 120-input source/Markdown/long-
+  Markdown/PDF runs measured input-process→submit p99 4.27/4.17/4.16/4.17ms.
+  Windows document runtime proof remains debt; the latest Linux release is
+  now system-installed, including the scrolling fix.
+- **CLI file/folder startup (2026-09-16):** `nitro .`, relative directories,
+  and absolute paths now open the requested folder. A positional file opens
+  in its parent workspace; verified `myproject/src/main.c` with Explorer rooted
+  in `src`, Back moving to `myproject`, and Forward returning to `src` while
+  `main.c` remains open. Existing subcommands and `nitro run` options work;
+  the desktop launcher forwards file arguments. The release binary and
+  579/580 tests passed with the expected Windows-only skip; the system copy
+  now includes these startup fixes and the scrolling fix.
+- **Systemwide native Linux builds (2026-09-16):** `zig build` now keeps the
+  local binaries and installs the completed editor/sidecar under
+  `/usr/local/lib/nitro/`, with `/usr/local/bin/nitro` and a desktop entry.
+  Compilation stays unprivileged, unchanged installations skip sudo, and
+  `-Dsystem-install=false` retains local-only builds. Custom prefixes, staging,
+  and explicit cross targets skip automatic system copying. The release build
+  is installed on this host and launches from unrelated directories; sidecar
+  discovery follows the actual executable. Installer integration checks and
+  576/577 unit tests pass with the expected Windows-only skip.
+- **Explorer toolbar visibility (2026-09-16):** the Docker mark is one third
+  smaller; new-file and new-directory plus signs use bright green, thicker
+  strokes, and clear spacing beside their file/folder silhouettes. Normal and
+  enlarged captures verify both create controls; the normal ReleaseFast run
+  measured frame p50/p99 0.65/2.30ms and input-process→submit p99 1.73ms.
+- **Sidebar visual-language polish (2026-09-14):** SSH and Docker marks now
+  sit directly beside their labels as a centered unit; Docker is an owned
+  container-carrying whale silhouette. Back/forward use heavier geometric
+  arrows, create controls have more breathing room, and files carry zoom-safe
+  extension badges for common source, Python, Zig, Rust, Markdown, and data
+  formats. The transient-toast copy mark and its hit zone now scale with
+  workspace chrome instead of staying tiny at enlarged UI sizes.
+- **Focus-correct input and full-height sidebar (2026-09-14):** opening or
+  quick-creating a file now hands input to the document; only the keyboard owner
+  draws its focus signal, so the editor caret disappears behind tree/prompt/
+  picker focus and the tree receives a theme-blue outline. Vim Enter refreshes
+  immediately instead of batching invisible newlines until the next letter.
+  The polished tree uses analytic disclosure/navigation glyphs, inset create
+  icons, and distinct SSH/Docker marks. It now begins alongside the buffer tabs,
+  reclaiming the former decorative cap as useful Explorer space.
+- **Unified commands, scoped keymaps, and preview buffers (2026-09-14):** every
+  registered M-x command now resolves through the same action-to-input seam used
+  by `editor.bind` and `editor.run`; keybindings compose independent language and
+  Vim-state scopes, accept bare keys, and prefer the most specific match. File-tree
+  single-clicks open one replaceable preview that is absent from the parked-buffer
+  list; double-clicking or the first edit pins it. A 120-input ReleaseFast run
+  measured frame p50/p99 0.70/2.45ms and input-process→submit p99 3.40ms.
+- **Windows terminal transport (2026-09-14):** terminal tabs now create real
+  ConPTY sessions instead of returning `UnsupportedPlatform`. Synchronous
+  ConPTY pipes stay on dedicated blocking workers; fixed-capacity SPSC byte
+  rings keep every frame-side read/write callback bounded and allocation-free,
+  and kernel events leave idle workers asleep. Process monitoring, output
+  draining, and one-shot pseudoconsole closure cover natural exit and teardown;
+  system PowerShell commands use encoded UTF-16LE, with a pinned system
+  `cmd.exe` fallback. Debug and ReleaseFast Windows x64 cross-builds pass; the
+  compiled native round-trip test remains explicit Windows-runtime debt.
+- **Windows/D3D12 integration (2026-09-12):** the `windows-dx12` work through
+  `5f9c85ba` is integrated with the newer editor/Vulkan tree behind a comptime
+  renderer seam. Windows x64 builds `nitro.exe` + `sidecar.exe` with Zig's
+  bundled GNU ABI and installs the vendored official `SDL3.dll` beside them;
+  `build_windows.ps1` bootstraps checksum-verified Zig 0.16.0, so neither SDL,
+  Visual Studio, nor a Windows SDK install is required. The Linux Vulkan path
+  remains visually identical and within budget. Windows ConPTY runtime proof,
+  broader GPU/driver coverage, Graphics Tools validation, DPI/IME, HDR display
+  proof, and stable DXGI photon samples remain explicit verification debt.
+- **Expanded cross-platform test coverage (2026-09-14):** the suite now has
+  580 passing tests plus one Windows-only skip, including shared renderer
+  default/telemetry invariants,
+  Windows drive/UNC URI normalization, ConPTY command/ring invariants, a native
+  terminal round-trip test, and asserted x64 D3D12 resource-descriptor ABI
+  offsets. Windows binaries continue to compile cleanly from the Linux host;
+  execution remains a Windows-runtime verification item.
+- **Python completion and navigation (2026-09-12):** LSP completion is now
+  automatic after 100ms of typing silence, rendered in a bounded caret-anchored
+  menu, fuzzy-ranked with the file picker's subsequence scorer, and balanced
+  against server semantic order for locals/context. Ctrl-P/Ctrl-N move the
+  selection, Tab accepts through one transaction, Enter always inserts a
+  newline, F12 opens definitions, and Shift-F12 opens all references in the
+  fuzzy picker. A live-menu ReleaseFast run measured frame p50/p99 0.73/2.92ms
+  and warmed input-process→submit p99 2.78ms over 120 selection inputs.
+- **X11 backend (2026-09-11):** the vendored SDL build now carries both
+  Wayland and X11 window backends. X11 dynamically loads its platform modules,
+  provides clipboard/IME/pointer input, and creates Nitro's raw Vulkan surface
+  through Xlib (XCB fallback). A forced X11/XWayland run rendered and captured
+  correctly; warmed X11 frame p99 was 1.82ms and input→submit p99 2.44ms.
+- **Latest graphics audit (2026-09-11):** Vulkan now fuses analytic-glyph
+  compute and graphics into one queue submission when both resolve to the same
+  queue, using an explicit compute-write→fragment-read barrier; genuinely
+  independent compute queues retain the asynchronous semaphore path. Command
+  recording also skips redundant pipeline and scissor binds. A warmed
+  120-input ReleaseFast run measured frame p50/p99 0.67/1.91ms and
+  input-process→submit p99 1.70ms; all seven GPU goldens pass.
 - **Buffer kill (2026-09-11):** Meta+Shift+K kills the current buffer. With
   unsaved changes it raises the existing Yes/No overlay retitled "Save
   Changes ?" — Yes (preselected) saves the file then closes the buffer, No
@@ -19,7 +135,16 @@
   preserving the old view on failure. Icons/indentation follow font zoom, and
   SSH/Docker have brighter labels and raised button borders. Seven visual scenes
   pass; repeated source-tree clicks measure input-process→submit p99 1.15ms.
-- **Phase:** 6.1 — Workspace surfaces and language depth (2026-09-10). Persistent
+- **Latest sidebar polish (2026-09-11):** the tree toolbar now presents larger,
+  raised back/forward controls before new-file/new-directory controls. SSH and
+  Docker tiles use stronger raised surfaces, and each opens with its latest
+  in-session target; Ctrl-P/Ctrl-N cycle separate bounded histories. The SSH
+  display name now preserves its user component, and the tree visual scene waits
+  for lazy children before moving its hover pointer.
+- **Latest editor correctness fix (2026-09-11):** whole-line outdent now removes
+  a leading tab while preserving mixed spaces after it; ordinary and Python
+  indentation modes have regression coverage.
+- **Phase:** 6.1 — Workspace surfaces and language depth (2026-09-11). Persistent
   panes, file tree, terminal PTY tabs, contextual AI surfaces, Python environment-
   aware LSP startup, goto-definition, SSH/Docker worker seams, visual-block editing,
   Scheme, Clojure/Babashka, format-on-save, workspace chrome layout, deterministic
@@ -44,10 +169,79 @@
   and formatter-on-save; corrected two Zig type-conversion errors exposed by the
   final ReleaseFast build.
 - **Build portability:** Lua 5.4.9, SDL3 3.2.16, tree-sitter runtime, and C/Python/
-  Scheme/Clojure grammars are vendored; Vulkan, Wayland, xkbcommon, and D-Bus are
-  runtime-loaded. ReleaseFast depends only on glibc/libm.
-- **Remaining roadmap items:** grid-fitting remains open.
-  Verification debt remains host/display dependent as listed below.
+  Scheme/Clojure grammars are vendored; Vulkan, Wayland, X11, xkbcommon, and
+  D-Bus are runtime-loaded. ReleaseFast depends only on glibc/libm; compiling
+  the vendored X11 backend requires system X11 extension headers.
+- **Remaining roadmap items:** grid-fitting remains deliberately gated.
+  Verification debt remains host/display dependent as listed below, including
+  execution of the new ConPTY round-trip test on Windows.
+
+## 2026-09-14 — Scoped keymaps and replaceable tree previews
+- Phase: 6.1 — Goal: Unified M-x/keybinding surface and file-tree preview buffers
+- Did: made the command palette's action registry the single built-in command-to-input mapping used by M-x, Lua `editor.bind`, and `editor.run`; made every registered M-x command bindable; added composable `language` and `vim_mode` binding predicates with `any`/`general` wildcards, backward-compatible `mode`, bare-key support, and most-specific/later-declaration precedence; allowed scoped bindings in Vim command-line state and suppressed the matching text-input echo for bare keys; changed file-tree single-clicks into one replaceable preview that is promoted by double-click or first modification and never accumulates in the inactive buffer list; added exhaustive command-resolution, binding-specificity, scope-parsing, and preview-lifecycle tests; documented the public behavior.
+- Changed/deleted: modified `src/core/harness.zig`, `src/editor/palette.zig`, `src/editor/extensions.lua`, `src/editor/extensions.zig`, `src/editor/run.zig`, `src/platform/sdl.zig`, `src/main.zig`, `EXTENDING.md`, `GOAL.md`, `AGENTS.md`, and `PROGRESS.md`; no files created or deleted.
+- Verified: `zig fmt src/core/harness.zig src/editor/palette.zig src/editor/extensions.zig src/editor/run.zig src/platform/sdl.zig src/main.zig` and `git diff --check` — clean; `zig build test --cache-dir /tmp/nitro-keymodes-test3-local --global-cache-dir /tmp/nitro-keymodes-test3-global --summary all` — 574/575 passed with the one expected Windows-only skip; `zig build -Doptimize=ReleaseFast --cache-dir /tmp/nitro-keymodes-release-local --global-cache-dir /tmp/nitro-keymodes-release-global --summary all` — 5/5 steps succeeded; `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --cache-dir /tmp/nitro-keymodes-win-local --global-cache-dir /tmp/nitro-keymodes-win-global --summary all` — 6/6 steps succeeded; native ReleaseFast rebuild restored the Linux binaries; `XDG_CONFIG_HOME=/tmp/nitro-keymodes-config ./zig-out/bin/nitro extensions` — accepted all 3/3 general, language-only, and language-plus-Vim scoped example bindings; routed 120-input/1200-frame ReleaseFast smoke — frame p50/p99 0.70/2.45ms, input-process→submit p99 3.40ms, 120 samples, no device loss; `./tools/visual/regress.sh --one tree` — PASS.
+- Notes/deviations: the frame loop performs no new allocation and reuses the language lookup already required for tab-width selection to select the binding scope. Preview is a lifecycle state on the active buffer rather than a second editor implementation: editing promotes it through the ordinary history/journal path, and switching away from an edited preview parks it normally. M-x labels remain the canonical public built-in names; documented legacy aliases continue to resolve. The existing dirty worktree was preserved and unrelated changes were not reverted.
+
+## 2026-09-14 — ConPTY retirement stays off the frame path
+- Phase: 6.1 — Goal: Windows ConPTY terminal adapter
+- Did: completed the final hot-path audit by changing natural child exit from immediate join/deallocation into a main-thread retirement marker; the frame callback now only drains a bounded ring or publishes an exit code, while the next explicit terminal spawn or session teardown joins the already-finished workers, closes their events, and frees the child. Stale generation tokens reject the retired slot until that off-frame reclamation occurs.
+- Changed/deleted: modified `src/editor/terminal_runtime_windows.zig` and `PROGRESS.md`; no files deleted.
+- Verified: `zig fmt src/editor/terminal_runtime_windows.zig` — clean; `zig test src/editor/terminal_runtime_windows.zig -lc -target x86_64-linux-gnu.2.43 --cache-dir /tmp/nitro-conpty-final2-unit-local --global-cache-dir /tmp/nitro-conpty-final2-unit-global` — 10 passed, 1 Windows-only skip; `zig test src/editor/terminal_runtime_windows.zig --test-no-exec -target x86_64-windows-gnu -lc -lkernel32 --cache-dir /tmp/nitro-conpty-final2-win-local --global-cache-dir /tmp/nitro-conpty-final2-win-global` — Windows test binary compiled and linked; `zig build test --cache-dir /tmp/nitro-conpty-final2-suite-local --global-cache-dir /tmp/nitro-conpty-final2-suite-global --summary all` — 569/570 passed, 1 Windows-only skip; `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --cache-dir /tmp/nitro-conpty-final2-win-release-local --global-cache-dir /tmp/nitro-conpty-final2-win-release-global --summary all` — 6/6 steps succeeded; `objdump -p zig-out/bin/nitro.exe` — expected ConPTY, process-attribute, pipe, and event imports present; `zig build -Doptimize=ReleaseFast --cache-dir /tmp/nitro-conpty-final2-linux-release-local --global-cache-dir /tmp/nitro-conpty-final2-linux-release-global --summary all` — 5/5 steps succeeded and native ReleaseFast binaries restored.
+- Notes/deviations: this is an append-only correction/addendum to the preceding 2026-09-13 entry: its implementation remains valid, but the definitive post-audit verification is the command set above. No frame-loop, layout, renderer, or Linux PTY code changed; no on-device Windows timing can be claimed until the native integration test runs there.
+
+## 2026-09-13 — Windows terminal tabs run through ConPTY
+- Phase: 6.1 — Goal: Windows ConPTY terminal adapter
+- Did: replaced the Windows terminal stub with a real ConPTY session owner; connected child processes through `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`; added generation-safe bounded process slots, fixed-capacity SPSC input/output byte rings, dedicated synchronous pipe workers, event-driven idle/backpressure waits, natural-exit monitoring, and one-shot pseudoconsole teardown that keeps output draining during close; resolved PowerShell and `cmd.exe` only from the Windows system directory; encoded one-shot PowerShell commands as base64 UTF-16LE so Win32 argument reparsing cannot damage quotes or trailing backslashes; added pure command/ring tests, x64 ABI assertions, and a Windows-only live output/exit round-trip test.
+- Changed/deleted: modified `src/editor/terminal_runtime_windows.zig`, `GOAL.md`, `AGENTS.md`, `DEPENDENCIES.md`, and `PROGRESS.md`; no files deleted.
+- Verified: `zig fmt src/editor/terminal_runtime_windows.zig` — clean; `zig test src/editor/terminal_runtime_windows.zig -lc -target x86_64-linux-gnu.2.43 --cache-dir /tmp/nitro-conpty-final-unit-local --global-cache-dir /tmp/nitro-conpty-final-unit-global` — 10 passed, 1 Windows-only skip; `zig test src/editor/terminal_runtime_windows.zig --test-no-exec -target x86_64-windows-gnu -lc -lkernel32 --cache-dir /tmp/nitro-conpty-win4-local --global-cache-dir /tmp/nitro-conpty-win4-global` — Windows test binary compiled and linked; `zig build test --cache-dir /tmp/nitro-conpty-final-suite-local --global-cache-dir /tmp/nitro-conpty-final-suite-global --summary all` — 569/570 passed, 1 Windows-only skip; `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --cache-dir /tmp/nitro-conpty-win-release-local --global-cache-dir /tmp/nitro-conpty-win-release-global --summary all` — 6/6 steps succeeded, `nitro.exe` and `sidecar.exe` linked; `objdump -p zig-out/bin/nitro.exe` — imports `CreatePseudoConsole`, `ClosePseudoConsole`, process-attribute, pipe, and event APIs from Kernel32; `zig build -Doptimize=ReleaseFast --cache-dir /tmp/nitro-conpty-linux-release-local --global-cache-dir /tmp/nitro-conpty-linux-release-global --summary all` — 5/5 steps succeeded and restored native binaries.
+- Notes/deviations: this Linux host cannot execute the native ConPTY test, so the verification-debt checkbox remains open rather than overstating runtime proof. ConPTY's synchronous handles never reach the frame owner: frame-side callbacks do bounded ring copies with no allocation or wait, and all three idle workers sleep in Kernel32. The minimum terminal runtime is Windows 10 version 1809 / Windows Server 2019.
+
+## 2026-09-12 — Fuzzy Python completion and symbol references
+- Phase: 6.1 — Goal: Python environment discovery and language-server editing UX
+- Did: wired owned LSP completion responses into an automatic caret-anchored menu; added one-pass subsequence fuzzy ranking with LSP sort/original order resolving near ties; made Ctrl-P/Ctrl-N and Up/Down navigate, Tab accept the selected server edit in one transaction, Enter remain newline-only, and Ctrl+Space request immediately; delayed Python auto-requests until Pyright's first analysis publication and bounded empty-result retries; added Shift-F12 multi-result references in the fuzzy picker while retaining F12 definition navigation; hid the document caret while a picker owns focus and added completion request/response/runtime counters.
+- Changed/deleted: added `src/editor/lsp_completion.zig`; modified `src/editor/run.zig`, `src/editor/root.zig`, `src/editor/picker.zig`, `src/editor/palette.zig`, `src/editor/extensions.zig`, `src/core/harness.zig`, `src/platform/sdl.zig`, `src/lsp/client.zig`, `src/lsp/protocol.zig`, `src/tests.zig`, `AGENTS.md`, `EXTENDING.md`, `GOAL.md`, and `PROGRESS.md`; deleted nothing.
+- Verified: `zig build test --summary all` — 559/559 passed; `./tools/lsp/test-python.sh --strict` — 4 passed, 0 failed, 0 skipped; live Pyright capture after typing `pri` showed `print` first and 17 fuzzy matches; scripted Tab→Enter smoke persisted exact `print\nx`; Shift-F12 capture showed definition plus two uses; ReleaseFast live-menu benchmark (`5000` frames, 160 Ctrl-N/Ctrl-P events, full 120-sample window) — frame p50/p99 0.73/2.92ms, input-process→submit p99 2.78ms; `tools/visual/regress.sh` — 7/7 PASS.
+- Notes/deviations: Pyright acknowledges initialize before its first analysis is usable, so automatic requests wait for the first `publishDiagnostics` message (an empty publication also qualifies); manual Ctrl+Space never waits. Candidate scoring and allocation happen once on response arrival; menu movement and steady-state drawing retain the zero-persistent-allocation frame path. The broad initial Pyright list is intentionally narrowed client-side, while `filterText`, `sortText`, and response order preserve server context.
+
+## 2026-09-11 — X11 window backend alongside Wayland
+- Phase: 6.1 — Goal: SDL3 window/input portability and raw Vulkan presentation
+- Did: enabled SDL3's complete X11 video driver alongside Wayland, including dynamically loaded X11/Xext/Xcursor/XInput2/XFixes/XRandR/XScreenSaver modules, clipboard and text-input paths, generic pointer events, and Vulkan Xlib surfaces with SDL's XCB fallback. Added all 22 vendored X11 translations to the static build, reported the selected SDL video driver at startup, taught the Arch provisioner about X11 header/runtime packages, and documented forcing either backend with `SDL_VIDEODRIVER`. Verified the same ReleaseFast binary through forced X11/XWayland and forced native Wayland runs.
+- Changed/deleted: modified `vendor/SDL3/build_config/SDL_build_config.h`, `build_sdl3_sources.zig`, `build.zig`, `src/platform/sdl.zig`, `install_arch_packages.sh`, `DEPENDENCIES.md`, `vendor/VENDOR.md`, `GOAL.md`, `AGENTS.md`, and `PROGRESS.md`; no files deleted.
+- Verified: `zig fmt src/platform/sdl.zig build_sdl3_sources.zig build.zig` and `git diff --check` — clean; `zig build test --cache-dir .tasks/x11-tests.BhRGif/local --global-cache-dir .tasks/x11-tests.BhRGif/global --summary all` — 554/554 passed; `zig build -Doptimize=ReleaseFast --cache-dir .tasks/x11-release.X7UzCL/local --global-cache-dir .tasks/x11-release.X7UzCL/global --summary all` — passed and restored both binaries; forced `SDL_VIDEODRIVER=x11` 360-frame scripted pointer/input/capture smoke — SDL reported `x11`, Vulkan rendered through the backend, and `/tmp/nitro-x11.png` was a valid 2560x1600 swapchain readback; matched 1800-frame/120-input warmed runs — X11 frame p50/p99 0.64/1.82ms and input-process→submit p99 2.44ms, Wayland 0.61/1.52ms and 2.19ms; `tools/visual/regress.sh` on native Wayland — 7/7 PASS; `./install_arch_packages.sh --check` — all seven X11 packages detected; `ldd zig-out/bin/nitro` — only glibc/libm plus the ELF loader.
+- Notes/deviations: this host is a Wayland session, so the X11 path was exercised through XWayland rather than a login-session Xorg server; that still executes SDL's X11 window, input, clipboard, and Vulkan Xlib WSI code. No allocation or branch was added to Nitro's frame path, and X11 remained inside the <5ms measured input→submit budget. `VK_GOOGLE_display_timing` remains an explicit verification-debt item: until it lands, both backends honestly label submit→photon as an estimate.
+
+## 2026-09-11 — Fuse shared-queue Vulkan work and deduplicate command state
+- Phase: 6.1 — Goal: preserve the non-negotiable graphics performance contract
+- Did: audited the frame builder, quad batcher, persistent-mapped upload path, Vulkan submission/synchronization, and analytic text shaders. On this host compute and graphics are the exact same queue, but Nitro still recorded a second command buffer, submitted it separately, signaled a semaphore, and waited that semaphore every frame. The shared-queue fallback now records glyph preparation at the head of the graphics command buffer, inserts an explicit `COMPUTE_SHADER` write → `FRAGMENT_SHADER` read memory barrier, and performs one queue submission. GPUs with a genuinely distinct compute queue keep the existing two-queue asynchronous path. Graphics command recording now tracks its bound pipeline and scissor and emits those Vulkan commands only when the state changes.
+- Changed/deleted: modified `src/gpu/vulkan.zig` and `PROGRESS.md`; no files deleted.
+- Verified: `zig fmt src/gpu/vulkan.zig` and `git diff --check` — clean; final `zig build test --cache-dir /tmp/nitro-gpu-final-suite.nwDTpX/local --global-cache-dir /tmp/nitro-gpu-final-suite.nwDTpX/global --summary all` — 554/554 passed; final `zig build -Doptimize=ReleaseFast --cache-dir /tmp/nitro-gpu-final-release.kSsrd0/local --global-cache-dir /tmp/nitro-gpu-final-release.kSsrd0/global` — passed and restored `zig-out/bin`; `tools/visual/regress.sh` — 7/7 PASS through the fused path (`independent_compute=false`), with final scene frame p99s 1.60–2.95ms and zero device losses; warmed 2400-frame/120-input ReleaseFast typing run — frame p50/p99 0.67/1.91ms, input-process→submit p99 1.70ms, GPU compute/graphics averages 0.009/0.501ms; temporary-prefix Debug Vulkan smoke — frame p99 1.36ms, input-process→submit p99 1.45ms, no validation messages; synthetic submit-time device loss at frame 50 — recovered once and completed 500 frames with frame p99 1.63ms and input-process→submit p99 1.70ms.
+- Notes/deviations: the optimization adds no allocation or GPU resource to the frame path. The independent-compute branch compiles and preserves the previous synchronization design, but this GPU exposes no independent queue, so that branch could not be exercised on-device here. The strict `<5ms input-to-photon` contract still cannot be honestly proven under Wayland on this 120Hz setup: current instrumentation directly measures input-processing→successful-submit, while photon time is estimated and one physical refresh period is about 8.33ms. What is directly established is substantial CPU/GPU headroom before presentation: 1.70ms input→submit p99, 1.91ms complete frame p99, and 0.501ms average graphics GPU time in the warmed reference run.
+
+## 2026-09-11 — Sidebar controls and remote target history
+- Phase: 6.1 — Goal: workspace surfaces and remote connection ergonomics
+- Did: reordered the tree toolbar to back, forward, new file, and new directory; replaced the tiny glyph-only controls with larger stepped arrows and raised button chrome; strengthened the SSH/Docker tile surfaces; added separate deduplicated SSH and Docker target histories with latest-target prefill and Ctrl-P/Ctrl-N cycling; preserved SSH users when reconstructing a workspace display name; stabilized the tree visual scene around its lazy child-directory swap.
+- Changed/deleted: modified `src/editor/run.zig`, `src/editor/tree_style.zig`, `src/editor/remote_workspace.zig`, `tools/visual/regress.sh`, `AGENTS.md`, `PROGRESS.md`, and seven `tools/visual/golden/*.png` baselines; no files deleted.
+- Verified: `zig fmt --check src/editor/run.zig src/editor/tree_style.zig src/editor/remote_workspace.zig src/editor/state.zig` and `git diff --check` — clean; `zig build test --cache-dir /tmp/nitro-sidebar-suite.OZzUPa/local --global-cache-dir /tmp/nitro-sidebar-suite.OZzUPa/global --summary all` — 554/554 passed; `zig build -Doptimize=ReleaseFast` with writable temporary caches — passed; `tools/visual/regress.sh --update` followed by `tools/visual/regress.sh` — 7/7 PASS, pinned 2560x1600 captures, tree frame p50 0.54ms/p99 1.80ms and input-process→submit p99 0.73ms.
+- Notes/deviations: history is session-local and capped at the existing 32-entry remote-workspace bound; editing the prompt leaves history navigation mode and starts a fresh target. Ctrl-N is handled through SDL's picker-next event, while Ctrl-P uses terminal-control 16. The golden refresh is intentional for the changed controls; the visual script's extra wait removes a lazy-tree hover race.
+
+## 2026-09-11 — Preserve mixed indentation when outdenting
+- Phase: 6.1 — Goal: editor depth: robust indentation edits
+- Did: fixed whole-line outdent to remove a leading tab while preserving the
+  following mixed spaces. Previously `\t  code` was rebuilt from the first
+  `old_leading_len - 1` bytes and became `\t code`; the corrected transaction
+  keeps the suffix after the removed tab. Space-only outdent behavior remains
+  unchanged.
+- Changed/deleted: modified `src/editor/state.zig` and `PROGRESS.md`; no files
+  deleted.
+- Verified: `zig fmt src/editor/state.zig`; `git diff --check`; project
+  `zig build test --cache-dir /tmp/nitro-indent-suite2.EbkAo4/local
+  --global-cache-dir /tmp/nitro-indent-suite2.EbkAo4/global --summary all` —
+  552/552 passed; `zig build -Doptimize=ReleaseFast` with writable temporary
+  caches — passed.
+- Notes/deviations: added regressions for ordinary and Python tab-indentation
+  modes, including cursor relocation. This is command-time editor work; no
+  frame-loop or hot-path code changed.
 
 ## 2026-09-11 — Meta+Shift+K kills the current buffer with a save prompt
 - Phase: 6.1 — Goal: editor depth: close a buffer like other editors do
@@ -708,6 +902,122 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-09-17 — Prepare hover-scrolling fix and its dependencies for publication
+- Phase: 6.1 — Goal: workspace surfaces and language depth
+- Did: fetched `origin/main` and prepared the pointer-scrolling implementation together with its existing source/build dependencies so a clean checkout contains the completion, document-preview, Windows renderer/terminal, startup, and installation code it uses. The user explicitly confirmed including those dependencies.
+- Changed/deleted: staged the scrolling and dependent editor, sidecar, GPU, build, installation, documentation, and vendored-runtime changes; added this entry to `PROGRESS.md`. Existing scratch files, screenshot updates, visual/LSP script changes, and Git housekeeping files were retained outside the commit; deleted nothing.
+- Verified: `git fetch origin` — succeeded; `git log --oneline --left-right HEAD...origin/main` — empty, confirming no divergence; `git checkout-index --all --prefix=/tmp/nitro-push-stage.sEs56E/` exported exactly the staged source. In that clean directory, `zig build test -Dsystem-install=false --global-cache-dir /tmp/nitro-push-global-cache --summary all` — 6/6 steps succeeded, 594/595 tests passed with the expected Windows-only skip. `git diff --cached --check -- . ':!vendor/SDL3-windows-3.4.14/**' ':!vendor/md4c/**'` — clean. In the same clean directory, `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast -Dsystem-install=false --global-cache-dir /tmp/nitro-push-global-cache --summary all` — 6/6 steps succeeded. Linux release and pointer-scroll performance/capture proof are recorded in the preceding implementation entry.
+- Notes/deviations: clean-directory tests required access to compiler caches and localhost sockets, so the sandbox-restricted attempt failed before the successful rerun. Upstream MD4C contains one trailing-space line and was preserved unchanged. Existing sidebar goldens remain stale; no new code or hot-path changes were introduced during publication preparation.
+
+## 2026-09-17 — Scroll the surface under the pointer
+- Phase: 6.1 — Goal: Hover scrolling across workspace surfaces without changing keyboard focus
+- Did: carried event-time pointer coordinates through SDL wheel events and normalized both axes for flipped wheels; routed scrolling before keyboard owners/prompts using visible pane/overlay bounds; added fractional spring scroll state for Explorer and AI plus independent per-tab terminal history offsets; kept Explorer header/footer fixed, clipped partial rows, removed the fixed first-64-row drawing limit, and made clicking use the animated offset; revealed hidden tree selections after keyboard navigation and reset offsets only after successful root changes; added a bounded preorder iterator so drawing and revealing deep rows do not repeatedly traverse the tree; made the AI pane wrap UTF-8/newlines and scroll retained turns/stream content; added wheel navigation to picker/completion lists and included scroll values/targets in idle fingerprints; added scripted `wheel:mouse_x,mouse_y,delta_x,delta_y` input and regression coverage. Installed the verified release through the existing system installer.
+- Changed/deleted: created `src/editor/surface_scroll.zig`; modified `src/core/harness.zig`, `src/platform/sdl.zig`, `src/editor/file_tree.zig`, `src/editor/run.zig`, `src/editor/terminal.zig`, `src/ui/batcher.zig` (public read-only active-scissor accessor), `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`; no files deleted. Existing unrelated worktree changes and dirty golden images were preserved.
+- Verified: `zig fmt --check src/editor/run.zig src/editor/file_tree.zig src/editor/terminal.zig src/editor/surface_scroll.zig src/core/harness.zig src/platform/sdl.zig src/ui/batcher.zig` and scoped `git diff --check` — clean; `zig build test -Dsystem-install=false --summary all` — 6/6 steps succeeded, 594/595 tests passed with the expected Windows-only skip; `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --summary all` — 6/6 steps succeeded; `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — 5/5 steps succeeded. `bash /tmp/nitro-hover-check/pinned.sh` and `bash /tmp/nitro-hover-check/extra-pinned.sh` — deterministic captures verified all 141 tree rows, last-row mouse opening of file139, focused/unfocused tree scrolling, editor typing after tree/AI/terminal hover scrolling, terminal history reaching line 1 of 5,000, keyboard End reveal, fractional offsets, picker scrolling, and resize to 900×600; temporary compositor rules were removed and `hyprctl configerrors` was empty. Four 1,100-frame warmed runs with 120 wheel samples each measured frame p50/p99 and input-process→submit p99: tree 1.20/2.36ms and 1.76ms; terminal 1.24/2.63ms and 3.17ms; AI 1.99/3.36ms and 3.92ms; 4,097-entry tree 1.42/4.42ms and 2.60ms. All reported zero device-loss recoveries. `tools/visual/regress.sh` alone — all eight captures had the expected size, tree_header PASS, seven icon/sidebar goldens differ; `bash /tmp/nitro-hover-check/baseline.sh --one editor` reproduced the mismatch with the previously installed editor, and `magick compare -metric AE /tmp/nitro-hover-baseline/run/editor.crop.png /tmp/nitro-visual/run/editor.crop.png null:` returned `0 (0)` (unchanged editor frame). `pkexec /usr/bin/bash /home/user/nitro/tools/install-system.sh /home/user/nitro/zig-out/bin/nitro /home/user/nitro/zig-out/bin/sidecar /usr/local` — installed successfully; `cmp zig-out/bin/nitro /usr/local/lib/nitro/nitro`, `cmp zig-out/bin/sidecar /usr/local/lib/nitro/sidecar`, and launcher `readlink` verified both binaries and the system symlink. `XDG_CONFIG_HOME=/tmp/nitro-hover-check/config nitro /tmp/nitro-hover-check/fixture/document.txt --frames 300 --script 'wait:100|wheel:80,250,0,-100000|wait:100'` — installed-launch smoke passed.
+- Notes/deviations: this explicit user bug fix takes precedence over the deliberately gated grid-fitting item. Added scroll state, hit tests, spring updates, row iterators, and terminal-window reads use inline/fixed storage; only visible bounded text reaches the existing retained frame arena. Partial row-label scissors explicitly intersect their parent because Batcher's scissor stack does not compose automatically. Large pixel offsets settle within 0.01px/0.1px-per-second to avoid f32 rounding leaving a scroll spring permanently active. The first golden run overlapped another temporary routing test and lost its window rule; the isolated rerun fixed the sizes but confirmed existing stale artwork references, which were not overwritten. The sidebar-only difference bounds are recorded in tool output, and the pre-fix/new editor comparison proves the editor golden mismatch predates this change. Warmed numbers above are measured input-process→submit, not photon timing; those runs had cold frame maxima of 114–127ms. Windows runtime scrolling still needs on-device proof. Initial sandboxed tests lacked Zig global-cache writes and loopback sockets; rerunning with approved build/test access passed.
+
+## 2026-09-17 — Restore the complete local release after cross-build checks
+- Phase: 6.1 — Goal: Complete release artifacts
+- Did: a final artifact check found the native sidecar missing after overlapping native compilation, tests, and Windows build configuration. Repeated the native installation alone after all other builds finished to restore both local release executables.
+- Changed/deleted: regenerated `zig-out/bin/nitro` and `zig-out/bin/sidecar`; modified this log only.
+- Verified: `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passed 5/5 steps with both compilations cached and both artifact installs successful. SHA-256 verified both local files exist; `XDG_CONFIG_HOME=/tmp/nitro-document-auth-check ./zig-out/bin/nitro auth` successfully resolved and ran the adjacent native sidecar. The editor hash remains `f9f8003bd37f35964ec3fc96f3f4480f24e9d68dc8a9f77431d5147efc5aabdf`, matching the binary used for the verified document captures. Scoped `git diff --check` passed.
+- Notes/deviations: build configuration unconditionally removes local installed destinations, so overlapping configurations can delete a sidecar installed early while a long editor compilation is still running. Always repeat the desired native build sequentially after cross-build/test configuration. The authorized system-copy authentication request remains pending; its source binaries are now both present.
+
+## 2026-09-17 — Native Markdown previews and PDF pages
+- Phase: 6.1 — Goal: Markdown and PDF presentation
+- Did: added case-insensitive Markdown/PDF detection, a top-right Preview/Source toggle, and a read-only PDF toolbar with previous/next page, page count, zoom, and vertical/horizontal spring scrolling. Markdown uses vendored MD4C's GitHub dialect and worker-built native glyph/solid primitives for headings, emphasis, strikethrough, inline/fenced code, nested lists, task boxes, quotes, links, tables, rules, and named/numeric entities. Previewing preserves the original rope, edits, undo history, and per-buffer presentation state. PDF rasterization uses Poppler on the same cancellable worker; its bounded PPM decoder retains original page layout, and PDF bytes are excluded from text loading, recovery journals, external text adoption, and save/edit paths. Queued immutable snapshots are released on the owning editor thread, stale work is rejected by buffer/generation/page/geometry keys, and an atomic futex wake leaves the worker asleep while idle. Added startup-baked italic outlines and chunk bounds so the frame thread only emits visible cached primitives. Added descriptor-free Vulkan image drawing and the corresponding D3D12 raw-buffer pipeline with fixed 16 MiB per-frame pixel storage, change-only uploads, linear-light filtering, resize teardown, and device-loss reconstruction.
+- Changed/deleted: created `src/editor/document.zig`, `src/editor/markdown_view.zig`, `vendor/md4c/{md4c.c,md4c.h,entity.c,entity.h,LICENSE.md}`, `src/gpu/shaders/image.frag`, its SPIR-V, `image_ps.hlsl`, and its linear/encoded DXIL blobs. Modified `build.zig`, `src/editor/run.zig`, `src/editor/state.zig`, `src/text/outline.zig`, `src/ui/batcher.zig`, `src/gpu/vulkan.zig`, `src/gpu/dx12.zig`, `install_arch_packages.sh`, `tools/nitro.desktop`, `vendor/VENDOR.md`, `src/gpu/shaders/D3D12-NOTES.md`, `AGENTS.md`, `DEPENDENCIES.md`, `GOAL.md`, and this file; no files deleted. Existing unrelated dirty files and goldens were preserved.
+- Verified: `zig fmt --check build.zig src/editor/document.zig src/editor/markdown_view.zig src/editor/run.zig src/editor/state.zig src/text/outline.zig src/ui/batcher.zig src/gpu/vulkan.zig src/gpu/dx12.zig`, `bash -n install_arch_packages.sh tools/install-system.sh tools/test-install-system.sh`, `desktop-file-validate tools/nitro.desktop`, and scoped `git diff --check` passed. Approved `zig build test --summary all` passed 6/6 steps and 586/587 tests with the expected Windows-only skip: tests cover parser events, case-insensitive extensions, PPM whitespace/truncation, snapshot isolation/cancellation, image batching, Vulkan push-constant/SPIR-V offsets, and PDF buffer isolation with parked Markdown state retention. `zig build -Dtarget=x86_64-windows-gnu -Dsystem-install=false --summary all` passed 6/6 steps; `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passed 5/5 steps. Vulkan GLSL compiled with `glslc`; official Microsoft DXC v1.8.2505.1 compiled `image_ps.hlsl` for `ps_6_3` with and without `-D SRGB_ENCODE=1`. Approved `python3 .zig-cache/document-check/verify.py` under temporary silent workspace-10 routing passed 17 release GUI scenes: Markdown source/preview/round trip/read-only typing and save/tab return/resize, PDF first/second/previous page/zoom and pan/tab return/read-only typing and save/damaged input, plus four latency runs. Original Markdown and PDF source SHA-256 hashes remained unchanged. Captures and per-scene logs live under `.zig-cache/document-check/`; visually inspected native formatting/task boxes/nested lists, raw-source restoration, second-page return, zoom/pan, and rendered PDF recovery. Warmed 120-input benchmarks at 120 Hz: source frame p50/p99 0.55/4.04ms, input-process→submit p99 4.27ms; Markdown 0.96/4.75ms and 4.17ms; ~350 KiB long Markdown 1.33/5.91ms and 4.16ms; PDF 0.78/4.37ms and 4.17ms. Corresponding average GPU graphics times were 0.442/0.794/1.172/0.646ms. All reported `push_bytes=64`, `resources=4/4`, and zero descriptor sets. `NITRO_FAULT_DEVICE_LOST=180 ./zig-out/bin/nitro .zig-cache/document-check/fixture/pages.pdf --frames 1000 --window 1280x800 --capture /home/user/nitro/.zig-cache/document-check/pdf-device-loss.png` and the equivalent Markdown launch with `--script 'wait:40|click:1240,60|wait:180'` both exited successfully with one recovery and retained document presentation. Temporary routing was restored by the exit trap.
+- Notes/deviations: image embeds currently render alt-text placeholders and HTML remains literal; this is documented. PDF support requires `pdfinfo` and `pdftoppm` (Poppler), now included in Arch provisioning; missing tools and damaged/password-protected PDFs report an in-pane error. The fixed raster ceiling is 1600 px on the long side and zoom scales that raster. Steady-state cached drawing adds no persistent frame-path allocation; workers own parsing/layout/raster allocations, and renderer resources are preallocated. Cold GUI runs included 250–430ms frame outliers and tab-open inputs up to 59.34ms; their cause was not isolated, and the long-document run's overall frame max was 392.45ms. The 120-input measurements above concern warmed scrolling/typing, not a claim that first opening a document is below 5ms. Photon timing remains an explicitly labelled refresh estimate. Windows runtime presentation and GPU recovery remain verification debt. The completed release includes the earlier file/folder startup fixes; `/usr/local` replacement was requested through `pkexec /usr/bin/bash tools/install-system.sh … /usr/local` and is currently pending desktop administrator authentication because `sudo -n true` reports that a password is required. Add a new log entry if/when that copy completes.
+
+## 2026-09-16 — Open CLI paths in the requested workspace
+- Phase: 6.1 — Goal: Workspace surfaces and file startup
+- Did: added positional file/folder launches with directory/file classification, canonical parent directories, absolute document paths, new filenames in existing directories, `--` handling, and preserved subcommand dispatch. Set the startup working directory before editor workers begin so Explorer, file picker, search, and terminals start in the chosen folder. Kept relative capture and explicit sidecar arguments relative to the caller's original directory. Updated the desktop entry to `Exec=nitro %f`. Verified the existing parent-directory Back behavior directly from a fresh file launch and Forward returning to the starting folder without closing the document.
+- Changed/deleted: modified `src/main.zig`, `src/editor/run.zig` (navigation regression test only), `tools/nitro.desktop`, `AGENTS.md`, and `PROGRESS.md`; no files created or deleted.
+- Verified: `zig fmt --check src/main.zig src/editor/run.zig`, `desktop-file-validate tools/nitro.desktop`, and scoped `git diff --check` passed. Approved `zig build test --summary all` passed 6/6 steps and 579/580 tests with the expected Windows-only skip; new filesystem tests cover nested file/directory paths, absolute files, `.`, spaces, new filenames without premature creation, missing parents, and initial Back/Forward navigation. `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passed 5/5 steps. Eight fresh-binary 600-frame fixture runs under `.zig-cache/path-launch-check/` captured `.`, relative/absolute folders, relative/absolute files, the actual Back and Forward buttons, and a spaced filename; each capture is 2560×1600. Relative/absolute folder crops and relative/absolute file crops matched byte-for-byte with `cmp`. Visually inspected file, parent, forward, and dot captures: correct startup roots, real C content and tab, parent `myproject` with `src` and `README.md`, and the same open `main.c` after both navigation actions. `--capture ../NAME.png` wrote to the original caller-relative output in every case. A 300-frame file launch with caller-relative `--sidecar relative-sidecar` and a local dummy AI endpoint succeeded. Headless `--version` and isolated-config `auth` worked; `missing/src/main.c` exited 1 with a FileNotFound message and created no directory. Source fixture files remained byte-identical after the smokes.
+- Notes/deviations: only CLI startup behavior changed; no runtime tree navigation or frame-loop behavior changed. The GUI captures used 2–4 input samples each and serve as behavior checks, not performance comparisons. Temporary workspace-10 routing was removed by the exit trap. Existing dirty goldens and unrelated edits were preserved. The verified local release is ready; the final `pkexec /usr/bin/bash tools/install-system.sh … /usr/local` is awaiting administrator authentication in the desktop agent, so the installed command has not yet been confirmed updated. Add a new log entry after that installation completes.
+
+## 2026-09-16 — Install native Linux builds systemwide
+- Phase: 6.1 — Goal: Workspace surfaces and build workflow
+- Did: attached a native Linux system-install step to the default build/install graph after successful compilation and local artifact installation; copied the editor and sidecar into `/usr/local/lib/nitro/`, added the `/usr/local/bin/nitro` symlink and application-menu entry, and used atomic replacement so existing processes retain their running executable. Added `-Dsystem-install=false` and `-Dsystem-prefix=PATH`; custom `--prefix`, `DESTDIR`, and explicit targets disable automatic copying by default. The installer requests sudo only for protected destinations and skips unchanged installations entirely. Unified auth and AI sidecar discovery beside the actual executable, preserving `--sidecar PATH` overrides. Added installation integration checks to `zig build test` and exposed `zig build test-install`.
+- Changed/deleted: modified `build.zig`, `src/ai/client.zig`, `src/main.zig`, `src/editor/run.zig`, `AGENTS.md`, `DEPENDENCIES.md`, and `PROGRESS.md`; created executable `tools/install-system.sh`, executable `tools/test-install-system.sh`, and `tools/nitro.desktop`; no files deleted.
+- Verified: `zig fmt --check build.zig src/ai/client.zig src/main.zig src/editor/run.zig`, `bash -n tools/install-system.sh tools/test-install-system.sh`, `desktop-file-validate tools/nitro.desktop`, and scoped `git diff --check` passed. Installer checks cover paths with spaces, executable/desktop modes, unchanged-inode repeat installs, replacing an executing binary while its old process survives, invalid inputs before destination creation, and a mocked sudo handoff without elevated privileges. Approved `zig build test --summary all` passed all 6/6 steps and 576/577 tests with the one expected Windows-only skip; the initial sandboxed run's five loopback-socket failures disappeared outside the network sandbox. `zig build -Doptimize=ReleaseFast -Dsystem-prefix=/home/user/nitro/.zig-cache/system-install-check --summary all` passed 6/6 steps; repeating it preserved the installed executable inode. A custom-prefix build with `--prefix /home/user/nitro/.zig-cache/custom-prefix-check -Dsystem-prefix=/home/user/nitro/.zig-cache/should-not-install` passed 5/5 steps and never created the system prefix; `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passed 5/5 steps. Two installed-command Wayland runs from an unrelated directory, using `--frames 300 --window 1280x800 --ai-provider llama_cpp --ai-model install-smoke --ai-base-url http://127.0.0.1:9`, succeeded with bundled-sidecar discovery and explicit `--sidecar` override; the captured frame is 2560×1600 and both runs reported zero device-loss recoveries. Default-discovery frame p50/p99 0.40/1.85ms; override 0.39/0.76ms; no input samples were injected. The final system copy through administrator-authenticated `pkexec /usr/bin/bash tools/install-system.sh … /usr/local` succeeded; installed binaries are root:root 0755 and the desktop entry is root:root 0644. Actual `zig build -Doptimize=ReleaseFast --summary all` then passed 6/6 steps and reported the installation up to date without another password. `cmp` verified both installed binaries and desktop entry against the completed build/repository; from an unrelated directory, `command -v nitro` resolved `/usr/local/bin/nitro`, `nitro --version` returned `nitro 0.0.0`, and isolated-config `nitro auth` successfully launched the installed sidecar. Installed `desktop-file-validate` passed.
+- Notes/deviations: no frame-loop behavior changed; executable-path allocation is startup-only. The configured system installer uses sudo from the build's inherited terminal; the agent's initial system copy used desktop administrator authentication because password-free sudo is unavailable on this host. Smoke routing was removed by the exit trap. Existing dirty goldens, unrelated worktree changes, user configuration, and running editor sessions were preserved.
+
+## 2026-09-16 — Smaller Docker mark and visible creation plus signs
+- Phase: 6.1 — Goal: Workspace chrome reserves document space
+- Did: reduced the Docker connection mark scale from 1.05 to 0.70 times the sidebar icon scale and centered its icon/label group using the reduced width; gave both creation plus signs a bright green accent, increased their stroke width from 1.5 to 2 units, and separated them from the page/folder silhouettes so the folder fill no longer hides its plus.
+- Changed/deleted: modified `src/editor/tree_style.zig`, `src/editor/run.zig`, and `PROGRESS.md`; no tracked files created or deleted.
+- Verified: `zig fmt --check src/editor/tree_style.zig src/editor/run.zig` and `git diff --check -- src/editor/run.zig src/editor/tree_style.zig` passed; `zig build -Doptimize=ReleaseFast --summary all` completed 5/5 steps. Two fresh-binary `./zig-out/bin/nitro run --frames 1400 --window 1280x800 --script "$smoke_script" --capture .zig-cache/toolbar-check/{normal,zoom}.png --capture-frame 1340` runs used `wait:200` followed by 120 `click:60,60|wait:4` pairs; the enlarged run appended ten `C-S-plus` steps. `magick identify` confirmed both captures at 2560×1600. Visually inspected the toolbar crops: both plus signs are separate, green, and legible at normal and enlarged sizes; Docker is smaller. Normal frame p50/p99 0.65/2.30ms, input-process→submit p99 1.73ms; enlarged frame p50/p99 0.82/2.09ms, input-process→submit p99 0.94ms; each retained 120 input samples and reported zero device-loss recoveries.
+- Notes/deviations: geometry/color changes use the existing batch without new allocations, textures, IO, or pipelines. Temporary workspace-10 routing was removed through the exit trap. Existing dirty goldens and unrelated edits were preserved. At the extreme 68px shared font size, connection labels retain the pre-existing overflow at the 480px sidebar width cap; both creation icons and plus signs remain within their buttons.
+
+## 2026-09-14 — Sidebar visual-language polish
+- Phase: 6.1 — Goal: Workspace chrome reserves document space
+- Did: centered larger SSH and Docker icon-plus-label groups inside their connection tiles; replaced Docker's container grid with a native Docker-whale silhouette; made back/forward controls bolder geometric arrows; reduced the new-file/new-directory composites for more inset space; replaced generic file pages with native extension badges for Python, Zig, Rust, Markdown, data/config, C/C++, JS/TS, Go, and a neutral fallback; made the transient toast's copy sheets and reserved hit zone scale with shared chrome size.
+- Changed/deleted: modified `src/editor/tree_style.zig`, `src/editor/run.zig`, and `PROGRESS.md`; no files created or deleted.
+- Verified: `zig fmt src/editor/tree_style.zig src/editor/run.zig` and `git diff --check` — clean; approved `zig build test --cache-dir /tmp/nitro-sidebar-icons-test-local --global-cache-dir /tmp/nitro-sidebar-icons-test-global --summary all` — 576/577 passed with the one expected Windows-only skip; the freshly compiled 543-test editor binary exercised `editor.run.test.formatter feedback names missing tools and toast uses available width` successfully, including the new 20px and 68px copy-scale assertions; sidecar test binary — 34/34 passed; a ReleaseFast cached binary rendered `/tmp/nitro-sidebar-icons.png` through Wayland at 2560×1600 with frame p50/p99 1.28/1.67ms and input-process→submit p99 1.17ms.
+- Notes/deviations: every icon is batcher geometry (no logo asset, icon font, texture upload, allocation, or frame-path IO). The normal build output directory is cleaned when switching optimize modes, so the temporary screenshot used the exact completed ReleaseFast artifact from Zig's cache; existing dirty visual goldens were intentionally preserved rather than refreshed without a full regression batch.
+
+## 2026-09-14 — Remove the decorative sidebar cap
+- Phase: 6.1 — Goal: Unambiguous surface focus and full-height sidebar
+- Did: removed the Mario platformer, its animation/timing state, its Lua setting, extension listing, renderer integration, and provider module; moved the Explorer panel and its divider/mouse geometry up by exactly one chrome row so the sidebar begins alongside the document tabs and gains useful vertical space without moving document content; retained the compact header golden as proof that Explorer fills the reclaimed row.
+- Changed/deleted: deleted `src/editor/sidebar_header.zig`; modified `src/editor/run.zig`, `src/editor/root.zig`, `src/editor/extensions.zig`, `src/editor/extensions.lua`, `src/main.zig`, `tools/visual/regress.sh`, eight `tools/visual/golden/*.png` baselines, `EXTENDING.md`, `GOAL.md`, `AGENTS.md`, and `PROGRESS.md`.
+- Verified: `zig fmt src/main.zig src/editor/root.zig src/editor/extensions.zig src/editor/run.zig`, `bash -n tools/visual/regress.sh`, and `git diff --check` passed; `zig build test --cache-dir /tmp/nitro-no-mario-test-local --global-cache-dir /tmp/nitro-no-mario-test-global --summary all` passed 576/577 tests with the one expected Windows-only skip; `zig build -Doptimize=ReleaseFast --cache-dir /tmp/nitro-no-mario-release-local --global-cache-dir /tmp/nitro-no-mario-release-global --summary all` completed all 5/5 steps; `XDG_CONFIG_HOME=/tmp/nitro-no-mario-config ./zig-out/bin/nitro extensions` listed only `vim` and `caret_blink` defaults before optional numeric settings, with no sidebar-decoration surface; `tools/visual/regress.sh --update` followed by `tools/visual/regress.sh` passed all 8/8 deterministic Vulkan scenes; visually inspected the complete capture and compact top-row crop, confirming Explorer aligns with the active buffer tab and no dead/decorative strip remains.
+- Notes/deviations: the preceding 2026-09-14 platformer entry remains below as immutable history per the append-only log rule; this entry is its explicit reversal. The sidebar no longer owns an animation deadline or frame-fingerprint field, so tree focus can settle through the ordinary idle path. Existing unrelated dirty-worktree changes were preserved.
+
+## 2026-09-14 — Focus ownership, immediate Vim newlines, and animated sidebar cap
+- Phase: 6.1 — Goal: Unambiguous surface focus and sidebar personality
+- Did: fixed quick-created and tree-opened files retaining sidebar keyboard ownership by explicitly handing focus to the document; centralized the focus predicate used by the primary/secondary carets, IME rectangle, and completion surface; added a theme-blue tree focus outline and made focus state participate in idle-frame invalidation. Fixed direct editor transactions—most visibly Vim insert-mode Enter—by refreshing a stale display generation immediately after event dispatch instead of waiting for a later queued edit. Replaced stepped/pixelated tree chevrons and navigation marks with analytic font glyphs, inset/scaled the new-file/new-directory icons, and redesigned SSH/Docker as raised tiles with terminal/container marks. Filled the otherwise empty tree-tab cap with a fixed-capacity 24fps Mario platformer whose right-to-left fireballs and green/red shells drive jump/stomp arcs; exposed startup selection as `editor.settings.sidebar_decoration` (`"mario"`/`"none"`) through a provider enum that can grow without coupling Lua to drawing. Added a focused golden for the animated cap and stopped masking the document caret in tree-focused goldens.
+- Changed/deleted: created `src/editor/sidebar_header.zig`; modified `src/editor/run.zig`, `src/editor/tree_style.zig`, `src/editor/root.zig`, `src/editor/extensions.zig`, `src/editor/extensions.lua`, `src/main.zig`, `tools/visual/regress.sh`, eight `tools/visual/golden/*.png` baselines, `EXTENDING.md`, `GOAL.md`, `AGENTS.md`, and `PROGRESS.md`; no files deleted.
+- Verified: `zig fmt src/editor/sidebar_header.zig src/editor/root.zig src/editor/extensions.zig src/editor/run.zig src/editor/tree_style.zig src/main.zig`, `bash -n tools/visual/regress.sh`, and `git diff --check` passed. `zig build test --cache-dir /tmp/nitro-focus-ui-test-local --global-cache-dir /tmp/nitro-focus-ui-test-global --summary all` passed 580 tests with one Windows-only skip. `zig build -Doptimize=ReleaseFast --cache-dir /tmp/nitro-focus-ui-release-local --global-cache-dir /tmp/nitro-focus-ui-release-global --summary all` passed. A real scripted Vim smoke (`i`, four Enter events, then `x`) persisted the exact five bytes `0a 0a 0a 0a 78`; a real M-q missing-file creation followed immediately by `i`, `x` persisted the one byte `x` without a document click, and its captured frame showed the editor caret with no tree focus outline. `tools/visual/regress.sh --update` followed by `tools/visual/regress.sh` passed all 8/8 deterministic Vulkan scenes; visually inspected the complete focused tree, the animated cap, and the quick-create capture. A warmed 1800-frame/120-input tree-focus run with the platformer active measured frame p50/p99 0.68/1.09ms and input-process→submit p99 1.04ms; a warmed 2000-frame/120-input editor typing run measured 0.64/0.96ms and 0.96ms respectively. All GPU runs reported resources 3/3 and zero device-loss recoveries.
+- Notes/deviations: the decoration advances only while the tree is the actual keyboard owner and is quantized to 24fps; editor focus therefore returns the app to its existing complete-idle behavior. Its drawing is bounded solid geometry with no frame-path allocation, IO, Lua callback, image decode, texture, or new GPU resource. The first sandboxed ReleaseFast attempt hit Zig's cache-manifest `ReadOnlyFileSystem`; the identical approved host run passed. Full tests likewise need host loopback permission for the sidecar integration group.
+
+## 2026-09-12 — End-to-end headless and language-server verification
+- Phase: 6.1 — Goal: exercise deterministic editor and language tooling paths
+- Did: ran every self-terminating headless demo and inspected their invariant
+  reports after restoring the native Linux ReleaseFast binaries. Replay,
+  adversarial morphing, ghost text, streamed insertion/deletion collapse, and
+  extension loading all completed successfully. Re-ran the Python-specific and
+  full language-server fixture suites to separate application failures from
+  missing host toolchains.
+- Changed/deleted: modified `tools/lsp/test.sh` and `PROGRESS.md`; no source or
+  fixtures changed.
+- Verified: `./zig-out/bin/nitro replay` — exit 0, 500 events, final hash and
+  generation reported; `./zig-out/bin/nitro morph` — `final_match=true`,
+  `committed=true`, `arena_growth=0`; `./zig-out/bin/nitro ghost` — rope
+  unchanged, monotonic fade, stale drop/cancellation handling, accepted=true;
+  `./zig-out/bin/nitro stream` — insertion and deletion-collapse invariants
+  passed with `nonmonotonic=0`, `vshift=0`, `static_match=true`, and
+  `arena_growth=0`; `./zig-out/bin/nitro extensions` — 9 commands and 22
+  languages loaded with 0 rejected keys; `./tools/lsp/test-python.sh
+  --strict` — 4 passed; `./tools/lsp/test.sh` — 18 passed, 0 failed, 4
+  skipped; strict mode reports the same 18 passes plus four expected
+  unavailable-server failures (zls, rust-analyzer, gopls, lua-language-server);
+  `zig build test -j1 --summary all` — 566/566 passed (532 core + 34
+  sidecar, with local listener permission enabled); `zig build
+  -Doptimize=ReleaseFast -j1 --summary all` — native Linux `nitro` and
+  `sidecar` installed successfully after the test build cleared destinations;
+  `file zig-out/bin/nitro zig-out/bin/sidecar` — ELF x86-64 binaries.
+- Notes/deviations: all executable checks are green on this Linux host. The
+  harness now probes the Rust launcher, so an installed wrapper without a
+  usable toolchain is reported as a skip (or a strict-mode prerequisite
+  failure), not as an editor assertion failure. Installing the remaining
+  external servers requires a user-approved provisioning run.
+
+## 2026-09-12 — Expand renderer and portability test coverage
+- Phase: 6.1 — Goal: verify the merged Windows renderer and portability seams as far as this host allows
+- Did: replaced the DX12 backend's temporary offset-printing test with exact x64 SDK ABI assertions; added backend-neutral renderer option/frame-stat defaults tests; extracted and tested Windows drive/UNC `file://` URI separator normalization; imported the Windows terminal adapter into the test aggregator so its graceful unsupported behavior is exercised on every host.
+- Changed/deleted: `src/gpu/dx12.zig`, `src/gpu/types.zig`, `src/editor/run.zig`, `src/editor/root.zig`, and `PROGRESS.md`; deleted the temporary diagnostic test output and added no test fixtures.
+- Verified: `zig fmt src/editor/run.zig src/editor/root.zig src/gpu/types.zig src/gpu/dx12.zig`; `git diff --check`; `zig build test -j1 --summary all` — 566/566 passed (532 core + 34 sidecar); `zig build -Dtarget=x86_64-windows-gnu -j1 --summary all` — Nitro, sidecar, and SDL3 runtime all compiled successfully after the tests.
+- Notes/deviations: the new URI test intentionally exposed and corrected the expected UNC slash count before the passing run. D3D12 runtime tests cannot execute on this Linux host; the Windows source branch's on-device RTX 5070/WARP evidence remains documented in `src/gpu/shaders/D3D12-NOTES.md`.
+
+## 2026-09-12 — REVISION: integrate raw D3D12 and self-contained Windows builds
+- Phase: Windows/D3D12 integration — Goal: merge the completed renderer port before the platform trees diverge further
+- Did: integrated `origin/windows-dx12` through `5f9c85ba` as a reviewed selective merge over the newer Python-completion/X11/Vulkan/UI work; added a compile-time renderer seam and the complete raw D3D12 backend, HLSL sources, signed DXIL blobs, flip-model swapchain, analytic compute/text path, capture, HDR negotiation, resize/device-loss recovery, and honest measured-versus-estimated present timing; ported application, sidecar, LSP, persistence, picker, auth/browser, font, URI, clock, and SDL boundaries to Windows; kept all C/Python/Scheme/Clojure grammars built in on Windows (fixing the source branch's accidental C-grammar fallback); added an explicit Windows terminal adapter that safely reports unsupported until ConPTY lands; changed the native Windows default to Zig's bundled GNU ABI and added a checksum-verified PowerShell Zig bootstrap; vendored the official SDL 3.4.14 x64 headers/import library/runtime DLL so the built folder is directly launchable without Visual Studio, the Windows SDK, or an SDL install.
+- Changed/deleted: `.gitattributes`, `.gitignore`, `build.zig`, `build_windows.ps1`, `sidecar/src/{auth,main,session}.zig`, `src/ai/client.zig`, `src/editor/{extensions.lua,graph,highlight,persistence,picker,run,terminal_runtime_windows}.zig`, `src/extensions/languages.lua`, `src/gpu/{root,types,vulkan,dx12}.zig`, `src/gpu/shaders/{D3D12-NOTES.md,*.hlsl,*.cso}`, `src/lsp/{check,client}.zig`, `src/main.zig`, `src/platform/sdl.zig`, `vendor/SDL3-windows-3.4.14/`, `vendor/VENDOR.md`, `AGENTS.md`, `DEPENDENCIES.md`, `GOAL.md`, and `PROGRESS.md`; deliberately excluded the source branch's checked-in 370MB `.tools/` compiler checkout, probe EXE/PDB files, `src/probe3.zig`, and duplicate Lua tree because they are generated/local artifacts or duplicate `vendor/lua54`.
+- Verified: `zig build test -j1 --summary all` — 563/563 passed; `zig build -Doptimize=ReleaseFast -j1 --summary all` — both Linux artifacts built; `zig build -Dtarget=x86_64-windows-gnu -j1 --summary all` and the isolated `-Doptimize=ReleaseFast` equivalent — `nitro.exe`, `sidecar.exe`, and installed `SDL3.dll` all built; `zig build test -Dtarget=x86_64-windows-gnu -j1 --summary all` — both Windows test binaries compiled, then correctly stopped because this Linux host cannot execute PE files; `file zig-out/bin/{nitro.exe,sidecar.exe,SDL3.dll}` — all x86-64 PE32+; `objdump -p` — Nitro's only non-Windows DLL is `SDL3.dll`; routed ReleaseFast `run --vim --frames 2400 --script 'wait:1000|type:…|escape|wait:30'` — frame p50/p99/max 0.70/1.87/2.35ms, input-process→submit p99 2.27ms over 120 samples, GPU compute/graphics averages 0.009/0.528ms, resources 3/3, zero device losses; `tools/visual/regress.sh` — 7/7 PASS.
+- Notes/deviations: core decisions #3 and #18 are revised because Windows now has a first-class raw D3D12 backend and uses one persistent shader-visible descriptor heap where Vulkan uses buffer device addresses. The source branch's recorded native Windows evidence remains in `D3D12-NOTES.md` (Windows 11/RTX 5070 + WARP, 413/446 tests with 33 platform skips, resize/device-loss/edit/save smokes, steady 120-sample input→submit p99 1.43ms); it was not re-run on this Linux host. Integration added no frame-path allocation: the renderer is selected at comptime and photon samples use the existing fixed-size latency-ring shape. Windows terminal creation degrades honestly until a nonblocking ConPTY backend exists. `main.py` remains the user's unrelated untracked file.
 
 ## 2026-09-11 — Calm diagnostics, reusable shell tabs, and safe binary opens
 - Phase: 6.1 — Goal: workspace surfaces and language depth

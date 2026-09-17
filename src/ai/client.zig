@@ -21,6 +21,16 @@ pub const recv_capacity = 64;
 pub const max_chunk_bytes = 8 * 1024;
 pub const context_bytes = 64 * 1024;
 
+/// Both local and system installations keep the daemon beside the editor.
+/// Resolve through the actual executable, so launching through a symlink or
+/// from another project directory never changes which daemon is selected.
+pub fn bundledSidecarPath(allocator: Allocator, io: std.Io) ![]u8 {
+    const executable_dir = try std.process.executableDirPathAlloc(io, allocator);
+    defer allocator.free(executable_dir);
+    const basename = if (@import("builtin").os.tag == .windows) "sidecar.exe" else "sidecar";
+    return std.fs.path.join(allocator, &.{ executable_dir, basename });
+}
+
 pub const ChunkEvent = struct {
     id: i64,
     seq: u32,
@@ -432,7 +442,13 @@ fn boundaryAtOrBefore(document: []const u8, offset: usize) usize {
     return at;
 }
 
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
+
 fn sleepMs(ms: usize) void {
+    if (@import("builtin").os.tag == .windows) {
+        Sleep(@intCast(ms));
+        return;
+    }
     var req: std.os.linux.timespec = .{
         .sec = @intCast(ms / std.time.ms_per_s),
         .nsec = @intCast((ms % std.time.ms_per_s) * std.time.ns_per_ms),

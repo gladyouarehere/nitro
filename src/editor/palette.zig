@@ -1,11 +1,12 @@
 //! editor/palette — the named-command table behind M-x.
 //!
 //! Every command a user can reach by name lives here, in one list, with the
-//! key binding that also reaches it. The runner maps `Action` to behaviour;
-//! this file is deliberately pure data so the table can be tested (unique
-//! names, every action reachable) and so a future `:command` line in modal
-//! editing can reuse it verbatim instead of growing a second list.
+//! key binding that also reaches it. This file owns both the command data and
+//! the Action→InputEvent seam so M-x, Lua commands, and keybindings cannot grow
+//! separate dispatch lists. The table stays testable (unique names, every
+//! action reachable) and modal `:command` can reuse it verbatim.
 const std = @import("std");
+const InputEvent = @import("../core/harness.zig").InputEvent;
 
 /// What executing a command does. The runner owns the implementations.
 pub const Action = enum {
@@ -20,6 +21,7 @@ pub const Action = enum {
     undo,
     redo,
     goto_definition,
+    find_references,
     lsp_status,
     lsp_restart,
     completion_request,
@@ -81,6 +83,7 @@ pub const commands = [_]Command{
     .{ .name = "redo", .action = .redo, .binding = "Ctrl+Shift+Z" },
     .{ .name = "request completion", .action = .completion_request, .binding = "Ctrl+Space" },
     .{ .name = "lsp goto definition", .action = .goto_definition, .binding = "F12" },
+    .{ .name = "lsp find references", .action = .find_references, .binding = "Shift+F12" },
     .{ .name = "lsp status", .action = .lsp_status },
     .{ .name = "lsp restart", .action = .lsp_restart },
     .{ .name = "ai edit line", .action = .ai_edit, .binding = "Ctrl+E" },
@@ -121,6 +124,58 @@ pub const commands = [_]Command{
     .{ .name = "run-last-shell-cmd", .action = .run_last_shell_command, .binding = "Meta+U" },
 };
 
+/// The one execution path for named built-ins. M-x, `editor.bind`, and
+/// `editor.run` all resolve through this function so their command surfaces
+/// cannot drift apart.
+pub fn inputEvent(action: Action) InputEvent {
+    return switch (action) {
+        .save => .save,
+        .quit => .quit,
+        .open_file => .picker_files,
+        .open_buffers => .picker_buffers,
+        .buffer_close => .buffer_close,
+        .font_increase => .font_increase,
+        .font_decrease => .font_decrease,
+        .font_reset => .font_reset,
+        .undo => .undo,
+        .redo => .redo,
+        .goto_definition => .goto_definition,
+        .find_references => .find_references,
+        .lsp_status => .lsp_status,
+        .lsp_restart => .lsp_restart,
+        .completion_request => .completion_request,
+        .ai_edit => .edit_request,
+        .agent_inline_request => .agent_inline_request,
+        .chat_request => .chat_request,
+        .file_tree_toggle => .file_tree_toggle,
+        .terminal_toggle => .terminal_toggle,
+        .terminal_new_tab => .terminal_new_tab,
+        .scheme_eval_form, .clojure_eval_form => .scheme_eval_form,
+        .scheme_eval_buffer, .clojure_eval_buffer => .scheme_eval_buffer,
+        .scheme_expand_form, .clojure_expand_form => .scheme_expand_form,
+        .scheme_describe, .clojure_describe => .scheme_describe,
+        .scheme_repl, .clojure_repl => .scheme_repl,
+        .pane_fullscreen => .pane_fullscreen,
+        .pane_split_vertical => .pane_split_vertical,
+        .pane_split_horizontal => .pane_split_horizontal,
+        .pane_close => .pane_close,
+        .pane_focus_left => .pane_focus_left,
+        .pane_focus_down => .pane_focus_down,
+        .pane_focus_up => .pane_focus_up,
+        .pane_focus_right => .pane_focus_right,
+        .pane_swap_left => .pane_swap_left,
+        .pane_swap_down => .pane_swap_down,
+        .pane_swap_up => .pane_swap_up,
+        .pane_swap_right => .pane_swap_right,
+        .toggle_modal => .toggle_modal,
+        .tree_create_file => .tree_create_file,
+        .tree_create_directory => .tree_create_directory,
+        .workspace_picker => .workspace_picker,
+        .run_shell_command => .run_shell_command,
+        .run_last_shell_command => .run_last_shell_command,
+    };
+}
+
 /// Exact lookup, for a `:command` line or a scripted invocation.
 pub fn find(name: []const u8) ?Command {
     for (commands) |command| {
@@ -159,4 +214,10 @@ test "find is exact; fuzzy matching is the picker's job" {
     try testing.expectEqual(Action.toggle_modal, find("toggle vim mode").?.action);
     try testing.expectEqual(@as(?Command, null), find("save"));
     try testing.expectEqual(@as(?Command, null), find(""));
+}
+
+test "every named command has an input event" {
+    for (commands) |command| {
+        _ = inputEvent(command.action);
+    }
 }

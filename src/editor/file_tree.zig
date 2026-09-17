@@ -262,6 +262,44 @@ pub const FileTree = struct {
         return self.visibleNodeAt(index + 1);
     }
 
+    /// One bounded preorder walk for a viewport. Looking up every row from
+    /// the root separately becomes quadratic when scrolled deep into a tree.
+    pub const VisibleChildren = struct {
+        tree: *const FileTree,
+        frames: [max_depth + 1]Frame = undefined,
+        len: usize = 0,
+        const Frame = struct { id: NodeId, next_child: usize = 0 };
+
+        pub fn next(self: *VisibleChildren) ?NodeId {
+            while (self.len > 0) {
+                const frame = &self.frames[self.len - 1];
+                const parent = self.tree.node(frame.id).?;
+                if (frame.next_child == parent.children.items.len) {
+                    self.len -= 1;
+                    continue;
+                }
+                const id = parent.children.items[frame.next_child];
+                frame.next_child += 1;
+                const child = self.tree.node(id).?;
+                if (child.expanded and child.kind == .directory and self.len < self.frames.len) {
+                    self.frames[self.len] = .{ .id = id };
+                    self.len += 1;
+                }
+                return id;
+            }
+            return null;
+        }
+    };
+
+    pub fn visibleChildren(self: *const FileTree) VisibleChildren {
+        var iterator = VisibleChildren{ .tree = self };
+        if (self.root()) |id| if (self.node(id).?.expanded) {
+            iterator.frames[0] = .{ .id = id };
+            iterator.len = 1;
+        };
+        return iterator;
+    }
+
     pub fn depth(self: *const FileTree, id: NodeId) usize {
         var current = id;
         var result: usize = 0;
@@ -573,6 +611,33 @@ test "fixture refresh builds deterministic tree and lookup" {
     try testing.expectEqualStrings("README", nodeName(tree.node(tree.childAt(0, 2).?).?.path));
     try testing.expectEqual(@as(usize, 2), tree.childCount(tree.lookup("/project/src").?));
     try testing.expect(tree.lookup("/project/src/a.zig") != null);
+}
+
+test "viewport iterator follows sorted expanded children through folding and refresh" {
+    const testing = std.testing;
+    var tree = FileTree.init(testing.allocator);
+    defer tree.deinit();
+    const id = try tree.beginRefresh("/p");
+    try tree.appendScanBatch(id, &.{
+        .{ .path = "dir/nested/deep.txt", .kind = .file },
+        .{ .path = "dir/a.txt", .kind = .file },
+        .{ .path = "z.txt", .kind = .file },
+    });
+    try tree.finishRefresh(id);
+    for ([_]bool{ false, true, false }) |expanded| {
+        _ = tree.setExpanded(tree.lookup("/p/dir").?, expanded);
+        _ = tree.setExpanded(tree.lookup("/p/dir/nested").?, true);
+        var rows = tree.visibleChildren();
+        var index: usize = 0;
+        while (rows.next()) |node_id| : (index += 1) try testing.expectEqual(tree.visibleChildAt(index).?, node_id);
+        try testing.expectEqual(tree.visibleChildCount(), index);
+    }
+    const refresh = try tree.beginRefresh("/other");
+    try tree.appendScanEntry(refresh, .{ .path = "fresh", .kind = .file });
+    try tree.finishRefresh(refresh);
+    var rows = tree.visibleChildren();
+    try testing.expectEqualStrings("fresh", tree.name(rows.next().?).?);
+    try testing.expect(rows.next() == null);
 }
 
 test "keyboard navigation expands collapses and toggles visibility" {

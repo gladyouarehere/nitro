@@ -1,6 +1,8 @@
 //! nitro — entry point and CLI dispatch.
 //!
 //! - `nitro` (no args): launches the interactive editor (editor/run).
+//! - `nitro PATH`: opens a directory, or opens a file with its parent as the
+//!   startup workspace. Relative paths are interpreted from the caller's cwd.
 //! - `nitro run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT]
 //!   [--ghost TEXT] [--edit TEXT] [--edit-revise TEXT] [--edit-all]
 //!   [--edit-decisions ar...] [--ghost-accept-frame N] [--save-frame N]`:
@@ -43,7 +45,9 @@ pub const version = "0.0.0";
 
 fn printUsage() void {
     std.debug.print(
-        "usage: nitro [run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT] [--cps F] [--chunk N] [--chunk-frames N]\n" ++
+        "usage: nitro\n" ++
+            "       nitro PATH [editor options]\n" ++
+            "       nitro [run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT] [--cps F] [--chunk N] [--chunk-frames N]\n" ++
             "                  [--zoom FLOAT] [--window WxH] [--hdr off|auto|on] [--sdr-white NITS]\n" ++
             "                  [--ghost TEXT] [--ghost-accept-frame N] [--save-frame N]\n" ++
             "                  [--edit TEXT] [--edit-revise TEXT] [--edit-all] [--edit-decisions ar...]\n" ++
@@ -69,20 +73,70 @@ fn isLoginProvider(name: []const u8) bool {
         std.mem.eql(u8, name, "claude");
 }
 
+fn isEditorPathArgument(arg: []const u8) bool {
+    if (std.mem.startsWith(u8, arg, "-")) return false;
+    for ([_][]const u8{ "run", "stream", "ghost", "morph", "replay", "graph", "login", "logout", "auth", "extensions", "lsp-check", "version" }) |command| {
+        if (std.mem.eql(u8, arg, command)) return false;
+    }
+    return true;
+}
+
+const LaunchTarget = struct {
+    directory: []u8,
+    file_path: ?[]u8,
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, base: std.Io.Dir, path: []const u8) !LaunchTarget {
+        if (path.len == 0) return error.FileNotFound;
+        const kind = if (base.statFile(io, path, .{})) |stat| stat.kind else |err| switch (err) {
+            // Like --file, a new filename is allowed if its parent exists.
+            error.FileNotFound => if (std.fs.path.isSep(path[path.len - 1])) return err else std.Io.File.Kind.file,
+            else => return err,
+        };
+        if (kind != .directory and kind != .file) return error.UnsupportedFileType;
+        const directory_path = if (kind == .directory) path else std.fs.path.dirname(path) orelse ".";
+        var directory = try base.openDir(io, directory_path, .{});
+        defer directory.close(io);
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = try directory.realPath(io, &buffer);
+        const root = try allocator.dupe(u8, buffer[0..len]);
+        errdefer allocator.free(root);
+        return .{
+            .directory = root,
+            .file_path = if (kind == .file) try std.fs.path.join(allocator, &.{ root, std.fs.path.basename(path) }) else null,
+        };
+    }
+
+    fn deinit(self: LaunchTarget, allocator: std.mem.Allocator) void {
+        allocator.free(self.directory);
+        if (self.file_path) |path| allocator.free(path);
+    }
+};
+
+fn absoluteArgumentPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    return std.fs.path.resolve(allocator, &.{ cwd, path });
+}
+
 fn runAuthSidecar(init: std.process.Init, command: []const u8, provider: ?[]const u8) !void {
-    const executable_dir = try std.process.executableDirPathAlloc(init.io, init.gpa);
-    defer init.gpa.free(executable_dir);
-    const sidecar_path = try std.fs.path.join(init.gpa, &.{ executable_dir, "sidecar" });
+    const sidecar_path = try @import("ai/client.zig").bundledSidecarPath(init.gpa, init.io);
     defer init.gpa.free(sidecar_path);
 
-    var child_environ = std.process.Environ.Map.init(init.gpa);
-    defer child_environ.deinit();
-    try child_environ.putPosixBlock(init.minimal.environ.block.view());
     const argv: []const []const u8 = if (provider) |name|
         &.{ sidecar_path, command, name }
     else
         &.{ sidecar_path, command };
-    var child = try std.process.spawn(init.io, .{ .argv = argv, .environ_map = &child_environ });
+    var child_environ = std.process.Environ.Map.init(init.gpa);
+    defer child_environ.deinit();
+    var spawn_options: std.process.SpawnOptions = .{ .argv = argv };
+    if (@import("builtin").os.tag == .windows) {
+        // A child with no environ_map inherits the parent environment, which
+        // is what the POSIX path below reproduces via the raw block.
+    } else {
+        try child_environ.putPosixBlock(init.minimal.environ.block.view());
+        spawn_options.environ_map = &child_environ;
+    }
+    var child = try std.process.spawn(init.io, spawn_options);
     const term = try child.wait(init.io);
     switch (term) {
         .exited => |code| if (code != 0) std.process.exit(code),
@@ -91,7 +145,8 @@ fn runAuthSidecar(init: std.process.Init, command: []const u8, provider: ?[]cons
 }
 
 pub fn main(init: std.process.Init) !void {
-    var args = init.minimal.args.iterate();
+    var args = try init.minimal.args.iterateAllocator(init.gpa);
+    defer args.deinit();
     _ = args.next(); // program name
     const sub = args.next() orelse {
         _ = try editor.run.run(init.gpa, init.io, .{});
@@ -138,7 +193,7 @@ pub fn main(init: std.process.Init) !void {
         defer bindings.deinit(init.gpa);
         std.debug.print("keys ({d} usable of {d} declared; any rejected ones are named above):\n", .{ bindings.items.len, runtime.bindings.items.len });
         for (runtime.bindings.items) |binding| {
-            std.debug.print("  {s} -> {s} (in {s} mode)\n", .{ binding.keys, binding.command, binding.mode });
+            std.debug.print("  {s} -> {s} (vim={s}, language={s})\n", .{ binding.keys, binding.command, binding.vim_mode, binding.language });
         }
         std.debug.print("languages ({d}):\n", .{runtime.languages.items.len});
         for (runtime.languages.items) |language| {
@@ -156,14 +211,32 @@ pub fn main(init: std.process.Init) !void {
         try @import("lsp/check.zig").run(init.gpa, init.io, path, !std.mem.eql(u8, feature, "hover"));
         return;
     }
-    if (std.mem.eql(u8, sub, "run")) {
+    if (std.mem.eql(u8, sub, "run") or std.mem.eql(u8, sub, "--") or isEditorPathArgument(sub)) {
         var options: editor.run.RunOptions = .{};
+        var positional_only = std.mem.eql(u8, sub, "--");
+        var launch_path: ?[]const u8 = if (positional_only) args.next() else if (std.mem.eql(u8, sub, "run")) null else sub;
+        if (positional_only and launch_path == null) {
+            printUsage();
+            return;
+        }
         var type_demo: ?[]const u8 = null;
         var stream_demo: ?[]const u8 = null;
         var ghost_demo: ?[]const u8 = null;
         var edit_demo: ?[]const u8 = null;
         var edit_revise: ?[]const u8 = null;
         while (args.next()) |arg| {
+            if (positional_only) {
+                if (launch_path != null) {
+                    std.debug.print("nitro: specify one file or directory\n", .{});
+                    return;
+                }
+                launch_path = arg;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--")) {
+                positional_only = true;
+                continue;
+            }
             if (std.mem.eql(u8, arg, "--frames")) {
                 const n = args.next() orelse {
                     printUsage();
@@ -373,10 +446,25 @@ pub fn main(init: std.process.Init) !void {
                     printUsage();
                     return;
                 };
+            } else if (!std.mem.startsWith(u8, arg, "-") and launch_path == null) {
+                launch_path = arg;
             } else {
                 printUsage();
                 return;
             }
+        }
+        var launch_target: ?LaunchTarget = null;
+        defer if (launch_target) |target| target.deinit(init.gpa);
+        if (launch_path) |path| {
+            if (options.file_path != null) {
+                std.debug.print("nitro: specify a path or --file, not both\n", .{});
+                return;
+            }
+            launch_target = LaunchTarget.init(init.gpa, init.io, .cwd(), path) catch |err| {
+                std.debug.print("nitro: cannot open `{s}` ({s})\n", .{ path, @errorName(err) });
+                std.process.exit(1);
+            };
+            options.file_path = launch_target.?.file_path;
         }
         options.type_demo = type_demo;
         options.stream_demo = stream_demo;
@@ -475,12 +563,27 @@ pub fn main(init: std.process.Init) !void {
             printUsage();
             return;
         }
+        if (launch_target) |target| {
+            // Resolve auxiliary CLI paths before changing the startup cwd.
+            // The editor and all its workers then begin in the chosen folder.
+            // Arena-owned argument paths live until the CLI session exits.
+            if (options.capture_path) |path| options.capture_path = try absoluteArgumentPath(init.arena.allocator(), init.io, path);
+            if (options.sidecar_path) |path| options.sidecar_path = try absoluteArgumentPath(init.arena.allocator(), init.io, path);
+            try std.process.setCurrentPath(init.io, target.directory);
+        }
         // The sidecar child must see this process's environment (provider
         // API keys): the Io spawn layer hands children an empty environment
         // unless one is installed explicitly.
-        var child_environ = std.process.Environ.Map.init(init.gpa);
+        var child_environ = if (@import("builtin").os.tag == .windows)
+            // Windows native environ is a global block (no .view()); createMap
+            // decodes the process environment on every native OS.
+            try std.process.Environ.createMap(init.minimal.environ, init.gpa)
+        else blk: {
+            var m = std.process.Environ.Map.init(init.gpa);
+            try m.putPosixBlock(init.minimal.environ.block.view());
+            break :blk m;
+        };
         defer child_environ.deinit();
-        try child_environ.putPosixBlock(init.minimal.environ.block.view());
         options.child_environ = &child_environ;
         // RunStats are printed by run() itself on exit.
         _ = try editor.run.run(init.gpa, init.io, options);
@@ -659,6 +762,53 @@ pub fn main(init: std.process.Init) !void {
 }
 
 const editor = @import("editor/root.zig");
+
+test "positional nested file opens in its parent and directory paths open without a file" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "myproject/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "myproject/src/main.c", .data = "int main(void) { return 0; }\n" });
+
+    var file_target = try LaunchTarget.init(a, io, tmp.dir, "myproject/src/main.c");
+    defer file_target.deinit(a);
+    var directory_target = try LaunchTarget.init(a, io, tmp.dir, "myproject/src/");
+    defer directory_target.deinit(a);
+    try std.testing.expectEqualStrings(directory_target.directory, file_target.directory);
+    try std.testing.expect(directory_target.file_path == null);
+    try std.testing.expect(std.fs.path.isAbsolute(file_target.file_path.?));
+    try std.testing.expectEqualStrings("main.c", std.fs.path.basename(file_target.file_path.?));
+    const opened = try std.Io.Dir.cwd().readFileAlloc(io, file_target.file_path.?, a, .limited(1024));
+    defer a.free(opened);
+    try std.testing.expectEqualStrings("int main(void) { return 0; }\n", opened);
+
+    var absolute_target = try LaunchTarget.init(a, io, .cwd(), file_target.file_path.?);
+    defer absolute_target.deinit(a);
+    try std.testing.expectEqualStrings(file_target.directory, absolute_target.directory);
+    try std.testing.expectEqualStrings(file_target.file_path.?, absolute_target.file_path.?);
+}
+
+test "dot and spaced filenames resolve while missing parents fail" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main file.c", .data = "hello" });
+    var dot = try LaunchTarget.init(a, io, tmp.dir, ".");
+    defer dot.deinit(a);
+    try std.testing.expect(dot.file_path == null);
+    var spaced = try LaunchTarget.init(a, io, tmp.dir, "main file.c");
+    defer spaced.deinit(a);
+    try std.testing.expectEqualStrings(dot.directory, spaced.directory);
+    var new_file = try LaunchTarget.init(a, io, tmp.dir, "new.c");
+    defer new_file.deinit(a);
+    try std.testing.expectEqualStrings(dot.directory, new_file.directory);
+    try std.testing.expectEqualStrings("new.c", std.fs.path.basename(new_file.file_path.?));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "new.c", .{}));
+    try std.testing.expectError(error.FileNotFound, LaunchTarget.init(a, io, tmp.dir, "missing/src/main.c"));
+    try std.testing.expectError(error.FileNotFound, LaunchTarget.init(a, io, tmp.dir, "missing/"));
+}
 
 test "version is non-empty semver (MAJOR.MINOR.PATCH)" {
     try std.testing.expect(version.len > 0);

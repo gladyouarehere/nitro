@@ -1,7 +1,7 @@
 # nitro — GOAL
 
 **One sentence:** a Linux-first, GPU-owned, AI-native code editor that makes Cursor look like software
-from 20 years ago — built bottom-up in Zig + SDL3 + raw Vulkan, with every layer owned by us.
+from 20 years ago — built bottom-up in Zig + SDL3 + raw platform GPU APIs, with every layer owned by us.
 
 ## Vision
 
@@ -10,7 +10,7 @@ from 20 years ago — built bottom-up in Zig + SDL3 + raw Vulkan, with every lay
 - **AI-native, not AI-bolted-on**: AI edits stream into the buffer with typewriter inserts, collapsing
   deletions, and character-level diff morphing — never "red flash, reflow, jump". Speculative agent edits
   are O(1) staged branches of the buffer, accepted or rejected per hunk, visualized inline.
-- **GPU-owned**: we render every pixel ourselves through raw Vulkan. No UI framework, no scene-graph
+- **GPU-owned**: we render every pixel ourselves through raw Vulkan on Linux and raw D3D12 on Windows. No UI framework, no scene-graph
   middleware, no abstraction we don't control. The renderer is 3D-capable by design (agent/codebase 3D
   views are a future pipeline, not a rewrite).
 - **Frontier text tech endgame**: analytic (Slug-style) glyph rendering — no atlas, perfect AA at any
@@ -35,8 +35,8 @@ from 20 years ago — built bottom-up in Zig + SDL3 + raw Vulkan, with every lay
 | # | Area | Decision | Why |
 |---|------|----------|-----|
 | 1 | Language | **Zig**, toolchain pinned in Phase 0 | comptime specialization, best-in-class cross-compilation (kept for future), C interop for tree-sitter/SDL, one toolchain for editor + sidecar |
-| 2 | Window/input/IME | **SDL3**, forever | best-in-class input, IME/text-events, DPI; `SDL_Vulkan_CreateSurface` hands us the VkSurface |
-| 3 | Rendering | **Raw Vulkan 1.3**, Linux-only for now | presentation-timing control (`VK_GOOGLE_display_timing`) makes input-to-photon measurable; async compute queue enables Slug/GPU shaping; bindless; HDR (`VK_EXT_hdr_metadata`); no middleman. Behind a `Renderer` interface seam with a future SDL3_gpu fallback slot as the port shim |
+| 2 | Window/input/IME | **SDL3**, forever | best-in-class input, IME/text-events, and DPI; it owns the native window while the selected renderer creates its platform surface |
+| 3 | Rendering | **Raw Vulkan 1.3 on Linux; raw D3D12 on Windows**, selected at comptime behind one renderer seam (REVISED 2026-09-12 — see PROGRESS.md) | both backends own presentation, async compute, analytic text, bindless resources, HDR negotiation, capture, resize, and device-loss recovery without a middleware renderer; Linux uses Vulkan timing/extensions and Windows uses flip-model DXGI/D3D12 |
 | 4 | 3D-readiness | Depth buffer = per-pass toggle; camera/projection math in core; pipelines pluggable | future 3D agent-workspace / codebase-graph views must be an added pipeline, not a rewrite |
 | 5 | Text buffer | **Xi-style persistent sum-tree rope** | O(1) snapshots power undo, multi-cursor, and — critically — AI speculative edits as staged buffer branches |
 | 6 | Fonts/shaping | stb_truetype outline extraction + shaped-run identity v1 → **Slug-style analytic** now; HarfBuzz shaping remains the next shaping upgrade; the temporary MSDF stage was skipped (REVISED 2026-09-06 — see PROGRESS.md) | landing the owned zoom-independent endgame directly removes raster cache/upload complexity; shaped runs still preserve the HarfBuzz/bidi upgrade seam |
@@ -52,14 +52,14 @@ from 20 years ago — built bottom-up in Zig + SDL3 + raw Vulkan, with every lay
 | 16 | Layout model | layout operates on **shaped runs** (glyph cluster arrays) from day 1; v1 shaper is identity + kerning off | retrofitting HarfBuzz/bidi onto char==glyph layout is a rewrite, not a refactor |
 | 17 | Rope memory | refcounted tree nodes + snapshot retention policy (AI staged branches pinned explicitly); marks/anchors are part of the rope API from birth | persistent structures must reclaim dead versions; cursors/LSP ranges/staged regions must survive edits |
 | 19 | Depth convention | **Reverse-Z with an infinite far plane**: near maps to 1, distance to 0, the attachment clears to 0 and the test is `GREATER`; `D32_SFLOAT` preferred, integer depth is a fallback that keeps the pass correct without the precision. Vulkan clip space (y-down) is produced by negating the projection's y, which is why outward faces reach the rasterizer CLOCKWISE | float depth spends its exponent bits near zero, so putting the far distance there is what makes one buffer precise across a whole scene; there is no far plane to tune, and the winding rule is pinned by a test that runs real geometry through the real projection rather than by a comment |
-| 18 | GPU resource binding | **Bindless via buffer device address** (decision #3's "bindless", made concrete 2026-09-06): every shader-visible buffer travels as a 64-bit pointer in the push constant block; the pipeline layout declares zero descriptor sets. Sampled images, when the first one appears, get ONE `UPDATE_AFTER_BIND` partially-bound array in set 0 — the address table does not change | this renderer owns no textures at all, so a descriptor heap would be ceremony around three storage buffers; addresses cost nothing per frame, make buffer capacity a runtime property instead of a layout property, and let a future 3D or per-draw material table be a struct field rather than a new set layout |
+| 18 | GPU resource binding | **Backend-native bindless resources** (REVISED 2026-09-12 — see PROGRESS.md): Vulkan passes every shader-visible buffer by device address in a push block and declares zero descriptor sets; D3D12 places SRV/UAV views in one shader-visible descriptor heap and binds one-entry tables at the same logical registers. Sampled images, when added, extend the same backend-owned tables | Vulkan device addresses are the lowest-ceremony form for its three storage buffers; D3D12 root descriptors were rejected on the reference runtime, while one persistent descriptor heap preserves fixed-capacity, allocation-free frame submission without leaking API types through the renderer seam |
 
 ## Architecture
 
 ```
 src/
 ├── core/       # main loop, time, frame arena, SPSC rings, math (incl. camera for future 3D)
-├── gpu/        # Vulkan backend: device/swapchain/pipelines/allocator; Renderer seam interface
+├── gpu/        # Renderer seam + raw Vulkan (Linux) and D3D12 (Windows) backends
 ├── buffer/     # persistent sum-tree rope, snapshots, marks/anchors
 ├── text/       # stb outline extraction, shaped runs and line layout
 ├── ui/         # quad batcher, springs, widgets (we own them), animation layer
@@ -90,10 +90,10 @@ core decision or roadmap item; this section exists so no agent "optimizes away" 
    the Wayland WSI. Mitigation: overlay reports input→submit measured exactly + submit→photon estimated
    from vblank math; never present an estimated number as if it were measured. On X11 sessions, use the
    real extension when present.
-5. **Vulkan sharp edges** — device loss/driver resets must be handled by a clean recreate-everything
-   path from week 1; the sync model (2 frames in flight, per-frame fences, one upload ring) is documented
-   in `src/gpu/` and followed; minimum driver test matrix = RADV (AMD) + NVIDIA proprietary. Resize =
-   swapchain rebuild, allowed to stutter once.
+5. **GPU API sharp edges** — device loss/driver resets must be handled by a clean recreate-everything
+   path from week 1; the sync model (2 frames in flight, per-frame fences, persistent upload resources)
+   is documented in `src/gpu/` and followed. Linux's minimum matrix is RADV (AMD) + NVIDIA proprietary;
+   Windows must cover hardware D3D12 + WARP. Resize = swapchain rebuild, allowed to stutter once.
 6. **Async staleness** — LSP/AI results arrive late, out of order, or never. Mitigation: generation
    counters on buffer versions, requests, and streams; stale results are dropped by comparison, never
    by assumption.
@@ -125,9 +125,10 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 - [x] Headless core harness: input queue → editor core → display list, runnable without SDL/GPU;
       deterministic replay + first rope fuzz test (oracle: naive gap buffer) (2026-09-04)
 - [x] Command/transaction layer for edits (decision #15) + generation counters (risk #6) (2026-09-04)
-- [x] SDL3 window, input, text-events/IME hook (fcitx5 composition verified — risk #9) (2026-09-04;
-      live fcitx5 composition check deferred — no IME daemon on this host, plumbing + event classes
-      verified, see PROGRESS)
+- [x] SDL3 window, input, text-events/IME hook on Wayland and X11 (fcitx5 composition verified —
+      risk #9) (2026-09-04; X11 window/input/clipboard + Vulkan surface added and forced through
+      XWayland 2026-09-11; live fcitx5 composition check deferred — no IME daemon on this host,
+      plumbing + event classes verified, see PROGRESS)
 - [x] Vulkan 2D backend: instance/device/swapchain/queues, hand-rolled allocator, 2 pipelines
       (textured quads, solid quads), mailbox/FIFO present, validation in debug, RenderDoc-friendly,
       device-loss recreate path (risk #5), sync model documented in-tree (2026-09-04; validation
@@ -140,8 +141,8 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
       (decision #17) (2026-09-04)
 - [x] Editable view: typing, cursor, blink, scrolling (immediate, no springs yet) (2026-09-04)
 - [x] Latency overlay + frame budget instrumentation (input-processing→queue-submit measured;
-      submit→photon estimated on Wayland, real timing on X11 — risk #4) (2026-09-04; X11
-      display_timing still TODO — estimate labeled as estimate everywhere for now)
+      submit→photon estimated on Wayland and X11 until X11 display timing lands — risk #4)
+      (2026-09-04; estimate labeled as estimate everywhere)
 - DoD met (2026-09-04): sustained input exceeded 120Hz; ReleaseFast input-processing→submit p99
       measured 1.29–4.54ms over a full 120-sample window; zero-allocation frame architecture retained;
       82/82 tests and deterministic headless replay green
@@ -162,7 +163,9 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
 
 ### Phase 3 — Intelligence plumbing
 - [x] tree-sitter incremental highlighting on rope (2026-09-05)
-- [x] LSP client (stdio JSON-RPC): diagnostics, hover, completion basics (2026-09-05)
+- [x] LSP client (stdio JSON-RPC): diagnostics, hover, automatic fuzzy-ranked
+      completion with context-preserving LSP order, goto-definition, and
+      multi-result references (2026-09-05; editor completion/references UX 2026-09-12)
 - DoD: editing a Zig/C file shows live highlights + diagnostics with no frame stalls
 - DoD met (2026-09-05): live clangd diagnostics + tree-sitter highlights on a typed C file — frame p99 1.40ms, input-process→submit p99 1.29ms (ReleaseFast, full 120-sample window).
 
@@ -283,17 +286,20 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       folder/file icons, active-file and modified indicators, padded rows,
       UTF-8-safe name truncation, proportional icons, lazy atomic directory navigation,
       reliable idle redraw on folding, and verified zoom/resize behavior (2026-09-11)
-- [x] Bottom terminal surface (`M-m`) with real Linux PTY sessions, bounded
+- [x] Bottom terminal surface (`M-m`) with real Linux PTY sessions and a
+      Windows ConPTY transport, bounded
       sanitized scrollback, terminal tabs (`Ctrl-T`; clickable tab strip),
       immediate redraw on PTY output, detected-shell startup, visible terminal
       focus/caret handoff, shell line-editing chords, global editor shortcuts, and
       lifecycle teardown outside the frame path (2026-09-10; key routing revised —
-      see PROGRESS.md)
+      see PROGRESS.md; Windows transport added 2026-09-13)
 - [x] Contextual AI surfaces: current-line inline requests (`Ctrl-K`), right chat
       pane (`Ctrl-L`), bounded generation-tagged project context, streamed chunks,
       stale-request rejection, and transaction-only inline application (2026-09-09)
 - [x] Python environment discovery for uv, `.venv`, `venv`, and global interpreters;
-      pyright/pylsp selection, stdio startup, completion, and F12 goto-definition
+      pyright/pylsp selection, stdio startup, automatic fuzzy completion with
+      Tab acceptance and Ctrl-P/Ctrl-N navigation, F12 goto-definition, and
+      Shift-F12 multi-reference navigation
       navigation with UTF-16 range conversion; missing Pyright is provisioned in
       the background when the first Python file opens (2026-09-10)
 - [x] SSH and Docker workspace targets with safe argv construction, path mapping,
@@ -318,7 +324,7 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       managed npm, Babashka, and Chez tools are resolved without PATH edits
       (2026-09-10)
 - [x] Workspace chrome reserves document space: the `M-e` tree owns a
-      horizontal sidebar with SSH/Docker connect tiles, icon-free rows, a
+      horizontal sidebar with SSH/Docker connect tiles, icon-led rows, a
       count footer, icon-only create controls, expandable directories, and
       back/forward navigation; picker/palette overlays do not
       reflow text; the minimal bottom bar contains spaced workspaces, centered
@@ -334,6 +340,29 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       predicate-free highlights, managed Pyright installation/startup, and
       discoverable M-x commands for LSP status, restart, and goto-definition
       (2026-09-10)
+- [x] Unified named-command/keymap surface: every M-x built-in is bindable by
+      its displayed name; general, registered-language, and Vim-state scopes
+      compose with specificity precedence and intentional bare-key overrides
+      (2026-09-14)
+- [x] Replaceable file-tree previews: single click shows one transient buffer;
+      double click or the first edit pins it, while another single click
+      replaces it without growing the open-buffer list (2026-09-14)
+- [x] Unambiguous surface focus and full-height sidebar: opening a file hands
+      input to the document, only the keyboard-owning surface draws a caret or
+      focus frame, and the file tree rises alongside the buffer tabs instead of
+      reserving a decorative cap (2026-09-14)
+- [x] Hover scrolling across the file tree, document/preview, AI pane,
+      terminal history, picker, and completions without changing keyboard focus;
+      clipped, spring-driven tree rows remain reachable through resizing/folding,
+      with a bounded preorder viewport walk for large projects (2026-09-17)
+- [x] Markdown presentation: a top-right Preview/Source toggle, native rendered
+      headings, emphasis, lists/tasks, quotes, code, links, tables, rules, and
+      entities; worker-built wrapping and bounded cached drawing preserve the
+      editable source, undo history, and buffer presentation state (2026-09-17)
+- [x] PDF presentation: read-only rendered pages with previous/next controls,
+      page count, zoom, and smooth vertical/horizontal scrolling; Poppler runs
+      on a cancellable worker and PDF bytes never enter text recovery/save
+      paths (2026-09-17)
 
 ### Verification debt (things claimed but not proven on this host)
 
@@ -347,15 +376,25 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       daemon is not
 - [ ] Ctrl+E streamed AI edit against a real model backend — proven end to end against a local
       fake-SSE provider only
-- [x] Golden-frame visual regression — `tools/visual/regress.sh` renders seven deterministic
-      scenes (editor, file tree, file picker, project search, enlarged tree, parent, forward) on a self-generated /tmp fixture,
+- [x] Golden-frame visual regression — `tools/visual/regress.sh` renders eight deterministic
+      scenes (editor, file tree, animated tree header, file picker, project search, enlarged tree, parent, forward) on a self-generated /tmp fixture,
       routes and pins the window with a Hyprland rule, crops the live regions (performance strip,
       clock) and hashes the remaining band against committed goldens; `--update` refreshes them
-      after intended visual changes (2026-09-11)
+      after intended visual changes (2026-09-11; animated-header scene added 2026-09-14)
+- [ ] Windows D3D12 cross-machine verification: the source branch proved an RTX 5070 and WARP,
+      resize, device-loss recovery, capture, streamed edit, and explicit save; another GPU/driver,
+      Graphics Tools validation, per-monitor DPI/IME, HDR output, and stable DXGI photon timing remain
+- [ ] Windows ConPTY runtime verification — the adapter, process-attribute setup, nonblocking SPSC
+      transport, deadlock-safe lifecycle, and native integration test are implemented and cross-compiled;
+      the Windows-only round trip still needs to run on Windows hardware
+- [ ] Windows document presentation runtime verification — Markdown/PDF support,
+      the fixed-capacity D3D12 image pipeline, and its DXC-built shaders
+      cross-compile; actual Windows Poppler discovery, page rendering, tab
+      switching, resize, and device-loss recovery still need a Windows run
 
 ## Non-goals (until further notice)
 
-- macOS/Windows ports (renderer seam + SDL3_gpu fallback slot exist for the day this changes)
+- macOS port (the renderer seam exists for the day this changes)
 - Web/Electron anything
 - A general-purpose widget framework — we own exactly the widgets the editor needs
 - Plugin marketplace — a local Lua extension API ships (see `EXTENDING.md`, REVISED 2026-09-08 —

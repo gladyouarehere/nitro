@@ -8,6 +8,11 @@ const std = @import("std");
 const harness = @import("../core/harness.zig");
 
 pub const c = @cImport({
+    // Zig 0.16's translate-c for the msvc target expands SIZE_MAX through an
+    // MSVC-specific macro chain that ends in a `ui64` integer suffix clang
+    // rejects (SDL_SIZE_MAX hits it inside SDL_stdinc.h inline helpers).
+    // Predefining the standard macro keeps every downstream expansion plain.
+    @cDefine("SIZE_MAX", "((size_t)-1)");
     @cInclude("SDL3/SDL.h");
 });
 
@@ -54,7 +59,10 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             if (alt) return if (!repeat and composition_len == 0) .hunk_next else null;
             return if (shift) .cursor_down_select else .cursor_down;
         },
-        c.SDLK_F12 => return if (!repeat and composition_len == 0) .goto_definition else null,
+        c.SDLK_F12 => return if (!repeat and composition_len == 0)
+            (if (shift) .find_references else .goto_definition)
+        else
+            null,
         c.SDLK_HOME => return if (!repeat) (if (shift) .cursor_home_select else .cursor_home) else null,
         c.SDLK_END => return if (!repeat) (if (shift) .cursor_end_select else .cursor_end) else null,
         c.SDLK_SPACE => {
@@ -443,11 +451,22 @@ pub fn updateComposition(gpa: std.mem.Allocator, comp: *Composition, text: []con
     comp.cursor = cursor;
 }
 
-/// The event a user binding produces for `chord` in `mode`, or null when none
-/// claims it and the built-in key map should decide. Later bindings win, so a
-/// user config overrides an earlier package.
-pub fn matchBinding(bindings: []const Binding, chord: Chord, mode: []const u8) ?harness.InputEvent {
+pub const BindingContext = struct {
+    vim_mode: []const u8,
+    language: []const u8,
+};
+
+fn bindingScopeMatches(wanted: []const u8, actual: []const u8) bool {
+    return std.mem.eql(u8, wanted, "any") or std.mem.eql(u8, wanted, actual);
+}
+
+/// The event a user binding produces for `chord` in the active language and
+/// Vim state, or null when none claims it and the built-in map should decide.
+/// More-specific scopes win over general ones; later declarations win ties.
+pub fn matchBinding(bindings: []const Binding, chord: Chord, context: BindingContext) ?harness.InputEvent {
     var index = bindings.len;
+    var best: ?harness.InputEvent = null;
+    var best_specificity: u2 = 0;
     while (index > 0) {
         index -= 1;
         const binding = bindings[index];
@@ -455,20 +474,36 @@ pub fn matchBinding(bindings: []const Binding, chord: Chord, mode: []const u8) ?
             ((chord.modifiers & c.SDL_KMOD_CTRL) != 0) != ((binding.modifiers & c.SDL_KMOD_CTRL) != 0) or
             ((chord.modifiers & c.SDL_KMOD_ALT) != 0) != ((binding.modifiers & c.SDL_KMOD_ALT) != 0) or
             ((chord.modifiers & c.SDL_KMOD_SHIFT) != 0) != ((binding.modifiers & c.SDL_KMOD_SHIFT) != 0)) continue;
-        if (!std.mem.eql(u8, binding.mode, "any") and !std.mem.eql(u8, binding.mode, mode)) continue;
-        return binding.event;
+        if (!bindingScopeMatches(binding.vim_mode, context.vim_mode) or
+            !bindingScopeMatches(binding.language, context.language)) continue;
+        const specificity: u2 = @as(u2, @intFromBool(!std.mem.eql(u8, binding.vim_mode, "any"))) +
+            @as(u2, @intFromBool(!std.mem.eql(u8, binding.language, "any")));
+        if (best == null or specificity > best_specificity) {
+            best = binding.event;
+            best_specificity = specificity;
+        }
     }
-    return null;
+    return best;
 }
 
-/// One key chord a config asked to mean something. `mode` is a modal mode
-/// name or "any".
-pub const Binding = struct { key: c.SDL_Keycode, modifiers: c.SDL_Keymod, event: harness.InputEvent, mode: []const u8 };
+/// One key chord a config asked to mean something. Each scope is either an
+/// exact registered name or "any".
+pub const Binding = struct {
+    key: c.SDL_Keycode,
+    modifiers: c.SDL_Keymod,
+    event: harness.InputEvent,
+    vim_mode: []const u8,
+    language: []const u8,
+};
 
 pub const Platform = struct {
     bindings: []const Binding = &.{},
     binding_mode: []const u8 = "insert",
+    binding_language: []const u8 = "plain_text",
     bindings_enabled: bool = true,
+    /// A matched unmodified printable binding arrives once as KEY_DOWN and
+    /// once as TEXT_INPUT. The command owns it, so discard that text event.
+    suppress_text_input: bool = false,
     /// How long `pump` may block waiting for something to happen, in
     /// milliseconds. Zero means never block, which is what scripted and
     /// benchmark runs want; an interactive session sets it whenever the last
@@ -482,19 +517,21 @@ pub const Platform = struct {
     pub const PumpResult = struct { quit: bool, resized: bool };
 
     /// SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS), a "nitro" RESIZABLE |
-    /// HIGH_PIXEL_DENSITY | VULKAN window (logical `window_size`, default
-    /// 1280x800; a tiling compositor may resize either — scripted runs pair
-    /// an explicit size with a floating compositor rule for deterministic
-    /// captures), and text input started. The renderer attaches a Vulkan
-    /// surface to `window()`.
+    /// HIGH_PIXEL_DENSITY window (logical `window_size`, default 1280x800; a
+    /// tiling compositor may resize either), and text input started. The
+    /// renderer attaches a Vulkan surface on Linux or reads the HWND from the
+    /// SDL window properties on Windows, where the VULKAN flag must stay off.
     pub fn init(allocator: std.mem.Allocator, window_size: ?[2]u32) !Platform {
         if (!c.SDL_Init(c.SDL_INIT_VIDEO | c.SDL_INIT_EVENTS)) {
             std.log.err("SDL_Init failed: {s}", .{std.mem.span(c.SDL_GetError())});
             return error.SdlInit;
         }
         errdefer c.SDL_Quit();
+        std.log.info("SDL video driver: {s}", .{videoDriver()});
         const logical = window_size orelse .{ 1280, 800 };
-        const win = c.SDL_CreateWindow("nitro", @intCast(logical[0]), @intCast(logical[1]), c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY | c.SDL_WINDOW_VULKAN) orelse {
+        var flags: c.SDL_WindowFlags = c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        if (@import("builtin").os.tag != .windows) flags |= c.SDL_WINDOW_VULKAN;
+        const win = c.SDL_CreateWindow("nitro", @intCast(logical[0]), @intCast(logical[1]), flags) orelse {
             std.log.err("SDL_CreateWindow failed: {s}", .{std.mem.span(c.SDL_GetError())});
             return error.SdlWindow;
         };
@@ -506,6 +543,13 @@ pub const Platform = struct {
         return .{ .allocator = allocator, .window_ptr = win };
     }
 
+    /// Active SDL window backend. SDL chooses Wayland or X11 from the session;
+    /// `SDL_VIDEODRIVER=x11` and `SDL_VIDEODRIVER=wayland` force either path.
+    pub fn videoDriver() []const u8 {
+        const driver = c.SDL_GetCurrentVideoDriver() orelse return "unknown";
+        return std.mem.span(driver);
+    }
+
     pub fn deinit(self: *Platform) void {
         c.SDL_DestroyWindow(self.window_ptr);
         if (self.composition.text.len > 0) self.allocator.free(self.composition.text);
@@ -513,7 +557,8 @@ pub const Platform = struct {
         c.SDL_Quit();
     }
 
-    /// The SDL window, for SDL_Vulkan_CreateSurface in the renderer.
+    /// The SDL window, for surface creation in the renderer (Vulkan surface
+    /// on Linux; HWND from the window's Win32 properties on Windows).
     pub fn window(self: *const Platform) *anyopaque {
         return @ptrCast(self.window_ptr);
     }
@@ -553,7 +598,14 @@ pub const Platform = struct {
             c.SDL_EVENT_WINDOW_RESIZED, c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => result.resized = true,
             c.SDL_EVENT_KEY_DOWN => {
                 if (self.bindings_enabled and self.composition.text.len == 0) {
-                    if (matchBinding(self.bindings, .{ .key = ev.key.key, .modifiers = ev.key.mod }, self.binding_mode)) |event| {
+                    if (matchBinding(
+                        self.bindings,
+                        .{ .key = ev.key.key, .modifiers = ev.key.mod },
+                        .{ .vim_mode = self.binding_mode, .language = self.binding_language },
+                    )) |event| {
+                        if (ev.key.mod & (c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT) == 0) {
+                            self.suppress_text_input = true;
+                        }
                         events.append(self.allocator, event) catch {};
                         return;
                     }
@@ -564,7 +616,12 @@ pub const Platform = struct {
                     };
                 }
             },
+            c.SDL_EVENT_KEY_UP => self.suppress_text_input = false,
             c.SDL_EVENT_TEXT_INPUT => {
+                if (self.suppress_text_input) {
+                    self.suppress_text_input = false;
+                    return;
+                }
                 if (ev.text.text) |text| {
                     const event = insertTextEvent(self.allocator, text_buf, std.mem.span(text)) catch |err| {
                         std.log.err("dropping text input on allocation failure: {s}", .{@errorName(err)});
@@ -618,12 +675,15 @@ pub const Platform = struct {
                 }
             },
             c.SDL_EVENT_MOUSE_WHEEL => {
-                var y = ev.wheel.y;
-                if (ev.wheel.direction == c.SDL_MOUSEWHEEL_FLIPPED) y = -y;
-                if (y != 0 or ev.wheel.x != 0) {
+                const direction: f32 = if (ev.wheel.direction == c.SDL_MOUSEWHEEL_FLIPPED) -1 else 1;
+                const x = ev.wheel.x * direction;
+                const y = ev.wheel.y * direction;
+                if (y != 0 or x != 0) {
                     events.append(self.allocator, .{ .mouse_wheel = .{
-                        .x = ev.wheel.x,
+                        .x = x,
                         .y = y,
+                        .mouse_x = ev.wheel.mouse_x,
+                        .mouse_y = ev.wheel.mouse_y,
                     } }) catch |err| {
                         std.log.err("dropping mouse wheel event on allocation failure: {s}", .{@errorName(err)});
                     };
@@ -752,6 +812,10 @@ test "key mapping matrix" {
     try expectMap(c.SDLK_RETURN, none, true, 0, null);
     try expectMap(c.SDLK_RETURN, none, false, 3, null);
     try expectMap(c.SDLK_KP_ENTER, none, false, 1, null);
+    try expectMap(c.SDLK_F12, none, false, 0, .goto_definition);
+    try expectMap(c.SDLK_F12, shift, false, 0, .find_references);
+    try expectMap(c.SDLK_F12, none, true, 0, null);
+    try expectMap(c.SDLK_F12, shift, false, 1, null);
 
     // Post-stream hunk review: Alt+Up/Down navigate, Alt+Enter accepts,
     // Alt+Backspace rejects. They never repeat or conflict with text/IME.
@@ -996,19 +1060,33 @@ test "insertTextEvent copies text bytes exactly" {
 
 test "user bindings win by mode and by later declaration" {
     const bindings = [_]Binding{
-        .{ .key = c.SDLK_W, .modifiers = c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT, .event = .{ .extension_command = 1 }, .mode = "any" },
-        .{ .key = c.SDLK_W, .modifiers = c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT, .event = .{ .extension_command = 2 }, .mode = "normal" },
-        .{ .key = c.SDLK_G, .modifiers = c.SDL_KMOD_CTRL, .event = .save, .mode = "any" },
+        .{ .key = c.SDLK_W, .modifiers = c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT, .event = .{ .extension_command = 1 }, .vim_mode = "any", .language = "any" },
+        .{ .key = c.SDLK_W, .modifiers = c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT, .event = .{ .extension_command = 2 }, .vim_mode = "normal", .language = "any" },
+        .{ .key = c.SDLK_G, .modifiers = c.SDL_KMOD_CTRL, .event = .save, .vim_mode = "any", .language = "any" },
     };
     const chord = scriptChord("C-M-w").?;
     // The mode-specific binding is declared later, so it claims normal mode;
     // insert mode falls through to the "any" one.
-    try testing.expectEqual(@as(usize, 2), matchBinding(&bindings, chord, "normal").?.extension_command);
-    try testing.expectEqual(@as(usize, 1), matchBinding(&bindings, chord, "insert").?.extension_command);
+    try testing.expectEqual(@as(usize, 2), matchBinding(&bindings, chord, .{ .vim_mode = "normal", .language = "go" }).?.extension_command);
+    try testing.expectEqual(@as(usize, 1), matchBinding(&bindings, chord, .{ .vim_mode = "insert", .language = "go" }).?.extension_command);
     // Modifiers must match exactly: a bare "w" is text input, not this bind.
-    try testing.expectEqual(@as(?harness.InputEvent, null), matchBinding(&bindings, scriptChord("w").?, "normal"));
-    try testing.expectEqual(@as(?harness.InputEvent, null), matchBinding(&bindings, scriptChord("C-w").?, "normal"));
-    try testing.expectEqual(harness.InputEvent.save, matchBinding(&bindings, scriptChord("C-g").?, "normal").?);
+    try testing.expectEqual(@as(?harness.InputEvent, null), matchBinding(&bindings, scriptChord("w").?, .{ .vim_mode = "normal", .language = "go" }));
+    try testing.expectEqual(@as(?harness.InputEvent, null), matchBinding(&bindings, scriptChord("C-w").?, .{ .vim_mode = "normal", .language = "go" }));
+    try testing.expectEqual(harness.InputEvent.save, matchBinding(&bindings, scriptChord("C-g").?, .{ .vim_mode = "normal", .language = "go" }).?);
     // A chord nothing bound leaves the built-in map to answer.
-    try testing.expectEqual(@as(?harness.InputEvent, null), matchBinding(&.{}, chord, "normal"));
+    try testing.expectEqual(@as(?harness.InputEvent, null), matchBinding(&.{}, chord, .{ .vim_mode = "normal", .language = "go" }));
+}
+
+test "binding specificity composes language and Vim scopes" {
+    const chord = scriptChord("g").?;
+    const bindings = [_]Binding{
+        .{ .key = chord.key, .modifiers = chord.modifiers, .event = .save, .vim_mode = "any", .language = "any" },
+        .{ .key = chord.key, .modifiers = chord.modifiers, .event = .undo, .vim_mode = "normal", .language = "any" },
+        .{ .key = chord.key, .modifiers = chord.modifiers, .event = .redo, .vim_mode = "any", .language = "go" },
+        .{ .key = chord.key, .modifiers = chord.modifiers, .event = .goto_definition, .vim_mode = "normal", .language = "go" },
+    };
+    try testing.expectEqual(harness.InputEvent.goto_definition, matchBinding(&bindings, chord, .{ .vim_mode = "normal", .language = "go" }).?);
+    try testing.expectEqual(harness.InputEvent.redo, matchBinding(&bindings, chord, .{ .vim_mode = "insert", .language = "go" }).?);
+    try testing.expectEqual(harness.InputEvent.undo, matchBinding(&bindings, chord, .{ .vim_mode = "normal", .language = "python" }).?);
+    try testing.expectEqual(harness.InputEvent.save, matchBinding(&bindings, chord, .{ .vim_mode = "insert", .language = "python" }).?);
 }

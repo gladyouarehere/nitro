@@ -17,7 +17,7 @@ const mesh_mod = @import("../ui/mesh.zig");
 const batcher_mod = @import("../ui/batcher.zig");
 const platform_mod = @import("../platform/sdl.zig");
 const harness_mod = @import("../core/harness.zig");
-const renderer_mod = @import("../gpu/vulkan.zig");
+const renderer_mod = @import("../gpu/root.zig");
 const outline_mod = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
 
@@ -27,7 +27,10 @@ pub const Options = struct {
     /// Directory to scan (the repository root by default).
     dir: []const u8 = ".",
     max_frames: ?u64 = null,
-    font_path: []const u8 = "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    font_path: []const u8 = if (@import("builtin").os.tag == .windows)
+        "C:/Windows/Fonts/segoeui.ttf"
+    else
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
     font_px: u32 = 16,
     /// Force-solve iterations. Fixed, not converged-until-stable: a
     /// deterministic count is what makes two runs identical.

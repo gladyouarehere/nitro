@@ -63,13 +63,11 @@ that does not is refused with a message instead of corrupting the document.
 Commands run under an instruction budget. A command that loops forever is
 stopped and reported rather than freezing the editor.
 
-Built-in names, for `editor.run` and `editor.bind`:
-
-```
-save file            open file            open buffers         commands
-undo                 redo                 request completion   ai edit line
-close buffer         increase font size   decrease font size   reset font size
-```
+Every built-in name shown by M-x can be passed unchanged to both `editor.run`
+and `editor.bind`. This includes surface commands such as `quit`, pane and
+workspace operations, file-tree creation, shell-command history, and the
+Scheme/Clojure commands. `commands` and `find` remain additional compatibility
+names for opening those two surfaces.
 
 ## Keys
 
@@ -77,18 +75,34 @@ close buffer         increase font size   decrease font size   reset font size
 editor.bind("Ctrl+Alt+W", "wrap in quotes")
 editor.bind("Ctrl+Alt+B", "open buffers")
 editor.bind("Ctrl+Alt+K", "wrap in quotes", { mode = "normal" })
+editor.bind("g", "lsp goto definition", { language = "go", vim_mode = "normal" })
+editor.bind("Ctrl+.", "scheme expand form", { language = "scheme" })
 ```
 
-Modifiers are `Ctrl`, `Alt` and `Shift` in any order and any case; the key is
-any name SDL knows (`W`, `F5`, `Left`, `Space`). A chord needs `Ctrl` or `Alt`
-— without one the key would both type itself and run a command.
+Modifiers are `Ctrl`, `Alt`/`Meta`, and `Shift` in any order and any case; the
+key is any name SDL knows (`W`, `F5`, `Left`, `Space`). Unmodified keys are
+allowed. When a printable key matches a binding, Nitro consumes the associated
+text-input event too, so a normal-mode `g` binding runs once rather than also
+being interpreted as typed text. Scope bare printable bindings carefully if
+you still want those keys to insert text elsewhere.
 
-`mode` is `"any"` (the default) or a modal mode: `"normal"`, `"insert"`,
-`"visual"`, `"visual_line"`, `"command_line"`. Later binds win, so your config
-overrides anything a package bound earlier.
+Bindings have two independent scopes:
 
-A bind that cannot work is named on startup and by `nitro extensions` — an
-unknown key, a missing `Ctrl`/`Alt`, or a command nothing defines.
+- `vim_mode` is `"any"` (the default), `"normal"`, `"insert"`, `"visual"`,
+  `"visual_line"`, `"visual_block"`, or `"command_line"`. The API-v1 `mode`
+  spelling remains an alias for `vim_mode`.
+- `language` is `"any"` (the default) or any name registered through
+  `editor.language`, such as `"python"`, `"go"`, `"scheme"`, or `"clojure"`;
+  `"plain_text"` covers files no registered language claims.
+
+Omitting both scopes—or spelling either one `"general"`—makes that dimension
+global. Scopes compose, so one binding may be specific to Scheme normal mode.
+The most specific matching binding wins; later declarations win ties, letting
+user config override packages without a general binding masking a language
+binding.
+
+A bind that cannot work is named on startup and by `nitro extensions`—an
+unknown key, Vim state, language, or command nothing defines.
 
 ## Events
 

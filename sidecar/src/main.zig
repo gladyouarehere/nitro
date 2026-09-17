@@ -17,14 +17,21 @@ const auth_mod = @import("auth.zig");
 const keys_mod = @import("keys.zig");
 const session_mod = @import("session.zig");
 
+/// Windows: the raw environment block has no byte view, so build a Map copy.
+fn processEnvFor(environ: *const std.process.Environ, gpa: std.mem.Allocator) !auth_mod.Env {
+    if (@import("builtin").os.tag == .windows)
+        return auth_mod.processEnvOwned(environ, gpa);
+    return auth_mod.processEnv(environ);
+}
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
-    var args = init.minimal.args.iterate();
+    var args = try init.minimal.args.iterateAllocator(gpa);
+    defer args.deinit();
     _ = args.next();
     if (args.next()) |command| {
-        const env = auth_mod.processEnv(&init.minimal.environ);
+        const env = try processEnvFor(&init.minimal.environ, gpa);
         if (std.mem.eql(u8, command, "status")) {
             if (args.next() != null) return error.UnexpectedArgument;
             try auth_mod.status(gpa, io, env);
@@ -39,22 +46,25 @@ pub fn main(init: std.process.Init) !void {
         }
         if (!std.mem.eql(u8, command, "login")) return error.UnknownCommand;
 
-        var child_environ = std.process.Environ.Map.init(gpa);
+        var child_environ = if (@import("builtin").os.tag == .windows)
+            try std.process.Environ.createMap(init.minimal.environ, gpa)
+        else
+            std.process.Environ.Map.init(gpa);
         defer child_environ.deinit();
-        try child_environ.putPosixBlock(init.minimal.environ.block.view());
+        if (@import("builtin").os.tag != .windows) {
+            try child_environ.putPosixBlock(init.minimal.environ.block.view());
+        }
         auth_mod.login(gpa, io, env, &child_environ, provider) catch |err| {
             std.debug.print("sidecar: {s} login failed: {s}\n", .{ provider.displayName(), @errorName(err) });
             std.process.exit(1);
         };
         return;
     }
-
-    var keys = keys_mod.Keys.load(gpa, io, keys_mod.processEnv(&init.minimal.environ)) catch |err| {
+    var keys = keys_mod.Keys.load(gpa, io, try processEnvFor(&init.minimal.environ, gpa)) catch |err| {
         std.debug.print("sidecar: credential setup failed: {t} — refusing to start\n", .{err});
         std.process.exit(1);
     };
     defer keys.deinit();
-
     var out = session_mod.Out{ .gpa = gpa, .io = io };
     var session = session_mod.Session.init(gpa, io, &keys, &out);
     defer session.deinit();
