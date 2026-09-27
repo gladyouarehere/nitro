@@ -444,11 +444,11 @@ const RemoteConnectPrompt = struct {
 };
 
 fn remotePromptRect(sidebar_top: f32, row_h: f32, sidebar_w: f32) batcher_mod.Rect {
-    return .{ .x = 10, .y = sidebar_top + row_h + 2, .w = @max(0, sidebar_w - 20), .h = @max(0, row_h - 4) };
+    return .{ .x = 10, .y = sidebar_top + 2 * row_h + 2, .w = @max(0, sidebar_w - 20), .h = @max(0, row_h - 4) };
 }
 
 fn remotePromptRowRect(sidebar_top: f32, row_h: f32, sidebar_w: f32) batcher_mod.Rect {
-    return .{ .x = 0, .y = sidebar_top + row_h, .w = sidebar_w, .h = row_h };
+    return .{ .x = 0, .y = sidebar_top + 2 * row_h, .w = sidebar_w, .h = row_h };
 }
 
 /// A click in the prompt row stays with the input. Outside clicks release its
@@ -3393,8 +3393,8 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
 /// `.buffer_close` command and the prompt's save-then-close decision.
 ///
 /// `request` is an open template whose `path` is overwritten here; every other
-/// field is used as passed. With no parked buffer (or only an untitled one to
-/// switch to) the close refuses through `status_message` and changes nothing.
+/// field is used as passed. A parked scratch buffer is restored directly: it
+/// has no filename for `openFileInSession` to resolve.
 fn closeActiveBuffer(
     request: OpenRequest,
     closing_slot: usize,
@@ -3407,14 +3407,46 @@ fn closeActiveBuffer(
         return;
     }
     var open = request;
-    open.path = request.buffers.items.items[0].path orelse {
-        if (request.status_message) |message| message.* = "cannot activate an untitled buffer";
-        return;
-    };
-    open.buffer_index = 0;
-    if (try openFileInSession(open) != .opened) {
-        if (request.status_message) |message| message.* = "could not close buffer";
-        return;
+    if (request.buffers.items.items[0].path) |path| {
+        open.path = path;
+        open.buffer_index = 0;
+        if (try openFileInSession(open) != .opened) {
+            if (request.status_message) |message| message.* = "could not close buffer";
+            return;
+        }
+    } else {
+        // The initial scratch tab is a complete EditorState, not a file to
+        // reload. Park the closing document, then make that state active.
+        // Transfer the active path to its parked entry so no filename is
+        // resolved or allocated on this switch.
+        const next = request.buffers.items.orderedRemove(0);
+        const old = buffers_mod.Buffer{
+            .path = request.open_path_owned.*,
+            .state = request.harness.editor_state,
+            .highlight = request.highlight.*,
+            .journal = request.journal.*,
+            .modified = request.unsaved.*,
+            .read_only = request.read_only.*,
+            .stamp = request.source_stamp.*,
+            .tab_slot = request.active_slot.*,
+        };
+        request.buffers.insertByTabSlot(old);
+        request.harness.editor_state = next.state;
+        request.active_slot.* = next.tab_slot;
+        request.highlight.* = next.highlight;
+        request.highlight.*.observe(request.harness.editor());
+        request.journal.* = next.journal;
+        request.unsaved.* = next.modified;
+        request.read_only.* = next.read_only;
+        request.source_stamp.* = next.stamp;
+        request.open_path_owned.* = null;
+        request.open_path.* = null;
+        if (request.active_preview) |preview| preview.* = false;
+        if (request.lsp.*) |client| deinitClient(client, request.allocator);
+        request.lsp.* = null;
+        request.lsp_language.* = null;
+        request.lsp_phase.* = .failed;
+        try request.harness.refreshDisplay();
     }
     var closed_index: usize = 0;
     while (closed_index < request.buffers.items.items.len and
@@ -5612,7 +5644,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .mouse_wheel, .mouse_motion, .mouse_button_up => {},
                 else => follow_cursor = true,
             }
-            // A connection tile opens a bounded target prompt in the sidebar.
+            // A connection tile opens a bounded target prompt below the tiles.
             // It owns text input until submitted or dismissed, so neither the
             // modal engine nor the document can consume target bytes.
             if (remote_connect_prompt.kind) |prompt_kind| {
@@ -6987,21 +7019,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const tree_line_height = tree_style.rowHeight(tree_layout_font_px);
                         const tile_top = tree_top_now + tree_line_height;
                         if (py >= tile_top and py < tile_top + tree_line_height) {
-                            // The connect prompt lives on this row while it
-                            // is open, so a click here must not re-open it.
-                            if (remote_connect_prompt.kind == null) {
-                                const kind: remote_workspace_mod.Kind = if (px < content_left_px + file_tree_width_px * 0.5) .ssh else .docker;
-                                var initial_buf: [remote_workspace_mod.max_request_path]u8 = undefined;
-                                const history_initial = remote_history.latest(kind);
-                                const initial = if (history_initial) |last|
-                                    last
-                                else if (remote_workspace) |*workspace|
-                                    if (workspace.target.kind() == kind)
-                                        workspace.displayName(&initial_buf) catch if (kind == .ssh) "ssh://" else "docker://"
-                                    else if (kind == .ssh) "ssh://" else "docker://"
-                                else if (kind == .ssh) "ssh://" else "docker://";
-                                remote_connect_prompt.open(kind, initial, if (history_initial != null) remote_history.latestIndex(kind) else null);
-                            }
+                            const kind: remote_workspace_mod.Kind = if (px < content_left_px + file_tree_width_px * 0.5) .ssh else .docker;
+                            var initial_buf: [remote_workspace_mod.max_request_path]u8 = undefined;
+                            const history_initial = remote_history.latest(kind);
+                            const initial = if (history_initial) |last|
+                                last
+                            else if (remote_workspace) |*workspace|
+                                if (workspace.target.kind() == kind)
+                                    workspace.displayName(&initial_buf) catch if (kind == .ssh) "ssh://" else "docker://"
+                                else if (kind == .ssh) "ssh://" else "docker://"
+                            else if (kind == .ssh) "ssh://" else "docker://";
+                            remote_connect_prompt.open(kind, initial, if (history_initial != null) remote_history.latestIndex(kind) else null);
                             continue;
                         }
                         // One merged actions row: history navigation comes
@@ -7115,7 +7143,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         if (file_tree.isVisible() and px >= content_left_px and px < content_left_px + file_tree_width_px) {
                             if (py >= tree_top + tree_line_height and py < tree_top + 2 * tree_line_height) {
                                 tree_control_hovered = if (px - content_left_px < file_tree_width_px * 0.5) 1 else 2;
-                            } else if (py >= tree_top + 2 * tree_line_height and py < tree_top + 3 * tree_line_height) {
+                            } else if (remote_connect_prompt.kind == null and py >= tree_top + 2 * tree_line_height and py < tree_top + 3 * tree_line_height) {
                                 tree_control_hovered = 3 + @as(u8, @intFromFloat((px - content_left_px) / (file_tree_width_px * 0.25)));
                             }
                         }
@@ -9597,7 +9625,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 blink_reset_ns,
                 last_stamp_check_ns,
                 external_check_ns,
-                caret_blink and (document_has_focus or terminal.isFocused()),
+                caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
             if (tree_refresh_active or document_worker.busy) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             continue;
@@ -10386,85 +10414,105 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 remote_failed = workspace.state == .failed;
             }
             const connections_top = tree_panel_top + tree_line_h_px;
-            if (remote_connect_prompt.kind != null) {
-                const input_rect = remotePromptRect(tree_panel_top, tree_line_h_px, left_panel_w);
-                tree_style.rounded(&batcher, input_rect, tree_style.selected);
-                batcher.quad(.{ .x = input_rect.x + 8, .y = input_rect.y + input_rect.h - 3.5, .w = input_rect.w - 16, .h = 1.5 }, tree_style.accent);
-                try drawTreeLabel(arena, &batcher, &font, remote_connect_prompt.text(), 18, connections_top, left_panel_w - 18, tree_line_h_px, label_baseline - 2, if (remote_connect_prompt.failed) status_modified_color else cursor_color);
-                tree_style.outline(&batcher, input_rect, 1.5, tree_style.focus_border);
-            } else {
-                const half_w = left_panel_w * 0.5;
-                for ([_][]const u8{ "SSH", "Docker" }, 0..) |label, i| {
-                    const kind: remote_workspace_mod.Kind = if (i == 0) .ssh else .docker;
-                    const active = configured_kind == kind;
-                    const hovered = tree_control_hovered == i + 1;
-                    const x = @as(f32, @floatFromInt(i)) * half_w;
-                    const button = batcher_mod.Rect{ .x = x + 8, .y = connections_top + 4, .w = half_w - 16, .h = tree_line_h_px - 8 };
-                    const connection_fill = if (active) tree_style.connection_active else if (hovered) tree_style.connection_hover else tree_style.connection_surface;
-                    const connection_outline = if (active or hovered) tree_style.connection_border else tree_style.border;
-                    tree_style.raisedButton(&batcher, button, connection_fill, connection_outline);
-                    const mark_scale = icon_scale * (if (kind == .docker) @as(f32, 0.7) else 1.05);
-                    const mark_width = tree_style.connectionMarkWidth(mark_scale);
-                    const mark_gap = 5 * icon_scale;
-                    const mark_y = connections_top + tree_line_h_px * 0.5;
-                    const label_cps = try shape.decode(arena, label);
-                    const label_w = try shape.runWidth(&font, label_cps, &.{});
-                    const group_w = mark_width + mark_gap + label_w;
-                    const group_x = button.x + (button.w - group_w) * 0.5;
-                    const mark_x = group_x + mark_width * 0.5;
-                    const mark_color = if (active or hovered)
-                        tree_style.accent
-                    else if (kind == .docker)
-                        tree_style.docker_accent
-                    else
-                        tree_style.muted;
-                    if (kind == .ssh)
-                        tree_style.sshMark(&batcher, mark_x, mark_y, mark_scale, mark_color)
-                    else
-                        tree_style.dockerMark(&batcher, mark_x, mark_y, mark_scale, mark_color);
-                    _ = try drawText(arena, &batcher, &font, label, group_x + mark_width + mark_gap, connections_top + label_baseline - 2, cursor_color);
-                    if (active) tree_style.rounded(&batcher, .{ .x = button.x + button.w - 12, .y = mark_y - 3, .w = 6, .h = 6 }, if (remote_failed) status_modified_color else ime_color);
-                }
+            const half_w = left_panel_w * 0.5;
+            for ([_][]const u8{ "SSH", "Docker" }, 0..) |label, i| {
+                const kind: remote_workspace_mod.Kind = if (i == 0) .ssh else .docker;
+                const selected = remote_connect_prompt.kind == kind;
+                const active = configured_kind == kind;
+                const hovered = tree_control_hovered == i + 1;
+                const x = @as(f32, @floatFromInt(i)) * half_w;
+                const button = batcher_mod.Rect{ .x = x + 8, .y = connections_top + 4, .w = half_w - 16, .h = tree_line_h_px - 8 };
+                const connection_fill = if (selected) tree_style.connection_selected else if (active) tree_style.connection_active else if (hovered) tree_style.connection_hover else tree_style.connection_surface;
+                const connection_outline = if (selected) tree_style.focus_border else if (active or hovered) tree_style.connection_border else tree_style.border;
+                tree_style.raisedButton(&batcher, button, connection_fill, connection_outline);
+                const mark_scale = icon_scale * (if (kind == .docker) @as(f32, 0.7) else 1.05);
+                const mark_width = tree_style.connectionMarkWidth(mark_scale);
+                const mark_gap = 5 * icon_scale;
+                const mark_y = connections_top + tree_line_h_px * 0.5;
+                const label_cps = try shape.decode(arena, label);
+                const label_w = try shape.runWidth(&font, label_cps, &.{});
+                const group_w = mark_width + mark_gap + label_w;
+                const group_x = button.x + (button.w - group_w) * 0.5;
+                const mark_x = group_x + mark_width * 0.5;
+                const mark_color = if (selected or active or hovered)
+                    tree_style.accent
+                else if (kind == .docker)
+                    tree_style.docker_accent
+                else
+                    tree_style.muted;
+                if (kind == .ssh)
+                    tree_style.sshMark(&batcher, mark_x, mark_y, mark_scale, mark_color)
+                else
+                    tree_style.dockerMark(&batcher, mark_x, mark_y, mark_scale, mark_color);
+                _ = try drawText(arena, &batcher, &font, label, group_x + mark_width + mark_gap, connections_top + label_baseline - 2, if (selected) tree_style.accent else cursor_color);
+                if (active) tree_style.rounded(&batcher, .{ .x = button.x + button.w - 12, .y = mark_y - 3, .w = 6, .h = 6 }, if (remote_failed) status_modified_color else ime_color);
             }
 
             const actions_top = tree_panel_top + 2 * tree_line_h_px;
-            const quarter_w = left_panel_w * 0.25;
-            const icon_cy = actions_top + tree_line_h_px * 0.5;
-            const nav_icon_scale = @max(icon_scale * 1.14, 0.9);
-            const create_icon_scale = @max(icon_scale * 0.78, 0.62);
-            for (0..4) |i| {
-                const cx = quarter_w * (@as(f32, @floatFromInt(i)) + 0.5);
-                const enabled = remote_connect_prompt.kind == null and switch (i) {
-                    0 => tree_history.canBack(),
-                    1 => tree_history.canForward(),
-                    else => true,
-                };
-                const hovered = tree_control_hovered == i + 3 and enabled;
-                const button = batcher_mod.Rect{ .x = cx - quarter_w * 0.45, .y = actions_top + 3, .w = quarter_w * 0.9, .h = tree_line_h_px - 6 };
-                tree_style.raisedButton(
-                    &batcher,
-                    button,
-                    if (hovered) tree_style.toolbar_hover else tree_style.toolbar_surface,
-                    if (enabled) (if (hovered) tree_style.accent else tree_style.border) else tree_style.toolbar_disabled,
-                );
-                const color = if (!enabled) tree_style.toolbar_disabled else if (hovered) tree_style.accent else tree_style.muted;
-                const plus_color = if (enabled) tree_style.create_accent else tree_style.toolbar_disabled;
-                switch (i) {
-                    0 => {
-                        tree_style.navArrow(&batcher, cx, icon_cy, nav_icon_scale, false, color);
-                    },
-                    1 => {
-                        tree_style.navArrow(&batcher, cx, icon_cy, nav_icon_scale, true, color);
-                    },
-                    2 => {
-                        tree_style.page(&batcher, cx - 12 * create_icon_scale, icon_cy, create_icon_scale, color);
-                        tree_style.plus(&batcher, cx + 9 * create_icon_scale, icon_cy, create_icon_scale, plus_color);
-                    },
-                    3 => {
-                        tree_style.folder(&batcher, cx - 14 * create_icon_scale, icon_cy, create_icon_scale, color);
-                        tree_style.plus(&batcher, cx + 9 * create_icon_scale, icon_cy, create_icon_scale, plus_color);
-                    },
-                    else => unreachable,
+            if (remote_connect_prompt.kind != null) {
+                const input_rect = remotePromptRect(tree_panel_top, tree_line_h_px, left_panel_w);
+                tree_style.rounded(&batcher, input_rect, tree_style.selected);
+                tree_style.outline(&batcher, input_rect, 1.5, tree_style.focus_border);
+                const text_x = input_rect.x + 8;
+                const text_right = input_rect.x + input_rect.w - 8;
+                const text_available = @max(0, text_right - text_x - cursor_width_px - 2);
+                const prompt_text = remote_connect_prompt.text();
+                const codepoints = try shape.decode(arena, prompt_text);
+                var visible_width = try shape.runWidth(&font, codepoints, &.{});
+                var visible_text = prompt_text;
+                if (visible_width > text_available) {
+                    const view = try std.unicode.Utf8View.init(prompt_text);
+                    var it = view.iterator();
+                    var column: usize = 0;
+                    while (visible_width > text_available) {
+                        const cp = it.nextCodepoint() orelse break;
+                        visible_width -= (try shape.nextGlyph(&font, cp, &column)).advance;
+                        visible_text = prompt_text[it.i..];
+                    }
+                }
+                batcher.pushScissor(.{ .x = text_x, .y = input_rect.y + 1.5, .w = @max(0, text_right - text_x), .h = input_rect.h - 3 });
+                const written = try drawText(arena, &batcher, &font, visible_text, text_x, actions_top + label_baseline - 2, if (remote_connect_prompt.failed) status_modified_color else cursor_color);
+                if (blink_visible_now) batcher.quad(.{ .x = text_x + @min(written, text_available) + 1, .y = input_rect.y + 4, .w = cursor_width_px, .h = input_rect.h - 8 }, caret_color);
+                batcher.popScissor();
+            } else {
+                const quarter_w = left_panel_w * 0.25;
+                const icon_cy = actions_top + tree_line_h_px * 0.5;
+                const nav_icon_scale = @max(icon_scale * 1.14, 0.9);
+                const create_icon_scale = @max(icon_scale * 0.78, 0.62);
+                for (0..4) |i| {
+                    const cx = quarter_w * (@as(f32, @floatFromInt(i)) + 0.5);
+                    const enabled = switch (i) {
+                        0 => tree_history.canBack(),
+                        1 => tree_history.canForward(),
+                        else => true,
+                    };
+                    const hovered = tree_control_hovered == i + 3 and enabled;
+                    const button = batcher_mod.Rect{ .x = cx - quarter_w * 0.45, .y = actions_top + 3, .w = quarter_w * 0.9, .h = tree_line_h_px - 6 };
+                    tree_style.raisedButton(
+                        &batcher,
+                        button,
+                        if (hovered) tree_style.toolbar_hover else tree_style.toolbar_surface,
+                        if (enabled) (if (hovered) tree_style.accent else tree_style.border) else tree_style.toolbar_disabled,
+                    );
+                    const color = if (!enabled) tree_style.toolbar_disabled else if (hovered) tree_style.accent else tree_style.muted;
+                    const plus_color = if (enabled) tree_style.create_accent else tree_style.toolbar_disabled;
+                    switch (i) {
+                        0 => {
+                            tree_style.navArrow(&batcher, cx, icon_cy, nav_icon_scale, false, color);
+                        },
+                        1 => {
+                            tree_style.navArrow(&batcher, cx, icon_cy, nav_icon_scale, true, color);
+                        },
+                        2 => {
+                            tree_style.page(&batcher, cx - 12 * create_icon_scale, icon_cy, create_icon_scale, color);
+                            tree_style.plus(&batcher, cx + 9 * create_icon_scale, icon_cy, create_icon_scale, plus_color);
+                        },
+                        3 => {
+                            tree_style.folder(&batcher, cx - 14 * create_icon_scale, icon_cy, create_icon_scale, color);
+                            tree_style.plus(&batcher, cx + 9 * create_icon_scale, icon_cy, create_icon_scale, plus_color);
+                        },
+                        else => unreachable,
+                    }
                 }
             }
             // Project identity stays visible when a directory becomes the root.
@@ -11102,7 +11150,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 blink_reset_ns,
                 last_stamp_check_ns,
                 external_check_ns,
-                caret_blink and (document_has_focus or terminal.isFocused()),
+                caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
             if (tree_refresh_active or document_worker.busy) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             continue;
@@ -11938,6 +11986,33 @@ test "closeActiveBuffer refuses without a parked buffer and kills the active one
     const shown = try h.editor().buffer.bytes(a);
     defer a.free(shown);
     try testing.expectEqualStrings("first", shown);
+
+    // The oldest parked tab is now the startup scratch buffer. Choosing No
+    // for a changed file must discard it and restore scratch, not attempt to
+    // resolve an untitled tab as a filename.
+    try h.editor().insertText("discarded");
+    dirty = true;
+    var events: std.ArrayList(harness_mod.InputEvent) = .empty;
+    defer events.deinit(a);
+    var save_requested = false;
+    var close_after_save = false;
+    var close_force = false;
+    try applyBufferCloseChoice(.no, journal, &save_requested, &close_after_save, &close_force, &events, a, &message);
+    try testing.expect(close_force);
+    try testing.expect(!save_requested);
+    try testing.expect(events.items[0] == .buffer_close);
+    try closeActiveBuffer(request, active_slot, &history, &noted_gen, &snapshot_version);
+    try testing.expectEqualStrings("buffer closed", message);
+    try testing.expectEqual(@as(usize, 0), buffers.items.items.len);
+    try testing.expect(path == null);
+    try testing.expect(owned == null);
+    try testing.expect(!dirty);
+    const scratch_text = try h.editor().buffer.bytes(a);
+    defer a.free(scratch_text);
+    try testing.expectEqualStrings("", scratch_text);
+    const disk = try tmp.dir.readFileAlloc(testing.io, "first.txt", a, .limited(1024));
+    defer a.free(disk);
+    try testing.expectEqualStrings("first", disk);
 }
 
 test "tree history supplies parent back and forward navigation" {
@@ -12016,8 +12091,8 @@ test "remote target input keeps focus inside and releases it on outside click" {
     const input = remotePromptRect(40, 32, 320);
     const row = remotePromptRowRect(40, 32, 320);
     try testing.expectEqual(@as(f32, 10), input.x);
-    try testing.expectEqual(@as(f32, 74), input.y);
-    try testing.expectEqual(@as(f32, 72), row.y);
+    try testing.expectEqual(@as(f32, 106), input.y);
+    try testing.expectEqual(@as(f32, 104), row.y);
 
     prompt.open(.ssh, "ssh://", null);
     try testing.expect(remotePromptConsumesClick(&prompt, &tree_focused, input.x + 12, input.y + 12, row));
@@ -12025,6 +12100,14 @@ test "remote target input keeps focus inside and releases it on outside click" {
     try testing.expectEqual(remote_workspace_mod.Kind.ssh, prompt.kind.?);
     try testing.expect(tree_focused);
     try testing.expect(!remotePromptConsumesClick(&prompt, &tree_focused, 380, input.y + 12, row));
+    try testing.expect(prompt.kind == null);
+    try testing.expect(!tree_focused);
+
+    // The selected SSH/Docker tiles stay visible above the input, and a
+    // click on either tile passes through to switch the prompt's kind.
+    prompt.open(.ssh, "ssh://", null);
+    tree_focused = true;
+    try testing.expect(!remotePromptConsumesClick(&prompt, &tree_focused, input.x + 12, row.y - 16, row));
     try testing.expect(prompt.kind == null);
     try testing.expect(!tree_focused);
 

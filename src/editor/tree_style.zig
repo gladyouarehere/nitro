@@ -17,6 +17,7 @@ pub const toolbar_disabled: [4]u8 = .{ 70, 78, 91, 255 };
 pub const connection_surface: [4]u8 = .{ 36, 46, 63, 255 };
 pub const connection_hover: [4]u8 = .{ 50, 67, 91, 255 };
 pub const connection_active: [4]u8 = .{ 48, 68, 99, 255 };
+pub const connection_selected: [4]u8 = .{ 60, 84, 122, 255 };
 pub const connection_border: [4]u8 = .{ 105, 139, 190, 255 };
 pub const focus_border: [4]u8 = .{ 103, 145, 207, 255 };
 pub const docker_accent: [4]u8 = .{ 103, 181, 224, 255 };

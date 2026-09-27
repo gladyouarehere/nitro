@@ -2,6 +2,17 @@
 
 ## Current Status
 
+- **Sidebar connection selection and buffer close (2026-09-28):** SSH and
+  Docker tiles stay visible and the chosen tile is highlighted while its
+  target field occupies the action row. The field now has a blinking caret at
+  the end of the visible target instead of a full-width underline; long targets
+  keep their end visible. Closing a changed file with No restores the parked
+  untitled startup buffer and discards the file edit without writing it. The
+  full suite passes (606/607, one Windows-only skip), Linux ReleaseFast and
+  Windows cross builds pass, and a captured Wayland run measured frame p99
+  2.09ms and input-to-submit p99 1.52ms. A full scratch → open file → edit →
+  close buffer → No smoke restored scratch and left the source file unchanged.
+
 - **ctags navigation mode (2026-09-27):** `tags generate` uses the installed
   `ctags` executable on a worker and atomically publishes a project `tags`
   file; `tags reload`, `tags status`, and `tags find` are available in M-x.
@@ -979,6 +990,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-09-28 — Highlight connection selection and restore untitled buffers on close
+- Phase: 6.1 — Goal: unambiguous sidebar control focus and reliable buffer closing
+- Did: kept both SSH/Docker tiles visible above the target field, highlighted the selected tile, and replaced the field's full-width underline with an end-following blinking caret. Clicking a different tile switches the prompt; clicking outside the field row continues through normal focus routing. Fixed `closeActiveBuffer` so a parked untitled startup buffer is activated from its in-memory state when a changed file is closed with No, instead of trying to resolve it as a filename. Added a regression that discards a changed file, restores scratch, and verifies disk bytes stay unchanged.
+- Changed/deleted: modified `src/editor/run.zig`, `src/editor/tree_style.zig`, `AGENTS.md`, and `PROGRESS.md`; no files deleted.
+- Verified: `zig fmt src/editor/run.zig src/editor/tree_style.zig` and `git diff --check` passed. `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` passed 6/6 steps and 606/607 tests (one expected Windows-only skip) with loopback sockets available; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passed 5/5 steps; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Dtarget=x86_64-windows-gnu -Dsystem-install=false --summary all` passed 6/6 steps. A captured 220-frame Wayland/Vulkan ReleaseFast run with an opened SSH target showed selected-tile fill and a caret at the visible text end; frame p99 2.09ms, input-process→submit p99 1.52ms (45 input samples), zero device-loss recoveries. A 245-frame scratch-workspace smoke opened a file through M-q, edited it, chose No in `close buffer`, captured the restored `[scratch]` tab and `buffer closed` toast, and verified the source still contained `original\n`; frame p99 2.15ms and input-process→submit p99 2.11ms (35 input samples).
+- Notes/deviations: the first sandboxed suite run could not create loopback sockets for five existing sidecar tests; the same suite passed outside the sandbox. The target caret reuses the editor's blink phase and frame-arena text shaping; the prompt adds no persistent allocation. The Linux release binary was built locally with `-Dsystem-install=false`, so `/usr/local` was not replaced. The first GUI probe clicked the document and changed `GOAL.md`; that accidental edit was reverted, and `GOAL.md` has no final diff.
 
 ## 2026-09-27 — Verify installed Universal Ctags through Nitro
 - Phase: 6 — Goal: project ctags definitions as an LSP-independent navigation mode
