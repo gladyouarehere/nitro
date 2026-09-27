@@ -442,6 +442,23 @@ const RemoteConnectPrompt = struct {
     }
 };
 
+fn remotePromptRect(sidebar_top: f32, row_h: f32, sidebar_w: f32) batcher_mod.Rect {
+    return .{ .x = 10, .y = sidebar_top + row_h + 2, .w = @max(0, sidebar_w - 20), .h = @max(0, row_h - 4) };
+}
+
+fn remotePromptRowRect(sidebar_top: f32, row_h: f32, sidebar_w: f32) batcher_mod.Rect {
+    return .{ .x = 0, .y = sidebar_top + row_h, .w = sidebar_w, .h = row_h };
+}
+
+/// A click in the prompt row stays with the input. Outside clicks release its
+/// keyboard focus and continue through normal pointer routing in this frame.
+fn remotePromptConsumesClick(prompt: *RemoteConnectPrompt, tree_focused: *bool, px: f32, py: f32, rect: batcher_mod.Rect) bool {
+    if (pointInRect(px, py, rect)) return true;
+    prompt.close();
+    tree_focused.* = false;
+    return false;
+}
+
 const CreatePromptKind = enum { file, directory };
 
 /// Centered filename/directory prompt used by the file-tree toolbar and its
@@ -5565,9 +5582,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // It owns text input until submitted or dismissed, so neither the
             // modal engine nor the document can consume target bytes.
             if (remote_connect_prompt.kind) |prompt_kind| {
+                var route_outside_click = false;
                 switch (event) {
                     .insert_text => |text| remote_connect_prompt.append(text),
                     .backspace => remote_connect_prompt.backspace(),
+                    .mouse_button_down => |mouse| {
+                        const scale = windowScale(&platform);
+                        const tree_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
+                        const row_h = tree_style.rowHeight(tree_font_px);
+                        const row = remotePromptRowRect(sidebarTopPx(chrome_layout_font_px, metrics_shown), row_h, file_tree_width_px);
+                        route_outside_click = !remotePromptConsumesClick(&remote_connect_prompt, &file_tree.focused, mouse.x * scale, mouse.y * scale, row);
+                    },
                     .terminal_control => |control| switch (control) {
                         16 => _ = remote_connect_prompt.previousHistory(&remote_history), // Ctrl-P
                         14 => _ = remote_connect_prompt.nextHistory(&remote_history), // Ctrl-N
@@ -5610,7 +5635,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     },
                     else => {},
                 }
-                continue;
+                if (!route_outside_click) continue;
             }
             if (create_prompt.kind != null) {
                 switch (event) {
@@ -10157,8 +10182,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
             const connections_top = tree_panel_top + tree_line_h_px;
             if (remote_connect_prompt.kind != null) {
-                tree_style.rounded(&batcher, .{ .x = 10, .y = connections_top + 2, .w = left_panel_w - 20, .h = tree_line_h_px - 4 }, tree_style.selected);
+                const input_rect = remotePromptRect(tree_panel_top, tree_line_h_px, left_panel_w);
+                tree_style.rounded(&batcher, input_rect, tree_style.selected);
+                batcher.quad(.{ .x = input_rect.x + 8, .y = input_rect.y + input_rect.h - 3.5, .w = input_rect.w - 16, .h = 1.5 }, tree_style.accent);
                 try drawTreeLabel(arena, &batcher, &font, remote_connect_prompt.text(), 18, connections_top, left_panel_w - 18, tree_line_h_px, label_baseline - 2, if (remote_connect_prompt.failed) status_modified_color else cursor_color);
+                tree_style.outline(&batcher, input_rect, 1.5, tree_style.focus_border);
             } else {
                 const half_w = left_panel_w * 0.5;
                 for ([_][]const u8{ "SSH", "Docker" }, 0..) |label, i| {
@@ -11770,6 +11798,31 @@ test "remote target history is separate, deduplicated, and picker-like" {
     prompt.open(.docker, "docker://", null);
     try testing.expect(prompt.previousHistory(&history));
     try testing.expectEqualStrings("docker://nitro-dev/work", prompt.text());
+}
+
+test "remote target input keeps focus inside and releases it on outside click" {
+    var prompt: RemoteConnectPrompt = .{};
+    var tree_focused = true;
+    const input = remotePromptRect(40, 32, 320);
+    const row = remotePromptRowRect(40, 32, 320);
+    try testing.expectEqual(@as(f32, 10), input.x);
+    try testing.expectEqual(@as(f32, 74), input.y);
+    try testing.expectEqual(@as(f32, 72), row.y);
+
+    prompt.open(.ssh, "ssh://", null);
+    try testing.expect(remotePromptConsumesClick(&prompt, &tree_focused, input.x + 12, input.y + 12, row));
+    try testing.expect(remotePromptConsumesClick(&prompt, &tree_focused, 5, input.y + 12, row));
+    try testing.expectEqual(remote_workspace_mod.Kind.ssh, prompt.kind.?);
+    try testing.expect(tree_focused);
+    try testing.expect(!remotePromptConsumesClick(&prompt, &tree_focused, 380, input.y + 12, row));
+    try testing.expect(prompt.kind == null);
+    try testing.expect(!tree_focused);
+
+    prompt.open(.docker, "docker://", null);
+    tree_focused = true;
+    try testing.expect(!remotePromptConsumesClick(&prompt, &tree_focused, input.x + 12, row.y + row.h + 12, row));
+    try testing.expect(prompt.kind == null);
+    try testing.expect(!tree_focused);
 }
 
 test "buffer history walks backward and forward and truncates on a new visit" {

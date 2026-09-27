@@ -2,6 +2,13 @@
 
 ## Current Status
 
+- **SSH/Docker target focus (2026-09-27):** the connection target input now
+  has an underline and the same blue focus outline used by the sidebar.
+  Clicking outside its row dismisses the prompt and routes that click to its
+  destination, so the tree outline, editor caret, or terminal focus reflects
+  the new owner. The full suite passes (602/603, one Windows-only skip) and
+  the local ReleaseFast binary is rebuilt; `/usr/local` still needs sudo.
+
 - **Commit-and-push rule (2026-09-27):** completed session changes must be
   committed and every resulting commit pushed to the configured upstream;
   a failed push must be reported with its local hash and blocker. `AGENTS.md`
@@ -962,6 +969,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-09-27 — Clarify SSH and Docker input focus
+- Phase: 6.1 — Goal: unambiguous surface focus in the file sidebar
+- Did: drew the connection target field with an accent underline and the sidebar's blue focus border; made clicks outside its row close the prompt, release tree keyboard focus, and continue through the ordinary click handler so the clicked tree, document, tab, or terminal owns focus immediately. Kept clicks within the row on the input, including the narrow edge margins, so they cannot close and reopen it in one event.
+- Changed/deleted: modified `src/editor/run.zig`, `AGENTS.md`, and `PROGRESS.md`; removed the temporary `src/remote_prompt_probe_tmp.zig` benchmark probe after use.
+- Verified: `zig fmt src/editor/run.zig` and `git diff --check` — clean; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` with loopback access — 6/6 steps, 602/603 tests passed (one expected Windows-only skip), including inside/outside click focus for SSH and Docker; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — 5/5 steps. A warmed ReleaseFast batcher probe over 500,000 prompt frames measured 67.4ns/frame for the previous fill, 89.0ns/frame with underline and outline, a 21.7ns/frame increment; the added geometry is five solid quads and no new persistent allocation.
+- Notes/deviations: the shared prompt rectangle keeps draw and click geometry aligned; the full row is the focus hit area to avoid a margin click closing and immediately reopening the tile. Live GPU/input-to-photon p99 was not claimed because the temporary window-routing rule for safe GUI smokes was previously rejected by automatic approval review. The local binary contains the change; the system-installed binary remains older until an interactive sudo install.
 
 ## 2026-09-27 — Require commits to be pushed
 - Phase: 6 — Goal: project delivery workflow
