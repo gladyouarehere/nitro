@@ -7,9 +7,10 @@
   file; `tags reload`, `tags status`, and `tags find` are available in M-x.
   `tags mode` closes LSP and routes F12 to exact tag definitions, while `lsp
   mode` restarts the configured server. The bottom bar shows the selected
-  mode beside the clock. The full suite passes (605/606, one Windows-only
-  skip); Linux ReleaseFast and Windows cross builds pass. No `ctags` binary is
-  installed on this host, so generation was verified with a fake executable.
+  mode beside the clock. `/usr/bin/ctags` is now available, and an integration
+  test exercises that executable through Nitro's worker. The full suite passes
+  (606/607, one Windows-only skip); Linux ReleaseFast and Windows cross builds
+  pass.
 
 - **SSH/Docker target focus (2026-09-27):** the connection target input now
   has an underline and the same blue focus outline used by the sidebar.
@@ -978,6 +979,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-09-27 — Verify installed Universal Ctags through Nitro
+- Phase: 6 — Goal: project ctags definitions as an LSP-independent navigation mode
+- Did: confirmed `/usr/bin/ctags` is Universal Ctags 6.2.1, generated a numeric tag file from a real C fixture with the editor's `-R -n -f TEMP .` arguments, and added an optional integration test that runs the installed executable through `tags.Worker`, parses the resulting definition, and checks the atomically published `tags` file. Corrected Current Status, which previously recorded that `ctags` was absent.
+- Changed/deleted: modified `src/editor/tags.zig` and `PROGRESS.md`; no files deleted.
+- Verified: `ctags --version` reported Universal Ctags 6.2.1; a direct `ctags -R -n -f .nitro-tags-test.tmp .` fixture produced `compute\tmain.c\t1;"\tf`; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` passed 6/6 steps and 606/607 tests (one expected Windows-only skip), including the installed-ctags worker integration test. `zig fmt src/editor/tags.zig` passed.
+- Notes/deviations: `ctags` is present in this session; the preceding entry's absence report described the previous environment state. The integration test skips on hosts without `ctags` so a fresh checkout does not require it for unrelated tests. No production editor logic changed.
 
 ## 2026-09-27 — Add ctags navigation mode
 - Phase: 6 — Goal: project ctags definitions as an LSP-independent navigation mode

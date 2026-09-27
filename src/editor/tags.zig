@@ -263,3 +263,48 @@ test "missing ctags executable reports a specific outcome" {
     }
     return error.TagWorkerTimeout;
 }
+
+test "installed ctags generates definitions through the editor worker" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const probe = std.process.run(t.allocator, t.io, .{
+        .argv = &.{ "ctags", "--version" },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    }) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer t.allocator.free(probe.stdout);
+    defer t.allocator.free(probe.stderr);
+    if (probe.term != .exited or probe.term.exited != 0) return error.CtagsVersionFailed;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "main.c",
+        .data = "int compute(int value) { return value + 1; }\nint main(void) { return compute(3); }\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const worker = try Worker.create(t.allocator, t.io, root, "ctags");
+    defer worker.destroy();
+    try t.expect(worker.request(.generate));
+    for (0..5000) |_| {
+        if (worker.poll()) |completed| {
+            var result = completed;
+            defer if (result.index) |*index| index.deinit();
+            try t.expectEqual(Outcome.ready, result.outcome);
+            const matches = result.index.?.matches("compute");
+            try t.expectEqual(@as(usize, 1), matches.len);
+            try t.expect(std.mem.endsWith(u8, matches[0].path, "main.c"));
+            try t.expectEqual(@as(usize, 1), matches[0].line);
+            const disk = try tmp.dir.readFileAlloc(t.io, "tags", t.allocator, .limited(4096));
+            defer t.allocator.free(disk);
+            try t.expect(std.mem.indexOf(u8, disk, "compute\tmain.c\t1;\"") != null);
+            return;
+        }
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    return error.TagWorkerTimeout;
+}
