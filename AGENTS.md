@@ -158,8 +158,11 @@ either, Ctrl+P/Ctrl+N and the arrows move the selection, Enter accepts, Escape
 closes. In the file picker, Enter on a non-empty query with no existing match
 creates that filename and opens the empty file. Spaces in M-q and M-w queries
 are ignored for fuzzy matching, so `helworldc` and `hel world c` rank files
-identically; the typed query remains visible and is used unchanged for new
-filenames. Language-server completions open automatically after
+identically; the typed query remains unchanged for new filenames. Long queries
+scroll horizontally to keep the caret visible without covering the match count.
+Long file results keep the filename visible after an ellipsized directory prefix
+(`examples/…/hello_world_main.c`); other rows truncate within the picker border.
+Language-server completions open automatically after
 100ms of typing silence (Python waits for Pyright's first analysis result); Ctrl+Space requests one
 immediately. Suggestions use the file picker's subsequence fuzzy ranking, with LSP semantic order
 breaking near ties, so `sip` can find `SaveIfPositive` while locals and in-scope symbols stay favored.

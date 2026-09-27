@@ -1,6 +1,15 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Picker rows stay inside their outline (2026-09-28):** long file paths
+  abbreviate the directory and retain the filename; other picker results and
+  right-aligned details are clipped to their row. Long queries scroll their
+  drawn text to keep the caret visible without overlapping the result count.
+  A captured 900×600 Wayland run showed both long paths within the panel;
+  frame p99 0.90ms (input-to-submit p99 5.57ms, nine scripted inputs). The
+  full suite passes (606/607, one Windows-only skip), and Linux ReleaseFast
+  builds. The existing golden picker script cannot compare on this 1× display:
+  it requires a 2× framebuffer.
 
 - **Sidebar connection selection and buffer close (2026-09-28):** SSH and
   Docker tiles stay visible and the chosen tile is highlighted while its
@@ -990,6 +999,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-09-28 — Keep picker text inside the panel
+- Phase: 6 — Goal: fuzzy file picker on M-q (long-result presentation)
+- Did: constrained picker text to its inset; long file paths keep the basename and shorten the directory prefix with an ellipsis and separator, while non-file labels truncate with an ellipsis. Right-aligned details reserve their own space, and long queries scroll their rendered origin so the caret stays visible beside the count without changing the typed query.
+- Changed/deleted: modified `src/editor/run.zig`, `AGENTS.md`, and `PROGRESS.md`; no project files deleted.
+- Verified: `zig fmt src/editor/run.zig` passed; `zig build test -Dsystem-install=false --summary all` passed 6/6 steps and 606/607 tests (one Windows-only skip); `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passed 5/5 steps. Wayland/Vulkan ReleaseFast captures of a long-path picker and a long query at 900×600 show paths, filename suffixes, count, and caret bounded inside the border. Final 620-frame capture: frame p99 0.90ms, input-process→submit p99 5.57ms across nine scripted inputs.
+- Notes/deviations: `tools/visual/regress.sh --one picker` failed its dimension guard: captured 1280×800 at 1×, while the script assumes 2560×1600 at 2×. The direct capture was inspected instead; no golden was updated. The Linux release binary is local (`-Dsystem-install=false`), not installed system-wide. The picker uses frame-arena shaping and existing scissor stack; no persistent allocation was added.
 
 ## 2026-09-28 — Highlight connection selection and restore untitled buffers on close
 - Phase: 6.1 — Goal: unambiguous sidebar control focus and reliable buffer closing

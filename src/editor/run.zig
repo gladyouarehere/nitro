@@ -2801,6 +2801,45 @@ fn drawTreeLabel(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: 
     const written = try drawText(arena, batcher, font, if (truncated) label[0..prefix] else label, x, top + baseline, color);
     if (truncated) _ = try drawText(arena, batcher, font, "…", x + written, top + baseline, color);
 }
+/// Shorten long file paths in the middle: keep the filename visible while
+/// the directory prefix ends in an ellipsis. Draw within the row scissor.
+fn drawPickerPath(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: *outline_mod.Font, path: []const u8, x: f32, top: f32, right: f32, height: f32, baseline: f32, color: [4]u8) !void {
+    if (right <= x) return;
+    const view = try std.unicode.Utf8View.init(path);
+    var it = view.iterator();
+    var column: usize = 0;
+    var width: f32 = 0;
+    while (it.nextCodepoint()) |cp| {
+        width += (try shape.nextGlyph(font, cp, &column)).advance;
+        if (width > right - x) break;
+    }
+    if (width <= right - x) {
+        _ = try drawText(arena, batcher, font, path, x, top + baseline, color);
+        return;
+    }
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse {
+        try drawTreeLabel(arena, batcher, font, path, x, top, right, height, baseline, color);
+        return;
+    };
+    const filename = path[slash + 1 ..];
+    const name_view = try std.unicode.Utf8View.init(filename);
+    var name_it = name_view.iterator();
+    column = 0;
+    var name_width: f32 = 0;
+    while (name_it.nextCodepoint()) |cp| {
+        name_width += (try shape.nextGlyph(font, cp, &column)).advance;
+    }
+    const separator_w = (try font.glyph('/')).advance;
+    if (name_width + separator_w >= right - x) {
+        try drawTreeLabel(arena, batcher, font, filename, x, top, right, height, baseline, color);
+        return;
+    }
+    const name_x = right - name_width;
+    const separator_x = name_x - separator_w;
+    try drawTreeLabel(arena, batcher, font, path[0..slash], x, top, separator_x, height, baseline, color);
+    _ = try drawText(arena, batcher, font, "/", separator_x, top + baseline, color);
+    _ = try drawText(arena, batcher, font, filename, name_x, top + baseline, color);
+}
 
 /// Session flags a modal effect can set. Passed as pointers because the
 /// runner owns them and `:w` / `:q` have to reach the same close and save
@@ -10810,6 +10849,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .{ .x = panel_x, .y = panel_y, .w = panel_w, .h = panel_h },
                 picker_panel_color,
             );
+            batcher.pushScissor(.{ .x = panel_x + 2, .y = panel_y + 2, .w = @max(0, panel_w - 4), .h = @max(0, panel_h - 4) });
 
             const text_x = panel_x + pad;
             const query_baseline = panel_y + pad + baselineOffset(chrome_layout_font_px);
@@ -10823,25 +10863,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 query_baseline,
                 picker_prompt_color,
             );
-            const query_w = try drawText(
-                arena,
-                &batcher,
-                &font,
-                picker.query.items,
-                text_x + prompt_w,
-                query_baseline,
-                text_color,
-            );
-            // A caret in the query, so an empty picker still looks alive.
-            batcher.quad(
-                .{
-                    .x = text_x + prompt_w + query_w + 1,
-                    .y = panel_y + pad + 3,
-                    .w = cursor_width_px,
-                    .h = chrome_line_h_px - 6,
-                },
-                cursor_color,
-            );
+            // Keep the query's end and caret visible without covering the count.
+            // The typed text is unchanged; only its drawn origin scrolls.
+            const query_x = text_x + prompt_w;
+            const query_cps = try shape.decode(arena, picker.query.items);
+            const query_w = try shape.runWidth(&font, query_cps, &.{});
+            // The count width is computed below; draw the query after it.
             var count_buf: [48]u8 = undefined;
             var scan_status_buf: [64]u8 = undefined;
             // While the file scan is the news — scanning, failed, capped —
@@ -10858,6 +10885,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }) catch "");
             const count_cps = try shape.decode(arena, counts);
             const count_w = try shape.runWidth(&font, count_cps, &.{});
+            const query_right = panel_x + panel_w - pad - count_w - 8;
+            const query_available = @max(@as(f32, 0), query_right - query_x);
+            const query_scroll = @max(@as(f32, 0), query_w + cursor_width_px + 2 - query_available);
+            batcher.pushScissor(.{ .x = query_x, .y = panel_y + 2, .w = query_available, .h = chrome_line_h_px + pad });
+            _ = try drawText(arena, &batcher, &font, picker.query.items, query_x - query_scroll, query_baseline, text_color);
+            batcher.quad(.{
+                .x = query_x + query_w - query_scroll + 1,
+                .y = panel_y + pad + 3,
+                .w = cursor_width_px,
+                .h = chrome_line_h_px - 6,
+            }, cursor_color);
+            batcher.popScissor();
             _ = try drawText(
                 arena,
                 &batcher,
@@ -10887,29 +10926,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     );
                 }
                 const row_baseline = row_y + baselineOffset(chrome_layout_font_px);
-                _ = try drawText(
-                    arena,
-                    &batcher,
-                    &font,
-                    entry.text,
-                    text_x,
-                    row_baseline,
-                    if (selected) cursor_color else text_color,
-                );
+                const label_right = panel_x + panel_w - pad;
+                var text_right = label_right;
                 if (entry.detail.len != 0) {
                     const detail_cps = try shape.decode(arena, entry.detail);
                     const detail_w = try shape.runWidth(&font, detail_cps, &.{});
-                    _ = try drawText(
-                        arena,
-                        &batcher,
-                        &font,
-                        entry.detail,
-                        panel_x + panel_w - pad - detail_w,
-                        row_baseline,
-                        picker_detail_color,
-                    );
+                    const detail_x = @max(text_x, label_right - detail_w);
+                    text_right = @max(text_x, detail_x - 8);
+                    batcher.pushScissor(.{ .x = detail_x, .y = row_y, .w = @max(0, label_right - detail_x), .h = chrome_line_h_px });
+                    _ = try drawText(arena, &batcher, &font, entry.detail, detail_x, row_baseline, picker_detail_color);
+                    batcher.popScissor();
                 }
+                batcher.pushScissor(.{ .x = text_x, .y = row_y, .w = @max(0, text_right - text_x), .h = chrome_line_h_px });
+                const label_color = if (selected) cursor_color else text_color;
+                if (picker.kind == .files) {
+                    try drawPickerPath(arena, &batcher, &font, entry.text, text_x, row_y, text_right, chrome_line_h_px, baselineOffset(chrome_layout_font_px), label_color);
+                } else {
+                    try drawTreeLabel(arena, &batcher, &font, entry.text, text_x, row_y, text_right, chrome_line_h_px, baselineOffset(chrome_layout_font_px), label_color);
+                }
+                batcher.popScissor();
             }
+            batcher.popScissor();
         }
         if (create_prompt.kind) |kind| {
             const prompt = closePromptRect(
