@@ -187,6 +187,16 @@ the current symbol's definition, and Shift+F12 / `lsp find references` opens all
 local-file references in the fuzzy picker. `./install_arch_packages.sh` remains the
 one-command fresh-machine setup for all shipped servers, formatters, grammars,
 and evaluator runtimes.
+An installed `ctags` provides an LSP-independent definition index. In M-x,
+`tags generate` runs `ctags -R -n` for the startup project and atomically writes
+its `tags` file; `tags reload` reads an existing numeric-address tags file,
+and `tags status` reports the index size. `tags mode` closes the current LSP client and disables its
+diagnostics and completions; F12 or `tags find` resolves the word at the cursor
+through the index, opening a picker when several definitions match. `lsp mode`
+restores the language server for the open file. Shift+F12 references are LSP
+only because ctags indexes definitions. The bottom bar shows `LSP` or `TAGS`
+for the active mode. Tag generation and parsing run on a worker; a missing
+`ctags` executable is reported without changing the current index.
 LSP diagnostics render only as severity-colored underlines in the document;
 they are hidden while the document is changing and appear after about 650ms
 of typing silence, so a one-character intermediate state does not immediately
@@ -554,7 +564,7 @@ nitro/
 │   ├── text/          # stb_truetype outline extraction, identity shaper, line layout
 │   ├── ui/            # solid + analytic-glyph + document-image batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
-│   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (M-q / M-x), palette.zig,
+│   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (M-q / M-x), palette.zig, tags.zig,
 │   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig, terminal.zig + Linux PTY / Windows ConPTY transports,
 │   │                  #   python_env.zig + python_tools.zig, formatter.zig, document.zig + markdown_view.zig
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI, Scheme, and Clojure clients). `setDocument`

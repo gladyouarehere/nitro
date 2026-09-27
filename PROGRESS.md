@@ -2,6 +2,15 @@
 
 ## Current Status
 
+- **ctags navigation mode (2026-09-27):** `tags generate` uses the installed
+  `ctags` executable on a worker and atomically publishes a project `tags`
+  file; `tags reload`, `tags status`, and `tags find` are available in M-x.
+  `tags mode` closes LSP and routes F12 to exact tag definitions, while `lsp
+  mode` restarts the configured server. The bottom bar shows the selected
+  mode beside the clock. The full suite passes (605/606, one Windows-only
+  skip); Linux ReleaseFast and Windows cross builds pass. No `ctags` binary is
+  installed on this host, so generation was verified with a fake executable.
+
 - **SSH/Docker target focus (2026-09-27):** the connection target input now
   has an underline and the same blue focus outline used by the sidebar.
   Clicking outside its row dismisses the prompt and routes that click to its
@@ -969,6 +978,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-09-27 — Add ctags navigation mode
+- Phase: 6 — Goal: project ctags definitions as an LSP-independent navigation mode
+- Did: added a background ctags worker that runs the installed `ctags -R -n` command in the startup project, writes a temporary file and renames it to `tags` on success, loads existing numeric tag files, sorts definitions, and reports missing ctags or oversized files. Added `tags generate`, `tags reload`, `tags status`, `tags find`, `tags mode`, and `lsp mode` to M-x and the extension command surface. F12 uses the selected backend; a single tag jumps directly, while multiple definitions open the picker. Tags mode closes the LSP client, hides its diagnostics and completions, and keeps LSP disabled across file switches; switching back restarts the server for the current file. The bottom bar shows `LSP` or `TAGS` next to the clock using the existing text shaping pass.
+- Changed/deleted: added `src/editor/tags.zig`; modified `src/editor/run.zig`, `src/editor/palette.zig`, `src/editor/picker.zig`, `src/editor/root.zig`, `src/core/harness.zig`, `.gitignore`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`; removed a temporary performance probe after measurement.
+- Verified: `zig fmt` and `git diff --check` passed; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` passed 6/6 steps and 605/606 tests (one expected Windows-only skip), including numeric parsing, sorted exact lookup, fake-executable generation and atomic tag-file load, and missing-executable reporting. `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Dtarget=x86_64-windows-gnu -Dsystem-install=false --summary all` passed 6/6 steps; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passed 5/5 steps and left a Linux ELF in `zig-out/bin/nitro`. A warmed ReleaseFast probe over one million exact lookups in 100,000 sorted symbols took 0.172 seconds (172 ns per lookup, including query formatting). The frame path adds one SPSC poll and one mode enum field to its fingerprint; the status bar still performs one decode and one draw for its right-aligned clock/mode text.
+- Notes/deviations: `ctags` is absent from this host, so a live installed-program generation run and GUI p99 measurement were unavailable; the worker's process path was exercised with an executable fixture. `tags find` resolves the word at the cursor and opens its matching definitions in the picker. Shift+F12 remains LSP-only because ctags records definitions, not references. The local ReleaseFast binary contains the change; the system-installed binary requires a separate interactive sudo install.
 
 ## 2026-09-27 — Clarify SSH and Docker input focus
 - Phase: 6.1 — Goal: unambiguous surface focus in the file sidebar

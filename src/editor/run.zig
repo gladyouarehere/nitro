@@ -133,6 +133,7 @@ const commands_mod = @import("commands.zig");
 const modal_mod = @import("modal.zig");
 const find_mod = @import("find.zig");
 const palette_mod = @import("palette.zig");
+const tags_mod = @import("tags.zig");
 const buffers_mod = @import("buffers.zig");
 const extensions_mod = @import("extensions.zig");
 const spring_mod = @import("../ui/root.zig").spring;
@@ -2235,6 +2236,7 @@ pub const FrameStateSummary = struct {
     terminal_tab_count: usize = 0,
     terminal_scrollback_generation: u64 = 0,
     active_workspace: usize = 0,
+    navigation_mode: NavigationMode = .lsp,
     agent_phase: agent_chat_mod.Phase = .idle,
     agent_surface: ?agent_chat_mod.Surface = null,
     agent_request_id: i64 = 0,
@@ -2436,6 +2438,7 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.terminal_tab_count);
     hashStateField(&h, s.terminal_scrollback_generation);
     hashStateField(&h, s.active_workspace);
+    hashStateField(&h, @intFromEnum(s.navigation_mode));
     hashStateField(&h, @intFromEnum(s.agent_phase));
     if (s.agent_surface) |surface| {
         hashStateField(&h, @as(u64, 1));
@@ -2949,6 +2952,8 @@ pub const OpenOutcome = enum {
     failed,
 };
 
+pub const NavigationMode = enum { lsp, tags };
+
 /// Everything switching files touches. Passed as a struct because it is the
 /// honest list: a buffer swap is not a small operation.
 pub const OpenRequest = struct {
@@ -2970,6 +2975,7 @@ pub const OpenRequest = struct {
     lsp: *?*lsp_mod.client.Client,
     lsp_language: *?[]const u8,
     lsp_phase: *LspPhase,
+    navigation_mode: NavigationMode = .lsp,
     read_only: *bool,
     source_stamp: *?persistence_mod.SourceStamp,
     open_path: *?[]const u8,
@@ -3339,7 +3345,7 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         request.source_stamp.* = current;
     }
 
-    if (binary_open or pdf_open) {
+    if (binary_open or pdf_open or request.navigation_mode == .tags) {
         if (request.lsp.*) |client| deinitClient(client, request.allocator);
         request.lsp.* = null;
         request.lsp_language.* = null;
@@ -5184,6 +5190,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // that the syscall never shows up in a frame budget.
     const external_check_ns: u64 = 250 * std.time.ns_per_ms;
     var lsp_client: ?*lsp_mod.client.Client = null;
+    var navigation_mode: NavigationMode = .lsp;
+    const tags_worker = try tags_mod.Worker.create(allocator, io, project_root, "ctags");
+    defer tags_worker.destroy();
+    _ = tags_worker.request(.load);
+    var tag_index: ?tags_mod.Index = null;
+    defer if (tag_index) |*index| index.deinit();
+    var tag_outcome: tags_mod.Outcome = .missing;
+    var tag_pending: usize = 1;
+    var tag_status_buf: [128]u8 = undefined;
     var lsp_language: ?[]const u8 = null;
     var lsp_phase: LspPhase = .initializing;
     // Editor generation of the last sync issued to the server; the view
@@ -5392,6 +5407,25 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const active_language = if (open_path) |path| extensions.language(path) else null;
         font.tab_columns = if (active_language) |language| language.tab_width else extensions.tab_width;
         const frame_start = nowNs(io);
+        if (tags_worker.poll()) |result| {
+            tag_pending -|= 1;
+            tag_outcome = result.outcome;
+            if (result.index) |next| {
+                if (picker.open and picker.kind == .tags) picker.hide();
+                if (tag_index) |old| tags_worker.retire(old);
+                tag_index = next;
+                if (result.operation == .generate) {
+                    status_message = std.fmt.bufPrint(&tag_status_buf, "tags generated: {d} symbols", .{next.entries.items.len}) catch "tags generated";
+                    status_seen = "";
+                }
+            } else if (result.operation == .generate) {
+                status_message = switch (result.outcome) {
+                    .ctags_missing => "ctags is not installed or not on PATH",
+                    .too_large => "tags file exceeds the 64 MiB limit",
+                    else => "ctags generation failed",
+                };
+            }
+        }
         if (status_message.len == 0) {
             status_seen = "";
             status_deadline_ns = 0;
@@ -5817,6 +5851,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .journal = &journal,
                                         .unsaved = &unsaved,
                                         .lsp = &lsp_client,
+                                        .navigation_mode = navigation_mode,
                                         .lsp_language = &lsp_language,
                                         .lsp_phase = &lsp_phase,
                                         .read_only = &read_only,
@@ -5894,6 +5929,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .journal = &journal,
                                         .unsaved = &unsaved,
                                         .lsp = &lsp_client,
+                                        .navigation_mode = navigation_mode,
                                         .lsp_language = &lsp_language,
                                         .lsp_phase = &lsp_phase,
                                         .read_only = &read_only,
@@ -5947,6 +5983,77 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                     follow_cursor = true;
                                     try h.refreshDisplay();
                                 },
+                                .tags => {
+                                    const index = if (tag_index) |*loaded| loaded else continue;
+                                    if (entry.id >= index.entries.items.len) continue;
+                                    if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
+                                        status_message = "finish or dismiss the proposed edit before switching files";
+                                        continue;
+                                    }
+                                    const tag = index.entries.items[entry.id];
+                                    while (try h.step()) {}
+                                    unsaved = unsaved or h.editor().history.generation() != journal_noted_gen;
+                                    if (ghost.cancel()) |id| if (ai_client) |client| client.cancel(id);
+                                    lsp_completion.clear();
+                                    lsp_completion_request_id = 0;
+                                    const outcome = try openFileInSession(.{
+                                        .allocator = allocator,
+                                        .io = io,
+                                        .path = tag.path,
+                                        .harness = &h,
+                                        .highlight = &highlight,
+                                        .buffers = &buffers,
+                                        .extensions = &extensions,
+                                        .journal = &journal,
+                                        .unsaved = &unsaved,
+                                        .lsp = &lsp_client,
+                                        .navigation_mode = navigation_mode,
+                                        .lsp_language = &lsp_language,
+                                        .lsp_phase = &lsp_phase,
+                                        .read_only = &read_only,
+                                        .source_stamp = &source_stamp,
+                                        .open_path = &open_path,
+                                        .open_path_owned = &open_path_owned,
+                                        .active_preview = &active_preview,
+                                        .active_slot = &active_tab_slot,
+                                        .next_slot = &next_tab_slot,
+                                        .project_root = project_root,
+                                        .python_environment = if (python_environment) |*environment| environment else null,
+                                        .python_tools = &python_tooling,
+                                        .status_message = &status_message,
+                                    });
+                                    if (outcome == .failed) {
+                                        status_message = "tag target could not be opened";
+                                        continue;
+                                    }
+                                    try buffer_history.visit(active_tab_slot);
+                                    if (outcome == .opened) {
+                                        files_opened += 1;
+                                        lsp_snapshot_version = -1;
+                                        try extensions.invoke("file_opened", true, &h, open_path, &events, allocator);
+                                        visual_span = null;
+                                        _ = modal.escape(.{ .text = "", .cursor = 0 });
+                                        scroll_top = 0;
+                                        scroll_target_px = 0;
+                                        scroll_spring.snap(0);
+                                        journal_noted_gen = h.editor().history.generation();
+                                        lsp_synced_gen = journal_noted_gen;
+                                        lsp_dirty_gen = journal_noted_gen;
+                                        diag_gen = 0;
+                                    }
+                                    const bytes = try h.editor().buffer.bytes(allocator);
+                                    defer allocator.free(bytes);
+                                    var offset: usize = 0;
+                                    var line_seen: usize = 1;
+                                    while (line_seen < tag.line and offset < bytes.len) : (offset += 1) {
+                                        if (bytes[offset] == '\n') line_seen += 1;
+                                    }
+                                    try h.editor().cursorTo(offset);
+                                    h.editor().clearSelection();
+                                    follow_cursor = true;
+                                    try h.refreshDisplay();
+                                    status_message = "tag definition opened";
+                                },
                                 .references => {
                                     if (entry.id >= reference_locations.len) continue;
                                     if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
@@ -5981,6 +6088,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .journal = &journal,
                                         .unsaved = &unsaved,
                                         .lsp = &lsp_client,
+                                        .navigation_mode = navigation_mode,
                                         .lsp_language = &lsp_language,
                                         .lsp_phase = &lsp_phase,
                                         .read_only = &read_only,
@@ -7341,6 +7449,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .journal = &journal,
                             .unsaved = &unsaved,
                             .lsp = &lsp_client,
+                            .navigation_mode = navigation_mode,
                             .lsp_language = &lsp_language,
                             .lsp_phase = &lsp_phase,
                             .read_only = &read_only,
@@ -7596,7 +7705,85 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     else => {},
                 },
                 .completion_request => manual_completion = true,
-                .goto_definition => {
+                .tags_mode => {
+                    if (navigation_mode != .tags) {
+                        navigation_mode = .tags;
+                        lsp_restart_requested = true;
+                        lsp_completion.clear();
+                        lsp_completion_request_id = 0;
+                        diag_gen = 0;
+                        lsp_snapshot_version = -1;
+                        status_message = "TAGS mode — LSP disabled";
+                    }
+                    if (tag_index == null and tag_pending == 0 and tags_worker.request(.load)) tag_pending += 1;
+                },
+                .lsp_mode => {
+                    if (navigation_mode != .lsp) {
+                        navigation_mode = .lsp;
+                        lsp_restart_requested = true;
+                        status_message = "LSP mode — tags navigation disabled";
+                    }
+                },
+                .tags_generate, .tags_reload => {
+                    const command = std.meta.activeTag(event);
+                    const accepted = tags_worker.request(if (command == .tags_generate) .generate else .load);
+                    if (accepted) tag_pending += 1;
+                    status_message = if (!accepted)
+                        "tags worker is busy"
+                    else if (command == .tags_generate)
+                        "generating tags…"
+                    else
+                        "loading tags…";
+                },
+                .tags_status => {
+                    status_message = if (tag_pending != 0)
+                        "tags index loading…"
+                    else if (tag_index) |index|
+                        std.fmt.bufPrint(&tag_status_buf, "tags: {d} symbols; {s} mode", .{ index.entries.items.len, @tagName(navigation_mode) }) catch "tags ready"
+                    else switch (tag_outcome) {
+                        .missing => "no tags file — run “tags generate”",
+                        .too_large => "tags file exceeds the 64 MiB limit",
+                        else => "tags index unavailable — run “tags generate”",
+                    };
+                    status_seen = "";
+                },
+                .tags_find, .goto_definition => {
+                    const command = std.meta.activeTag(event);
+                    if (navigation_mode == .tags) {
+                        const index = if (tag_index) |*loaded| loaded else {
+                            status_message = if (tag_pending != 0) "tags index loading…" else "no tags index — run “tags generate”";
+                            continue;
+                        };
+                        const source = try h.editor().buffer.bytes(allocator);
+                        defer allocator.free(source);
+                        const range = wordRangeAt(source, h.editor().cursor) orelse {
+                            status_message = "no symbol at cursor";
+                            continue;
+                        };
+                        const matches = index.matches(source[range.start..range.end]);
+                        if (matches.len == 0) {
+                            status_message = "symbol not found in tags";
+                            continue;
+                        }
+                        var tag_entries: std.ArrayList(picker_mod.Entry) = .empty;
+                        defer tag_entries.deinit(allocator);
+                        var label_arena = std.heap.ArenaAllocator.init(allocator);
+                        defer label_arena.deinit();
+                        const first = (@intFromPtr(matches.ptr) - @intFromPtr(index.entries.items.ptr)) / @sizeOf(tags_mod.Entry);
+                        for (matches, 0..) |match, i| {
+                            const label = try std.fmt.allocPrint(label_arena.allocator(), "{s} — {s}:{d}", .{ match.name, match.path, match.line });
+                            try tag_entries.append(allocator, .{ .text = label, .detail = match.kind, .id = @intCast(first + i) });
+                        }
+                        try picker.show(.tags, tag_entries.items);
+                        if (matches.len == 1 and command == .goto_definition)
+                            try events.insert(allocator, event_index + 1, .newline);
+                        status_message = if (matches.len == 1) "tag found" else "multiple tag definitions — choose one";
+                        continue;
+                    }
+                    if (command == .tags_find) {
+                        status_message = "switch to tags mode first";
+                        continue;
+                    }
                     if (lsp_client) |client| {
                         if (lsp_phase == .ready and client.server_alive) {
                             const current_gen = h.editor().history.generation();
@@ -7625,6 +7812,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     }
                 },
                 .find_references => {
+                    if (navigation_mode == .tags) {
+                        status_message = "ctags indexes definitions only; switch to LSP mode for references";
+                        continue;
+                    }
                     if (lsp_client) |client| {
                         if (lsp_phase == .ready and client.server_alive) {
                             const current_gen = h.editor().history.generation();
@@ -7653,6 +7844,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     }
                 },
                 .lsp_status => {
+                    if (navigation_mode == .tags) {
+                        status_message = "LSP disabled in tags mode";
+                        continue;
+                    }
                     status_message = if (lsp_client) |client|
                         if (!client.server_alive)
                             "LSP stopped"
@@ -7667,6 +7862,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         "No LSP configured for this file";
                 },
                 .lsp_restart => {
+                    if (navigation_mode == .tags) {
+                        status_message = "switch to LSP mode to restart its server";
+                        continue;
+                    }
                     lsp_restart_requested = true;
                     status_message = if (lsp_language != null)
                         "LSP restarting"
@@ -8418,6 +8617,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .journal = &journal,
                             .unsaved = &unsaved,
                             .lsp = &lsp_client,
+                            .navigation_mode = navigation_mode,
                             .lsp_language = &lsp_language,
                             .lsp_phase = &lsp_phase,
                             .read_only = &read_only,
@@ -8799,7 +8999,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // Python tooling is provisioned after the file-open event on a worker.
         // Once it is ready, start the same LSP path used by every other
         // language; no package-manager work is allowed on this frame thread.
-        if (open_path) |path| if (isPythonPath(path) and lsp_client == null and lsp_phase == .initializing) {
+        if (open_path) |path| if (navigation_mode == .lsp and isPythonPath(path) and lsp_client == null and lsp_phase == .initializing) {
             switch (python_tooling.status()) {
                 .ready => {
                     lsp_client = startLanguageServer(
@@ -8833,7 +9033,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // clangd sees settled documents, not every keystroke.
         // A dead server (EOF, broken pipe, failed dispatch reply) stops all
         // syncing and polling for the rest of the run — no respawn attempts.
-        if (lsp_client) |c| {
+        if (navigation_mode == .lsp and lsp_client != null) {
+            const c = lsp_client.?;
             if (!c.server_alive) {
                 // Say it once, on the transition. The server's own stderr is
                 // silenced so it cannot scribble over the editor, so name the
@@ -9049,6 +9250,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .journal = &journal,
                             .unsaved = &unsaved,
                             .lsp = &lsp_client,
+                            .navigation_mode = navigation_mode,
                             .lsp_language = &lsp_language,
                             .lsp_phase = &lsp_phase,
                             .read_only = &read_only,
@@ -9328,6 +9530,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .terminal_tab_count = terminal.tabCount(),
             .terminal_scrollback_generation = if (terminal.activeTab()) |tab| tab.scrollbackGeneration() else 0,
             .active_workspace = active_workspace,
+            .navigation_mode = navigation_mode,
             .agent_phase = agent.phase(),
             .agent_surface = agent.surface(),
             .agent_request_id = agent.activeRequestId() orelse 0,
@@ -10061,11 +10264,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const workspace_start: f32 = 8;
             var clock_buf: [8]u8 = undefined;
             const clock = localClockLabel(&clock_buf);
-            const clock_cps = try shape.decode(arena, clock);
-            const clock_width = try shape.runWidth(&font, clock_cps, &.{});
+            const mode_label = if (navigation_mode == .tags) "TAGS" else "LSP";
+            var right_buf: [24]u8 = undefined;
+            const right_label = std.fmt.bufPrint(&right_buf, "{s}  {s}", .{ mode_label, clock }) catch clock;
+            const right_width = try shape.runWidth(&font, try shape.decode(arena, right_label), &.{});
             const full_workspace_step = @max(@as(f32, 24), @as(f32, @floatFromInt(chrome_layout_font_px)) * 1.55);
             const full_workspace_end = workspace_start + @as(f32, @floatFromInt(workspace_slots.len)) * full_workspace_step;
-            const compact_workspace = full_workspace_end + 12 + clock_width > viewport_width - 12;
+            const compact_workspace = full_workspace_end + 12 + right_width > viewport_width - 12;
             var workspace_end: f32 = workspace_start;
             if (compact_workspace) {
                 // At large chrome scales the nine individual chips consume
@@ -10106,8 +10311,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 workspace_end = full_workspace_end;
             }
 
-            const clock_x = @max(workspace_end + 12, viewport_width - 10 - clock_width);
-            _ = try drawText(arena, &batcher, &font, clock, clock_x, baseline, status_text_color);
+            const right_x = @max(workspace_end + 12, viewport_width - 10 - right_width);
+            _ = try drawText(arena, &batcher, &font, right_label, right_x, baseline, status_text_color);
 
             var command_buf: [256]u8 = undefined;
             const command_line: []const u8 = if (modal.mode == .command_line)
@@ -10119,7 +10324,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const center_cps = try shape.decode(arena, center_text);
             const center_width = try shape.runWidth(&font, center_cps, &.{});
             const center_x = (viewport_width - center_width) * 0.5;
-            if (center_x >= workspace_end + 12 and center_x + center_width <= clock_x - 12) {
+            if (center_x >= workspace_end + 12 and center_x + center_width <= right_x - 12) {
                 _ = try drawText(
                     arena,
                     &batcher,
@@ -10961,33 +11166,38 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             diag_spans = &.{};
             diag_gen = 0;
             lsp_snapshot_version = -1;
-            var wait_for_python_tools = false;
-            if (open_path) |path| {
-                lsp_language = if (extensions.language(path)) |language| language.name else null;
-                wait_for_python_tools = isPythonPath(path) and python_tooling.status() != .ready;
-                lsp_client = if (wait_for_python_tools)
-                    null
-                else
-                    startLanguageServer(
-                        allocator,
-                        io,
-                        &extensions,
-                        path,
-                        project_root,
-                        if (python_environment) |*environment| environment else null,
-                    );
-                if (wait_for_python_tools) lsp_phase = .initializing;
-            } else lsp_language = null;
-            if (lsp_client == null and !wait_for_python_tools) {
+            if (navigation_mode == .tags) {
+                lsp_language = null;
                 lsp_phase = .failed;
-                status_message = if (lsp_language != null)
-                    "LSP restart failed — server unavailable"
-                else
-                    "No LSP configured for this file";
-            } else if (wait_for_python_tools) {
-                lsp_phase = .initializing;
-                if (python_tooling.status() == .installing) {
-                    status_message = "installing Python tools…";
+            } else {
+                var wait_for_python_tools = false;
+                if (open_path) |path| {
+                    lsp_language = if (extensions.language(path)) |language| language.name else null;
+                    wait_for_python_tools = isPythonPath(path) and python_tooling.status() != .ready;
+                    lsp_client = if (wait_for_python_tools)
+                        null
+                    else
+                        startLanguageServer(
+                            allocator,
+                            io,
+                            &extensions,
+                            path,
+                            project_root,
+                            if (python_environment) |*environment| environment else null,
+                        );
+                    if (wait_for_python_tools) lsp_phase = .initializing;
+                } else lsp_language = null;
+                if (lsp_client == null and !wait_for_python_tools) {
+                    lsp_phase = .failed;
+                    status_message = if (lsp_language != null)
+                        "LSP restart failed — server unavailable"
+                    else
+                        "No LSP configured for this file";
+                } else if (wait_for_python_tools) {
+                    lsp_phase = .initializing;
+                    if (python_tooling.status() == .installing) {
+                        status_message = "installing Python tools…";
+                    }
                 }
             }
         }

@@ -15,3 +15,6 @@ node_modules/
 # repository inputs. Redistributable runtime assets live under vendor/.
 .downloads/
 .tools/
+
+# Generated project symbol index.
+/tags

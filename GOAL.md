@@ -345,6 +345,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       predicate-free highlights, managed Pyright installation/startup, and
       discoverable M-x commands for LSP status, restart, and goto-definition
       (2026-09-10)
+- [x] Project ctags definitions as an LSP-independent navigation mode: worker
+      generation/reload, F12 lookup, mutually exclusive LSP mode, and visible
+      bottom-bar mode indicator (2026-09-27)
 - [x] Unified named-command/keymap surface: every M-x built-in is bindable by
       its displayed name; general, registered-language, and Vim-state scopes
       compose with specificity precedence and intentional bare-key overrides
