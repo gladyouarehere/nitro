@@ -2,6 +2,59 @@
 
 ## Current Status
 
+- **Commit-and-push rule (2026-09-27):** completed session changes must be
+  committed and every resulting commit pushed to the configured upstream;
+  a failed push must be reported with its local hash and blocker. `AGENTS.md`
+  rule 10 and `GOAL.md` now state this explicitly.
+
+- **Spaces in fuzzy file queries (2026-09-27):** M-q and M-w now ignore typed
+  whitespace for matching and ranking, so `helworldc` and `hel world c` return
+  the same files in the same order. The visible query and quick-create filename
+  remain exactly as typed; M-c project text search still treats spaces as
+  content. The scorer uses no new allocation. All 601 runnable tests pass with
+  one Windows-only skip, and the local ReleaseFast binary is rebuilt; the
+  `/usr/local` binary still needs an interactive sudo install.
+
+- **M-q covers esp-idf beyond components (2026-09-27):** the recursive file
+  scan now allows 65,536 paths, covering all 32,677 eligible files in this
+  checkout, including `examples` and `tools`. Opening M-q during a scan keeps
+  already delivered paths; closed pickers no longer copy incoming chunks.
+  Incoming matches are scored once, and empty queries skip sorting. The full
+  suite passes (599/600, one Windows-only skip) and the local ReleaseFast
+  binary is rebuilt. The `/usr/local` installation still needs an interactive
+  sudo password, so use `./zig-out/bin/nitro ~/esp-idf` for this build.
+
+- **Precise mouse drag selection (2026-09-27):** a click still places the caret
+  at the nearest character edge, while a deliberate drag anchors to the
+  character pressed (including its right half). Three logical pixels of
+  movement distinguish a drag from pointer jitter. Reversing direction uses
+  the opposite edge of the pressed character, and SDL now sends the release
+  position through drag handling before ending it. UTF-8, pane zoom, HiDPI,
+  jitter, and release ordering have passing tests; the local ReleaseFast
+  binary is rebuilt. The installed `/usr/local` binary is still older because
+  sudo cannot prompt in this session. A live GUI/input p99 check remains
+  pending under the previously rejected temporary window-routing rule.
+
+- **Monitor-rate pacing and mouse wheel motion (2026-09-27):** the local
+  ReleaseFast `zig-out/bin/nitro` now refreshes its pacing rate when SDL reports
+  that the window was shown, moved to another display, or its display mode
+  changed. A full mouse-wheel notch uses a gentler scroll spring than fractional
+  touchpad input, and a new wheel event cannot consume a preceding idle wait as
+  animation time. Tests pass (596/597, one Windows-only skip); a 1,000,000-step
+  ReleaseFast wheel/spring benchmark measured 10 ns per step. The focused DP-1
+  monitor reports 240.001 Hz; DP-2 reports 59.997 Hz. Live Nitro frame/p99
+  verification remains pending because automatic approval review rejected the
+  temporary compositor routing rule used for safe GUI smokes. The system
+  `/usr/local` Nitro remains the prior build: installation needs an interactive
+  sudo password; run `zig build -Doptimize=ReleaseFast` locally to install it.
+
+- **Fresh workstation setup (2026-09-26):** `./install_arch_packages.sh --with-zig --yes`
+  installed the project’s system packages, pinned Zig 0.16.0, language servers,
+  and evaluator runtimes. `zig build -Doptimize=ReleaseFast --summary all`
+  succeeded and installed Nitro plus sidecar under `/usr/local`; the editor is
+  running from `nitro .`. Wayland/Vulkan smoke accepted the NVIDIA GeForce RTX
+  5070 and captured `/tmp/nitro-first-run.png` with zero device-loss recoveries.
+
 - **Scrolling under the pointer (2026-09-17):** wheel/trackpad input now scrolls
   Explorer, document/preview, AI, terminal history, picker, or completions by
   pointer position without changing keyboard focus. Explorer rows scroll under
@@ -175,6 +228,13 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-09-26 — Fresh workstation setup
+- Phase: 0 — Goal: Fresh workstation provisioning and first launch
+- Did: installed the Arch/CachyOS project dependencies and managed language tooling using `./install_arch_packages.sh --with-zig --yes`; built and system-installed Nitro and sidecar.
+- Changed/deleted: modified `PROGRESS.md`; no source files created or deleted.
+- Verified: installer reported all prerequisites satisfied and Zig 0.16.0; `zig build -Doptimize=ReleaseFast --summary all` — 6/6 steps succeeded, including installation to `/usr/local`; `./zig-out/bin/nitro run --frames 300 --window 1280x800 --capture /tmp/nitro-first-run.png` — 300 frames, Wayland, NVIDIA GPU accepted, zero device-loss recoveries, valid 1884x1061 PNG; `nitro version` — `nitro 0.0.0`; `nitro .` — launched and compositor listed the live Nitro window.
+- Notes/deviations: detected NVIDIA GeForce RTX 5070 with driver 610.57.04; smoke rendered SDR at 60Hz. Temporary Hyprland smoke routing was removed with `hyprctl reload`; normal editor was launched afterward.
 
 ## 2026-09-14 — Scoped keymaps and replaceable tree previews
 - Phase: 6.1 — Goal: Unified M-x/keybinding surface and file-tree preview buffers
@@ -902,6 +962,48 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-09-27 — Require commits to be pushed
+- Phase: 6 — Goal: project delivery workflow
+- Did: made committing and pushing every completed work session an explicit agent rule, repeated the requirement in the project goal document, and required a failed push to be reported with its local hash and blocker.
+- Changed/deleted: modified `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`; no files deleted.
+- Verified: documentation diff and `git diff --check` before commit; the previously completed editor changes in this worktree passed the full test suite and local ReleaseFast build as logged below.
+- Notes/deviations: this session includes the pending verified scrolling, selection, file-picker, and query behavior changes from the preceding sessions so they are published together with this rule.
+
+## 2026-09-27 — Audit tags navigation availability
+- Phase: 6 — Goal: LSP-independent symbol navigation audit
+- Did: checked the current source, available Git history, the Windows branch, and the upstream branch list for ctags, etags, tag-file parsing, or a tags navigation mode.
+- Changed/deleted: appended this audit to `PROGRESS.md`; no code changed or files deleted.
+- Verified: `rg -ni` over project source/docs and `git grep` over `origin/windows-dx12` source/docs found no tags implementation; `git log --all --regexp-ignore-case --grep` found no tags-related commit; read-only `git ls-remote --heads origin` reported only `main` and `windows-dx12`; `src/editor/palette.zig` and `src/editor/run.zig` wire F12/Shift+F12 to LSP definition/references.
+- Notes/deviations: M-q and M-c provide file and text search without LSP, but there is no symbol-index/tag-file fallback for definition navigation.
+
+## 2026-09-27 — Ignore spaces in fuzzy file queries
+- Phase: 6 — Goal: fuzzy file picker on M-q (query behavior fix)
+- Did: added an allocation-free fuzzy scoring mode that skips whitespace in the typed query while preserving candidate text, match scores, and ranking; applied it to M-q file and M-w buffer pickers, including incoming scan chunks; kept M-c project text search and command/completion matching literal; documented the behavior for users.
+- Changed/deleted: modified `src/editor/fuzzy.zig`, `src/editor/picker.zig`, `AGENTS.md`, and `PROGRESS.md`; removed the temporary `src/picker_space_probe_tmp.zig` benchmark probe after use.
+- Verified: `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig test src/editor/fuzzy.zig --test-filter 'query whitespace'` — passed; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` with loopback access — 6/6 steps, 601/602 tests passed (one expected Windows-only skip); `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — 5/5 steps. A temporary ReleaseFast probe over 32,677 eligible files in `/home/user/esp-idf` found identical counts and first results for `examplesgetstarted` / `examples get started` (185 matches) and `idfpy` / `id f py` (950 matches, first `tools/idf.py`). Ten filtering runs averaged 3.386/3.442ms and 3.785/3.888ms respectively (compact/spaced); a spaced-query 2,048-path streaming chunk took at most 0.863ms.
+- Notes/deviations: the scorer adds no heap allocation and only changes the file/buffer picker ranking path. Live input-to-photon p99 remains unmeasured under the previously rejected temporary GUI routing rule, so no p99 claim is made. The installed `/usr/local` binary remains older because sudo needs an interactive password; use `./zig-out/bin/nitro ~/esp-idf` for this build.
+
+## 2026-09-27 — Restore file search across large projects
+- Phase: 6 — Goal: fuzzy file picker over a cached recursive scan (bug fix)
+- Did: raised the scan's safety ceiling from 20,000 to 65,536 paths after the former stopped inside `esp-idf/components`; made M-q show paths already delivered when opened mid-scan; stopped appending scan chunks to a closed picker; scored only new entries on chunk arrival and skipped sorting empty-query lists.
+- Changed/deleted: modified `src/editor/picker.zig`, `src/editor/run.zig`, and `PROGRESS.md`; removed the temporary `src/picker_probe_tmp.zig` benchmark probe after use.
+- Verified: `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` with loopback access — 6/6 steps, 599/600 tests passed (one expected Windows-only skip), including the new mid-scan and incremental-ranking regressions; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — 5/5 steps; `zig fmt --check src/editor/picker.zig src/editor/run.zig` and `git diff --check` — clean. A temporary ReleaseFast probe using `picker.scanFiles` on `/home/user/esp-idf` found 32,677 eligible files in 141.846ms on the worker path and found `examples/get-started` (33 matches) and `tools/idf.py` (137 matches), whereas the previous 20,000-path scan found no `examples/get-started` match. `Picker.show` took 2.525ms and filtering that path query took 2.777ms; streaming 2,048-path chunks under a broad `e` query took at most 0.892ms per chunk.
+- Notes/deviations: the 65,536-path ceiling remains a safety bound for unusually large roots and reports when reached. Live input-to-photon p99 was not claimed because the temporary GUI routing rule was previously rejected by automatic approval review. `sudo -n true` requires a password outside the sandbox, so `/usr/local` could not be updated noninteractively; the local release binary contains the fix.
+
+## 2026-09-27 — Anchor mouse selections to the character pressed
+- Phase: 6 — Goal: precise non-modal mouse selection
+- Did: kept nearest-edge hit testing for plain caret clicks but retained the pressed character's UTF-8 start/end boundaries for a drag; after a 3-logical-pixel threshold, anchored rightward and leftward selections to the corresponding edge so the pressed letter is included; updated the anchor when drag direction reverses and restored the prior Vim mode when a drag collapses; delivered the SDL mouse-release coordinate as the final drag motion before button-up so fast drags end where released.
+- Changed/deleted: modified `src/editor/run.zig`, `src/platform/sdl.zig`, and `PROGRESS.md`; deleted no files.
+- Verified: `zig fmt src/editor/run.zig src/platform/sdl.zig` and `git diff --check` — clean; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` with loopback access — 6/6 steps, 598/599 tests passed (one expected Windows-only skip), including pane-scale/HiDPI/UTF-8 drag boundaries, jitter threshold, and release event order; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — 5/5 steps.
+- Notes/deviations: hit testing adds only stack values and no frame allocation. Live GUI frame/input-to-photon p99 was not measured because automatic approval review previously rejected the temporary compositor rule needed for a safe Nitro smoke on this desktop. The ReleaseFast binary is ready at `zig-out/bin/nitro`; `/usr/local` installation remains blocked by the sudo password prompt documented in the preceding entry.
+
+## 2026-09-27 — Follow monitor refresh and smooth mouse wheel scrolling
+- Phase: 6.1 — Goal: pointer scrolling and display-rate pacing
+- Did: re-read SDL's current display mode when the window is shown or changes display/mode and reset the pacing deadline when its refresh rate changes; prevented a wheel event after an idle wait from advancing its new scroll animation by the old idle interval; slowed full-notch scroll springs while preserving the existing response for fractional touchpad deltas; limited that first-frame cap to scrollable surfaces.
+- Changed/deleted: modified `src/platform/sdl.zig`, `src/editor/run.zig`, `src/editor/surface_scroll.zig`, and `PROGRESS.md`; deleted no project files.
+- Verified: `zig fmt src/editor/run.zig src/editor/surface_scroll.zig src/platform/sdl.zig` and `git diff --check` — clean; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` with loopback access — 6/6 steps, 596/597 tests passed (one expected Windows-only skip); `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — 5/5 steps; `./zig-out/bin/nitro version` — `nitro 0.0.0`; `hyprctl monitors -j` — focused DP-1 at 240.001 Hz and DP-2 at 59.997 Hz; temporary ReleaseFast benchmark of 1,000,000 alternating wheel events plus spring steps — 10 ns/operation.
+- Notes/deviations: the previous 60 Hz smoke was on a host with both 60 Hz and 240 Hz monitors, so it alone did not prove an application lock. Automatic approval review rejected the temporary compositor rule for a routed live smoke because it could affect future windows; no live frame/input-to-photon p99 was claimed. The attempted `zig build -Doptimize=ReleaseFast --summary all` system installation could not prompt for sudo, so only the local ReleaseFast binary contains this change. No allocation was added to the per-frame scroll path; SDL mode queries occur only on relevant display events.
 
 ## 2026-09-17 — Include every remaining project change in publication
 - Phase: 6.1 — Goal: publish the complete project worktree

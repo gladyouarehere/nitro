@@ -13,6 +13,16 @@ pub const Rect = struct {
 };
 
 pub const Surface = enum { none, picker, completion, terminal, tree, chat, document };
+// A mouse notch arrives as one full row-step request, while a touchpad
+// normally sends several fractional requests. Give the former more frames to
+// cross its larger distance; keep the responsive spring for precise input.
+pub fn tuneWheelSpring(spring: *Spring, delta: f32) void {
+    if (!std.math.isFinite(delta) or delta == 0) return;
+    const notch = @abs(delta) >= 0.95 and @abs(delta - @round(delta)) < 0.01;
+    const hz: f32 = if (notch) 7 else 12;
+    spring.angular_frequency = 2 * std.math.pi * hz;
+}
+
 pub const Viewports = struct {
     picker: ?Rect = null,
     completion: ?Rect = null,
@@ -38,6 +48,7 @@ pub const Scroll = struct {
     }
     pub fn wheel(self: *Scroll, delta: f32, row_height: f32, extent: f32, height: f32) void {
         if (!std.math.isFinite(delta)) return;
+        tuneWheelSpring(&self.spring, delta);
         self.spring.retarget(@max(0, self.spring.target - delta * row_height * 3));
         self.clamp(extent, height);
     }
@@ -119,6 +130,19 @@ test "fractional scroll reaches the final row and reclamps after folding or resi
     try std.testing.expectEqual(@as(f32, 0), scroll.spring.value);
     scroll.reveal(99, 30, 155);
     try std.testing.expectEqual(@as(f32, 2845), scroll.spring.target);
+}
+
+test "mouse notches spread their larger move while fractional input stays responsive" {
+    var wheel = Spring.init(0, .{});
+    tuneWheelSpring(&wheel, -1);
+    wheel.retarget(90);
+    wheel.step(1.0 / 60.0);
+    try std.testing.expect(wheel.value > 0 and wheel.value < 20);
+    var precise = Spring.init(0, .{});
+    tuneWheelSpring(&precise, -0.125);
+    precise.retarget(90);
+    precise.step(1.0 / 60.0);
+    try std.testing.expect(precise.value > wheel.value);
 }
 
 test "wrapped rows preserve UTF-8 newlines empty rows and full-width endings" {

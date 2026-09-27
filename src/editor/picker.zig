@@ -18,7 +18,7 @@
 //! Every chunk carries a generation tag; a superseded scan's chunks are
 //! dropped by comparing tags (risk #6), never by assumption. The walk itself
 //! is shared with `scanFiles` (`walkPaths`), so directory pruning, hidden
-//! files, symlink behavior, the 20000-file cap and the final sort cannot
+//! files, symlink behavior, the file cap and the final sort cannot
 //! drift between the synchronous and chunked paths.
 const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
@@ -102,17 +102,18 @@ pub const Picker = struct {
         try self.show(.files, &[_]Entry{});
     }
 
-    /// Stably appends one completed chunk of background-scan results: new
-    /// entries go to the end, then the CURRENT query is re-ranked once.
-    /// Nothing already in the list is re-sorted per chunk, and the selection
-    /// stays on the same entry across that re-rank instead of jumping back
-    /// to the top — a chunk arriving is not a keystroke.
+    /// Stably appends one completed chunk of background-scan results. Existing
+    /// entries keep their scores; only the new paths need fuzzy scoring.
+    /// The selection stays on the same entry instead of jumping back to the
+    /// top — a chunk arriving is not a keystroke.
     pub fn appendEntries(self: *Picker, entries: []const Entry) !void {
         if (entries.len == 0) return;
-        const anchor: ?[]const u8 = if (self.selected < self.ranked.items.len)
-            self.entries.items[self.ranked.items[self.selected].index].text
+        const anchor: ?u32 = if (self.selected < self.ranked.items.len)
+            self.ranked.items[self.selected].index
         else
             null;
+        const first = self.entries.items.len;
+        const ranked_before = self.ranked.items.len;
         const arena = self.arena.allocator();
         for (entries) |entry| {
             try self.entries.append(self.allocator, .{
@@ -121,10 +122,17 @@ pub const Picker = struct {
                 .id = entry.id,
             });
         }
-        try self.refilter();
-        if (anchor) |text| {
+        for (self.entries.items[first..], first..) |entry, i| {
+            const score = self.scoreEntry(entry.text) orelse continue;
+            try self.ranked.append(self.allocator, .{ .index = @intCast(i), .score = score });
+        }
+        if (self.ranked.items.len == ranked_before) return;
+        if (!self.rankingQueryIsEmpty()) std.mem.sort(Ranked, self.ranked.items, {}, rankedLessThan);
+        self.selected = 0;
+        self.scroll = 0;
+        if (anchor) |index| {
             for (self.ranked.items, 0..) |ranked, i| {
-                if (std.mem.eql(u8, self.entries.items[ranked.index].text, text)) {
+                if (ranked.index == index) {
                     self.selected = i;
                     self.scrollToSelection();
                     return;
@@ -217,24 +225,39 @@ pub const Picker = struct {
         return self.ranked.items.len;
     }
 
+    fn scoreEntry(self: *const Picker, text: []const u8) ?fuzzy.Score {
+        return if (self.kind == .files or self.kind == .buffers)
+            fuzzy.scoreIgnoringQueryWhitespace(self.query.items, text)
+        else
+            fuzzy.score(self.query.items, text);
+    }
+
+    fn rankingQueryIsEmpty(self: *const Picker) bool {
+        if (self.kind != .files and self.kind != .buffers) return self.query.items.len == 0;
+        for (self.query.items) |ch| {
+            if (!std.ascii.isWhitespace(ch)) return false;
+        }
+        return true;
+    }
+
     fn refilter(self: *Picker) !void {
         self.ranked.clearRetainingCapacity();
         for (self.entries.items, 0..) |entry, i| {
-            const s = fuzzy.score(self.query.items, entry.text) orelse continue;
+            const s = self.scoreEntry(entry.text) orelse continue;
             try self.ranked.append(self.allocator, .{ .index = @intCast(i), .score = s });
         }
         // Highest score first; equal scores keep source order, so an unfiltered
         // list reads exactly as the caller built it.
-        std.mem.sort(Ranked, self.ranked.items, {}, struct {
-            fn lessThan(_: void, a: Ranked, b: Ranked) bool {
-                if (a.score != b.score) return a.score > b.score;
-                return a.index < b.index;
-            }
-        }.lessThan);
+        if (!self.rankingQueryIsEmpty()) std.mem.sort(Ranked, self.ranked.items, {}, rankedLessThan);
         self.selected = 0;
         self.scroll = 0;
     }
 };
+
+fn rankedLessThan(_: void, a: Ranked, b: Ranked) bool {
+    if (a.score != b.score) return a.score > b.score;
+    return a.index < b.index;
+}
 
 /// Directories a file picker must never walk into. `.git` alone holds more
 /// entries than the repository it belongs to.
@@ -247,8 +270,9 @@ const nitro_artifact_suffixes = [_][]const u8{
     ".nitro-wal.tmp-",
     ".nitro-tmp-",
 };
-/// Ceiling on a scan, so opening the picker in a home directory cannot hang.
-pub const max_files: usize = 20000;
+/// Safety ceiling for unusually large roots. esp-idf has over 32,000 source
+/// files, so a 20,000-path ceiling silently excluded its later directories.
+pub const max_files: usize = 65536;
 
 fn skipDir(name: []const u8) bool {
     if (name.len != 0 and name[0] == '.') return true;
@@ -1477,6 +1501,79 @@ test "appendEntries stably appends chunks, re-ranks the current query and keeps 
         try testing.expectEqual(want.index, got.index);
         try testing.expectEqual(want.score, got.score);
     }
+    try whole.insertText("o");
+    try picker.insertText("o");
+    try testing.expectEqual(whole.ranked.items.len, picker.ranked.items.len);
+    for (whole.ranked.items, picker.ranked.items) |want, got| {
+        try testing.expectEqual(want.index, got.index);
+        try testing.expectEqual(want.score, got.score);
+    }
+}
+
+test "opening during a scan includes both delivered and later chunks" {
+    const a = testing.allocator;
+    var scan = try FileScan.create(a, testing.io, ".", false);
+    defer scan.destroy();
+    scan.generation = 1;
+    try scan.results.push(.{ .generation = 1, .paths = try testChunk(a, &.{"components/a.c"}) });
+    _ = try scan.poll();
+    try testing.expect(!scan.complete());
+
+    var picker = Picker.init(a);
+    defer picker.deinit();
+    const first = [_]Entry{.{ .text = scan.paths()[0] }};
+    try picker.show(.files, &first);
+
+    try scan.results.push(.{ .generation = 1, .paths = try testChunk(a, &.{"examples/b.c"}) });
+    try scan.results.push(.{ .generation = 1, .paths = &.{}, .final = true });
+    const fresh = (try scan.poll()).?;
+    try testing.expect(scan.complete());
+    const later = [_]Entry{.{ .text = fresh[0] }};
+    try picker.appendEntries(&later);
+    try picker.insertText("examples/b.c");
+    try testing.expectEqual(@as(usize, 1), picker.matchCount());
+    try testing.expectEqualStrings("examples/b.c", picker.selectedEntry().?.text);
+    try picker.backspace();
+    try testing.expectEqual(@as(usize, 2), picker.entries.items.len);
+    try testing.expectEqualStrings("components/a.c", picker.entries.items[0].text);
+}
+
+test "file picker query spaces leave match order and streamed results unchanged" {
+    const entries = [_]Entry{
+        .{ .text = "src/hello-world.c" },
+        .{ .text = "src/hello world.c" },
+        .{ .text = "src/hello_world.c" },
+        .{ .text = "src/helicopter/world.c" },
+        .{ .text = "src/other.c" },
+    };
+    var compact = Picker.init(testing.allocator);
+    defer compact.deinit();
+    try compact.show(.files, &entries);
+    try compact.insertText("helworldc");
+
+    var spaced = Picker.init(testing.allocator);
+    defer spaced.deinit();
+    try spaced.showScanning();
+    try spaced.insertText("hel world c");
+    try spaced.appendEntries(entries[0..2]);
+    try spaced.appendEntries(entries[2..]);
+
+    try testing.expectEqual(compact.matchCount(), spaced.matchCount());
+    for (compact.ranked.items, spaced.ranked.items) |want, got| {
+        try testing.expectEqual(want.index, got.index);
+        try testing.expectEqual(want.score, got.score);
+    }
+    try testing.expectEqualStrings(compact.selectedEntry().?.text, spaced.selectedEntry().?.text);
+
+    var search = Picker.init(testing.allocator);
+    defer search.deinit();
+    try search.show(.search, &.{
+        .{ .text = "hello world c" },
+        .{ .text = "helloworldc" },
+    });
+    try search.insertText("hel world c");
+    try testing.expectEqual(@as(usize, 1), search.matchCount());
+    try testing.expectEqualStrings("hello world c", search.selectedEntry().?.text);
 }
 
 // --- shell-command pick-to-edit (M-U) ---------------------------------------

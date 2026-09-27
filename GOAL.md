@@ -3,6 +3,11 @@
 **One sentence:** a Linux-first, GPU-owned, AI-native code editor that makes Cursor look like software
 from 20 years ago — built bottom-up in Zig + SDL3 + raw platform GPU APIs, with every layer owned by us.
 
+## Delivery rule
+
+Completed project changes must be committed and pushed to the configured upstream branch, not
+left only in a local commit. See `AGENTS.md` rule 10 for the session workflow and failure reporting.
+
 ## Vision
 
 - An editor where **latency is the product**: every keystroke renders within the frame budget, every

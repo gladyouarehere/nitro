@@ -514,7 +514,7 @@ pub const Platform = struct {
     composition: Composition = .{},
     mouse_left_down: bool = false,
 
-    pub const PumpResult = struct { quit: bool, resized: bool };
+    pub const PumpResult = struct { quit: bool, resized: bool, display_changed: bool = false };
 
     /// SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS), a "nitro" RESIZABLE |
     /// HIGH_PIXEL_DENSITY window (logical `window_size`, default 1280x800; a
@@ -596,6 +596,11 @@ pub const Platform = struct {
         switch (ev.type) {
             c.SDL_EVENT_QUIT, c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => result.quit = true,
             c.SDL_EVENT_WINDOW_RESIZED, c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => result.resized = true,
+            c.SDL_EVENT_WINDOW_SHOWN,
+            c.SDL_EVENT_WINDOW_DISPLAY_CHANGED,
+            c.SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED,
+            c.SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED,
+            => result.display_changed = true,
             c.SDL_EVENT_KEY_DOWN => {
                 if (self.bindings_enabled and self.composition.text.len == 0) {
                     if (matchBinding(
@@ -642,6 +647,17 @@ pub const Platform = struct {
             },
             c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => {
                 if (ev.button.button == c.SDL_BUTTON_LEFT) {
+                    // The release position can be newer than the last motion
+                    // event, especially on a quick text-selection drag.
+                    // Deliver it while the runner still owns the drag.
+                    if (ev.type == c.SDL_EVENT_MOUSE_BUTTON_UP and self.mouse_left_down) {
+                        events.append(self.allocator, .{ .mouse_motion = .{
+                            .x = ev.button.x,
+                            .y = ev.button.y,
+                        } }) catch |err| {
+                            std.log.err("dropping final drag motion on allocation failure: {s}", .{@errorName(err)});
+                        };
+                    }
                     self.mouse_left_down = ev.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN;
                     events.append(self.allocator, if (ev.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN)
                         .{ .mouse_button_down = .{
@@ -710,7 +726,7 @@ pub const Platform = struct {
                 if (!c.SDL_WaitEventTimeout(&ev, @intCast(deadline - now))) break;
                 const before = events.items.len;
                 self.handleEvent(ev, events, text_buf, &result);
-                if (events.items.len != before or result.quit or result.resized) break;
+                if (events.items.len != before or result.quit or result.resized or result.display_changed) break;
             }
         }
         while (c.SDL_PollEvent(&ev)) {
@@ -1056,6 +1072,25 @@ test "insertTextEvent copies text bytes exactly" {
     try testing.expectEqualStrings("é", buf.items[0..e1.insert_text.len]);
     try testing.expectEqual(e1.insert_text.len + e2.insert_text.len, buf.items.len);
     try testing.expect(e1.insert_text.ptr != e2.insert_text.ptr);
+}
+
+test "mouse release delivers its final drag position before ending the drag" {
+    var platform = Platform{ .allocator = testing.allocator, .window_ptr = undefined, .mouse_left_down = true };
+    var events: std.ArrayList(harness.InputEvent) = .empty;
+    defer events.deinit(testing.allocator);
+    var text_buf: std.ArrayList(u8) = .empty;
+    defer text_buf.deinit(testing.allocator);
+    var result = Platform.PumpResult{ .quit = false, .resized = false };
+    var ev: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+    ev.button.type = c.SDL_EVENT_MOUSE_BUTTON_UP;
+    ev.button.button = c.SDL_BUTTON_LEFT;
+    ev.button.x = 120.5;
+    ev.button.y = 44.25;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 2), events.items.len);
+    try testing.expectEqual(harness.MousePoint{ .x = 120.5, .y = 44.25 }, events.items[0].mouse_motion);
+    try testing.expectEqual(@as(f32, 120.5), events.items[1].mouse_button_up.x);
+    try testing.expect(!platform.mouse_left_down);
 }
 
 test "user bindings win by mode and by later declaration" {

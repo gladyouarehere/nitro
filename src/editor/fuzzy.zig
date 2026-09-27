@@ -62,12 +62,22 @@ fn positionBonus(candidate: []const u8, index: usize) Score {
 /// Runs before the scoring pass, which is what keeps a large file list cheap
 /// — most candidates die here in one linear scan.
 pub fn matches(query: []const u8, candidate: []const u8) bool {
-    if (query.len == 0) return true;
-    var q: usize = 0;
+    return matchesQuery(false, query, candidate);
+}
+
+fn nextQueryIndex(comptime ignore_whitespace: bool, query: []const u8, start: usize) ?usize {
+    var index = start;
+    if (ignore_whitespace) {
+        while (index < query.len and std.ascii.isWhitespace(query[index])) : (index += 1) {}
+    }
+    return if (index < query.len) index else null;
+}
+
+fn matchesQuery(comptime ignore_whitespace: bool, query: []const u8, candidate: []const u8) bool {
+    var q = nextQueryIndex(ignore_whitespace, query, 0) orelse return true;
     for (candidate) |ch| {
         if (lower(ch) == lower(query[q])) {
-            q += 1;
-            if (q == query.len) return true;
+            q = nextQueryIndex(ignore_whitespace, query, q + 1) orelse return true;
         }
     }
     return false;
@@ -86,9 +96,20 @@ const bonus_basename: Score = 24;
 /// The better of the two wins, so a query that fits the file name outranks the
 /// same characters spread across the directories leading to it.
 pub fn score(query: []const u8, candidate: []const u8) ?Score {
+    return scoreQuery(false, query, candidate);
+}
+
+/// File and buffer pickers treat whitespace in the typed query as visual
+/// separators. The same non-space characters produce identical scores and
+/// ordering, without copying a compacted query on the input path.
+pub fn scoreIgnoringQueryWhitespace(query: []const u8, candidate: []const u8) ?Score {
+    return scoreQuery(true, query, candidate);
+}
+
+fn scoreQuery(comptime ignore_whitespace: bool, query: []const u8, candidate: []const u8) ?Score {
     // An empty query ranks everything equally, so the picker shows its list
     // in source order rather than sorted by path length.
-    if (query.len == 0) return 0;
+    if (nextQueryIndex(ignore_whitespace, query, 0) == null) return 0;
     // The length penalty is charged once, on the FULL path, whichever branch
     // wins — otherwise two files with the same name would tie no matter how
     // deeply one of them is buried.
@@ -99,8 +120,8 @@ pub fn score(query: []const u8, candidate: []const u8) ?Score {
         candidate[cut + 1 ..]
     else
         candidate;
-    const whole = scoreRun(query, candidate);
-    const in_name = if (scoreRun(query, basename)) |name| name + bonus_basename else null;
+    const whole = scoreRun(ignore_whitespace, query, candidate);
+    const in_name = if (scoreRun(ignore_whitespace, query, basename)) |name| name + bonus_basename else null;
     const best = if (whole) |w|
         (if (in_name) |n| @max(w, n) else w)
     else
@@ -108,9 +129,8 @@ pub fn score(query: []const u8, candidate: []const u8) ?Score {
     return best - penalty;
 }
 
-fn scoreRun(query: []const u8, candidate: []const u8) ?Score {
-    if (query.len == 0) return 0;
-    if (!matches(query, candidate)) return null;
+fn scoreRun(comptime ignore_whitespace: bool, query: []const u8, candidate: []const u8) ?Score {
+    if (!matchesQuery(ignore_whitespace, query, candidate)) return null;
 
     const text = candidate[0..@min(candidate.len, max_scored_len)];
     // Dynamic programming over (query character, candidate position), keeping
@@ -120,7 +140,9 @@ fn scoreRun(query: []const u8, candidate: []const u8) ?Score {
     var current: [max_scored_len]Score = undefined;
     const unreachable_score: Score = std.math.minInt(Score) / 4;
 
-    for (0..query.len) |qi| {
+    var qi = nextQueryIndex(ignore_whitespace, query, 0) orelse return 0;
+    var ordinal: usize = 0;
+    while (true) {
         const qc = lower(query[qi]);
         var best_so_far: Score = unreachable_score;
         var gap: Score = 0;
@@ -128,13 +150,13 @@ fn scoreRun(query: []const u8, candidate: []const u8) ?Score {
             // Best score of the previous query character ending strictly
             // before j, with the gap penalty for skipping to here.
             if (j > 0) {
-                const prior = if (qi == 0) @as(Score, 0) else previous[j - 1];
+                const prior = if (ordinal == 0) @as(Score, 0) else previous[j - 1];
                 if (prior > unreachable_score) {
                     const carried = prior + gap;
                     if (carried > best_so_far) best_so_far = carried;
                 }
                 gap = if (gap == 0) penalty_gap_start else @max(gap + penalty_gap_extend, -16);
-            } else if (qi != 0) {
+            } else if (ordinal != 0) {
                 // A later query character cannot match at position 0.
                 current[j] = unreachable_score;
                 continue;
@@ -144,8 +166,8 @@ fn scoreRun(query: []const u8, candidate: []const u8) ?Score {
                 current[j] = unreachable_score;
                 continue;
             }
-            var cell: Score = if (qi == 0 and j == 0) 0 else best_so_far;
-            if (qi == 0 and j > 0 and cell < 0) cell = 0; // the first character may start anywhere
+            var cell: Score = if (ordinal == 0 and j == 0) 0 else best_so_far;
+            if (ordinal == 0 and j > 0 and cell < 0) cell = 0; // the first character may start anywhere
             if (cell <= unreachable_score) {
                 current[j] = unreachable_score;
                 continue;
@@ -153,7 +175,7 @@ fn scoreRun(query: []const u8, candidate: []const u8) ?Score {
             cell += score_match + positionBonus(text, j);
             if (ch == query[qi]) cell += bonus_case;
             // Consecutive: the previous query character matched at j-1.
-            if (qi > 0 and j > 0 and previous[j - 1] > unreachable_score) {
+            if (ordinal > 0 and j > 0 and previous[j - 1] > unreachable_score) {
                 const linked = previous[j - 1] + score_match + bonus_consecutive +
                     positionBonus(text, j) + (if (ch == query[qi]) bonus_case else 0);
                 if (linked > cell) cell = linked;
@@ -162,6 +184,8 @@ fn scoreRun(query: []const u8, candidate: []const u8) ?Score {
             gap = 0; // a match resets the gap run
         }
         @memcpy(previous[0..text.len], current[0..text.len]);
+        ordinal += 1;
+        qi = nextQueryIndex(ignore_whitespace, query, qi + 1) orelse break;
     }
 
     var best: Score = unreachable_score;
@@ -180,6 +204,23 @@ test "subsequence matching is case-insensitive and order-preserving" {
     // Order matters: the characters must appear in the query's order.
     try testing.expect(!matches("cv", "vector.cpp"));
     try testing.expect(!matches("vecx", "vector.cpp"));
+}
+
+test "query whitespace can be ignored without changing fuzzy scores" {
+    const candidates = [_][]const u8{
+        "src/hello-world.c",
+        "src/hello world.c",
+        "src/hello_world.c",
+        "src/helicopter/world.c",
+        "src/other.c",
+    };
+    for (candidates) |candidate| {
+        const compact = score("helworldc", candidate);
+        try testing.expectEqual(compact, scoreIgnoringQueryWhitespace("hel world c", candidate));
+        try testing.expectEqual(compact, scoreIgnoringQueryWhitespace("  hel\t world  c ", candidate));
+    }
+    try testing.expectEqual(@as(?Score, 0), scoreIgnoringQueryWhitespace(" \t\n", "anything"));
+    try testing.expectEqual(@as(?Score, null), score("hel world c", "hello-world.c"));
 }
 
 test "the example from the request: ve.c finds vector.cpp" {

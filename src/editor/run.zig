@@ -1869,6 +1869,14 @@ pub fn animationDeltaSeconds(previous_ns: u64, current_ns: u64) f32 {
     return @min(elapsed, spring_mod.Spring.max_dt_seconds);
 }
 
+/// A wheel arriving after an idle wait is new motion. The elapsed idle time
+/// belongs to the old, settled frame and must not advance the new scroll by
+/// tens of milliseconds before its first presentation.
+pub fn scrollAnimationDeltaSeconds(frame_dt: f32, wheel_input: bool, refresh_hz: f32) f32 {
+    if (!wheel_input or !std.math.isFinite(refresh_hz) or refresh_hz <= 0) return frame_dt;
+    return @min(frame_dt, 1.0 / refresh_hz);
+}
+
 /// Cursor-follow policy for the discrete target row: if `cursor_line` is
 /// outside [scroll_top, scroll_top + lines_on_screen), move the target so it
 /// sits `margin` lines from the crossed edge; always clamp it to
@@ -1912,12 +1920,12 @@ pub fn wheelScrollTarget(current_px: f32, wheel_y: f32, line_h_px: f32, content_
     return std.math.clamp(current_px - wheel_y * line_h_px * 3.0, 0.0, max_scroll);
 }
 
-/// Mouse hit-testing counterpart to the renderer's codepoint walk. The
-/// returned offset is always a UTF-8 boundary and chooses the nearest side of
-/// each glyph advance, so clicking the left half of a character places the
-/// caret before it and the right half places it after it.
-pub fn byteOffsetAtX(font: *outline_mod.Font, line: []const u8, x: f32) !usize {
-    if (!std.math.isFinite(x) or x <= 0) return 0;
+/// A click uses the nearest caret edge; a drag can use the boundaries of the
+/// character under the press so its right half does not silently skip it.
+pub const MouseTextHit = struct { caret: usize, cell_start: usize, cell_end: usize };
+
+pub fn byteHitAtX(font: *outline_mod.Font, line: []const u8, x: f32) !MouseTextHit {
+    if (!std.math.isFinite(x) or x <= 0) return .{ .caret = 0, .cell_start = 0, .cell_end = 0 };
     var byte: usize = 0;
     var pen: f32 = 0;
     var column: usize = 0;
@@ -1926,19 +1934,39 @@ pub fn byteOffsetAtX(font: *outline_mod.Font, line: []const u8, x: f32) !usize {
         const end = @min(line.len, byte + width);
         const cp = std.unicode.utf8Decode(line[byte..end]) catch 0xFFFD;
         const glyph = try shape.nextGlyph(font, cp, &column);
-        if (x < pen + glyph.advance * 0.5) return byte;
+        if (x < pen + glyph.advance) return .{
+            .caret = if (x < pen + glyph.advance * 0.5) byte else end,
+            .cell_start = byte,
+            .cell_end = end,
+        };
         pen += glyph.advance;
         byte = end;
     }
-    return line.len;
+    return .{ .caret = line.len, .cell_start = line.len, .cell_end = line.len };
+}
+
+pub fn byteOffsetAtX(font: *outline_mod.Font, line: []const u8, x: f32) !usize {
+    return (try byteHitAtX(font, line, x)).caret;
 }
 
 /// SDL mouse coordinates are logical pixels; the document origin is already
 /// in drawable pixels. Restore the pane font before measuring (the last draw
 /// may have left the shared font at the status bar or popup size).
-fn documentByteAtMouseX(font: *outline_mod.Font, font_px: f32, line: []const u8, mouse_x: f32, display_scale: f32, left_px: f32) !usize {
+fn documentHitAtMouseX(font: *outline_mod.Font, font_px: f32, line: []const u8, mouse_x: f32, display_scale: f32, left_px: f32) !MouseTextHit {
     font.setPixelHeight(font_px);
-    return byteOffsetAtX(font, line, mouse_x * display_scale - left_px);
+    return byteHitAtX(font, line, mouse_x * display_scale - left_px);
+}
+
+fn documentByteAtMouseX(font: *outline_mod.Font, font_px: f32, line: []const u8, mouse_x: f32, display_scale: f32, left_px: f32) !usize {
+    return (try documentHitAtMouseX(font, font_px, line, mouse_x, display_scale, left_px)).caret;
+}
+
+pub fn mouseDragThresholdPassed(press: harness_mod.MousePoint, current: harness_mod.MousePoint) bool {
+    return @abs(current.x - press.x) >= 3 or @abs(current.y - press.y) >= 3;
+}
+
+pub fn mouseDragAnchor(start: usize, end: usize, press: harness_mod.MousePoint, press_line: usize, current: harness_mod.MousePoint, current_line: usize) usize {
+    return if (current_line > press_line or (current_line == press_line and current.x >= press.x)) start else end;
 }
 
 /// Convert drawable-pixel mouse y to a document line below `top_px`. Content
@@ -4502,15 +4530,15 @@ fn restartTreeRefresh(
     refresh_active.* = true;
 }
 
-/// Display refresh for the photon estimate; falls back to 60 Hz when the
-/// display mode is unavailable or reports 0.
-fn displayRefreshHz(p: *const platform_mod.Platform) f32 {
+/// Current display refresh for frame pacing and the photon estimate. The
+/// window may have no output yet while it is first being mapped.
+fn displayRefreshHz(p: *const platform_mod.Platform) ?f32 {
     const win = sdlWindow(p);
     const display_id = platform_mod.c.SDL_GetDisplayForWindow(win);
     const mode = platform_mod.c.SDL_GetCurrentDisplayMode(display_id) orelse
-        return default_refresh_hz;
+        return null;
     if (mode.*.refresh_rate > 0) return mode.*.refresh_rate;
-    return default_refresh_hz;
+    return null;
 }
 
 /// Window coordinates per drawable pixel: SDL_SetTextInputArea takes window
@@ -4954,7 +4982,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var script_cursor: usize = 0;
 
     // -- per-session state -------------------------------------------------
-    const vsync_hz = displayRefreshHz(&platform);
+    var vsync_hz = displayRefreshHz(&platform) orelse default_refresh_hz;
     var scroll_top: usize = 0;
     var scroll_spring = spring_mod.Spring.init(0, .{});
     // Wheel input owns a fractional pixel target. `scroll_top` remains the
@@ -4964,7 +4992,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var follow_cursor = true;
     var mouse_drag_active = false;
     var mouse_drag_moved = false;
-    var mouse_anchor_offset: usize = 0;
+    var mouse_anchor_start: usize = 0;
+    var mouse_anchor_end: usize = 0;
+    var mouse_press: harness_mod.MousePoint = .{ .x = 0, .y = 0 };
+    var mouse_press_line: usize = 0;
+    var mouse_drag_initial_mode: modal_mod.Mode = .normal;
     var tree_resize_drag = false;
     var tree_resize_offset: f32 = 0;
     var cursor_x_spring = spring_mod.Spring.init(0, .{});
@@ -5419,6 +5451,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         platform.binding_mode = if (modal.enabled) @tagName(modal.mode) else "insert";
         platform.binding_language = if (active_language) |language| language.name else "plain_text";
         const pumped = platform.pump(&events, &text_buf);
+        // The first query can precede the window's Wayland output assignment.
+        // Requery when SDL tells us it was shown or its display/mode changed.
+        // No display-mode query runs on ordinary animation frames.
+        if (pumped.display_changed) {
+            if (displayRefreshHz(&platform)) |observed_hz| {
+                if (observed_hz != vsync_hz) {
+                    vsync_hz = observed_hz;
+                    next_frame_target_ns = 0;
+                }
+            }
+        }
         var quit_requested = pumped.quit;
         const appended = events.items.len - pre;
         if (appended > 0) {
@@ -5431,6 +5474,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             meter.onInputProcessed(appended, input_process_start_ns);
         }
         var manual_completion = false;
+        var wheel_input_this_frame = false;
         var event_index = pre;
         while (event_index < events.items.len) : (event_index += 1) {
             // A structure-aware edit must see all earlier events from this
@@ -5466,17 +5510,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 switch (viewports.at(px, py)) {
                     .tree => {
+                        wheel_input_this_frame = true;
                         const row_h = tree_style.rowHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
                         const list = treeListRect(size, chrome_layout_font_px, metrics_shown, terminal.isVisible(), file_tree_width_px, paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
                         workspace_slots[active_workspace].tree_scroll.wheel(wheel.y, row_h, @as(f32, @floatFromInt(file_tree.visibleChildCount())) * row_h, list.h);
                         file_tree.hovered_row = null;
                     },
                     .terminal => if (terminal.activeTab()) |tab| {
+                        wheel_input_this_frame = true;
                         const row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px));
                         // This viewport follows the newest output at distance zero.
                         tab.scroll.wheel(-wheel.y, row_h, @as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, terminal_height - 8);
                     },
                     .chat => {
+                        wheel_input_this_frame = true;
                         const row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .chat, initial_font_px));
                         const columns = chatColumns(paneFontPx(&workspace_slots[active_workspace], .chat, initial_font_px));
                         workspace_slots[active_workspace].chat_scroll.wheel(wheel.y, row_h, @as(f32, @floatFromInt(chatRowCount(&agent, columns))) * row_h, @max(0, viewports.chat.?.h - if (agent_prompt_open) row_h + 6 else @as(f32, 0)));
@@ -5490,10 +5537,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         lsp_completion.select(selected);
                     },
                     .document => {
+                        wheel_input_this_frame = true;
                         if (document_mod.kind(open_path) == .pdf or h.editor().markdown_preview) {
+                            surface_scroll.tuneWheelSpring(&document_spring, wheel.y);
+                            surface_scroll.tuneWheelSpring(&document_x_spring, wheel.x);
                             h.editor().document_scroll = std.math.clamp(h.editor().document_scroll - wheel.y * lineHeight(layout_font_px) * 3, 0, @max(0, document_height - viewports.document.h));
                             h.editor().document_scroll_x = std.math.clamp(h.editor().document_scroll_x - wheel.x * lineHeight(layout_font_px) * 3, 0, document_max_horizontal);
                         } else {
+                            surface_scroll.tuneWheelSpring(&scroll_spring, wheel.y);
                             scroll_target_px = wheelScrollTarget(scroll_target_px, wheel.y, lineHeight(layout_font_px), viewports.document.h, h.display().lines.len);
                             scroll_top = @intFromFloat(@floor(scroll_target_px / lineHeight(layout_font_px)));
                             follow_cursor = false;
@@ -6884,12 +6935,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         current_content_h,
                         current_top,
                     ) orelse continue;
-                    const offset = current_display.line_offsets[line] +
-                        try documentByteAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line], mouse.x, scale, doc_left);
+                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line], mouse.x, scale, doc_left);
+                    const offset = current_display.line_offsets[line] + hit.caret;
                     try h.editor().cursorTo(offset);
                     h.editor().clearSelection();
                     try h.refreshDisplay();
-                    mouse_anchor_offset = offset;
+                    mouse_anchor_start = current_display.line_offsets[line] + hit.cell_start;
+                    mouse_anchor_end = current_display.line_offsets[line] + hit.cell_end;
+                    mouse_press = .{ .x = mouse.x, .y = mouse.y };
+                    mouse_press_line = line;
+                    mouse_drag_initial_mode = modal.mode;
                     mouse_drag_active = true;
                     mouse_drag_moved = false;
                     visual_span = null;
@@ -6955,14 +7010,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         current_content_h,
                         current_top,
                     ) orelse continue;
-                    const offset = current_display.line_offsets[line] +
-                        try documentByteAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line], mouse.x, scale, doc_left);
-                    if (offset != h.editor().cursor) {
-                        if (!mouse_drag_moved) {
-                            h.editor().setSelectionAnchor(mouse_anchor_offset);
-                            mouse_drag_moved = true;
-                            if (modal.enabled) modal.mode = .visual;
+                    const current: harness_mod.MousePoint = .{ .x = mouse.x, .y = mouse.y };
+                    if (!mouse_drag_moved and !mouseDragThresholdPassed(mouse_press, current)) continue;
+                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line], mouse.x, scale, doc_left);
+                    const offset = current_display.line_offsets[line] + hit.caret;
+                    const anchor = mouseDragAnchor(mouse_anchor_start, mouse_anchor_end, mouse_press, mouse_press_line, current, line);
+                    if (offset == anchor) {
+                        if (mouse_drag_moved and (h.editor().selection_anchor != null or h.editor().cursor != offset)) {
+                            h.editor().clearSelection();
+                            try h.editor().cursorTo(offset);
+                            try h.refreshDisplay();
+                            visual_span = null;
                         }
+                    } else if (h.editor().selection_anchor != anchor or h.editor().cursor != offset) {
+                        h.editor().setSelectionAnchor(anchor);
+                        mouse_drag_moved = true;
+                        if (modal.enabled) modal.mode = .visual;
                         try h.editor().cursorTo(offset);
                         try h.refreshDisplay();
                         visual_span = null;
@@ -6970,6 +7033,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 },
                 .mouse_button_up => |mouse| {
                     if (mouse.button == platform_mod.c.SDL_BUTTON_LEFT) {
+                        if (mouse_drag_active and mouse_drag_moved and h.editor().selectionRange() == null and modal.enabled) {
+                            modal.mode = mouse_drag_initial_mode;
+                        }
                         mouse_drag_active = false;
                         tree_resize_drag = false;
                         if (status_select_drag) {
@@ -7036,19 +7102,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     // flight or a completed cache is never restarted — the
                     // old synchronous cache's semantics.
                     scan.retry();
-                    if (scan.complete()) {
-                        // Temporary: `show` copies what it keeps.
-                        const paths = scan.paths();
-                        const entries = try allocator.alloc(picker_mod.Entry, paths.len);
-                        defer allocator.free(entries);
-                        for (paths, 0..) |path, i| entries[i] = .{ .text = path };
-                        try picker.show(.files, entries);
-                    } else {
-                        // Still scanning (or failed): open empty and let the
-                        // count slot carry the scan status while `poll`
-                        // streams the cache in.
-                        try picker.showScanning();
-                    }
+                    // Show every path already delivered, even if the worker
+                    // has not reached its final marker yet. Later chunks
+                    // append below, so opening mid-scan cannot lose a prefix.
+                    const paths = scan.paths();
+                    const entries = try allocator.alloc(picker_mod.Entry, paths.len);
+                    defer allocator.free(entries);
+                    for (paths, 0..) |path, i| entries[i] = .{ .text = path };
+                    try picker.show(.files, entries);
                 },
                 .run_shell_command => {
                     find.close();
@@ -8532,16 +8593,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
 
         // -- 3.2 background picker scan -------------------------------------
         // Drain whatever the worker merged this frame and append it to the
-        // picker (harmless while it is closed: `show` rebuilds the list on
-        // open, and an open picker re-ranks around its current query and
-        // re-anchored selection). Every frame, so the cache fills while the
-        // user works.
+        // picker only while it is open. `show` copies the merged cache on
+        // open, so a closed picker must not duplicate and rank every chunk
+        // on the frame thread while the user works elsewhere.
         if (try scan.poll()) |fresh| {
             // The scanner owns the file-picker cache. A buffer or command
             // picker may be open at the same time the worker finishes a
             // chunk; feeding those paths into it would make M-w display files
             // and could later treat a file entry id as a buffer index.
-            if (picker.kind == .files) {
+            if (picker.open and picker.kind == .files) {
                 const entries = try arena.alloc(picker_mod.Entry, fresh.len);
                 for (fresh, 0..) |path, i| {
                     entries[i] = .{ .text = path };
@@ -9068,25 +9128,26 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             !agent_prompt_open and !close_prompt_open;
 
         const tree_row_h = tree_style.rowHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
+        const scroll_animation_dt = scrollAnimationDeltaSeconds(animation_dt, wheel_input_this_frame, vsync_hz);
         const tree_list = treeListRect(px_size, chrome_layout_font_px, metrics_shown, terminal.isVisible(), file_tree_width_px, paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
         workspace_slots[active_workspace].tree_scroll.clamp(@as(f32, @floatFromInt(file_tree.visibleChildCount())) * tree_row_h, tree_list.h);
-        workspace_slots[active_workspace].tree_scroll.step(animation_dt);
+        workspace_slots[active_workspace].tree_scroll.step(scroll_animation_dt);
         const chat_row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .chat, initial_font_px));
         workspace_slots[active_workspace].chat_scroll.clamp(@as(f32, @floatFromInt(chatRowCount(&agent, chatColumns(paneFontPx(&workspace_slots[active_workspace], .chat, initial_font_px))))) * chat_row_h, @max(0, content_h_px - if (agent_prompt_open) chat_row_h + 6 else @as(f32, 0)));
-        workspace_slots[active_workspace].chat_scroll.step(animation_dt);
+        workspace_slots[active_workspace].chat_scroll.step(scroll_animation_dt);
         if (terminal.isVisible()) if (terminal.activeTab()) |tab| {
             const row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px));
             tab.scroll.clamp(@as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, 176);
-            tab.scroll.step(animation_dt);
+            tab.scroll.step(scroll_animation_dt);
         };
         document_x_spring.retarget(h.editor().document_scroll_x);
-        document_x_spring.step(animation_dt);
+        document_x_spring.step(scroll_animation_dt);
         document_spring.retarget(h.editor().document_scroll);
-        document_spring.step(animation_dt);
+        document_spring.step(scroll_animation_dt);
         scroll_spring.retarget(scroll_y_target);
         cursor_x_spring.retarget(cursor_x_target);
         cursor_y_spring.retarget(cursor_y_target);
-        scroll_spring.step(animation_dt);
+        scroll_spring.step(scroll_animation_dt);
         cursor_x_spring.step(animation_dt);
         cursor_y_spring.step(animation_dt);
         animator.step(animation_dt);
@@ -11251,6 +11312,7 @@ test "a running server is reused for its own language and replaced otherwise" {
 }
 
 test "frame pacing holds one refresh period per frame and never banks a debt" {
+    try testing.expectEqual(@as(u64, 4_166_666), refreshPeriodNs(240));
     try testing.expectEqual(@as(u64, 8_333_333), refreshPeriodNs(120));
     try testing.expectEqual(@as(u64, 16_666_666), refreshPeriodNs(60));
     // An unusable refresh rate disables pacing rather than inventing one.
@@ -12117,6 +12179,12 @@ test "animationDeltaSeconds rejects reversed time and caps stalls" {
     );
 }
 
+test "new wheel motion cannot consume an idle interval before its first frame" {
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 240.0), scrollAnimationDeltaSeconds(0.25, true, 240), 0.000001);
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 60.0), scrollAnimationDeltaSeconds(0.25, true, 60), 0.000001);
+    try testing.expectEqual(@as(f32, 0.25), scrollAnimationDeltaSeconds(0.25, false, 240));
+}
+
 test "renderedCaret adds content origin and subtracts animated scroll" {
     try testing.expectEqual(
         CaretPoint{ .x = 20.5, .y = 205.5 },
@@ -12789,6 +12857,13 @@ test "mouse columns match rendered glyph advances across HiDPI and pane zoom" {
                     try testing.expectEqual(byte, try documentByteAtMouseX(&font, pane_px, line, (pen + p.glyph.advance * 0.25) / display_scale, display_scale, left));
                     font.setPixelHeight(20);
                     try testing.expectEqual(next, try documentByteAtMouseX(&font, pane_px, line, (pen + p.glyph.advance * 0.75) / display_scale, display_scale, left));
+                    const press = harness_mod.MousePoint{ .x = (pen + p.glyph.advance * 0.75) / display_scale, .y = 100 };
+                    const hit = try documentHitAtMouseX(&font, pane_px, line, press.x, display_scale, left);
+                    try testing.expectEqual(next, hit.caret);
+                    try testing.expectEqual(byte, hit.cell_start);
+                    try testing.expectEqual(next, hit.cell_end);
+                    try testing.expectEqual(byte, mouseDragAnchor(hit.cell_start, hit.cell_end, press, 0, .{ .x = press.x + 4, .y = 100 }, 0));
+                    try testing.expectEqual(next, mouseDragAnchor(hit.cell_start, hit.cell_end, press, 1, .{ .x = press.x + 4, .y = 96 }, 0));
                     byte = next;
                 }
                 try testing.expectEqual(@as(usize, 0), try documentByteAtMouseX(&font, pane_px, line, (left - 1) / display_scale, display_scale, left));
@@ -12796,6 +12871,13 @@ test "mouse columns match rendered glyph advances across HiDPI and pane zoom" {
             }
         }
     }
+}
+
+test "tiny pointer jitter leaves a click alone before drag selection begins" {
+    const press = harness_mod.MousePoint{ .x = 100, .y = 200 };
+    try testing.expect(!mouseDragThresholdPassed(press, .{ .x = 102.9, .y = 198 }));
+    try testing.expect(mouseDragThresholdPassed(press, .{ .x = 103, .y = 200 }));
+    try testing.expect(mouseDragThresholdPassed(press, .{ .x = 100, .y = 197 }));
 }
 
 test "currentLineRange targets the cursor's line, excluding its newline" {

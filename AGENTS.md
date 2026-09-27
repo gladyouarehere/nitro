@@ -42,6 +42,10 @@ every layer owned by us. Full context: **GOAL.md** (what to build, why, decision
    allocates on the frame path or regresses p99 input-to-photon must not be marked done.
 8. If you add or change build/dev commands, update the **Commands** section below.
 9. If you restructure the repo or these docs, update **Repo layout** below and this rule list.
+10. **Commit and push every completed work session.** After verification, commit the session's
+    project changes and push every resulting commit to its configured upstream branch. Never
+    leave a completed commit only in the local repository. If a push fails, record the local
+    commit hash and exact blocker in `PROGRESS.md` and tell the user; retry when the blocker clears.
 
 ## Commands
 
@@ -152,7 +156,10 @@ active workspace;
 Meta+Q opens the fuzzy file picker and Alt+X (M-x) the command palette — inside
 either, Ctrl+P/Ctrl+N and the arrows move the selection, Enter accepts, Escape
 closes. In the file picker, Enter on a non-empty query with no existing match
-creates that filename and opens the empty file. Language-server completions open automatically after
+creates that filename and opens the empty file. Spaces in M-q and M-w queries
+are ignored for fuzzy matching, so `helworldc` and `hel world c` rank files
+identically; the typed query remains visible and is used unchanged for new
+filenames. Language-server completions open automatically after
 100ms of typing silence (Python waits for Pyright's first analysis result); Ctrl+Space requests one
 immediately. Suggestions use the file picker's subsequence fuzzy ranking, with LSP semantic order
 breaking near ties, so `sip` can find `SaveIfPositive` while locals and in-scope symbols stay favored.
