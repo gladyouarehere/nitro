@@ -1000,6 +1000,13 @@
 
 ## Log
 
+## 2026-09-28 — Investigate reported startup failure
+- Phase: 6 — Goal: editor startup regression investigation
+- Did: inspected the latest picker rendering change and checked both local and system launchers. The initial run inside the restricted command environment could not access a video device; with desktop access, both the captured-frame launch and normal no-argument launch initialized SDL on Wayland, accepted the Vulkan GPU, and rendered successfully. The failure was not reproduced.
+- Changed/deleted: added this investigation note to `PROGRESS.md`; no source files changed or deleted.
+- Verified: `./zig-out/bin/nitro run --frames 20 --capture /tmp/nitro-startup-repro.png` exited 0 and rendered the editor; `timeout --signal=TERM 4s ./zig-out/bin/nitro` stayed open until the expected timeout (124), rendering 9 frames and 461 idle frames; local and installed binaries have matching SHA-256 `e3cfcb02d647588fd34278ecef4296562e277c1e2bc0f659fa6b7cc4506790`.
+- Notes/deviations: the new picker drawing path only runs while a picker is visible. No crash dump was available in the restricted environment. Need the user's launch command and any terminal output if the failure persists.
+
 ## 2026-09-28 — Keep picker text inside the panel
 - Phase: 6 — Goal: fuzzy file picker on M-q (long-result presentation)
 - Did: constrained picker text to its inset; long file paths keep the basename and shorten the directory prefix with an ellipsis and separator, while non-file labels truncate with an ellipsis. Right-aligned details reserve their own space, and long queries scroll their rendered origin so the caret stays visible beside the count without changing the typed query.
