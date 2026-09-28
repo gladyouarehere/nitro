@@ -1,0 +1,8 @@
+[package]
+name = "nitro-lsp-fixtures"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "bad"
+path = "bad.rs"

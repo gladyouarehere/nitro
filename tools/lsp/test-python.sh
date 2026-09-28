@@ -23,7 +23,7 @@ export PATH="$PWD/tools/lsp/node_modules/.bin:$managed_bin:$PATH"
 
 test_dir=$(mktemp -d /tmp/nitro-python-test-suite.XXXXXX)
 trap 'rm -rf "$test_dir"' EXIT
-zig build -Doptimize=ReleaseFast \
+zig build -Doptimize=ReleaseFast -Dsystem-install=false \
   --cache-dir "$test_dir/zig-local" \
   --global-cache-dir "$test_dir/zig-global" || exit 1
 

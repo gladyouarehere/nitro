@@ -74,8 +74,8 @@ readonly -a PKGS_DEV=(
 )
 
 # Language servers and formatters nitro configures that come from the distro.
-# The npm-based servers are pinned by tools/lsp/package-lock.json and installed
-# below. shellcheck is what bash-language-server uses for diagnostics.
+# The npm-based servers and Zig-compatible ZLS are pinned by tools/lsp/install.sh
+# and installed below. shellcheck is what bash-language-server uses for diagnostics.
 readonly -a PKGS_LSP=(
   clang
   curl
@@ -85,7 +85,6 @@ readonly -a PKGS_LSP=(
   python-black
   ruff
   shellcheck
-  zls
   gopls
   rust
   rust-analyzer

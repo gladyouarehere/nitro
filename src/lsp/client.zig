@@ -446,9 +446,12 @@ pub const Worker = struct {
                 },
                 .initialize => |p| {
                     defer self.gpa.free(p.root_uri);
+                    const folder = .{ .uri = p.root_uri, .name = p.root_uri };
+                    const workspace_folders = [_]@TypeOf(folder){folder};
                     const body = try protocol.encodeRequest(self.gpa, p.id, "initialize", .{
                         .processId = null,
                         .rootUri = p.root_uri,
+                        .workspaceFolders = workspace_folders,
                         .capabilities = protocol.client_capabilities,
                     });
                     // Tracked like any request so its response correlates.
@@ -465,7 +468,9 @@ pub const Worker = struct {
                     try self.send(body);
                 },
                 .initialized => {
-                    const body = try protocol.encodeNotification(self.gpa, "initialized", .{});
+                    // Zig 0.16 stringifies an empty anonymous struct as [];
+                    // LSP requires the initialized params to be an object.
+                    const body = try protocol.encodeNotification(self.gpa, "initialized", std.json.Value{ .object = .empty });
                     try self.send(body);
                 },
                 .did_open => |p| {
@@ -521,11 +526,11 @@ pub const Worker = struct {
                     try self.send(body);
                 },
                 .shutdown => |p| {
-                    const body = try protocol.encodeRequest(self.gpa, p.id, "shutdown", .{});
+                    const body = try protocol.encodeRequest(self.gpa, p.id, "shutdown", std.json.Value{ .object = .empty });
                     try self.send(body);
                 },
                 .exit => {
-                    const body = try protocol.encodeNotification(self.gpa, "exit", .{});
+                    const body = try protocol.encodeNotification(self.gpa, "exit", std.json.Value{ .object = .empty });
                     try self.send(body);
                 },
             }

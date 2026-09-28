@@ -136,11 +136,14 @@ is installed with the complete language tool set but is not consumed by Python.
 
 `./install_arch_packages.sh` installs language support as part of its default
 contract, rather than behind opt-in flags. Distro packages provide `clangd` and
-`clang-format`, Ruff and Black, `zls`, `rust-analyzer` and `rustfmt`, `gopls`,
+`clang-format`, Ruff and Black, `rust-analyzer` and `rustfmt`, `gopls`,
 `lua-language-server`, ShellCheck, Node/npm, and the dynamic tree-sitter grammar
 packages used by the shipped language table. The pinned npm lock installs
 Pyright, TypeScript/JavaScript, JSON, HTML, CSS, YAML, and Bash servers under
 `~/.local/share/nitro/lsp`.
+ZLS 0.16.0 is installed there from the official Linux x86_64 release archive
+(SHA-256 `ded6d562a0b86ee878b1ddf70ffab2797ce3cdca3b02d6077548f9d56dff96b6`)
+to match the pinned Zig 0.16.0 toolchain.
 
 Babashka 1.13.220 is installed from its official static release archive
 (SHA-256 `eb3edd128276f0b6fbdefcb18dc7d42652a95ea409a81b34f08e36b8ac3cbc3c`).

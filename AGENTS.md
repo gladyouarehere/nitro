@@ -65,6 +65,7 @@ Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without in
 zig build                        # local editor + sidecar; native Linux also installs to /usr/local (sudo if needed)
 zig build -Doptimize=ReleaseFast # release; same native Linux system installation
 zig build -Dsystem-install=false # local artifacts only
+./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar ~/.local # install latest build for this user without sudo
 zig build --prefix /tmp/nitro-stage # custom prefixes disable automatic system installation
 zig build test-install           # installer integration checks in a disposable prefix; no sudo
 zig build test                   # unit tests (use --summary all — silent on success); NOTE: leaves zig-out/bin empty
@@ -106,7 +107,7 @@ tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual re
 ./zig-out/bin/nitro login openrouter|chatgpt|claude    # browser OAuth; stores a mode-0600 credential in ~/.config/nitro/auth.json
 ./zig-out/bin/nitro logout openrouter|chatgpt|claude   # remove one browser-login credential
 ./zig-out/bin/nitro auth                              # show browser-login status without exposing tokens
-./tools/lsp/install.sh                           # install the pinned npm language servers into ~/.local/share/nitro/lsp
+./tools/lsp/install.sh                           # install pinned npm servers and Zig-compatible ZLS into ~/.local/share/nitro/lsp
 ./tools/languages/install.sh                     # install pinned Babashka + Chez into ~/.local/share/nitro/languages
 ./tools/lsp/test.sh [--download] [--strict]      # every configured server against a fixture; SKIP for ones not installed
 ./tools/lsp/test-python.sh [--download] [--strict] # Python syntax/semantic diagnostics, hover, and save-time formatting

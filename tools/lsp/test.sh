@@ -16,7 +16,7 @@ done
 
 managed_bin="${XDG_DATA_HOME:-$HOME/.local/share}/nitro/lsp/node_modules/.bin"
 export PATH="$PWD/tools/lsp/node_modules/.bin:$managed_bin:$PATH"
-zig build -Doptimize=ReleaseFast || exit 1
+zig build -Doptimize=ReleaseFast -Dsystem-install=false || exit 1
 
 # fixture : server binary the language table asks for : feature to verify.
 checks=(
@@ -39,7 +39,7 @@ checks=(
   "bad.cpp:clangd:diagnostics"
   "bad.zig:zls:diagnostics"
   "bad.rs:rust-analyzer:diagnostics"
-  "bad.go:gopls:diagnostics"
+  "go/bad.go:gopls:diagnostics"
   "bad.lua:lua-language-server:diagnostics"
 )
 # bash-language-server only lints through shellcheck; without it, hover is the

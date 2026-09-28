@@ -19,10 +19,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, expect_di
     defer allocator.free(uri);
     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024));
     defer allocator.free(text);
+    const server = try allocator.dupe([]const u8, language.server);
+    defer allocator.free(server);
+    var managed: ?[:0]u8 = null;
+    defer if (managed) |binary| allocator.free(binary);
+    if (server.len != 0 and runtime.server_bin.len != 0) {
+        managed = try std.mem.concatWithSentinel(allocator, u8, &.{ runtime.server_bin, server[0] }, 0);
+        if (std.c.access(managed.?, 1) == 0) server[0] = managed.?;
+    }
     var client = try client_mod.Client.init(allocator, uri, language.name);
     defer client.deinit();
     client.server_stderr = true;
-    try client.spawn(language.server);
+    try client.spawn(server);
     try client.initialize();
     var initialized = false;
     var got_feature = false;
@@ -55,7 +63,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, expect_di
             if (changed and diagnostics.items.len == 0) cleared = true;
         }
         if (expect_diagnostics and got_feature and !changed) {
-            try client.changeDocument("");
+            const corrected: []const u8 = if (std.mem.eql(u8, language.name, "go"))
+                "package main\n\nfunc main() {}\n"
+            else if (std.mem.eql(u8, language.name, "rust"))
+                "fn main() {}\n"
+            else
+                "";
+            try client.changeDocument(corrected);
             changed = true;
         }
         if (initialized and got_feature and cleared) {

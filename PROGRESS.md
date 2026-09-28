@@ -1,6 +1,15 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Fresh Arch setup and language servers (2026-09-28):** all documented
+  packages, Zig 0.16.0, managed language servers, Babashka, Chez, and IME
+  packages are installed. The final build is in `~/.local/lib/nitro` with
+  `~/.local/bin/nitro` and a user desktop entry; that launcher takes precedence
+  over the earlier `/usr/local` install. All 22 real-server checks and 605
+  runnable unit tests pass (2 skipped). A final Wayland/Vulkan capture accepted
+  the Intel GPU and reported zero device-loss recoveries. The Windows x64
+  ReleaseFast cross-build also passes.
+
 - **Picker rows stay inside their outline (2026-09-28):** long file paths
   abbreviate the directory and retain the filename; other picker results and
   right-aligned details are clipped to their row. Long queries scroll their
@@ -265,6 +274,13 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-09-28 — Provision Intel workstation and verify every language server
+- Phase: 6.1 — Goal: One-command Arch/CachyOS provisioning and shipped language tooling
+- Did: installed the missing Arch packages, Zig 0.16.0, managed npm servers, Babashka, Chez Scheme, and fcitx5 tools; pinned managed ZLS 0.16.0 because the Arch ZLS 0.15.1 package targets Zig 0.15; corrected the LSP initialized params and workspace folder advertisement; made standalone `lsp-check` resolve managed servers; isolated Rust and Go integration fixtures and kept LSP test builds local. Installed the final Nitro and sidecar under `~/.local`.
+- Changed/deleted: modified `AGENTS.md`, `DEPENDENCIES.md`, `install_arch_packages.sh`, `src/lsp/check.zig`, `src/lsp/client.zig`, `src/lsp/protocol.zig`, `tools/lsp/install.sh`, `tools/lsp/test.sh`, `tools/lsp/test-python.sh`, and `PROGRESS.md`; added `tools/lsp/fixtures/.gitignore`, `Cargo.toml`, `Cargo.lock`, `go/bad.go`, and `go/go.mod`; removed `tools/lsp/fixtures/bad.go`.
+- Verified: `./install_arch_packages.sh --check --with-zig --with-ime` — all prerequisites satisfied; `zig build test --summary all` — 605/607 passed with two skipped; `./tools/lsp/test.sh --strict` — 22 passed, zero failed/skipped; `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --prefix /tmp/nitro-windows-check --summary all` — 6/6 succeeded; `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — 5/5 succeeded and restored local Linux artifacts; `nitro lsp-check tools/lsp/fixtures/bad.zig diagnostics` — PASS with managed ZLS; `nitro version` — 0.0.0; `nitro run --frames 60 --capture /tmp/nitro-final-smoke.png` — Wayland/Vulkan device accepted, 1370×1696 PNG, zero device-loss recoveries; `bash -n install_arch_packages.sh tools/lsp/install.sh tools/lsp/test.sh tools/lsp/test-python.sh` and `git diff --check` — clean.
+- Notes/deviations: the first ReleaseFast build installed under `/usr/local`, then the 15-minute sudo window expired before the LSP fixes were rebuilt. The final verified binary and desktop entry are installed under `~/.local`, which precedes `/usr/local` for this user. The managed ZLS 0.16.0 archive was checked against upstream SHA-256 `ded6d562a0b86ee878b1ddf70ffab2797ce3cdca3b02d6077548f9d56dff96b6`. The 60-frame smoke had no injected input, so its input-to-submit p99 is n/a.
 
 ## 2026-09-26 — Fresh workstation setup
 - Phase: 0 — Goal: Fresh workstation provisioning and first launch

@@ -241,7 +241,7 @@ pub const client_capabilities = .{
     .general = .{ .positionEncodings = [_][]const u8{"utf-16"} },
     .workspace = .{
         .configuration = true,
-        .workspaceFolders = false,
+        .workspaceFolders = true,
         .didChangeConfiguration = .{ .dynamicRegistration = false },
     },
     .textDocument = .{
@@ -705,10 +705,11 @@ test "encodeRequest/encodeNotification produce valid JSON-RPC envelopes" {
     // String values are escaped, not spliced.
     try testing.expectEqualStrings("file:///a b.zig", parsed.object.get("params").?.object.get("textDocument").?.object.get("uri").?.string);
 
-    const note = try encodeNotification(a, "exit", .{});
+    const note = try encodeNotification(a, "initialized", std.json.Value{ .object = .empty });
     const parsed_note = try parse(a, note);
     try testing.expect(parsed_note.object.get("id") == null);
     try testing.expectEqualStrings("2.0", parsed_note.object.get("jsonrpc").?.string);
+    try testing.expect(parsed_note.object.get("params").? == .object);
 }
 
 test "parseDiagnostics: full object with uri, version, severities, numeric code" {
