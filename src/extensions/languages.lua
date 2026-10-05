@@ -26,6 +26,18 @@ local function tree_sitter(name)
     end
     return nil
   end
+  local data = os.getenv("XDG_DATA_HOME") or ((os.getenv("HOME") or "") .. "/.local/share")
+  local managed = data .. "/nitro/tree-sitter/"
+  local grammar = managed .. "libtree-sitter-" .. name .. ".so"
+  local file = io.open(grammar, "r")
+  if file then
+    file:close()
+    return {
+      grammar = grammar,
+      symbol = "tree_sitter_" .. name:gsub("-", "_"),
+      highlights_file = managed .. "queries/" .. name .. "/highlights.scm",
+    }
+  end
   return {
     grammar = "/usr/lib/libtree-sitter-" .. name .. ".so",
     symbol = "tree_sitter_" .. name:gsub("-", "_"),

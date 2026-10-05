@@ -147,6 +147,7 @@ fn coreModule(
         mod.addSystemIncludePath(.{ .cwd_relative = "/usr/include" });
         mod.addSystemIncludePath(.{ .cwd_relative = "/usr/include/dbus-1.0" });
         mod.addSystemIncludePath(.{ .cwd_relative = "/usr/lib/dbus-1.0/include" });
+        mod.addSystemIncludePath(.{ .cwd_relative = "/usr/lib64/dbus-1.0/include" });
         mod.addIncludePath(b.path("vendor/Vulkan-Headers/include"));
     }
 

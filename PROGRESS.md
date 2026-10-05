@@ -1,6 +1,16 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Fedora provisioning (2026-10-05):** `./install_fedora_packages.sh`
+  installs Fedora's build/runtime packages and all shipped language tooling
+  while using the existing Zig 0.16.0. `--check` reports without installing or
+  downloading. Managed Fedora grammars and Lua server installation, repeat
+  runs, parsing, and matching queries pass verification; Fedora header/font
+  compatibility is built into Nitro. Linux ReleaseFast builds and the suite
+  passes 577/607 tests with 30 unavailable-tool/font/platform fixture skips.
+  Verification used RPMs extracted into `/tmp` and an isolated font mount;
+  system packages have not been installed by this session.
+
 - **Fresh Arch setup and language servers (2026-09-28):** all documented
   packages, Zig 0.16.0, managed language servers, Babashka, Chez, and IME
   packages are installed. The final build is in `~/.local/lib/nitro` with
@@ -1015,6 +1025,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-05 — Add complete Fedora provisioning with existing Zig
+- Phase: 6.1 — Goal: one-command distribution provisioning for all shipped language tooling
+- Did: added the executable Fedora DNF/RPM provisioner with read-only `--check`, `--yes`, optional fcitx5, Mesa Vulkan drivers, and existing proprietary NVIDIA preservation. Zig is checked for the pinned version and never downloaded or replaced. Shared npm/ZLS and Babashka/Chez installers run as the calling user. Fedora's packaged Bash/JavaScript/Lua/Rust parser sources compile into managed shared libraries with their matching queries; checksum-verified upstream Markdown and Lua server archives fill the repository gaps. Added the Fedora DejaVu runtime font paths, the D-Bus `lib64` header path, and managed grammar discovery.
+- Changed/deleted: created `install_fedora_packages.sh` and `tools/fedora/install-language-support.sh`; modified `build.zig`, `src/editor/run.zig`, `src/extensions/languages.lua`, `AGENTS.md`, `DEPENDENCIES.md`, `GOAL.md`, and `PROGRESS.md`; no files deleted.
+- Verified: `bash -n install_fedora_packages.sh tools/fedora/install-language-support.sh`, `/tmp/nitro-fedora-sdk/usr/bin/shellcheck install_fedora_packages.sh tools/fedora/install-language-support.sh`, `zig fmt --check build.zig src/editor/run.zig`, and `git diff --check` passed. `./install_fedora_packages.sh --check --no-driver` correctly exited 1 and reported this Fedora 44 host's missing packages without installation/downloads. `python3 /tmp/nitro-fedora-installer-verify.py` passed check-only behavior, missing-package DNF argv, managed-helper order, repeated installation, Zig version gate, failed-helper propagation, and help/invalid-option checks. `python3 /tmp/nitro-fedora-verify.py` compiled all five grammars from extracted Fedora RPMs/pinned Markdown sources, parsed fixtures and compiled every matching highlight query against the actual vendored tree-sitter runtime, verified both archive hashes, ran Lua server 3.19.1 through a launcher under an XDG path with spaces, and proved repeat runs neither download nor rebuild current tools. `bwrap --ro-bind / / --bind /home/user/nitro /home/user/nitro --bind /tmp /tmp --dev-bind /dev /dev --proc /proc --ro-bind /tmp/nitro-fedora-sdk/usr/share/fonts /usr/share/fonts --chdir /home/user/nitro --setenv ZIG_GLOBAL_CACHE_DIR /tmp/nitro-fedora-zig-cache zig build test -Dsystem-install=false --search-prefix /tmp/nitro-fedora-sdk/usr --cache-dir /tmp/nitro-fedora-build-cache --summary all` passed 6/6 steps and 577/607 tests (30 skipped). `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-fedora-zig-cache zig build -Doptimize=ReleaseFast -Dsystem-install=false --search-prefix /tmp/nitro-fedora-sdk/usr --cache-dir /tmp/nitro-fedora-build-cache --summary all` passed 5/5 steps.
+- Notes/deviations: explicitly requested Fedora setup extends the existing Phase 6.1 provisioner. No system packages, user configuration, or third-party repositories were changed; downloaded verification RPMs and tool fixtures are under `/tmp`. The build exposed udev, io_uring, Xrender/XCB, and EGL/GLES headers needed by vendored SDL, now listed explicitly. Node/npm use RPM executable-file provides to preserve Fedora's selected version. Proprietary NVIDIA kernel modules remain governed by RPM Fusion's distro/kernel setup. Test skips cover missing external language/evaluator tools, existing Arch-only font fixtures, and the Windows-only transport. Initial sandboxed tests hit loopback/cache restrictions; the isolated run with loopback access passed. No frame path changed.
 
 ## 2026-09-28 — Investigate reported startup failure
 - Phase: 6 — Goal: editor startup regression investigation

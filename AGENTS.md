@@ -61,6 +61,23 @@ Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without in
 # --with-lsp and --with-languages remain accepted as compatibility no-ops
 ```
 
+Provision Fedora x86_64 using the existing Zig 0.16.0 on PATH:
+
+```sh
+./install_fedora_packages.sh           # DNF packages + all managed language tooling; never installs Zig
+./install_fedora_packages.sh --check   # report only; no installs or downloads
+./install_fedora_packages.sh --yes     # accept DNF's install prompt
+./install_fedora_packages.sh --with-ime # also install fcitx5 and GTK/Qt integrations
+./install_fedora_packages.sh --no-driver # retain the existing Vulkan driver packages
+```
+
+Run the Fedora script as your normal user; only the DNF step uses sudo.
+It includes Mesa Vulkan drivers and retains an existing proprietary NVIDIA
+installation. Proprietary NVIDIA kernel setup remains distribution-specific:
+use the [RPM Fusion NVIDIA instructions](https://rpmfusion.org/Howto/NVIDIA)
+when needed. Fedora's packaged grammar sources are compiled into the user's
+XDG data directory alongside a checksum-verified Lua server and Markdown grammar.
+
 ```sh
 zig build                        # local editor + sidecar; native Linux also installs to /usr/local (sudo if needed)
 zig build -Doptimize=ReleaseFast # release; same native Linux system installation
@@ -188,9 +205,9 @@ missing; the editor remains interactive while it runs, and the server starts
 automatically when ready. In M-x, `lsp status` reports startup/readiness,
 `lsp restart` reopens the configured server, F12 / `lsp goto definition` opens
 the current symbol's definition, and Shift+F12 / `lsp find references` opens all
-local-file references in the fuzzy picker. `./install_arch_packages.sh` remains the
-one-command fresh-machine setup for all shipped servers, formatters, grammars,
-and evaluator runtimes.
+local-file references in the fuzzy picker. `./install_arch_packages.sh` and
+`./install_fedora_packages.sh` provide fresh-machine setup for their respective
+distributions, including shipped servers, formatters, grammars, and evaluator runtimes.
 An installed `ctags` provides an LSP-independent definition index. In M-x,
 `tags generate` runs `ctags -R -n` for the startup project and atomically writes
 its `tags` file; `tags reload` reads an existing numeric-address tags file,
@@ -421,7 +438,8 @@ and rendered a quarter smaller than the number said — thin stems on fractional
 pixel positions, which is what "the text looks blurry" turned out to be. The
 default face is monospace, resolved from `run.font_candidates` (JetBrains Mono,
 then DejaVu Sans Mono, Liberation Mono, DejaVu Sans) rather than one hard-coded
-path.
+path. Fedora's split font-package directories and older `dejavu/` directory
+are also searched.
 
 Persistence model (2026-09-06): file-backed sessions are explicit-save. Between saves nothing is
 written to disk — no debounced WAL, no auto-checkpoint. Ctrl+S runs the full durability protocol
@@ -557,6 +575,7 @@ nitro/
 ├── PROGRESS.md        # work log
 ├── DEPENDENCIES.md    # measured host deps + linker recipe
 ├── install_arch_packages.sh  # provision an Arch host (pacman deps + pinned zig)
+├── install_fedora_packages.sh # provision Fedora (DNF deps + managed tools; existing Zig)
 ├── build_windows.ps1  # checksum-verified Zig bootstrap + dependency-free Windows build
 ├── tools/             # install-system.sh, test-install-system.sh, nitro.desktop; visual/language verification tools
 ├── vendor/            # hash-pinned: Vulkan-Headers, SDL3 Windows devel/runtime, stb, Lua, tree-sitter + grammars

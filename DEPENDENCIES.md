@@ -134,6 +134,31 @@ is installed with the complete language tool set but is not consumed by Python.
 
 ## Shipped language tooling
 
+Fedora x86_64 uses `./install_fedora_packages.sh` with the existing Zig 0.16.0
+on PATH. It installs development headers for X11, Wayland, XKB, and D-Bus;
+udev, io_uring, and EGL/GLES headers required by the vendored SDL build;
+the Vulkan loader, Mesa drivers, validation layers and tools; DejaVu fonts;
+Poppler utilities; and the Fedora server/formatter packages. Node and npm are
+requested by executable file provides, so DNF chooses the distribution's
+default versioned Node packages. `clang-tools-extra` supplies clangd;
+`black`, `ShellCheck`, `gopls`, `rustfmt`, and `rust-analyzer` use Fedora's names.
+The script also installs ctags, file, xdg-utils, and the SSH client.
+
+Fedora's `rust-tree-sitter-{bash,javascript,lua,rust}-devel` RPMs contain C
+parser sources and matching highlight queries, rather than shared grammars.
+`tools/fedora/install-language-support.sh` compiles those into
+`${XDG_DATA_HOME:-~/.local/share}/nitro/tree-sitter/`, which the shipped language
+catalog checks before the Arch system paths. Version markers rebuild a grammar
+when its source RPM changes. The helper adds upstream Markdown grammar 0.5.3
+(SHA-256 `22e40c51810e64c6bf073f0147f3abc167473206789e6dcbed4ba198ff3ca119`)
+and Lua language server 3.19.1
+(SHA-256 `e9235d2d72ef55bc41cf8c99cda2ed64777682024b4bb81f5dea425060c5cbb8`).
+Both archives were downloaded and verified on 2026-10-05. The existing managed
+npm/ZLS and Babashka/Chez installers are shared with Arch. No third-party RPM
+repository is enabled. For proprietary NVIDIA drivers, follow
+[RPM Fusion's NVIDIA setup](https://rpmfusion.org/Howto/NVIDIA); the provisioner
+preserves existing driver installations and otherwise installs Mesa/NVK.
+
 `./install_arch_packages.sh` installs language support as part of its default
 contract, rather than behind opt-in flags. Distro packages provide `clangd` and
 `clang-format`, Ruff and Black, `rust-analyzer` and `rustfmt`, `gopls`,
@@ -195,6 +220,10 @@ display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
 ./install_arch_packages.sh --check      # report only
 ./install_arch_packages.sh --with-zig   # + pinned, sha256-verified zig 0.16.0
 ./install_arch_packages.sh --with-ime   # + fcitx5 (risk #9 IME verification)
+./install_fedora_packages.sh           # Fedora packages + all language tools; existing Zig
+./install_fedora_packages.sh --check   # report only; no installs or downloads
+./install_fedora_packages.sh --yes     # accept DNF's package prompt
+./install_fedora_packages.sh --with-ime # + Fedora fcitx5 integrations
 ```
 
 Package set and the reason each one is needed:
