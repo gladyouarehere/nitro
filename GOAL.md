@@ -341,6 +341,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       padded boundaries and truncation; shared tabs, status, and overlays retain
       fixed chrome metrics during pane-local zoom and follow workspace-wide zoom
       (2026-09-10; key/scale revision — see PROGRESS.md)
+- [x] Notification copy feedback: the full-message glyph turns light green only
+      after clipboard success; replacement/clearing/expiry reset its state,
+      including messages produced in reused formatting storage (2026-10-06)
 - [x] Nine editor workspaces (`M-1..9`, command-palette selector) with first-visit
       pane-tree cloning and independently owned split geometry, focus, fullscreen
       state, layout history, file-tree presentation, terminal selection, and

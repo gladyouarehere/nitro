@@ -1,6 +1,15 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Notification copy feedback (2026-10-06):** task 07 is implemented on
+  `fix/notification-copy-feedback-20261006` in `/home/user/nitro-notification-copy`.
+  A successful full-message copy turns the glyph light green until the toast
+  changes, clears, or expires; allocation failure leaves it neutral. Content
+  fingerprints detect reused message storage before input and rendering.
+  Native Sway copy/replacement/expiry checks pass, as does scripted selection
+  copying. All 580 runnable tests pass (30 existing skips), and ReleaseFast
+  builds. The task build is not installed; the original worktree is untouched.
+
 - **Compact empty-folder sidebar (2026-10-06):** an empty Explorer now shows
   a muted folder outline and centered `Empty` caption instead of the clipped
   sentence. The indicator scales down to the available list space and never
@@ -1044,6 +1053,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-06 — Add successful notification-copy feedback
+- Phase: 6.1 — Goal: Notification copy feedback (`next_tasks/07-notification-copy-feedback.md`)
+- Did: implemented the selected task in a new worktree from committed `main`. A successful full-message glyph action uses the existing light-green accent; clipboard failure leaves the glyph neutral. Grouped expiry, selection, and copy feedback in `ToastState`; replaced the borrowed `status_seen` slice with a content fingerprint to detect changed text in reused formatting buffers. Synchronization runs before input and after event/async producers, before the idle fingerprint and drawing, so replacement messages never inherit copied color or selection for their first rendered frame. Copy feedback and selection endpoints participate in idle redraw. Drag-selection still copies only its selected bytes and does not report full-message success. Added regressions for mutable-buffer replacement, expiry/clearing, and actual clipboard allocation failure.
+- Changed/deleted: modified `src/editor/run.zig`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`. No project files created or deleted. The selected handoff file is untracked in the original worktree and absent from committed `main`; it and all other original changes were left untouched.
+- Verified: `zig fmt --check src/editor/run.zig` passed; `zig build test --summary all` passed 580/610 tests (30 existing skips), including all three new regressions and the disposable-prefix installer checks; `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passed 5/5 steps. Baseline `python3 /tmp/nitro-toast-smoke.py /home/user/nitro-notification-copy/zig-out/bin/nitro baseline` copied the complete message with zero green glyph pixels. Final `python3 /tmp/nitro-toast-smoke.py /home/user/nitro-notification-copy/zig-out/bin/nitro native` drove real keyboard input and glyph clicks in an interactive native Wayland window: clipboard bytes exactly matched both messages, the glyph crop changed 0 → 103 light-green pixels, replacement reset it to 0, its next copy restored 103, and expiry returned 0. The run skipped 563 idle builds and still redrew copy feedback. `python3 /tmp/nitro-toast-smoke.py /home/user/nitro-notification-copy/zig-out/bin/nitro script-selection` preserved exact selected clipboard text `file — ru`, kept the glyph neutral for selection-copy, and passed full-message/replacement/expiry checks. Inspected 1432×1400 captures for green glyphs, neutral replacement, and selected text. `python3 /tmp/nitro-toast-perf.py /home/user/nitro-notification-copy/zig-out/bin/nitro` rendered 3000 frames with 180 typed characters: frame p50/p99 0.65/1.22ms, measured input-process→submit p99 1.44ms over 120 samples, zero device-loss recoveries.
+- Notes/deviations: no new frame-path allocation, timer, or clipboard API was needed; committed SDL already returns clipboard success. Failed-copy coverage induces the real allocation failure before SDL; no OS clipboard failure or Windows runtime is claimed. Native drag automation using Sway cursor warps never changed SDL's held pointer coordinate, so selection preservation was verified with injected drag events instead, after a native key established the Wayland clipboard serial. Built a temporary `wtype` under `/tmp` without installing it; Meson was unavailable, so compiled it directly against existing Wayland/xkbcommon libraries. Corrected combined Sway float/resize commands to separate PID-scoped commands with geometry verification. The sparse interactive trace reported input-process→submit p99 535.04ms (27 samples), compared with baseline 532.20ms (14 samples); this existing idle/input reporting behavior is not fixed or presented as sub-5ms physical latency. Sustained full-window measurements are reported separately above; Wayland photon timing remains an estimate. Existing continuous same-text status assignments retain their existing toast identity; explicit tags-status/generated restarts still reset the toast. Temporary diagnostic logging and smoke/tool scaffolds were removed; captures, results, and logs remain under `/tmp/nitro-toast-*`. No system/user installation, main-worktree edits, or global compositor rules were made.
 
 ## 2026-10-06 — Retire the completed empty-folder task
 - Phase: 6.1 — Goal: Compact empty-folder sidebar indicator task cleanup

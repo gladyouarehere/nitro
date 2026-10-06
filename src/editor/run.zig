@@ -1286,6 +1286,37 @@ pub fn toastRect(viewport_w: f32, font_px: u32, text_width: f32, top_px: f32) To
         .copy_x = x + w - copy_w,
     };
 }
+// Message producers may reuse formatting buffers. Keep content evidence, not
+// a borrowed slice, and synchronize before input and after async producers.
+const ToastState = struct {
+    seen_hash: ?u64 = null,
+    deadline_ns: u64 = 0,
+    copied: bool = false,
+    select_drag: bool = false,
+    selection_start: usize = 0,
+    selection_end: usize = 0,
+
+    fn sync(self: *ToastState, message: *[]const u8, now_ns: u64) void {
+        if (message.len == 0) {
+            self.* = .{};
+            return;
+        }
+        const hash = std.hash.Wyhash.hash(0, message.*);
+        if (self.seen_hash == null or self.seen_hash.? != hash) {
+            self.* = .{
+                .seen_hash = hash,
+                .deadline_ns = now_ns + 3 * std.time.ns_per_s,
+            };
+        } else if (now_ns >= self.deadline_ns) {
+            message.* = "";
+            self.* = .{};
+        }
+    }
+
+    fn copy(self: *ToastState, platform: *platform_mod.Platform, message: []const u8) void {
+        self.copied = platform.setClipboardText(message);
+    }
+};
 
 fn drawToastCopyGlyph(batcher: *batcher_mod.Batcher, rect: ToastRect, font_px: u32, color: [4]u8) void {
     // Two offset outlined sheets. Their 13-unit construction is scaled as a
@@ -2271,6 +2302,9 @@ pub const FrameStateSummary = struct {
     clojure_result_text: []const u8 = "",
     open_path: []const u8 = "",
     status_message: []const u8 = "",
+    status_copied: bool = false,
+    status_selection_start: usize = 0,
+    status_selection_end: usize = 0,
     unsaved: bool = false,
     read_only: bool = false,
     journal_present: bool = false,
@@ -2476,6 +2510,9 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateBytes(&h, s.clojure_result_text);
     hashStateBytes(&h, s.open_path);
     hashStateBytes(&h, s.status_message);
+    hashStateField(&h, s.status_copied);
+    hashStateField(&h, s.status_selection_start);
+    hashStateField(&h, s.status_selection_end);
     hashStateField(&h, s.unsaved);
     hashStateField(&h, s.read_only);
     hashStateField(&h, s.journal_present);
@@ -5027,14 +5064,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // picker's does; the runner owns bindings, cursor jumps and drawing.
     var find = find_mod.Find.init(allocator);
     defer find.deinit();
-    // Transient one-line message shown in the status bar (a refused switch, a
-    // command that did something invisible). Cleared by the next keystroke.
+    // Transient top-right notification, with copy feedback and text selection.
     var status_message: []const u8 = "";
-    var status_seen: []const u8 = "";
-    var status_deadline_ns: u64 = 0;
-    var status_select_drag = false;
-    var status_selection_start: usize = 0;
-    var status_selection_end: usize = 0;
+    var toast: ToastState = .{};
     const initial_binary_kind = if (options.file_path) |path|
         probeBinary(io, path) catch |err| switch (err) {
             error.FileNotFound => null,
@@ -5491,7 +5523,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 tag_index = next;
                 if (result.operation == .generate) {
                     status_message = std.fmt.bufPrint(&tag_status_buf, "tags generated: {d} symbols", .{next.entries.items.len}) catch "tags generated";
-                    status_seen = "";
+                    toast = .{};
                 }
             } else if (result.operation == .generate) {
                 status_message = switch (result.outcome) {
@@ -5500,23 +5532,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     else => "ctags generation failed",
                 };
             }
-        }
-        if (status_message.len == 0) {
-            status_seen = "";
-            status_deadline_ns = 0;
-            status_select_drag = false;
-            status_selection_start = 0;
-            status_selection_end = 0;
-        } else if (!std.mem.eql(u8, status_message, status_seen)) {
-            status_seen = status_message;
-            status_deadline_ns = frame_start + 3 * std.time.ns_per_s;
-            status_select_drag = false;
-            status_selection_start = 0;
-            status_selection_end = 0;
-        } else if (status_deadline_ns != 0 and frame_start >= status_deadline_ns) {
-            status_message = "";
-            status_seen = "";
-            status_deadline_ns = 0;
         }
         const animation_dt = animationDeltaSeconds(previous_animation_ns, frame_start);
         previous_animation_ns = frame_start;
@@ -5603,6 +5618,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         var wheel_input_this_frame = false;
         var event_index = pre;
         while (event_index < events.items.len) : (event_index += 1) {
+            toast.sync(&status_message, frame_start);
             // A structure-aware edit must see all earlier events from this
             // SDL batch (e.g. typing a colon and immediately pressing Enter).
             _ = try h.run();
@@ -6905,11 +6921,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             py >= rect.y and py <= rect.y + rect.h)
                         {
                             if (px >= rect.copy_x) {
-                                _ = platform.setClipboardText(status_message);
+                                toast.copy(&platform, status_message);
                             } else {
-                                status_select_drag = true;
-                                status_selection_start = statusByteAtX(status_message, px, rect.text_x, rect.text_w);
-                                status_selection_end = status_selection_start;
+                                toast.select_drag = true;
+                                toast.selection_start = statusByteAtX(status_message, px, rect.text_x, rect.text_w);
+                                toast.selection_end = toast.selection_start;
                             }
                             continue;
                         }
@@ -7154,13 +7170,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     visual_span = null;
                 },
                 .mouse_motion => |mouse| {
-                    if (status_select_drag) {
+                    if (toast.select_drag) {
                         const scale = windowScale(&platform);
                         const px = mouse.x * scale;
                         const viewport_w_now: f32 = @floatFromInt(platform.pixelSize()[0]);
                         const estimated_text_width = @as(f32, @floatFromInt(status_message.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62;
                         const rect = toastRect(viewport_w_now, chrome_layout_font_px, estimated_text_width, contentTopPxShown(chrome_layout_font_px, metrics_shown));
-                        status_selection_end = statusByteAtX(status_message, px, rect.text_x, rect.text_w);
+                        toast.selection_end = statusByteAtX(status_message, px, rect.text_x, rect.text_w);
                         continue;
                     }
                     if (tree_resize_drag) {
@@ -7242,11 +7258,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         }
                         mouse_drag_active = false;
                         tree_resize_drag = false;
-                        if (status_select_drag) {
-                            const start = @min(status_selection_start, status_selection_end);
-                            const end = @max(status_selection_start, status_selection_end);
+                        if (toast.select_drag) {
+                            const start = @min(toast.selection_start, toast.selection_end);
+                            const end = @max(toast.selection_start, toast.selection_end);
                             if (end > start) _ = platform.setClipboardText(status_message[start..end]);
-                            status_select_drag = false;
+                            toast.select_drag = false;
                         }
                     }
                 },
@@ -7816,7 +7832,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         .too_large => "tags file exceeds the 64 MiB limit",
                         else => "tags index unavailable — run “tags generate”",
                     };
-                    status_seen = "";
+                    toast = .{};
                 },
                 .tags_find, .goto_definition => {
                     const command = std.meta.activeTag(event);
@@ -9495,6 +9511,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             visual_blocks = &.{};
             visual_block_anchor = null;
         }
+        toast.sync(&status_message, frame_start);
         const workspace_snapshot = agent_workspace.snapshot();
         const workspace_selected_sequence = if (workspace_snapshot.selected_entry) |entry| entry.sequence else 0;
         var state_scan_status_buf: [64]u8 = undefined;
@@ -9636,6 +9653,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .create_prompt_failed = create_prompt.failed,
             .open_path = open_path orelse "",
             .status_message = status_message,
+            .status_copied = toast.copied,
+            .status_selection_start = toast.selection_start,
+            .status_selection_end = toast.selection_end,
             .unsaved = unsaved,
             .read_only = read_only,
             .journal_present = journal != null,
@@ -10814,9 +10834,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h },
                 picker_panel_color,
             );
-            if (status_selection_start != status_selection_end and status_message.len != 0) {
-                const selected_start = @min(status_selection_start, status_selection_end);
-                const selected_end = @max(status_selection_start, status_selection_end);
+            if (toast.selection_start != toast.selection_end and status_message.len != 0) {
+                const selected_start = @min(toast.selection_start, toast.selection_end);
+                const selected_end = @max(toast.selection_start, toast.selection_end);
                 const selection_x = rect.text_x + toast_text_width * @as(f32, @floatFromInt(selected_start)) / @as(f32, @floatFromInt(status_message.len));
                 const selection_end_x = rect.text_x + toast_text_width * @as(f32, @floatFromInt(selected_end)) / @as(f32, @floatFromInt(status_message.len));
                 batcher.quad(
@@ -10842,7 +10862,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             batcher.popScissor();
             // The whole toast is clickable; the scaled sheets make that
             // clipboard action discoverable without another toolbar row.
-            drawToastCopyGlyph(&batcher, rect, chrome_layout_font_px, picker_detail_color);
+            drawToastCopyGlyph(&batcher, rect, chrome_layout_font_px, if (toast.copied) tree_style.create_accent else picker_detail_color);
         }
 
         // -- 9c. overlay picker (M-q files, M-x commands) --------------------
@@ -13356,6 +13376,71 @@ test "formatter feedback names missing tools and toast uses available width" {
         "Python formatter failed — check LSP diagnostics; saved unformatted",
         failedFormatterMessage("main.py"),
     );
+}
+
+test "toast replacement in reused storage resets copy and selection before rendering" {
+    var storage: [64]u8 = undefined;
+    var message: []const u8 = try std.fmt.bufPrint(&storage, "tags: {d} symbols", .{12});
+    var toast: ToastState = .{};
+    toast.sync(&message, 10);
+    toast.copied = true;
+    toast.select_drag = true;
+    toast.selection_start = 2;
+    toast.selection_end = message.len;
+    const original_deadline = toast.deadline_ns;
+    toast.sync(&message, 20);
+    try testing.expect(toast.copied);
+    try testing.expectEqual(original_deadline, toast.deadline_ns);
+
+    // Same address and length, different content: a borrowed slice misses this.
+    message = try std.fmt.bufPrint(&storage, "tags: {d} symbols", .{34});
+    toast.sync(&message, 30);
+    try testing.expect(!toast.copied);
+    try testing.expect(!toast.select_drag);
+    try testing.expectEqual(@as(usize, 0), toast.selection_start);
+    try testing.expectEqual(@as(usize, 0), toast.selection_end);
+    try testing.expectEqual(30 + 3 * std.time.ns_per_s, toast.deadline_ns);
+}
+
+test "expired or cleared toast does not transfer feedback to its next message" {
+    var message: []const u8 = "ready";
+    var toast: ToastState = .{};
+    toast.sync(&message, 10);
+    toast.copied = true;
+    toast.select_drag = true;
+    toast.selection_end = message.len;
+    toast.sync(&message, toast.deadline_ns - 1);
+    try testing.expectEqualStrings("ready", message);
+    try testing.expect(toast.copied);
+    toast.sync(&message, toast.deadline_ns);
+    try testing.expectEqualStrings("", message);
+    try testing.expect(!toast.copied);
+    try testing.expect(!toast.select_drag);
+    try testing.expectEqual(@as(usize, 0), toast.selection_end);
+
+    message = "ready";
+    toast.sync(&message, 4 * std.time.ns_per_s);
+    try testing.expect(!toast.copied);
+    toast.copied = true;
+    message = "";
+    toast.sync(&message, 4 * std.time.ns_per_s + 1);
+    message = "next";
+    toast.sync(&message, 4 * std.time.ns_per_s + 2);
+    try testing.expect(!toast.copied);
+    try testing.expectEqual(7 * std.time.ns_per_s + 2, toast.deadline_ns);
+}
+
+test "clipboard allocation failure cannot report toast copy success" {
+    var platform: platform_mod.Platform = .{
+        .allocator = testing.failing_allocator,
+        .window_ptr = undefined,
+    };
+    var toast: ToastState = .{};
+    toast.copy(&platform, "complete message");
+    try testing.expect(!toast.copied);
+    toast.copied = true;
+    toast.copy(&platform, "complete message");
+    try testing.expect(!toast.copied);
 }
 
 test "wordRangeAt spans the run at the cursor or the next word" {

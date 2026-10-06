@@ -231,7 +231,10 @@ of typing silence, so a one-character intermediate state does not immediately
 shout at the user. Status toasts are reserved for editor actions and failures:
 they are a banner at the top right under the buffer tabs, fade after about
 three seconds, drag-selecting their text copies the selection, and the copy
-glyph copies the complete message.
+glyph copies the complete message. A successful glyph copy turns it light green
+for the remaining toast lifetime; a failed copy stays neutral. Clearing,
+expiry, or replacement of the message resets the feedback. Selecting text
+still copies only the selection and does not mark the full-message glyph green.
 PDFs open directly in a read-only page viewer from CLI paths, the tree, or the
 picker. The top-right toolbar contains previous/next page, current page/count,
 and zoom controls. Wheel/trackpad scrolling and arrow keys pan the page; `j`/`k`
