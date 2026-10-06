@@ -97,6 +97,7 @@ nitro manual.pdf                                 # read-only PDF pages, page/zoo
 nitro -- -filename                              # -- ends option parsing for filenames beginning with -
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
+SDL_VIDEO_DRIVER=wayland ./zig-out/bin/nitro run --frames 300 --capture native.png # force native Wayland
 SDL_VIDEODRIVER=x11 ./zig-out/bin/nitro run --frames 300 --type "…" # force X11 (uses XWayland inside a Wayland session)
 ./zig-out/bin/nitro run --vim                    # start in modal (vim-style) editing
 ./zig-out/bin/nitro run --frames N --script "C-p|type:ve.c|enter|wait:20"  # scripted keys, one action per presented frame
@@ -141,6 +142,12 @@ installation unless `-Dsystem-install=true` is passed; system installation is
 supported only for native Linux targets. Both authentication commands and AI
 requests resolve the sidecar beside the actual executable, including symlink
 launches. `--sidecar PATH` remains an explicit override for AI requests.
+
+Linux startup prefers native Wayland and falls back to X11 when Wayland is
+unavailable. This keeps the framebuffer at the display's pixel density on
+Sway and other HiDPI Wayland desktops, even without the `fifo-v1` protocol
+that SDL's automatic backend preference requires. `SDL_VIDEO_DRIVER` and
+the legacy `SDL_VIDEODRIVER` remain explicit overrides.
 
 Positional file/folder launches accept the same editor options as `nitro run`,
 for example `nitro myproject/src/main.c --frames 600 --capture launch.png`.

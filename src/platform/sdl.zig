@@ -522,6 +522,15 @@ pub const Platform = struct {
     /// renderer attaches a Vulkan surface on Linux or reads the HWND from the
     /// SDL window properties on Windows, where the VULKAN flag must stay off.
     pub fn init(allocator: std.mem.Allocator, window_size: ?[2]u32) !Platform {
+        if (@import("builtin").os.tag == .linux) {
+            // SDL's automatic Wayland preference requires fifo-v1; without
+            // it (e.g. on Sway), XWayland wins and the compositor upscales
+            // our entire framebuffer on HiDPI displays. We own Vulkan
+            // presentation/pacing, so prefer native Wayland with X11 fallback.
+            // Default priority preserves SDL_VIDEO_DRIVER/SDL_VIDEODRIVER
+            // overrides and any hint explicitly set by the caller.
+            _ = c.SDL_SetHintWithPriority(c.SDL_HINT_VIDEO_DRIVER, "wayland,x11", c.SDL_HINT_DEFAULT);
+        }
         if (!c.SDL_Init(c.SDL_INIT_VIDEO | c.SDL_INIT_EVENTS)) {
             std.log.err("SDL_Init failed: {s}", .{std.mem.span(c.SDL_GetError())});
             return error.SdlInit;
@@ -543,8 +552,8 @@ pub const Platform = struct {
         return .{ .allocator = allocator, .window_ptr = win };
     }
 
-    /// Active SDL window backend. SDL chooses Wayland or X11 from the session;
-    /// `SDL_VIDEODRIVER=x11` and `SDL_VIDEODRIVER=wayland` force either path.
+    /// Active SDL window backend. Linux prefers Wayland with X11 fallback;
+    /// `SDL_VIDEO_DRIVER` (or legacy `SDL_VIDEODRIVER`) forces either path.
     pub fn videoDriver() []const u8 {
         const driver = c.SDL_GetCurrentVideoDriver() orelse return "unknown";
         return std.mem.span(driver);

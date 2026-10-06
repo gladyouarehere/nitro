@@ -1,6 +1,17 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Sharp Sway HiDPI startup (2026-10-06):** Linux now prefers native
+  Wayland with X11 fallback, preserving both SDL backend overrides. This
+  bypasses SDL's automatic `fifo-v1` preference gate that selected XWayland
+  on Fedora Sway and left the entire framebuffer enlarged at 2×. The same
+  716×845 logical window now renders 1432×1690 pixels; before it rendered
+  716×845. Six desktop/backend checks pass, and input-process→submit p99
+  remains 1.20ms over 120 samples. ReleaseFast builds and 577/607 tests pass
+  (30 existing missing-tool/font/platform skips). The verified editor and
+  sidecar are installed under `~/.local`, whose launcher takes precedence
+  over `/usr/local`; restart existing Nitro windows to receive the fix.
+
 - **Fedora provisioning (2026-10-05):** `./install_fedora_packages.sh`
   installs Fedora's build/runtime packages and all shipped language tooling
   while using the existing Zig 0.16.0. `--check` reports without installing or
@@ -1025,6 +1036,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-06 — Prefer native Wayland to remove Sway HiDPI blur
+- Phase: 1 — Goal: SDL3 window on Wayland and X11 (native HiDPI startup)
+- Did: diagnosed the running editor as an XWayland window on Fedora Sway's 2880×1800, 120Hz display at scale 2. SDL 3.2.16's automatic preferred-Wayland probe requires `wp_fifo_manager_v1`, so this compositor selected X11 ahead of ordinary Wayland and enlarged the complete low-resolution framebuffer. Linux startup now supplies `wayland,x11` at default hint priority before SDL initialization. Native Wayland is tried first, X11 remains the fallback, and `SDL_VIDEO_DRIVER`/legacy `SDL_VIDEODRIVER` overrides retain precedence. Installed the verified editor and sidecar into the user's existing `~/.local` prefix.
+- Changed/deleted: modified `src/platform/sdl.zig`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`; no project files deleted. Temporary capture/backend verification script and artifacts live under `/tmp`.
+- Verified: `zig fmt --check src/platform/sdl.zig` and `git diff --check` passed. `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` with local socket access passed 6/6 steps and 577/607 tests (30 existing skips). `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passed 5/5 steps. `python3 /tmp/nitro-sway-smoke.py` passed six 1200-frame captures: old automatic selection, new automatic selection, canonical X11 override, legacy X11 override, missing-Wayland-socket fallback, and an X11 session without WAYLAND_DISPLAY. Sway reported `xwayland` before and `xdg_shell` after; for the identical 716×845 logical content size, captured pixels doubled from 716×845 to 1432×1690. Before/after frame p99 was 1.15/1.16ms; input-process→submit p99 was 1.20/1.20ms (120 samples each), with zero device-loss recoveries. `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeded. `/home/user/.local/bin/nitro run --frames 300 --capture /tmp/nitro-sway-installed.png` selected Wayland, captured 1432×1690 pixels, and measured frame p99 1.13ms; `command -v nitro` resolves the user launcher and installed editor/sidecar hashes match the local release artifacts.
+- Notes/deviations: this explicitly requested bug fix extends the existing Phase 1 window goal; grid fitting/hinting remains deliberately unchecked. No frame, layout, text coverage, or input hot path changed. The initial sandboxed suite failed five existing provider tests because socket creation was denied; the identical suite passed with socket access. Skips cover absent language/evaluator tools, Arch-only font fixtures, and Windows-only transport. Sway's native-resolution 2× output configuration was retained. `/usr/local` installation requires a sudo password, so the completed build uses the documented user prefix; existing windows retain the old executable until restarted. Native Wayland preserves the editor's existing drawable-pixel font sizing.
 
 ## 2026-10-05 — Add complete Fedora provisioning with existing Zig
 - Phase: 6.1 — Goal: one-command distribution provisioning for all shipped language tooling
