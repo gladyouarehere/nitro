@@ -1045,6 +1045,13 @@
 
 ## Log
 
+## 2026-10-06 — Retire the completed empty-folder task
+- Phase: 6.1 — Goal: Compact empty-folder sidebar indicator task cleanup
+- Did: after implementation commit `c72e3bd7` was pushed to `origin/main`, removed its completed task file in the requested order. Removed the throwaway smoke script; retained captures/logs under `/tmp/nitro-empty-evidence`.
+- Changed/deleted: deleted `next_tasks/01-empty-folder-indicator.md`; appended this entry to `PROGRESS.md`. Other task files and unrelated interrupted source edits are unchanged.
+- Verified: the implementation push reported `e41e19dd..c72e3bd7 main -> main`; the file-removal tool confirmed deletion. Additional inspected enlarged-font/short-sidebar capture (720×660) shows the indicator scaled down completely inside the list without touching the root/header or footer; a 720×540 extreme-height capture emitted no indicator when the enlarged chrome left no list space. This cleanup changes no executable behavior and reuses the preceding entry's passing tests/build/native smokes.
+- Notes/deviations: Git identity was unset on this host; commits use command-scoped `Codex <codex@localhost>`, matching the preceding three project commits, without changing global or repository configuration. This follow-up commit publishes the task-file removal; the verified product build was not installed.
+
 ## 2026-10-06 — Complete the compact empty-folder sidebar
 - Phase: 6.1 — Goal: Compact empty-folder sidebar indicator (`next_tasks/01-empty-folder-indicator.md`)
 - Did: completed and verified the interrupted empty-state implementation. A fixed-size analytic folder outline and short centered `Empty` caption replace the long sentence. Both stay under the list scissor; the font/icon scale is bounded by sidebar width and remaining list height. The existing lazy scanner's loading branch stays separate and uses the clipped label helper.
