@@ -293,6 +293,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       folder/file icons, active-file and modified indicators, padded rows,
       UTF-8-safe name truncation, proportional icons, lazy atomic directory navigation,
       reliable idle redraw on folding, and verified zoom/resize behavior (2026-09-11)
+- [x] Compact empty-folder sidebar indicator: muted outline and centered `Empty`
+      caption fit the clipped list region; loading remains distinct (2026-10-06)
 - [x] Bottom terminal surface (`M-m`) with real Linux PTY sessions and a
       Windows ConPTY transport, bounded
       sanitized scrollback, terminal tabs (`Ctrl-T`; clickable tab strip),

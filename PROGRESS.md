@@ -1,6 +1,14 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Compact empty-folder sidebar (2026-10-06):** an empty Explorer now shows
+  a muted folder outline and centered `Empty` caption instead of the clipped
+  sentence. The indicator scales down to the available list space and never
+  paints over the controls or footer; an outstanding scan still says
+  `Loading files…`. Native Sway captures and all 577 runnable tests pass
+  (30 existing skips). The task-only ReleaseFast build is verified but not
+  installed; unrelated interrupted changes remain uncommitted.
+
 - **Sharp Sway HiDPI startup (2026-10-06):** Linux now prefers native
   Wayland with X11 fallback, preserving both SDL backend overrides. This
   bypasses SDL's automatic `fifo-v1` preference gate that selected XWayland
@@ -1036,6 +1044,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-06 — Complete the compact empty-folder sidebar
+- Phase: 6.1 — Goal: Compact empty-folder sidebar indicator (`next_tasks/01-empty-folder-indicator.md`)
+- Did: completed and verified the interrupted empty-state implementation. A fixed-size analytic folder outline and short centered `Empty` caption replace the long sentence. Both stay under the list scissor; the font/icon scale is bounded by sidebar width and remaining list height. The existing lazy scanner's loading branch stays separate and uses the clipped label helper.
+- Changed/deleted: modified `src/editor/run.zig`, `src/editor/tree_style.zig`, `GOAL.md`, and `PROGRESS.md`; the selected task file is retained through the implementation commit/push, then removed in a separate cleanup commit/push as requested. No unrelated task files or interrupted source changes are included.
+- Verified: in the isolated task-only checkout `/tmp/nitro-empty-verified`, `zig fmt --check src/editor/run.zig src/editor/tree_style.zig` passed; `zig build test -Dsystem-install=false --summary all` passed 577/607 tests (30 existing missing-tool/font/platform skips), including lazy scanner coverage and installer integration; `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passed 5/5 steps. `python3 /tmp/nitro-empty-smoke.py` drove real SDL/Vulkan Wayland windows with PID-scoped Sway resizing and swapchain captures. Inspected ordinary (1432×1690), narrow (720×1200), short (1432×480), and sidebar-font-enlarged (1432×1690) captures: the indicator is complete and confined to the list, clear of header, toolbar, and footer. A 16,000-file root's first frame shows `Loading files…` without the empty indicator; its completed snapshot shows the file rows and `16000 items`. Focused empty-sidebar input smoke (4,000 frames, 120 measured input samples): frame p50/p99 1.30/2.39ms, input-process→submit p99 2.56ms; zero device-loss recoveries in all successful runs.
+- Notes/deviations: preserved the existing style and implementation because no indicator clipping defect was demonstrated. The fixed icon emits only bounded solid quads; caption drawing reuses the existing frame-arena text path without new persistent allocations. If enlarged chrome consumes the entire list, no indicator is emitted. Existing oversized header/tile clipping is outside this task. The throwaway harness initially hid the already-visible tree with M-e, attempted an unsupported 190px launch height, and clicked the SSH tile rather than focusing the list; corrected the harness before accepting visual evidence. Sway geometry is checked after separate float/resize commands. No global compositor rules or installation changes were made. The unrelated completion, buffer-retention, mouse-input, copy-feedback, and diagnostic changes remain for their own tasks.
 
 ## 2026-10-06 — Prefer native Wayland to remove Sway HiDPI blur
 - Phase: 1 — Goal: SDL3 window on Wayland and X11 (native HiDPI startup)

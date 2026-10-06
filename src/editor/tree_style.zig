@@ -87,6 +87,17 @@ pub fn folder(batch: *ui.Batcher, origin_x: f32, origin_y: f32, scale: f32, colo
     icon.quad(.{ .x = x + 3, .y = y - 2, .w = 11, .h = 1 }, background);
 }
 
+/// Quiet empty-state silhouette; the hollow body and dash distinguish it
+/// from the filled folders in the tree and the clickable creation controls.
+pub fn emptyFolder(batch: *ui.Batcher, center_x: f32, center_y: f32, scale: f32) void {
+    const icon = Icon{ .batch = batch, .x = center_x, .y = center_y, .scale = scale };
+    icon.rounded(.{ .x = -15, .y = -12, .w = 14, .h = 8 }, toolbar_disabled);
+    icon.rounded(.{ .x = -18, .y = -7, .w = 36, .h = 26 }, toolbar_disabled);
+    icon.rounded(.{ .x = -13, .y = -10, .w = 10, .h = 6 }, background);
+    icon.rounded(.{ .x = -16, .y = -5, .w = 32, .h = 22 }, background);
+    icon.rounded(.{ .x = -5, .y = 5, .w = 10, .h = 2 }, muted);
+}
+
 pub fn page(batch: *ui.Batcher, origin_x: f32, origin_y: f32, scale: f32, color: [4]u8) void {
     const icon = Icon{ .batch = batch, .x = origin_x, .y = origin_y, .scale = scale };
     const x: f32 = 0;

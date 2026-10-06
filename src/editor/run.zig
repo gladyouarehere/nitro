@@ -10601,14 +10601,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 try drawTreeLabel(arena, &batcher, &font, path, indent + 41 * icon_scale, row_top, label_right, tree_line_h_px, label_baseline, if (selected or active_file or node.kind == .directory) cursor_color else text_color);
                 if (active_file and unsaved) tree_style.rounded(&batcher, .{ .x = left_panel_w - 23, .y = cy - 3, .w = 6, .h = 6 }, status_modified_color);
             }
-            batcher.popScissor();
             if (file_tree.visibleChildCount() == 0) {
-                const empty_top = tree_panel_top + tree_style.header_rows * tree_line_h_px;
-                if (empty_top + tree_line_h_px <= footer_top) {
+                const empty_h = @max(0, footer_top - list_top);
+                if (tree_refresh_active and empty_h >= tree_line_h_px) {
                     font.setPixelHeight(tree_font_px * 0.85);
-                    _ = try drawText(arena, &batcher, &font, if (tree_refresh_active) "Loading files…" else "This folder is empty", 18, empty_top + label_baseline, tree_style.muted);
+                    try drawTreeLabel(arena, &batcher, &font, "Loading files…", 18, list_top, left_panel_w - 18, tree_line_h_px, label_baseline, tree_style.muted);
+                } else if (!tree_refresh_active) {
+                    // Fit the complete icon/caption inside the list, including
+                    // at large pane zoom or in a short terminal-split window.
+                    const empty_em = @min(tree_font_px * 0.85, @min((left_panel_w - 32) / 6, (empty_h - 24) / 4));
+                    if (empty_em > 0) {
+                        const empty_top = list_top + (empty_h - 4 * empty_em) * 0.5;
+                        const center_x = left_panel_w * 0.5;
+                        tree_style.emptyFolder(&batcher, center_x, empty_top + 1.1 * empty_em, empty_em / 16);
+                        font.setPixelHeight(empty_em);
+                        const caption = [_]u21{ 'E', 'm', 'p', 't', 'y' };
+                        const caption_w = try shape.runWidth(&font, &caption, &.{});
+                        _ = try drawText(arena, &batcher, &font, "Empty", center_x - caption_w * 0.5, empty_top + 3.5 * empty_em, tree_style.muted);
+                    }
                 }
             }
+            batcher.popScissor();
             batcher.quad(.{ .x = 16, .y = footer_top, .w = left_panel_w - 32, .h = 1 }, tree_style.border);
             font.setPixelHeight(tree_font_px * 0.78);
             var tree_footer: [48]u8 = undefined;
