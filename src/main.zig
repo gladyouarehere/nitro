@@ -148,10 +148,9 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(init.gpa);
     defer args.deinit();
     _ = args.next(); // program name
-    const sub = args.next() orelse {
-        _ = try editor.run.run(init.gpa, init.io, .{});
-        return;
-    };
+    // Bare launches must share the owned child environment and setup used by
+    // `run`/PATH launches, including formatters started later by `:w`.
+    const sub = args.next() orelse "run";
     if (std.mem.eql(u8, sub, "auth")) {
         if (args.next() != null) {
             printUsage();
@@ -571,22 +570,23 @@ pub fn main(init: std.process.Init) !void {
             if (options.sidecar_path) |path| options.sidecar_path = try absoluteArgumentPath(init.arena.allocator(), init.io, path);
             try std.process.setCurrentPath(init.io, target.directory);
         }
-        // The sidecar child must see this process's environment (provider
-        // API keys): the Io spawn layer hands children an empty environment
-        // unless one is installed explicitly.
-        var child_environ = if (@import("builtin").os.tag == .windows)
-            // Windows native environ is a global block (no .view()); createMap
-            // decodes the process environment on every native OS.
-            try std.process.Environ.createMap(init.minimal.environ, init.gpa)
-        else blk: {
-            var m = std.process.Environ.Map.init(init.gpa);
-            try m.putPosixBlock(init.minimal.environ.block.view());
-            break :blk m;
-        };
-        defer child_environ.deinit();
-        options.child_environ = &child_environ;
+        // Init's map already owns the startup environment. POSIX spawn also
+        // scans Io's environment for PATH, even with an explicit child map:
+        // give the editor an Io runtime backed by an owned block, not libc's
+        // array, which SDL/native libraries may shorten or replace.
+        const editor_environ: std.process.Environ = if (@import("builtin").os.tag == .windows)
+            init.minimal.environ
+        else
+            .{ .block = try init.environ_map.createPosixBlock(init.gpa, .{}) };
+        defer if (@import("builtin").os.tag != .windows) editor_environ.block.deinit(init.gpa);
+        var editor_io = std.Io.Threaded.init(init.gpa, .{
+            .environ = editor_environ,
+            .argv0 = .init(init.minimal.args),
+        });
+        defer editor_io.deinit();
+        options.child_environ = init.environ_map;
         // RunStats are printed by run() itself on exit.
-        _ = try editor.run.run(init.gpa, init.io, options);
+        _ = try editor.run.run(init.gpa, editor_io.io(), options);
         return;
     }
     if (std.mem.eql(u8, sub, "stream")) {

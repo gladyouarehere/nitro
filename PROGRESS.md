@@ -1,6 +1,17 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Vim `:w` crash fixed (2026-10-06):** bare `nitro` now shares the
+  normal editor startup path. The editor supplies the already-owned startup
+  environment map to child processes and gives its I/O runtime an owned POSIX
+  block for lazy `PATH` lookup. Native-library environment changes can no longer
+  invalidate the formatter's spawn inputs. A debugger-controlled native
+  `:w` smoke reproduces the original SIGSEGV before the fix and saves normally
+  afterward under the same forced mutation. All 577 runnable tests pass
+  (30 existing skips); Debug and ReleaseFast builds pass. Work is isolated in
+  `/home/user/nitro-vim-write-fix` on `fix/vim-write-crash-20261006`; neither
+  the other agent's checkout nor the shared installed binaries are changed.
+
 - **Compact empty-folder sidebar (2026-10-06):** an empty Explorer now shows
   a muted folder outline and centered `Empty` caption instead of the clipped
   sentence. The indicator scales down to the available list space and never
@@ -1044,6 +1055,14 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-06 — Keep Vim saves off stale process environment storage
+- Phase: 5.5 — Goal: Vim-style modal editing (`:w` save crash)
+- Did: read the user's two recorded SIGSEGV dumps; the latest stack reaches `editor.formatter.run` → `process.spawn` → `Environ.createPosixBlock` → `mem.lenSliceTo` with a null entry. Removed bare startup's separate `editor.run.run(..., .{})` path. All editor launches now reuse `Init.environ_map` for child environments and run on a dedicated `Io.Threaded` whose POSIX environment block is owned until editor teardown. This also protects the spawn layer's lazy `PATH` scan, which still reads its I/O environment even when an explicit child map is provided. Windows retains its native global environment semantics.
+- Changed/deleted: modified `src/main.zig` and `PROGRESS.md` only, in a new worktree `/home/user/nitro-vim-write-fix` and branch `fix/vim-write-crash-20261006`. No project files deleted; no changes to the original checkout, installed editor, or other agent's work.
+- Verified: `coredumpctl --no-pager info 298697` and `coredumpctl debug 298697 --debugger=gdb --debugger-arguments="-batch -ex bt -ex 'frame 1' -ex 'info args' -ex 'frame 3' -ex 'info line *0x14396d5'"` identify the actual reported crash. `gdb -batch -x /tmp/nitro-vim-write-smoke/bare-write.gdb ./zig-out/bin/nitro` starts the real editor with no CLI arguments, injects a Python fixture and `type::w|enter|wait:60|type::q!|enter` through the existing harness, and calls `unsetenv` immediately before formatter spawn: before the fix it reaches the same null-entry SIGSEGV; after the fix it exits normally with `explicit_saves=1`, exact formatted bytes, and no WAL. `zig build test --summary all` passes 577/607 tests (30 existing skips), including installer checks; `zig build -Dsystem-install=false --summary all` and `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` pass. Real ReleaseFast Wayland/Vulkan runs verify Python `:w`, `:w!`, `:write`, and Ctrl+S (180 frames, `explicit_saves=4`, `unsaved_close_discards=1`), C `:w` (120 frames, `explicit_saves=1`), and an edited plain-text `:w` (120 frames, `explicit_saves=1`). Every saved fixture is byte-exact with no WAL; Python's unsaved tail is not written. Inspected the native swapchain capture. The Python run reports frame p50/p99 0.66/2.71ms and input-process→submit p99 33.35ms over 27 inputs, including synchronous formatter saves.
+  Additional verification: `zig fmt --check src/main.zig` passes. `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --prefix /tmp/nitro-vim-write-smoke/windows --summary all` passes 6/6 steps; Windows binaries were cross-compiled, not executed. The subsequent native `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passes 5/5 steps and restores the isolated worktree's Linux launchable binaries.
+- Notes/deviations: an explicit child map alone was insufficient: forced mutation then exposed a second stale read in Zig's lazy `PATH` scan, so the final fix owns both spawn inputs. No frame/input/layout hot path changed or new per-frame allocation was introduced. A permanent unit test mutating libc's global environment would contaminate the shared test process; the regression was instead exercised in disposable real editor processes under GDB. Early smoke attempts lacked Eval's desktop environment or targeted unavailable Zig debug line mappings; final runs use the real desktop environment, symbol breakpoints, and PID-scoped Sway routing. Disposable debugger scaffolding is removed after verification; captures and fixture evidence remain under `/tmp/nitro-vim-write-smoke`. The isolated fix branch is published without merging into the other agent's branch or replacing shared installed binaries.
 
 ## 2026-10-06 — Retire the completed empty-folder task
 - Phase: 6.1 — Goal: Compact empty-folder sidebar indicator task cleanup
