@@ -4558,7 +4558,7 @@ fn localClockLabel(buf: []u8) []const u8 {
 fn sdlWindow(p: *const platform_mod.Platform) *platform_mod.c.SDL_Window {
     return @ptrCast(@alignCast(p.window()));
 }
-fn createTreeEntryNamed(io: std.Io, tree: *file_tree_mod.FileTree, directory: bool, name: []const u8) !void {
+fn createTreeEntryNamed(io: std.Io, tree: *file_tree_mod.FileTree, directory: bool, name: []const u8, path_buf: []u8) ![]const u8 {
     const selected_id = tree.selectedId() orelse tree.root() orelse return error.NoTreeRoot;
     const selected = tree.node(selected_id) orelse return error.NoTreeRoot;
     const parent = if (selected.kind == .directory)
@@ -4569,17 +4569,51 @@ fn createTreeEntryNamed(io: std.Io, tree: *file_tree_mod.FileTree, directory: bo
     if (trimmed.len == 0 or std.mem.eql(u8, trimmed, ".") or std.mem.eql(u8, trimmed, "..") or
         std.mem.indexOfScalar(u8, trimmed, '/') != null or std.mem.indexOfScalar(u8, trimmed, '\\') != null)
         return error.InvalidName;
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = if (std.mem.eql(u8, parent, "."))
-        std.fmt.bufPrint(&path_buf, "./{s}", .{trimmed}) catch return error.NameTooLong
+        std.fmt.bufPrint(path_buf, "./{s}", .{trimmed}) catch return error.NameTooLong
     else
-        std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ parent, trimmed }) catch return error.NameTooLong;
+        std.fmt.bufPrint(path_buf, "{s}/{s}", .{ parent, trimmed }) catch return error.NameTooLong;
     if (directory) {
         try std.Io.Dir.cwd().createDir(io, path, .default_dir);
     } else {
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
         file.close(io);
     }
+    return path;
+}
+
+test "tree creation returns the sibling path and never truncates an existing file" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "nested", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/existing.txt", .data = "existing" });
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const existing = try std.mem.concat(a, u8, &.{ root_buf[0..root_len], "/nested/existing.txt" });
+    defer a.free(existing);
+    const expected = try std.mem.concat(a, u8, &.{ root_buf[0..root_len], "/nested/created.txt" });
+    defer a.free(expected);
+    var tree = file_tree_mod.FileTree.init(a);
+    defer tree.deinit();
+    const refresh = try tree.beginRefresh(root_buf[0..root_len]);
+    try tree.appendScanEntry(refresh, .{ .path = "nested/existing.txt", .kind = .file });
+    try tree.finishRefresh(refresh);
+    try testing.expect(tree.selectPath(existing));
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const created = try createTreeEntryNamed(io, &tree, false, " created.txt ", &path_buf);
+    try testing.expectEqualStrings(expected, created);
+    const initial = try std.Io.Dir.cwd().readFileAlloc(io, created, a, .limited(1024));
+    defer a.free(initial);
+    try testing.expectEqualStrings("", initial);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/created.txt", .data = "keep my work" });
+    try testing.expectError(error.PathAlreadyExists, createTreeEntryNamed(io, &tree, false, "created.txt", &path_buf));
+    const preserved = try tmp.dir.readFileAlloc(io, "nested/created.txt", a, .limited(1024));
+    defer a.free(preserved);
+    try testing.expectEqualStrings("keep my work", preserved);
 }
 
 /// Creates the exact non-matching query accepted from the file picker. An
@@ -5792,7 +5826,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             status_message = "enter a name";
                             continue;
                         }
-                        createTreeEntryNamed(io, &file_tree, kind == .directory, create_prompt.text()) catch |err| {
+                        if (kind == .file and (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0)) {
+                            status_message = "finish or dismiss the proposed edit before switching files";
+                            continue;
+                        }
+                        var created_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                        const created_path = createTreeEntryNamed(io, &file_tree, kind == .directory, create_prompt.text(), &created_path_buf) catch |err| {
                             create_prompt.failed = true;
                             status_message = if (err == error.PathAlreadyExists)
                                 "name already exists"
@@ -5803,6 +5842,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             continue;
                         };
                         create_prompt.close();
+                        if (kind == .file) {
+                            // Reuse the normal file-open path, but never a
+                            // replaceable tree preview: creation pins a buffer.
+                            tree_preview_open = false;
+                            try picker.show(.files, &.{.{ .text = created_path }});
+                            try events.append(allocator, .newline);
+                        }
                         restartTreeRefresh(
                             &file_tree,
                             tree_scan,

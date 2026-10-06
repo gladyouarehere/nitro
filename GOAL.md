@@ -359,6 +359,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [x] Replaceable file-tree previews: single click shows one transient buffer;
       double click or the first edit pins it, while another single click
       replaces it without growing the open-buffer list (2026-09-14)
+- [x] Newly created files open immediately with document focus as pinned
+      buffers; untouched new files survive subsequent tree previews and remain
+      available in the buffer list (2026-10-06)
 - [x] Unambiguous surface focus and full-height sidebar: opening a file hands
       input to the document, only the keyboard-owning surface draws a caret or
       focus frame, and the file tree rises alongside the buffer tabs instead of

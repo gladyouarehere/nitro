@@ -1,6 +1,17 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Created files open as pinned buffers (2026-10-06):** Explorer's new-file
+  control, focused-tree `n`, and `M-x create file` now immediately open the
+  created path with document focus. Untouched new files survive later tree
+  previews and appear in M-w after switching away. M-q quick-create retains
+  the same behavior; folder creation does not switch documents. Native
+  Wayland captures verify the active tab/caret, retained buffer, and editable
+  saved content. All 578 runnable tests pass (30 existing skips); Linux Debug
+  and ReleaseFast builds and Windows ReleaseFast cross-compilation pass.
+  Changes remain in `/home/user/nitro-vim-write-fix` on the isolated
+  `fix/vim-write-crash-20261006` branch, without changing installed binaries.
+
 - **Vim `:w` crash fixed (2026-10-06):** bare `nitro` now shares the
   normal editor startup path. The editor supplies the already-owned startup
   environment map to child processes and gives its I/O runtime an owned POSIX
@@ -1055,6 +1066,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-06 — Open newly created files as pinned editor buffers
+- Phase: 6.1 — Goal: Newly created files open immediately with document focus as pinned buffers
+- Did: reproduced Explorer creation leaving `[scratch]` active while only adding a disk/tree entry. `createTreeEntryNamed` now returns the exact created path in caller-provided storage. Successful file creation submits that path through the existing picker/file-open branch with preview mode disabled, reusing buffer parking, pinned tab/history membership, document focus, syntax/LSP setup, and file-open events. The open is queued before tree refresh, so a refresh failure cannot suppress it. File creation waits while an AI proposal prevents switching; directory creation remains unchanged. Added a filesystem regression for trimmed names under a selected nested file's parent and exclusive creation preserving existing contents.
+- Changed/deleted: modified `src/editor/run.zig`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md` in `/home/user/nitro-vim-write-fix`; no files deleted. Marked the requested file-creation goal complete and documented toolbar, `n`, palette, and quick-create behavior. The original checkout and installed editor/sidecar are untouched.
+- Verified: `zig fmt --check src/editor/run.zig` and `zig build -Dsystem-install=false --summary all` pass. `zig build test --summary all` passes 578/608 tests (30 existing skips), including the new filesystem regression and existing preview/buffer contracts. `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --prefix /tmp/nitro-vim-write-smoke/windows --summary all` passes 6/6 steps; `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` passes 5/5. Real Wayland/Vulkan captures before/after `nitro ROOT --frames 260 --script 'wait:120|M-x|type:create file|enter|type:new.txt|enter|wait:60'` show `[scratch]` before versus active `new.txt` tab/caret afterward. An untouched `untouched.txt` remains in tabs and M-w after single-clicking `existing.txt`. A new `work.txt` receives typing and `:w`, saving exactly `started work` while leaving the existing file unchanged; directory creation leaves `[scratch]` active. ReleaseFast `nitro ROOT --frames 310 --script 'wait:120|click:110,98|type:toolbar.txt|enter|wait:40|click:65,135|wait:30|M-w|wait:20'` confirms toolbar creation and pinned M-w membership; equivalent M-q `quick.txt` creation also remains listed. Focused-tree `n` creates `shortcut.txt`, immediately receives Vim insert-mode typing, and `:w` saves exactly `ready to work` (`explicit_saves=1`). All seven post-change UI runs exit 0; inspected native swapchain captures. Release toolbar run: frame p50/p99 0.75/2.90ms, input-process→submit p99 2.62ms over 17 inputs; shortcut run: frame p50/p99 0.47/0.90ms, input-process→submit p99 1.67ms over 34 inputs.
+- Notes/deviations: file opens reuse the existing owned picker arena and action-time buffer-switch allocation path; no drawing/layout path changes or per-frame allocation added. The buffer picker lists parked buffers, so a currently active new file is visible in its tab and appears in M-w after switching away, matching other pinned files. Windows was cross-compiled, not run. An initial smoke assertion expected a `files_opened` stats field that this build does not print; the capture and saved bytes provide the actual proof. The first toolbar click used the minimum-width sidebar coordinate but the longer project name had widened it; corrected the PID-scoped smoke's coordinate against the capture. Captures/logs/fixtures remain under `/tmp/nitro-vim-write-smoke`; no scaffold files or global compositor configuration changes were made. This follow-up is committed and pushed only on the isolated branch.
 
 ## 2026-10-06 — Keep Vim saves off stale process environment storage
 - Phase: 5.5 — Goal: Vim-style modal editing (`:w` save crash)
