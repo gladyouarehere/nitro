@@ -1,6 +1,18 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Directory session restoration (2026-10-06):** the isolated
+  `feature/directory-sessions-20261006` worktree restores workspace layouts,
+  editor/terminal/Explorer/chat font scales, sidebar sizing, surface focus and
+  visibility, ordered file buffers and cursors for the canonical initial
+  directory. Versioned JSON lives in native Linux/Windows/macOS configuration
+  roots; `--no-session` opts out. Ten real SDL/Vulkan captures prove restart,
+  pointer resizing, explicit-file precedence, directory isolation, removed-file
+  handling and stable identity after Explorer navigation. Input-process→submit
+  p99 is 1.07ms over 120 samples. All 587 runnable tests pass (30 existing skips);
+  Linux/Windows ReleaseFast and macOS storage cross-compilation pass. The build
+  is branch-local, not installed into the user's launcher.
+
 - **Compact empty-folder sidebar (2026-10-06):** an empty Explorer now shows
   a muted folder outline and centered `Empty` caption instead of the clipped
   sentence. The indicator scales down to the available list space and never
@@ -1044,6 +1056,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-06 — Persist presentation by initial directory
+- Phase: 6.1 — Goal: Restore normally closed directory sessions
+- Did: added bounded, versioned per-directory JSON metadata and native config-root selection; atomically publish normal-close snapshots with exclusive random temporary files and private POSIX permissions. Startup restores all initialized workspace trees, active workspace/pane/fullscreen, per-surface fonts and shared chrome, Explorer width/manual sizing, surface visibility/focus, stable ordered file buffers and UTF-8-clamped cursors. Explicit file arguments override selection without losing restored buffers. Missing files are skipped, metadata never contains document bytes, Scratch reopens empty, and visible terminals start fresh shells. Added malformed/oversized/platform/geometry/allocation-failure/precedence/Scratch regression coverage and `--no-session`; deterministic visual/Python-format launchers opt out.
+- Changed/deleted: created `src/editor/session.zig`; modified `src/editor/panes.zig`, `src/editor/run.zig`, `src/editor/root.zig`, `src/main.zig`, `tools/visual/regress.sh`, `tools/lsp/test-python.sh`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`. Main worktree and other agents' files are untouched.
+- Verified: `zig fmt --check src/editor/run.zig src/editor/panes.zig src/editor/session.zig src/editor/root.zig src/main.zig`; `bash -n tools/visual/regress.sh tools/lsp/test-python.sh`; `zig build test -Dsystem-install=false --summary all` — 587/617 passed, 30 existing skips, 6/6 steps. `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — 5/5 steps. `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast -Dsystem-install=false --prefix /tmp/nitro-session-windows --summary all` — 6/6 steps. `zig test src/editor/session.zig -target aarch64-macos -lc --test-no-exec -femit-bin=/tmp/nitro-session-macos-tests` — compiled/linked. Python-eval-driven real CLI runs (`nitro /tmp/nitro-session-evidence/project[/first.txt] --frames 600|1000 --window 1000x700 --capture ...`, scripted configuration and pointer gestures) — ten inspected/captured 996×671 SDL/Vulkan frames. JSON before/after restart was identical, including two buffers, two initialized workspace slots, mixed split layout, independent 29/23/23/20px surface fonts, and a manually resized 422px sidebar. Explicit file, independent directory, opt-out, missing parked file, initial-directory identity after navigating Explorer to its parent, and unchanged source bytes all passed. A 160-chord zoom run measured frame p99 0.97ms and input-process→submit p99 1.07ms over the full 120-sample ring; configured-session input p99 1.81ms over 69 samples.
+- Notes/deviations: requested feature implemented on `feature/directory-sessions-20261006` in `/home/user/nitro-directory-sessions`, preserving the dirty main checkout. Storage/startup/normal teardown only; no new frame-path allocation or IO. Restores the existing four pane-kind font scales and binary layout model rather than inventing new split/zoom semantics. No unsaved text, selections, scroll, undo history, Explorer navigation/expansion, terminal command/history, or AI state is persisted. Concurrent closes are complete last-writer-wins metadata snapshots. Windows runtime is not available; macOS has no renderer and only storage was cross-compiled. The first headless Pixman Sway could not provide the required Vulkan surface; a separate headless GLES2 Sway succeeded without touching the user's compositor. The capture-size guard was corrected for Sway's 4px borders/29px decoration. Temporary harness/config/compositor are removed after verification; evidence remains under `/tmp/nitro-session-evidence`. No system/user install performed.
 
 ## 2026-10-06 — Retire the completed empty-folder task
 - Phase: 6.1 — Goal: Compact empty-folder sidebar indicator task cleanup

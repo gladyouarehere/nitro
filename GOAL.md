@@ -345,6 +345,12 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       pane-tree cloning and independently owned split geometry, focus, fullscreen
       state, layout history, file-tree presentation, terminal selection, and
       terminal visibility/focus plus pane-local font scales (2026-09-10)
+- [x] Restore normally closed directory sessions: workspace split layouts,
+      pane/font/chrome sizes, sidebar width, surface visibility/focus, ordered
+      file buffers and cursors, keyed by the canonical startup directory in
+      Linux/Windows/macOS-native configuration storage; explicit filenames
+      take precedence and document contents remain explicit-save (2026-10-06;
+      Linux runtime verified, Windows cross-built, macOS storage cross-built)
 - [x] Deterministic Python editing depth: vendored tree-sitter-python grammar and
       predicate-free highlights, managed Pyright installation/startup, and
       discoverable M-x commands for LSP status, restart, and goto-definition

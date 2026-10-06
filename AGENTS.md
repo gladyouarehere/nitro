@@ -105,6 +105,7 @@ SDL_VIDEODRIVER=x11 ./zig-out/bin/nitro run --frames 300 --type "…" # force X1
 ./zig-out/bin/nitro run --frames N --script "wheel:80,250,0,-3|wait:120" # pointer x,y + wheel x,y; hover scrolls without changing focus
 ./zig-out/bin/nitro run --frames N --capture out.png [--capture-frame M]   # write a presented frame as a PNG, read back from the swapchain
 ./zig-out/bin/nitro run --frames N --window WxH …        # pin the logical window size (goldens; pair with the floating routing rule)
+./zig-out/bin/nitro . --no-session                    # start fresh; neither read nor update directory session metadata
 tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual regression: 8 deterministic scenes on a generated /tmp fixture,
                                                         #   crops live regions (perf strip, clock) and hashes the band vs tools/visual/golden/*.png
 ./zig-out/bin/nitro run --frames 900 --zoom 2.75 --type "…"  # fractional analytic-outline zoom smoke
@@ -131,6 +132,37 @@ tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual re
 ./tools/lsp/test-python.sh [--download] [--strict] # Python syntax/semantic diagnostics, hover, and save-time formatting
 ./zig-out/bin/sidecar                            # stdio JSON-lines AI daemon, protocol v1 (src/ai) — driven by the editor; probe manually by piping JSON lines
 ```
+
+Directory sessions (2026-10-06): ordinary editor launches and `run` restore the
+last normally closed session for the canonical startup directory. A positional
+file uses its parent directory; `--file` retains the caller's startup directory.
+Explorer navigation does not change this identity. Metadata is versioned JSON
+under `nitro/sessions/<SHA-256-of-directory>.json`:
+
+| Platform | Configuration root |
+|---|---|
+| Linux / other POSIX | Absolute `$XDG_CONFIG_HOME`, otherwise `$HOME/.config` |
+| Windows | `%APPDATA%`, otherwise `%USERPROFILE%\AppData\Roaming` |
+| macOS | `$HOME/Library/Application Support` (storage support; no editor renderer yet) |
+
+Normal shutdown atomically replaces the metadata; startup and teardown perform
+the IO, never the frame loop. Restored state includes initialized workspace
+slots and their active slot, binary split layouts, focused pane/fullscreen,
+editor/terminal/Explorer/chat font scales, shared chrome scale, sidebar width
+and manual-sizing state, surface visibility/focus, ordered file buffers,
+active buffer, and byte cursors. An explicit filename wins active-buffer
+selection without discarding remembered buffers. Missing/unreadable files are
+skipped without recreation; invalid metadata is reported and startup uses the
+default layout. Concurrent instances publish complete snapshots, with the last
+normal close winning. POSIX session files use mode 0600.
+
+This is presentation metadata, not an autosave: file contents are reloaded from
+disk/WAL, Scratch reopens empty, and undo/layout history, selections, scroll,
+Explorer expansion/navigation, AI conversations, terminal history and running
+commands are not serialized. A remembered visible terminal starts a fresh
+shell in the initial directory. `--no-session` bypasses both loading and saving;
+use it for independent scripted demos and captures. Delete a directory's JSON
+file while its editors are closed to reset its remembered presentation.
 
 Native Linux builds copy `nitro` and `sidecar` into `/usr/local/lib/nitro/`,
 link `/usr/local/bin/nitro` to the editor, and install the application-menu entry
@@ -597,6 +629,7 @@ nitro/
 │   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (M-q / M-x), palette.zig, tags.zig,
 │   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig, terminal.zig + Linux PTY / Windows ConPTY transports,
 │   │                  #   python_env.zig + python_tools.zig, formatter.zig, document.zig + markdown_view.zig
+│   │                  #   session.zig (portable directory-keyed presentation metadata)
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI, Scheme, and Clojure clients). `setDocument`
 │   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client

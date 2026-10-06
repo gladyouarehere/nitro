@@ -18,6 +18,7 @@ pub const modal = @import("modal.zig");
 pub const palette = @import("palette.zig");
 pub const tags = @import("tags.zig");
 pub const persistence = @import("persistence.zig");
+pub const session = @import("session.zig");
 pub const picker = @import("picker.zig");
 pub const staging = @import("staging.zig");
 pub const sexp = @import("sexp.zig");
@@ -48,6 +49,7 @@ test {
     _ = palette;
     _ = tags;
     _ = persistence;
+    _ = session;
     _ = picker;
     _ = sexp;
     _ = stream;

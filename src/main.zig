@@ -48,7 +48,7 @@ fn printUsage() void {
         "usage: nitro\n" ++
             "       nitro PATH [editor options]\n" ++
             "       nitro [run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT] [--cps F] [--chunk N] [--chunk-frames N]\n" ++
-            "                  [--zoom FLOAT] [--window WxH] [--hdr off|auto|on] [--sdr-white NITS]\n" ++
+            "                  [--zoom FLOAT] [--window WxH] [--no-session] [--hdr off|auto|on] [--sdr-white NITS]\n" ++
             "                  [--ghost TEXT] [--ghost-accept-frame N] [--save-frame N]\n" ++
             "                  [--edit TEXT] [--edit-revise TEXT] [--edit-all] [--edit-decisions ar...]\n" ++
             "                  [--ai-provider NAME] [--ai-model NAME] [--ai-base-url URL] [--sidecar PATH]\n" ++
@@ -262,6 +262,8 @@ pub fn main(init: std.process.Init) !void {
                 };
             } else if (std.mem.eql(u8, arg, "--vim")) {
                 options.modal = true;
+            } else if (std.mem.eql(u8, arg, "--no-session")) {
+                options.session = false;
             } else if (std.mem.eql(u8, arg, "--script")) {
                 options.script = args.next() orelse {
                     printUsage();
