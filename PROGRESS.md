@@ -1,6 +1,15 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Bare-launch Python save crash fixed (2026-10-07):** the user's core proves
+  SIGSEGV while the save formatter spawned, dereferencing a null entry in Zig's
+  borrowed startup environment. `nitro` with no arguments now takes the same
+  owned child-environment snapshot as `nitro run` and positional file launches,
+  before SDL/native libraries can replace that block. Actual native keyboard
+  `:w` and repeated Ctrl+S format/save successfully and leave the editor alive;
+  saved Python executes. Installed under `~/.local`; restart existing sessions.
+  Notebook commit `2bdd68f4` reached `origin/main` on the bounded SSH retry.
+
 - **Native Python notebooks verified (2026-10-07):** direct `.ipynb` editing
   uses percent cells, a real selected-interpreter Jupyter kernel, and native
   text/error/PNG output. Self-contained `.ipynb` ↔ `.py` conversion preserves
@@ -347,6 +356,21 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-10-07 — Fix the reported bare-launch Python Vim save crash
+- Phase: 6.1 — Goal: Reliable explicit saves from every editor launch path
+- Did: inspected the actual user's SIGSEGV core rather than asking for a reproduction or rerunning the reported failure. Matching retained pre-notebook executable symbols locate the null dereference at `std.process.Environ.createPosixBlock` → `Io.Threaded.spawnPosix` → `editor.formatter.run` → `editor.run.formatBeforeSave`, with `environ_map=null`. A no-argument `nitro` skipped the owned environment map that scripted/positional launches already supplied. Unified both editor entry points in private `runEditor`, taking an owned environment snapshot before native initialization; all option/caller semantics stay unchanged. This repairs lifetime ownership, not an exception suppression or formatter bypass.
+- Changed/deleted: `src/main.zig`, `PROGRESS.md`. Temporary native keyboard/helper and isolated compositor configuration removed after proof; saved files, captures, runtime logs and the extracted core remain as evidence.
+- Verified: `coredumpctl --no-pager info 742714`; `coredumpctl dump 742714 --output /tmp/nitro-python-save.core`; `gdb -q -batch .zig-cache/o/966b5752d9157f048c20d5ecc3cac337/nitro /tmp/nitro-python-save.core -ex 'bt 8' -ex 'frame 1' -ex 'info locals' -ex 'frame 3' -ex 'info line *$pc'` — actual 2026-10-07 19:51:50 crash is a null environment-entry dereference during save formatter spawning; the executable predates notebook integration. `zig fmt src/main.zig && zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — five steps successful. `zig build test -Dsystem-install=false --summary all` — 645/675 pass, 30 existing skips. Windows ReleaseFast cross-build with the existing `/tmp/nitro-jupyter-windows` prefix — six steps successful.
+- Verified: `python3 /tmp/nitro-vim-save-smoke.py ./zig-out/bin/nitro` — genuine no-argument interactive launch in a private native Sway/GLES2 headless display, native virtual-keyboard file open, Vim `:w` formats and saves `print(42)`/`value = 1`, repeated Ctrl+S saves a second comment, subprocess execution prints exactly `42`, editor remains alive after both saves. Inspected actual `grim` capture. `./tools/install-system.sh .zig-cache/o/f8da1f753b46aa22e2ecf259c54529ab/nitro .zig-cache/o/62b36234e3088f3e4151375bd9888f1a/sidecar /home/user/.local && python3 /tmp/nitro-vim-save-smoke.py /home/user/.local/bin/nitro` — final cached artifacts installed; same native smoke passes through installed no-argument launcher. Evidence `/tmp/nitro-vim-save-{4697htty,inc9juy8}`.
+- Notes/deviations: notebook `2bdd68f4` push succeeded on `git -c core.sshCommand='ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=2' push origin main` (`ffa64514..2bdd68f4`), clearing the previous entry's timeout. No frame-path change or new latency claim. Native verification uses an isolated compositor and never steals user focus; the first pixman backend lacked Vulkan presentation and was replaced by GLES2/GBM. Initial virtual-keyboard typing yielded an indented top-level fixture; the actual formatter correctly rejected it while save kept the editor alive, then the probe outdented via Vim before asserting formatting. Permanent no-argument GUI regression coverage was not added to the headless unit suite; real native smoke covers the launch/format/save path. Formatter work itself remains synchronous on explicit save; this fixes the evidenced crash, not a promise of zero save latency. User sessions were not killed; restart them to use the installed fix.
+
+## 2026-10-07 — Notebook delivery push timed out
+- Phase: 6.1 — Goal: Deliver verified native Python notebook workflows
+- Did: committed the verified notebook session as `2bdd68f4`; attempted `git push origin main`.
+- Changed/deleted: `PROGRESS.md` delivery record only.
+- Verified: commit succeeded (27 files); `git push origin main` exceeded its 120-second command deadline with no remote response. Remote acceptance is unverified.
+- Notes/deviations: local commit `2bdd68f4` is retained; retry upstream delivery while investigating the separately reported Python save crash. No force push or history rewrite.
 
 ## 2026-10-07 — Native Jupyter Python workflows and reversible percent cells
 - Phase: 6.1 — Goal: Native Python notebook workflow with loss-preserving `.ipynb` ↔ `.py` conversion

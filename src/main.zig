@@ -120,6 +120,17 @@ fn absoluteArgumentPath(allocator: std.mem.Allocator, io: std.Io, path: []const 
     return std.fs.path.resolve(allocator, &.{ cwd, path });
 }
 
+fn runEditor(init: std.process.Init, options: editor.run.RunOptions) !void {
+    // Snapshot before SDL/native libraries can mutate libc's environment block.
+    // Zig's startup environment is borrowed; later child spawning must never
+    // dereference that potentially replaced block, including a bare launch.
+    var child_environ = try std.process.Environ.createMap(init.minimal.environ, init.gpa);
+    defer child_environ.deinit();
+    var configured = options;
+    configured.child_environ = &child_environ;
+    _ = try editor.run.run(init.gpa, init.io, configured);
+}
+
 fn runAuthSidecar(init: std.process.Init, command: []const u8, provider: ?[]const u8) !void {
     const sidecar_path = try @import("ai/client.zig").bundledSidecarPath(init.gpa, init.io);
     defer init.gpa.free(sidecar_path);
@@ -151,7 +162,7 @@ pub fn main(init: std.process.Init) !void {
     defer args.deinit();
     _ = args.next(); // program name
     const sub = args.next() orelse {
-        _ = try editor.run.run(init.gpa, init.io, .{});
+        try runEditor(init, .{});
         return;
     };
     if (std.mem.eql(u8, sub, "notebook")) {
@@ -582,22 +593,7 @@ pub fn main(init: std.process.Init) !void {
             if (options.sidecar_path) |path| options.sidecar_path = try absoluteArgumentPath(init.arena.allocator(), init.io, path);
             try std.process.setCurrentPath(init.io, target.directory);
         }
-        // The sidecar child must see this process's environment (provider
-        // API keys): the Io spawn layer hands children an empty environment
-        // unless one is installed explicitly.
-        var child_environ = if (@import("builtin").os.tag == .windows)
-            // Windows native environ is a global block (no .view()); createMap
-            // decodes the process environment on every native OS.
-            try std.process.Environ.createMap(init.minimal.environ, init.gpa)
-        else blk: {
-            var m = std.process.Environ.Map.init(init.gpa);
-            try m.putPosixBlock(init.minimal.environ.block.view());
-            break :blk m;
-        };
-        defer child_environ.deinit();
-        options.child_environ = &child_environ;
-        // RunStats are printed by run() itself on exit.
-        _ = try editor.run.run(init.gpa, init.io, options);
+        try runEditor(init, options);
         return;
     }
     if (std.mem.eql(u8, sub, "stream")) {
