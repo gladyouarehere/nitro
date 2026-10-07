@@ -658,7 +658,42 @@ const lsp_mod = @import("../lsp/root.zig");
 
 /// One server diagnostic reduced to renderable byte offsets over the LSP
 /// document mirror.
-pub const DiagSpan = struct { start: usize, end: usize, severity: u8 };
+pub const DiagSpan = struct {
+    start: usize,
+    end: usize,
+    severity: u8,
+    /// Owned by the diagnostic snapshot, never borrowed from the LSP store.
+    message: []const u8 = "",
+};
+
+fn freeDiagnosticSpans(allocator: std.mem.Allocator, spans: []DiagSpan) void {
+    for (spans) |span| allocator.free(span.message);
+    allocator.free(spans);
+}
+
+/// One quiet annotation per line; errors take precedence over warnings.
+fn diagnosticNoteOnLine(spans: []const DiagSpan, line_start: usize, line_len: usize) ?DiagSpan {
+    var result: ?DiagSpan = null;
+    for (spans) |span| {
+        if (!diagnosticPointOnLine(span.start, line_start, line_len) or span.message.len == 0) continue;
+        if (result == null or span.severity < result.?.severity) result = span;
+    }
+    return result;
+}
+
+fn diagnosticSnapshotChanged(publication_version: ?i64, document_version: i64, cached_version: i64, revision: u64, cached_revision: u64) bool {
+    const accepted_version = publication_version orelse document_version;
+    return accepted_version == document_version and
+        (accepted_version != cached_version or revision != cached_revision);
+}
+
+test "diagnostic cache consumes accepted same-version revisions" {
+    try testing.expect(diagnosticSnapshotChanged(4, 4, -1, 1, 0));
+    try testing.expect(!diagnosticSnapshotChanged(4, 4, 4, 1, 1));
+    try testing.expect(diagnosticSnapshotChanged(4, 4, 4, 2, 1));
+    try testing.expect(!diagnosticSnapshotChanged(3, 4, 4, 3, 2));
+    try testing.expect(diagnosticSnapshotChanged(null, 4, 4, 3, 2));
+}
 
 /// C-family language id for a path's extension, or null when the file is
 /// outside the LSP scope (Phase 3 scope: C-family servers only).
@@ -888,15 +923,21 @@ fn presentedDiagnosticSpans(
 ) ![]DiagSpan {
     const position = lsp_mod.position;
     var spans: std.ArrayList(DiagSpan) = .empty;
-    errdefer spans.deinit(allocator);
+    errdefer {
+        for (spans.items) |span| allocator.free(span.message);
+        spans.deinit(allocator);
+    }
     for (items) |item| {
         if (python and pythonDiagnosticCascade(text, items, item)) continue;
         const start = position.positionToByte(text, index, item.range.start);
         const end = position.positionToByte(text, index, item.range.end);
+        const message = try allocator.dupe(u8, item.message);
+        errdefer allocator.free(message);
         try spans.append(allocator, .{
             .start = @min(start, end),
             .end = @max(start, end),
             .severity = item.severity orelse 3,
+            .message = message,
         });
     }
     std.mem.sort(DiagSpan, spans.items, {}, diagSpanLessThan);
@@ -1312,6 +1353,53 @@ fn statusByteAtX(text: []const u8, x: f32, text_x: f32, text_width: f32) usize {
     var at = @min(estimated, text.len);
     while (at > 0 and at < text.len and (text[at] & 0xc0) == 0x80) at -= 1;
     return at;
+}
+
+/// Keep stable evidence even when a producer reuses a formatting buffer.
+fn syncToastLifecycle(message: *[]const u8, seen: *?u64, deadline: *u64, dragging: *bool, copied: *bool, start: *usize, end: *usize, now: u64) void {
+    const signature: ?u64 = if (message.*.len == 0) null else std.hash.Wyhash.hash(0, message.*);
+    const changed = signature != seen.*;
+    if (changed) {
+        seen.* = signature;
+        deadline.* = if (signature != null) now + 3 * std.time.ns_per_s else 0;
+    } else if (deadline.* != 0 and now >= deadline.*) {
+        message.* = "";
+        seen.* = null;
+        deadline.* = 0;
+    }
+    if (changed or message.*.len == 0) {
+        dragging.* = false;
+        copied.* = false;
+        start.* = 0;
+        end.* = 0;
+    }
+}
+
+test "toast copied feedback resets on mutable message changes and expiry" {
+    var storage = [_]u8{ 'o', 'n', 'e' };
+    var message: []const u8 = &storage;
+    var seen: ?u64 = null;
+    var deadline: u64 = 0;
+    var dragging = false;
+    var copied = false;
+    var start: usize = 0;
+    var end: usize = 0;
+    syncToastLifecycle(&message, &seen, &deadline, &dragging, &copied, &start, &end, 10);
+    copied = true;
+    dragging = true;
+    end = 3;
+    syncToastLifecycle(&message, &seen, &deadline, &dragging, &copied, &start, &end, 11);
+    try testing.expect(copied and dragging and end == 3);
+    @memcpy(&storage, "two");
+    syncToastLifecycle(&message, &seen, &deadline, &dragging, &copied, &start, &end, 12);
+    try testing.expect(!copied and !dragging and start == 0 and end == 0);
+    try testing.expectEqual(@as(u64, 12 + 3 * std.time.ns_per_s), deadline);
+    copied = true;
+    syncToastLifecycle(&message, &seen, &deadline, &dragging, &copied, &start, &end, deadline);
+    try testing.expect(message.len == 0 and seen == null and deadline == 0 and !copied);
+    message = "two";
+    syncToastLifecycle(&message, &seen, &deadline, &dragging, &copied, &start, &end, 100);
+    try testing.expect(!copied and deadline != 0);
 }
 
 const WordRange = struct { start: usize, end: usize };
@@ -2180,6 +2268,7 @@ pub const FrameStateSummary = struct {
     diag_len: usize = 0,
     diag_gen: u64 = 0,
     lsp_snapshot_version: i64 = 0,
+    lsp_snapshot_revision: u64 = 0,
     // LSP completion response identity and selection. The retained response
     // bytes themselves are immutable; revision changes on adopt/move/clear.
     lsp_completion_revision: u64 = 0,
@@ -2271,6 +2360,7 @@ pub const FrameStateSummary = struct {
     clojure_result_text: []const u8 = "",
     open_path: []const u8 = "",
     status_message: []const u8 = "",
+    status_copied: bool = false,
     unsaved: bool = false,
     read_only: bool = false,
     journal_present: bool = false,
@@ -2380,6 +2470,7 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.diag_len);
     hashStateField(&h, s.diag_gen);
     hashStateField(&h, s.lsp_snapshot_version);
+    hashStateField(&h, s.lsp_snapshot_revision);
     hashStateField(&h, s.lsp_completion_revision);
     hashStateField(&h, s.picker_open);
     hashStateField(&h, @intFromEnum(s.picker_kind));
@@ -2476,6 +2567,7 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateBytes(&h, s.clojure_result_text);
     hashStateBytes(&h, s.open_path);
     hashStateBytes(&h, s.status_message);
+    hashStateField(&h, s.status_copied);
     hashStateField(&h, s.unsaved);
     hashStateField(&h, s.read_only);
     hashStateField(&h, s.journal_present);
@@ -3300,6 +3392,7 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
             request.next_slot.* += 1;
         } else {
             const loaded = persistence_mod.load(request.allocator, request.io, path, source_read_limit) catch {
+                state.deinit();
                 if (old_path) |name| request.allocator.free(name);
                 request.allocator.free(owned);
                 return .failed;
@@ -4367,6 +4460,115 @@ pub fn documentFocused(state: FocusState) bool {
         !state.close_prompt;
 }
 
+fn completionResponseCurrent(response_id: i64, request_id: i64, request_generation: u64, request_cursor: usize, generation: u64, cursor: usize, owned: bool) bool {
+    return owned and request_id != 0 and response_id == request_id and
+        request_generation == generation and request_cursor == cursor;
+}
+
+test "late completion responses cannot reclaim dismissed moved or unfocused input" {
+    try testing.expect(completionResponseCurrent(7, 7, 3, 4, 3, 4, true));
+    try testing.expect(!completionResponseCurrent(7, 0, 3, 4, 3, 4, true));
+    try testing.expect(!completionResponseCurrent(7, 8, 3, 4, 3, 4, true));
+    try testing.expect(!completionResponseCurrent(7, 7, 3, 4, 4, 4, true));
+    try testing.expect(!completionResponseCurrent(7, 7, 3, 4, 3, 5, true));
+    for ([_]FocusState{
+        .{ .terminal = true },
+        .{ .tree_visible = true, .tree = true },
+        .{ .picker = true },
+        .{ .find = true },
+        .{ .create_prompt = true },
+        .{ .remote_prompt = true },
+        .{ .agent_prompt = true },
+        .{ .close_prompt = true },
+        .{ .pane_kind = .chat },
+    }) |focus| try testing.expect(!completionResponseCurrent(7, 7, 3, 4, 3, 4, documentFocused(focus)));
+    try testing.expect(!completionResponseCurrent(7, 7, 3, 4, 3, 4, false)); // Vim normal/preview ownership
+}
+
+fn moveCompletionForEvent(menu: *lsp_completion_mod.Menu, event: harness_mod.InputEvent, generation: u64, cursor: usize) bool {
+    if (!menu.validAt(generation, cursor)) return false;
+    const delta: isize = switch (event) {
+        .picker_next => 1,
+        .terminal_control => |control| switch (control) {
+            16 => -1,
+            14 => 1,
+            else => return false,
+        },
+        else => return false,
+    };
+    menu.move(delta);
+    return true;
+}
+
+fn completionDismissesForEvent(event: harness_mod.InputEvent) bool {
+    return switch (event) {
+        .completion_dismiss, .cursor_up, .cursor_down, .cursor_left, .cursor_right, .cursor_home, .cursor_end, .cursor_up_select, .cursor_down_select, .cursor_left_select, .cursor_right_select, .cursor_home_select, .cursor_end_select, .word_previous, .word_next, .cursor_add_up, .cursor_add_down, .cursor_remove => true,
+        else => false,
+    };
+}
+
+test "completion dismissal includes shifted movement but not menu navigation" {
+    for ([_]harness_mod.InputEvent{
+        .completion_dismiss, .cursor_left,         .cursor_right,     .cursor_up,          .cursor_down,        .cursor_home,       .cursor_end,
+        .cursor_left_select, .cursor_right_select, .cursor_up_select, .cursor_down_select, .cursor_home_select, .cursor_end_select,
+    }) |event| try testing.expect(completionDismissesForEvent(event));
+    try testing.expect(!completionDismissesForEvent(.picker_next));
+    try testing.expect(!completionDismissesForEvent(.{ .terminal_control = 16 }));
+    try testing.expect(!completionDismissesForEvent(.completion_request));
+}
+
+fn applyLspCompletion(editor: *state_mod.EditorState, range: lsp_completion_mod.Replacement, inserted: []const u8) !void {
+    const start = @min(range.start, editor.buffer.length());
+    const end = @min(@max(range.end, start), editor.buffer.length());
+    const redo_cursor = start + inserted.len;
+    const ops = [_]commands_mod.EditOp{
+        .{ .delete = .{ .start = start, .end = end } },
+        .{ .insert = .{ .at = start, .text = inserted } },
+    };
+    try editor.applyTransaction(.{ .ops = if (start < end) &ops else ops[1..], .label = "LSP completion" }, .{
+        .undo_cursor = editor.cursor,
+        .redo_cursor = redo_cursor,
+    });
+    try editor.cursorTo(redo_cursor);
+}
+
+test "owned completion navigation preserves request seam and acceptance is one undo step" {
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |previous| {
+        var editor = state_mod.EditorState.init(a);
+        defer editor.deinit();
+        try editor.insertText("impot");
+        try editor.cursorTo(4);
+        const generation = editor.history.generation();
+        var menu = lsp_completion_mod.Menu.init(a);
+        defer menu.deinit();
+        const items = try a.alloc(lsp_mod.protocol.CompletionItem, 2);
+        items[0] = .{ .label = try a.dupe(u8, "import") };
+        items[1] = .{ .label = try a.dupe(u8, "impose") };
+        menu.adopt(items, generation, editor.cursor, 0);
+        try testing.expect(moveCompletionForEvent(&menu, .picker_next, generation, editor.cursor));
+        if (previous) try testing.expect(moveCompletionForEvent(&menu, .{ .terminal_control = 16 }, generation, editor.cursor));
+        try testing.expectEqual(generation, editor.history.generation());
+        try testing.expectEqual(@as(usize, 4), editor.cursor);
+        try testing.expect(menu.validAt(generation, editor.cursor));
+        try testing.expect(!moveCompletionForEvent(&menu, .newline, generation, editor.cursor));
+        const range = lsp_completion_mod.replacement("impot", 0, editor.cursor, .{ .start = 0, .end = 4 });
+        try applyLspCompletion(&editor, range, lsp_completion_mod.insertionText(menu.selectedItem().?));
+        menu.clear(); // transaction must own inserted text before menu releases it
+        const text = try editor.buffer.bytes(a);
+        defer a.free(text);
+        try testing.expectEqualStrings(if (previous) "import" else "impose", text);
+        try testing.expectEqual(@as(usize, 6), editor.cursor);
+        try testing.expect(try editor.undo());
+        const undone = try editor.buffer.bytes(a);
+        defer a.free(undone);
+        try testing.expectEqualStrings("impot", undone);
+        try testing.expectEqual(@as(usize, 4), editor.cursor);
+        try testing.expect(try editor.redo());
+        try testing.expectEqual(@as(usize, 6), editor.cursor);
+    }
+}
+
 /// Direct structured edits (Python Enter, formatter/Lua transactions, etc.)
 /// intentionally bypass the harness event queue. Reconcile the render snapshot
 /// once after dispatch so one direct mutation cannot remain invisible until a
@@ -4558,7 +4760,7 @@ fn localClockLabel(buf: []u8) []const u8 {
 fn sdlWindow(p: *const platform_mod.Platform) *platform_mod.c.SDL_Window {
     return @ptrCast(@alignCast(p.window()));
 }
-fn createTreeEntryNamed(io: std.Io, tree: *file_tree_mod.FileTree, directory: bool, name: []const u8) !void {
+fn createTreeEntryNamed(io: std.Io, tree: *file_tree_mod.FileTree, directory: bool, name: []const u8, path_buf: []u8) ![]const u8 {
     const selected_id = tree.selectedId() orelse tree.root() orelse return error.NoTreeRoot;
     const selected = tree.node(selected_id) orelse return error.NoTreeRoot;
     const parent = if (selected.kind == .directory)
@@ -4569,17 +4771,17 @@ fn createTreeEntryNamed(io: std.Io, tree: *file_tree_mod.FileTree, directory: bo
     if (trimmed.len == 0 or std.mem.eql(u8, trimmed, ".") or std.mem.eql(u8, trimmed, "..") or
         std.mem.indexOfScalar(u8, trimmed, '/') != null or std.mem.indexOfScalar(u8, trimmed, '\\') != null)
         return error.InvalidName;
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = if (std.mem.eql(u8, parent, "."))
-        std.fmt.bufPrint(&path_buf, "./{s}", .{trimmed}) catch return error.NameTooLong
+        std.fmt.bufPrint(path_buf, "./{s}", .{trimmed}) catch return error.NameTooLong
     else
-        std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ parent, trimmed }) catch return error.NameTooLong;
+        std.fmt.bufPrint(path_buf, "{s}/{s}", .{ parent, trimmed }) catch return error.NameTooLong;
     if (directory) {
         try std.Io.Dir.cwd().createDir(io, path, .default_dir);
     } else {
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
         file.close(io);
     }
+    return path;
 }
 
 /// Creates the exact non-matching query accepted from the file picker. An
@@ -5030,9 +5232,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // Transient one-line message shown in the status bar (a refused switch, a
     // command that did something invisible). Cleared by the next keystroke.
     var status_message: []const u8 = "";
-    var status_seen: []const u8 = "";
+    var status_seen: ?u64 = null;
     var status_deadline_ns: u64 = 0;
     var status_select_drag = false;
+    var status_copied = false;
     var status_selection_start: usize = 0;
     var status_selection_end: usize = 0;
     const initial_binary_kind = if (options.file_path) |path|
@@ -5283,6 +5486,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var lsp_dirty_since_ns: u64 = 0;
     var lsp_dirty_gen: u64 = 0;
     var lsp_snapshot_version: i64 = -1;
+    var lsp_snapshot_revision: u64 = 0;
     var diag_spans: []DiagSpan = &.{};
     var diag_gen: u64 = 0;
     var lsp_diag_frames: u64 = 0;
@@ -5307,7 +5511,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var lsp_completion_empty_retries: u8 = 0;
     var lsp_completion_suppress_generation: u64 = std.math.maxInt(u64);
     var lsp_restart_requested = false;
-    defer allocator.free(diag_spans);
+    defer freeDiagnosticSpans(allocator, diag_spans);
     defer {
         for (reference_locations) |*location| location.deinit(allocator);
         if (reference_locations.len != 0) allocator.free(reference_locations);
@@ -5491,7 +5695,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 tag_index = next;
                 if (result.operation == .generate) {
                     status_message = std.fmt.bufPrint(&tag_status_buf, "tags generated: {d} symbols", .{next.entries.items.len}) catch "tags generated";
-                    status_seen = "";
+                    status_seen = null;
                 }
             } else if (result.operation == .generate) {
                 status_message = switch (result.outcome) {
@@ -5501,23 +5705,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 };
             }
         }
-        if (status_message.len == 0) {
-            status_seen = "";
-            status_deadline_ns = 0;
-            status_select_drag = false;
-            status_selection_start = 0;
-            status_selection_end = 0;
-        } else if (!std.mem.eql(u8, status_message, status_seen)) {
-            status_seen = status_message;
-            status_deadline_ns = frame_start + 3 * std.time.ns_per_s;
-            status_select_drag = false;
-            status_selection_start = 0;
-            status_selection_end = 0;
-        } else if (status_deadline_ns != 0 and frame_start >= status_deadline_ns) {
-            status_message = "";
-            status_seen = "";
-            status_deadline_ns = 0;
-        }
+        syncToastLifecycle(&status_message, &status_seen, &status_deadline_ns, &status_select_drag, &status_copied, &status_selection_start, &status_selection_end, frame_start);
         const animation_dt = animationDeltaSeconds(previous_animation_ns, frame_start);
         previous_animation_ns = frame_start;
         const pre = events.items.len;
@@ -5607,6 +5795,57 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // SDL batch (e.g. typing a colon and immediately pressing Enter).
             _ = try h.run();
             const event = events.items[event_index];
+            syncToastLifecycle(&status_message, &status_seen, &status_deadline_ns, &status_select_drag, &status_copied, &status_selection_start, &status_selection_end, frame_start);
+            const completion_tab_before = active_tab_slot;
+            const completion_workspace_before = active_workspace;
+            const completion_pane_before = pane_tree.activeId();
+            defer {
+                // Includes early continues from overlays and focus transfers.
+                const input_kind = document_mod.kind(open_path);
+                const owns_completion = input_kind != .pdf and !(input_kind == .markdown and h.editor().markdown_preview) and
+                    (!modal.enabled or modal.mode == .insert) and documentFocused(.{
+                    .pane_kind = pane_tree.activeKind(),
+                    .terminal = terminal.focused,
+                    .tree_visible = file_tree.isVisible(),
+                    .tree = file_tree.focused,
+                    .picker = picker.open,
+                    .find = find.isOpen(),
+                    .remote_prompt = remote_connect_prompt.kind != null,
+                    .create_prompt = create_prompt.kind != null,
+                    .agent_prompt = agent_prompt_open,
+                    .close_prompt = close_prompt_open,
+                });
+                if (!owns_completion or completion_tab_before != active_tab_slot or
+                    completion_workspace_before != active_workspace or completion_pane_before != pane_tree.activeId())
+                {
+                    lsp_completion.clear();
+                    lsp_completion_request_id = 0;
+                    lsp_completion_due_generation = std.math.maxInt(u64);
+                    lsp_completion_suppress_generation = h.editor().history.generation();
+                    manual_completion = false;
+                }
+            }
+            // Release capture before any overlay or surface can consume the
+            // event. Native release includes final motion; lost-release/focus
+            // recovery cancels capture without inventing a drag endpoint.
+            if (event == .mouse_button_up and event.mouse_button_up.button == platform_mod.c.SDL_BUTTON_LEFT) {
+                if (mouse_drag_active and mouse_drag_moved and h.editor().selectionRange() == null and modal.enabled) modal.mode = mouse_drag_initial_mode;
+                mouse_drag_active = false;
+                tree_resize_drag = false;
+                if (status_select_drag) {
+                    const start = @min(status_selection_start, status_selection_end);
+                    const end = @max(status_selection_start, status_selection_end);
+                    if (end > start) _ = platform.setClipboardText(status_message[start..end]);
+                    status_select_drag = false;
+                }
+                continue;
+            }
+            if (event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_LEFT) {
+                mouse_drag_active = false;
+                mouse_drag_moved = false;
+                tree_resize_drag = false;
+                status_select_drag = false;
+            }
             if (event == .mouse_wheel) {
                 const wheel = event.mouse_wheel;
                 const scale = windowScale(&platform);
@@ -5792,7 +6031,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             status_message = "enter a name";
                             continue;
                         }
-                        createTreeEntryNamed(io, &file_tree, kind == .directory, create_prompt.text()) catch |err| {
+                        if (kind == .file and (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0)) {
+                            status_message = "finish or dismiss the proposed edit before creating a file";
+                            continue;
+                        }
+                        var created_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                        const created_path = createTreeEntryNamed(io, &file_tree, kind == .directory, create_prompt.text(), &created_path_buf) catch |err| {
                             create_prompt.failed = true;
                             status_message = if (err == error.PathAlreadyExists)
                                 "name already exists"
@@ -5803,6 +6047,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             continue;
                         };
                         create_prompt.close();
+                        if (kind == .file) {
+                            // Creation expresses editing intent. Use the shared
+                            // file-open path, with a pinned tab from the start.
+                            tree_preview_open = false;
+                            try picker.show(.files, &.{.{ .text = created_path }});
+                            try events.insert(allocator, event_index + 1, .newline);
+                            file_tree.focused = false;
+                            terminal.focused = false;
+                        }
                         restartTreeRefresh(
                             &file_tree,
                             tree_scan,
@@ -6693,6 +6946,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     else => {},
                 }
             }
+            // Overlays and terminal routing win; owned menu navigation must
+            // not enter a document mutation or modal dispatch path.
+            if ((!modal.enabled or modal.mode == .insert) and
+                moveCompletionForEvent(&lsp_completion, event, h.editor().history.generation(), h.editor().cursor)) continue;
             h.editor().tabs_for_indent = true;
             if (open_path != null and isPythonPath(open_path.?)) {
                 const edits_indent = switch (event) {
@@ -6701,15 +6958,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         (modal.mode == .normal and bytes.len == 1 and std.mem.indexOfScalar(u8, "oO><", bytes[0]) != null),
                     else => false,
                 };
-                if (edits_indent) try normalizePythonIndentation(h.editor());
+                if (edits_indent and !(event == .completion_accept and lsp_completion.validAt(h.editor().history.generation(), h.editor().cursor))) try normalizePythonIndentation(h.editor());
             }
-            // The completion popup is the innermost focused surface. In Vim
-            // insert mode the first Escape closes suggestions while keeping
-            // insert mode active; a second Escape performs the modal exit.
-            if (event == .completion_dismiss and lsp_completion.visible()) {
+            // Escape and caret navigation dismiss suggestions for this
+            // document generation. Escape also reaches Vim's modal exit.
+            if (completionDismissesForEvent(event)) {
                 lsp_completion.clear();
                 lsp_completion_request_id = 0;
-                continue;
+                lsp_completion_suppress_generation = h.editor().history.generation();
+                lsp_completion_due_generation = std.math.maxInt(u64);
+                manual_completion = false;
             }
             // Modal editing owns the keyboard in every mode but insert,
             // where only Escape is special. The picker and the find bar
@@ -6905,7 +7163,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             py >= rect.y and py <= rect.y + rect.h)
                         {
                             if (px >= rect.copy_x) {
-                                _ = platform.setClipboardText(status_message);
+                                status_copied = platform.setClipboardText(status_message);
                             } else {
                                 status_select_drag = true;
                                 status_selection_start = statusByteAtX(status_message, px, rect.text_x, rect.text_w);
@@ -6952,6 +7210,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             if (layout.contains(px, py)) continue;
                         }
                     }
+                    lsp_completion.clear();
+                    lsp_completion_request_id = 0;
+                    lsp_completion_suppress_generation = h.editor().history.generation();
                     const terminal_top = statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px) - 184;
                     if (terminal.isVisible() and py >= terminal_top and
                         py < statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px))
@@ -7143,6 +7404,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const offset = current_display.line_offsets[line] + hit.caret;
                     try h.editor().cursorTo(offset);
                     h.editor().clearSelection();
+                    if (modal.mode == .visual or modal.mode == .visual_line or modal.mode == .visual_block) modal.mode = .normal;
+                    visual_blocks = &.{};
+                    visual_block_anchor = null;
                     try h.refreshDisplay();
                     mouse_anchor_start = current_display.line_offsets[line] + hit.cell_start;
                     mouse_anchor_end = current_display.line_offsets[line] + hit.cell_end;
@@ -7235,21 +7499,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         visual_span = null;
                     }
                 },
-                .mouse_button_up => |mouse| {
-                    if (mouse.button == platform_mod.c.SDL_BUTTON_LEFT) {
-                        if (mouse_drag_active and mouse_drag_moved and h.editor().selectionRange() == null and modal.enabled) {
-                            modal.mode = mouse_drag_initial_mode;
-                        }
-                        mouse_drag_active = false;
-                        tree_resize_drag = false;
-                        if (status_select_drag) {
-                            const start = @min(status_selection_start, status_selection_end);
-                            const end = @max(status_selection_start, status_selection_end);
-                            if (end > start) _ = platform.setClipboardText(status_message[start..end]);
-                            status_select_drag = false;
-                        }
-                    }
-                },
+                .mouse_button_up => {},
                 .mouse_wheel => unreachable,
                 .palette => {
                     // Overlays are exclusive: the palette replaces the bar.
@@ -7746,22 +7996,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     };
                 },
                 .cursor_up => {
-                    if (lsp_completion.visible()) {
-                        lsp_completion.move(-1);
-                    } else {
-                        if (ghost.cancel()) |id| if (ai_client) |client| client.cancel(id);
-                        try h.push(event);
-                    }
+                    if (ghost.cancel()) |id| if (ai_client) |client| client.cancel(id);
+                    try h.push(event);
                 },
                 .cursor_down => {
-                    if (lsp_completion.visible()) {
-                        lsp_completion.move(1);
-                    } else {
-                        if (ghost.cancel()) |id| if (ai_client) |client| client.cancel(id);
-                        try h.push(event);
-                    }
+                    if (ghost.cancel()) |id| if (ai_client) |client| client.cancel(id);
+                    try h.push(event);
                 },
-                .picker_next => if (lsp_completion.visible()) lsp_completion.move(1),
+                .picker_next => {},
                 .backspace => {
                     if (open_path) |path| {
                         if (isPythonPath(path) and (!modal.enabled or modal.mode == .insert) and
@@ -7770,8 +8012,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     try h.push(.backspace);
                 },
                 .terminal_control => |control| switch (control) {
-                    16 => if (lsp_completion.visible()) lsp_completion.move(-1), // Ctrl-P
-                    14 => if (lsp_completion.visible()) lsp_completion.move(1), // Ctrl-N
                     23 => if (!modal.enabled or modal.mode == .insert) try h.editor().deletePreviousWord(),
                     else => {},
                 },
@@ -7816,7 +8056,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         .too_large => "tags file exceeds the 64 MiB limit",
                         else => "tags index unavailable — run “tags generate”",
                     };
-                    status_seen = "";
+                    status_seen = null;
                 },
                 .tags_find, .goto_definition => {
                     const command = std.meta.activeTag(event);
@@ -8001,37 +8241,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     if (lsp_completion.validAt(h.editor().history.generation(), h.editor().cursor)) {
                         const item = lsp_completion.selectedItem().?;
                         const inserted = lsp_completion_mod.insertionText(item);
-                        var replace_start = lsp_completion.prefix_start;
-                        var replace_end = lsp_completion.cursor;
+                        var server_range: ?lsp_completion_mod.Replacement = null;
                         if (item.text_edit) |edit| if (lsp_client) |client| {
-                            replace_start = lsp_mod.position.positionToByte(client.doc, &client.index, edit.range.start);
-                            replace_end = lsp_mod.position.positionToByte(client.doc, &client.index, edit.range.end);
-                        };
-                        const document_len = h.editor().buffer.length();
-                        replace_start = @min(replace_start, document_len);
-                        replace_end = @min(@max(replace_end, replace_start), document_len);
-                        const redo_cursor = replace_start + inserted.len;
-                        if (replace_start < replace_end) {
-                            const ops = [_]commands_mod.EditOp{
-                                .{ .delete = .{ .start = replace_start, .end = replace_end } },
-                                .{ .insert = .{ .at = replace_start, .text = inserted } },
+                            server_range = .{
+                                .start = lsp_mod.position.positionToByte(client.doc, &client.index, edit.range.start),
+                                .end = lsp_mod.position.positionToByte(client.doc, &client.index, edit.range.end),
+                                .is_insert_replace = edit.is_insert_replace,
                             };
-                            try h.editor().applyTransaction(
-                                .{ .ops = &ops, .label = "LSP completion" },
-                                .{ .undo_cursor = h.editor().cursor, .redo_cursor = redo_cursor },
-                            );
-                        } else {
-                            const ops = [_]commands_mod.EditOp{.{ .insert = .{ .at = replace_start, .text = inserted } }};
-                            try h.editor().applyTransaction(
-                                .{ .ops = &ops, .label = "LSP completion" },
-                                .{ .undo_cursor = h.editor().cursor, .redo_cursor = redo_cursor },
-                            );
-                        }
-                        try h.editor().cursorTo(redo_cursor);
+                        };
+                        const current = h.display();
+                        const range = lsp_completion_mod.replacement(current.lines[current.cursor_line], current.line_offsets[current.cursor_line], h.editor().cursor, server_range);
+                        try applyLspCompletion(h.editor(), range, inserted);
                         lsp_completion_accepted = true;
                         lsp_completion.clear();
                         lsp_completion_request_id = 0;
                         lsp_completion_suppress_generation = h.editor().history.generation();
+                        manual_completion = false;
                         try h.refreshDisplay();
                         continue;
                     }
@@ -9120,6 +9345,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 lsp_phase = .failed;
             } else {
                 const gen = h.editor().history.generation();
+                const completion_owned = !document_visual and (!modal.enabled or modal.mode == .insert) and documentFocused(.{
+                    .pane_kind = pane_tree.activeKind(),
+                    .terminal = terminal.focused,
+                    .tree_visible = file_tree.isVisible(),
+                    .tree = file_tree.focused,
+                    .picker = picker.open,
+                    .find = find.isOpen(),
+                    .remote_prompt = remote_connect_prompt.kind != null,
+                    .create_prompt = create_prompt.kind != null,
+                    .agent_prompt = agent_prompt_open,
+                    .close_prompt = close_prompt_open,
+                });
+                if (!completion_owned) {
+                    lsp_completion.clear();
+                    lsp_completion_request_id = 0;
+                    lsp_completion_due_generation = std.math.maxInt(u64);
+                    lsp_completion_suppress_generation = gen;
+                }
                 if (lsp_completion_request_id != 0 and
                     (lsp_completion_request_generation != gen or
                         lsp_completion_request_cursor != h.editor().cursor))
@@ -9135,9 +9378,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     lsp_dirty_gen = gen;
                     lsp_dirty_since_ns = frame_start;
                 }
-                if (lsp_phase == .ready and (!modal.enabled or modal.mode == .insert) and
-                    !picker.open and !find.isOpen() and !terminal.focused)
-                {
+                if (lsp_phase == .ready and completion_owned) {
                     const current_display = h.display();
                     const cursor_line = current_display.cursor_line;
                     if (cursor_line < current_display.lines.len) {
@@ -9223,9 +9464,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         lsp_synced_gen = gen;
                         lsp_phase = .ready;
                     } else if (resp.kind == .completion and
-                        resp.id == lsp_completion_request_id and
-                        lsp_completion_request_generation == gen and
-                        lsp_completion_request_cursor == h.editor().cursor)
+                        completionResponseCurrent(resp.id, lsp_completion_request_id, lsp_completion_request_generation, lsp_completion_request_cursor, gen, h.editor().cursor, completion_owned))
                     {
                         const items = resp.payload.completion;
                         lsp_completion_responses += 1;
@@ -9389,20 +9628,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     }
                 }
                 // Snapshot new diagnostics into render-ready byte spans over the
-                // client's document mirror. Only versions the client itself
-                // accepted (== its doc_version) reach the store; the view drops
-                // them again unless their generation still matches the document.
+                // Client accepted URI/version (including versionless servers);
+                // revisions distinguish newer publications for the same version.
+                // The view still gates on silence and the mirrored generation.
                 if (c.latestDiagnostics()) |d| {
-                    if (d.version != null and
-                        d.version.? == c.doc_version and
-                        d.version.? != lsp_snapshot_version and
+                    if (diagnosticSnapshotChanged(d.version, c.doc_version, lsp_snapshot_version, c.diagnostics_revision, lsp_snapshot_revision) and
                         frame_start -| lsp_dirty_since_ns >= lsp_diagnostic_delay_ns)
                     {
                         const spans = try presentedDiagnosticSpans(allocator, c.doc, &c.index, d.items, if (open_path) |path| isPythonPath(path) else false);
-                        allocator.free(diag_spans);
+                        freeDiagnosticSpans(allocator, diag_spans);
                         diag_spans = spans;
                         diag_gen = lsp_synced_gen;
-                        lsp_snapshot_version = d.version.?;
+                        lsp_snapshot_version = d.version orelse c.doc_version;
+                        lsp_snapshot_revision = c.diagnostics_revision;
                     }
                 }
             } // server_alive
@@ -9499,6 +9737,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const workspace_selected_sequence = if (workspace_snapshot.selected_entry) |entry| entry.sequence else 0;
         var state_scan_status_buf: [64]u8 = undefined;
         const hl_tokens_snapshot = highlight.tokens() orelse &.{};
+        // Event/async producers above can replace a toast after pre-input sync.
+        syncToastLifecycle(&status_message, &status_seen, &status_deadline_ns, &status_select_drag, &status_copied, &status_selection_start, &status_selection_end, frame_start);
         const source_state_fingerprint = stateFingerprint(.{
             .display_generation = display.generation,
             .history_generation = h.editor().history.generation(),
@@ -9557,6 +9797,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .diag_len = diag_spans.len,
             .diag_gen = diag_gen,
             .lsp_snapshot_version = lsp_snapshot_version,
+            .lsp_snapshot_revision = lsp_snapshot_revision,
             .lsp_completion_revision = lsp_completion.revision,
             .picker_open = picker.open,
             .picker_kind = picker.kind,
@@ -9636,6 +9877,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .create_prompt_failed = create_prompt.failed,
             .open_path = open_path orelse "",
             .status_message = status_message,
+            .status_copied = status_copied,
             .unsaved = unsaved,
             .read_only = read_only,
             .journal_present = journal != null,
@@ -10000,6 +10242,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 severityColor(span.severity),
                             );
                             drew_diag = true;
+                        }
+                    }
+                    // Explanations live in the unused right side of the line,
+                    // without covering source or changing caret geometry.
+                    const evaluation_on_line = (if (scheme_result) |result| result.line == line_index and result.text.len != 0 else false) or
+                        (if (clojure_result) |result| result.line == line_index and result.text.len != 0 else false);
+                    if (if (evaluation_on_line) null else diagnosticNoteOnLine(server_spans, line_start, line.len)) |note| {
+                        const right = batcher.activeScissor().x + batcher.activeScissor().w - 16;
+                        const source_right = content_left + try shape.runWidth(&font, cps, &.{});
+                        const em = paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px);
+                        const note_left = @max(source_right + 2 * em, right - 40 * em);
+                        if (right - note_left >= 8 * em) {
+                            const first_end = std.mem.indexOfAny(u8, note.message, "\r\n") orelse note.message.len;
+                            font.setPixelHeight(em * 0.85);
+                            try drawTreeLabel(arena, &batcher, &font, note.message[0..first_end], note_left, lineTopAt(content_top_px, line_index, scroll_spring.value, layout_font_px), right, line_h_px, baselineOffset(layout_font_px), scaledColor(severityColor(note.severity), 0.72));
+                            font.setPixelHeight(em);
                         }
                     }
                 }
@@ -10842,7 +11100,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             batcher.popScissor();
             // The whole toast is clickable; the scaled sheets make that
             // clipboard action discoverable without another toolbar row.
-            drawToastCopyGlyph(&batcher, rect, chrome_layout_font_px, picker_detail_color);
+            drawToastCopyGlyph(&batcher, rect, chrome_layout_font_px, if (status_copied) tree_style.create_accent else picker_detail_color);
         }
 
         // -- 9c. overlay picker (M-q files, M-x commands) --------------------
@@ -11264,7 +11522,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             lsp_client = null;
             lsp_phase = .initializing;
             definition_request_id = 0;
-            allocator.free(diag_spans);
+            freeDiagnosticSpans(allocator, diag_spans);
             diag_spans = &.{};
             diag_gen = 0;
             lsp_snapshot_version = -1;
@@ -11931,6 +12189,170 @@ test "tree previews replace each other until pinned or edited" {
     try testing.expect(buffers.find(second) != null);
 }
 
+test "untouched files created from the tree and picker retain their buffer state" {
+    const a = testing.allocator;
+    for ([_]bool{ true, false }) |from_tree| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = try tmp.dir.realPath(testing.io, &directory);
+        const other = try std.mem.concat(a, u8, &.{ directory[0..len], "/existing.txt" });
+        defer a.free(other);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "existing.txt", .data = "existing" });
+
+        var tree = file_tree_mod.FileTree.init(a);
+        defer tree.deinit();
+        const refresh = try tree.beginRefresh(directory[0..len]);
+        try tree.finishRefresh(refresh);
+        var created_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const created = if (from_tree)
+            try createTreeEntryNamed(testing.io, &tree, false, "new.txt", &created_buf)
+        else blk: {
+            const name = try std.fmt.bufPrint(&created_buf, "{s}/picker new.txt", .{directory[0..len]});
+            try createPickerFile(testing.io, name);
+            break :blk name;
+        };
+
+        var h = harness_mod.Harness.init(a);
+        defer h.deinit();
+        var buffers = buffers_mod.Buffers.init(a);
+        defer buffers.deinit();
+        var syntax = try highlight_mod.Highlighter.create(a, false);
+        defer syntax.destroy();
+        var journal: ?*persistence_mod.Journal = null;
+        defer if (journal) |j| j.destroy();
+        var runtime = try extensions_mod.Runtime.initWithConfig(a, false);
+        defer runtime.deinit();
+        var path: ?[]const u8 = null;
+        var owned: ?[]u8 = null;
+        defer if (owned) |p| a.free(p);
+        var dirty = false;
+        var preview = false;
+        var lsp: ?*lsp_mod.client.Client = null;
+        var language: ?[]const u8 = null;
+        var phase: LspPhase = .initializing;
+        var read_only = false;
+        var stamp: ?persistence_mod.SourceStamp = null;
+        var active_slot: usize = std.math.maxInt(usize);
+        var next_slot: usize = 0;
+        var request: OpenRequest = .{
+            .allocator = a,
+            .io = testing.io,
+            .path = created,
+            .harness = &h,
+            .highlight = &syntax,
+            .buffers = &buffers,
+            .active_slot = &active_slot,
+            .next_slot = &next_slot,
+            .extensions = &runtime,
+            .journal = &journal,
+            .unsaved = &dirty,
+            .lsp = &lsp,
+            .lsp_language = &language,
+            .lsp_phase = &phase,
+            .read_only = &read_only,
+            .source_stamp = &stamp,
+            .open_path = &path,
+            .open_path_owned = &owned,
+            .preview = false,
+            .active_preview = &preview,
+        };
+        try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+        try testing.expectEqualStrings(created, path.?);
+        try testing.expect(!preview and !dirty and !read_only);
+        try testing.expectEqual(@as(usize, 0), h.editor().buffer.length());
+        const created_slot = active_slot;
+        const created_syntax = syntax;
+        const created_journal = journal;
+        const created_generation = h.editor().history.generation();
+
+        // Restore Scratch from its parked entry, then visit an existing file
+        // as a normal single-click preview. Neither may replace the new file.
+        try testing.expectEqual(@as(usize, 1), buffers.items.items.len);
+        try testing.expect(buffers.items.items[0].path == null);
+        request.path = "[untitled]";
+        request.buffer_index = 0;
+        try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+        try testing.expect(path == null);
+        const parked = buffers.items.items[buffers.find(created).?];
+        try testing.expectEqual(created_slot, parked.tab_slot);
+        try testing.expectEqual(created_syntax, parked.highlight);
+        try testing.expectEqual(created_journal, parked.journal);
+        try testing.expectEqual(created_generation, parked.state.history.generation());
+        try testing.expect(!parked.modified);
+        request.buffer_index = null;
+        request.path = other;
+        request.preview = true;
+        try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+        try testing.expect(preview);
+        try testing.expect(buffers.find(created) != null);
+
+        // Select the retained entry, rather than reopening a path on disk.
+        request.buffer_index = buffers.find(created).?;
+        request.path = created;
+        request.preview = false;
+        try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+        try testing.expect(!preview);
+        try testing.expectEqual(created_slot, active_slot);
+        try testing.expectEqual(created_syntax, syntax);
+        try testing.expectEqual(created_journal, journal);
+        try testing.expectEqual(created_generation, h.editor().history.generation());
+        try testing.expect(buffers.find(other) == null);
+
+        try h.editor().insertText("ready to write");
+        try h.editor().cursorTo(5);
+        dirty = true;
+        request.buffer_index = null;
+        request.path = other;
+        try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+        request.buffer_index = buffers.find(created).?;
+        request.path = created;
+        try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+        try testing.expectEqual(@as(usize, 5), h.editor().cursor);
+        try testing.expect(dirty);
+        const written = try h.editor().buffer.bytes(a);
+        defer a.free(written);
+        try testing.expectEqualStrings("ready to write", written);
+        try testing.expect(try h.editor().undo());
+        try testing.expectEqual(@as(usize, 0), h.editor().buffer.length());
+
+        // Failed opens leave the active retained state and parked list intact.
+        const missing = try std.fmt.bufPrint(&created_buf, "{s}/missing/failed.txt", .{directory[0..len]});
+        request.path = missing;
+        request.buffer_index = null;
+        const parked_count = buffers.items.items.len;
+        try testing.expectEqual(OpenOutcome.failed, try openFileInSession(request));
+        try testing.expectEqual(created_slot, active_slot);
+        try testing.expectEqual(created_syntax, syntax);
+        try testing.expectEqual(parked_count, buffers.items.items.len);
+    }
+}
+
+test "tree creation preserves duplicate and directory error semantics" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &directory);
+    var tree = file_tree_mod.FileTree.init(testing.allocator);
+    defer tree.deinit();
+    const refresh = try tree.beginRefresh(directory[0..len]);
+    try tree.finishRefresh(refresh);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try createTreeEntryNamed(testing.io, &tree, false, "new.txt", &path_buf);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "keep this" });
+    try testing.expectError(error.PathAlreadyExists, createTreeEntryNamed(testing.io, &tree, false, "new.txt", &path_buf));
+    // A picker scan race opens the existing file without truncating it.
+    try createPickerFile(testing.io, path);
+    const bytes = try persistence_mod.readSource(testing.allocator, testing.io, path, source_read_limit);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings("keep this", bytes);
+    const folder = try createTreeEntryNamed(testing.io, &tree, true, "folder", &path_buf);
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, folder, .{});
+    try testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+    try testing.expectError(error.PathAlreadyExists, createTreeEntryNamed(testing.io, &tree, true, "folder", &path_buf));
+    try testing.expectError(error.InvalidName, createTreeEntryNamed(testing.io, &tree, false, "../escape", &path_buf));
+}
+
 test "buffer close prompt decisions save with a journal and discard without" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -12429,6 +12851,11 @@ test "state fingerprint is stable across identical summaries and field-sensitive
         blk: {
             var s = base;
             s.status_message = "";
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.status_copied = true;
             break :blk s;
         },
         blk: {
@@ -13174,7 +13601,7 @@ test "diagnosticSpans maps UTF-16 ranges to sorted byte spans" {
         .{ .range = .{ .start = .{ .line = 0, .character = 4 }, .end = .{ .line = 0, .character = 5 } }, .severity = 1, .message = "" },
     };
     const spans = try diagnosticSpans(testing.allocator, text, &index, &items);
-    defer testing.allocator.free(spans);
+    defer freeDiagnosticSpans(testing.allocator, spans);
     try testing.expectEqual(@as(usize, 2), spans.len);
     // Sorted by start byte; UTF-16 columns map to bytes (line 1 col 12:
     // 'const char *s' is 13 bytes... char 12 lands inside the quote area).
@@ -13182,6 +13609,42 @@ test "diagnosticSpans maps UTF-16 ranges to sorted byte spans" {
     try testing.expectEqual(@as(u8, 1), spans[0].severity);
     try testing.expect(spans[1].start >= 7 + 12);
     try testing.expectEqual(@as(u8, 2), spans[1].severity);
+}
+
+test "diagnostic explanations outlive server messages and select the line error" {
+    const a = testing.allocator;
+    const text = "impot\n";
+    var index = try lsp_mod.position.LineIndex.init(a, text);
+    defer index.deinit();
+    var message = "undefined name".*;
+    const items = [_]lsp_mod.protocol.Diagnostic{
+        .{ .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 5 } }, .severity = 2, .message = @constCast("unused expression") },
+        .{ .range = .{ .start = .{ .line = 0, .character = 5 }, .end = .{ .line = 0, .character = 5 } }, .severity = 1, .message = &message },
+    };
+    const spans = try diagnosticSpans(a, text, &index, &items);
+    defer freeDiagnosticSpans(a, spans);
+    @memset(&message, 'x');
+    const note = diagnosticNoteOnLine(spans, 0, 5).?;
+    try testing.expectEqualStrings("undefined name", note.message);
+    try testing.expectEqual(@as(u8, 1), note.severity);
+    try testing.expect(diagnosticNoteOnLine(spans, 6, 0) == null);
+}
+
+fn diagnosticSpanAllocationFailures(allocator: std.mem.Allocator) !void {
+    const text = "impot\n";
+    var index = try lsp_mod.position.LineIndex.init(allocator, text);
+    defer index.deinit();
+    const items = [_]lsp_mod.protocol.Diagnostic{
+        .{ .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 5 } }, .severity = 2, .message = @constCast("warning") },
+        .{ .range = .{ .start = .{ .line = 0, .character = 5 }, .end = .{ .line = 0, .character = 5 } }, .severity = 1, .message = @constCast("non-ASCII: é\nsecond line") },
+    };
+    const spans = try diagnosticSpans(allocator, text, &index, &items);
+    defer freeDiagnosticSpans(allocator, spans);
+    try testing.expectEqualStrings("non-ASCII: é\nsecond line", diagnosticNoteOnLine(spans, 0, 5).?.message);
+}
+
+test "diagnostic explanation cache frees partial allocations" {
+    try testing.checkAllAllocationFailures(testing.allocator, diagnosticSpanAllocationFailures, .{});
 }
 
 test "Python typo presentation keeps the primary error and preserves raw diagnostics" {
@@ -13202,19 +13665,19 @@ test "Python typo presentation keeps the primary error and preserves raw diagnos
     var index = try lsp_mod.position.LineIndex.init(testing.allocator, source);
     defer index.deinit();
     const spans = try presentedDiagnosticSpans(testing.allocator, source, &index, diagnostics.items, true);
-    defer testing.allocator.free(spans);
+    defer freeDiagnosticSpans(testing.allocator, spans);
     try testing.expectEqual(@as(usize, 1), spans.len);
     try testing.expectEqualStrings("reurn", source[spans[0].start..spans[0].end]);
     try testing.expectEqual(@as(u8, 1), spans[0].severity);
     const raw = try diagnosticSpans(testing.allocator, source, &index, diagnostics.items);
-    defer testing.allocator.free(raw);
+    defer freeDiagnosticSpans(testing.allocator, raw);
     try testing.expectEqual(@as(usize, 5), raw.len);
 
     // No parser error: undefined variables / unused values / missing returns
     // remain real diagnostics rather than being hidden by a blanket filter.
     var no_parser = [_]lsp_mod.protocol.Diagnostic{ diagnostics.items[0], diagnostics.items[1], diagnostics.items[2], diagnostics.items[4] };
     const normal = try presentedDiagnosticSpans(testing.allocator, source, &index, &no_parser, true);
-    defer testing.allocator.free(normal);
+    defer freeDiagnosticSpans(testing.allocator, normal);
     try testing.expectEqual(@as(usize, 4), normal.len);
 
     // A genuine incompatible return type isn't the parser's missing-return

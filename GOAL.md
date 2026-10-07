@@ -359,6 +359,24 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [x] Replaceable file-tree previews: single click shows one transient buffer;
       double click or the first edit pins it, while another single click
       replaces it without growing the open-buffer list (2026-09-14)
+- [x] Newly created files open as pinned buffers immediately through the sidebar,
+      command palette, and missing-query file picker; untouched files survive
+      Scratch and file switches with their own cursor and undo state (2026-10-07)
+- [x] Completion keyboard ownership and lifecycle: Ctrl-P/N select without moving
+      the caret; Tab accepts one undoable whole-identifier replacement while
+      respecting explicit server ranges; Enter inserts newline; Escape exits insert
+      mode; navigation/focus/mode changes reject late responses, with fresh typing
+      and manual requests still supported (2026-10-07)
+- [x] Pointer capture recovery: independent timed clicks place the caret,
+      deliberate drags select, and release/focus loss/overlay routing cannot
+      retain an old document gesture (2026-10-07; native virtual-pointer input,
+      not physical-touchpad verification)
+- [x] Notification copy feedback: successful full-message copy turns the glyph
+      light green; changed/expired messages reset feedback and selection before
+      drawing (2026-10-07)
+- [x] Quiet right-side diagnostic explanations: error-first, first-line,
+      UTF-8-safe clipping; accepted same-version publications refresh owned
+      snapshots, stale/foreign publications are rejected (2026-10-07)
 - [x] Unambiguous surface focus and full-height sidebar: opening a file hands
       input to the document, only the keyboard-owning surface draws a caret or
       focus frame, and the file tree rises alongside the buffer tabs instead of

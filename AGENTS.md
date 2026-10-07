@@ -174,6 +174,11 @@ scroll-follow brings it into view.
 
 Keybinds (interactive): arrows move the cursor (Up/Down keep the byte column); Ctrl+Alt+Up/Down add a cursor on the adjacent line at the same byte column, and Ctrl+Alt+Backspace removes the newest secondary cursor. While multiple cursors exist, ordinary typing, deletion, newline, movement and Home/End apply to every cursor; undo/redo remains one transaction.
 Mouse input: left-click places the caret, left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Wheel/trackpad input scrolls the surface under the pointer (Explorer, document/preview, AI pane, terminal, picker, or completions) without changing keyboard focus; clicking changes focus. Explorer keeps its header/footer fixed and every expanded row is reachable; terminal history scrolls independently per tab. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
+Pointer capture starts only from a real left-button press. Button-free motion,
+release polling, and focus loss cancel a missed release without inventing a new
+drag; overlays cannot retain document capture. A plain caret click clears an old
+selection, including Vim visual mode. Native release uses its final position;
+recovered releases do not extend selection to a later hover position.
 Click and drag columns use the editor pane's font scale and convert logical mouse coordinates to drawable pixels once; shared chrome sizing never affects text hit testing.
 Ctrl+= / Ctrl+- / Ctrl+0 scale the current pane's font at runtime (exact outlines, no re-upload);
 hold Shift with those chords to scale every pane and the shared tabs/status/overlay chrome in the
@@ -191,8 +196,11 @@ Language-server completions open automatically after
 100ms of typing silence (Python waits for Pyright's first analysis result); Ctrl+Space requests one
 immediately. Suggestions use the file picker's subsequence fuzzy ranking, with LSP semantic order
 breaking near ties, so `sip` can find `SaveIfPositive` while locals and in-scope symbols stay favored.
-Ctrl+P/Ctrl+N or the arrows move through suggestions, Tab accepts the selected item, Escape dismisses,
-and Enter always inserts a newline. When no LSP suggestion is visible, Tab accepts AI ghost text if
+Ctrl+P/Ctrl+N move through suggestions without moving the caret. Tab accepts the selected item;
+Enter inserts a newline. Escape dismisses and leaves Vim insert mode in the same action.
+Arrows, Home/End, and Shift-navigation dismiss and move/select normally. Acceptance and
+dismissal invalidate pending responses and stay closed until a subsequent edit or explicit
+Ctrl+Space request. When no LSP suggestion is visible, Tab accepts AI ghost text if
 present and otherwise inserts a literal tab. `editor.settings.tab_width` sets its display width (1..16, default 4),
 and a language's `tab_width` overrides it. Python Enter and normal-mode `o` use
 logical statement structure, preserving the complete indentation even when the
@@ -225,13 +233,17 @@ restores the language server for the open file. Shift+F12 references are LSP
 only because ctags indexes definitions. The bottom bar shows `LSP` or `TAGS`
 for the active mode. Tag generation and parsing run on a worker; a missing
 `ctags` executable is reported without changing the current index.
-LSP diagnostics render only as severity-colored underlines in the document;
-they are hidden while the document is changing and appear after about 650ms
-of typing silence, so a one-character intermediate state does not immediately
-shout at the user. Status toasts are reserved for editor actions and failures:
-they are a banner at the top right under the buffer tabs, fade after about
-three seconds, drag-selecting their text copies the selection, and the copy
-glyph copies the complete message.
+LSP diagnostics render severity-colored underlines plus one quiet explanation per
+starting line in the unused right side of the document. Errors take precedence;
+messages use their first line and truncate safely, or disappear when insufficient
+space remains, without covering code or evaluator results. Accepted same-version
+publications refresh both underlines and explanations. Diagnostics are hidden while
+the document changes and appear after about 650ms of typing silence.
+Status toasts are reserved for editor actions and failures: a banner at the top
+right under the buffer tabs, fading after about three seconds. Drag-selecting
+text copies the selection; the copy glyph copies the complete message and turns
+light green only when clipboard setting succeeds. Changed/expired messages reset
+copy feedback and selection before drawing.
 PDFs open directly in a read-only page viewer from CLI paths, the tree, or the
 picker. The top-right toolbar contains previous/next page, current page/count,
 and zoom controls. Wheel/trackpad scrolling and arrow keys pan the page; `j`/`k`
@@ -265,6 +277,9 @@ per-file lock only for the atomic WAL/checkpoint; a concurrent save reports a
 non-modal conflict without discarding local text. External saves are adopted
 automatically within the file-follow interval, with one undo step and no prompt.
 The Meta-e file tree reserves its sidebar width from the document viewport, so text, carets, selection geometry, and mouse hit testing begin to its right. The slate sidebar has an Explorer heading and shortcut keycap, raised SSH/Docker connection tiles with terminal/container marks, conventional back/forward arrows followed by inset page-plus/folder-plus creation controls, then the current project name. Its roomier rows use analytic disclosure triangles, blue folders, restrained file-type colors, indentation guides, and rounded hover/selection backgrounds. Icons and indentation scale with the sidebar font. The active file is highlighted and shows a dot when modified; long names end in an ellipsis. Clicking a directory expands/collapses it, double-clicking its name/icon opens it, and single-clicking a file opens one replaceable preview. The preview is pinned into the buffer list only by double-clicking it or by the first edit; clicking another file first replaces it. Disclosure-triangle clicks always toggle. A dedicated lazy worker reads only the root and expanded directories, including empty folders, then swaps the complete root and rows together; failed navigation retains the previous tree and reports an error. Expansion and visibility participate in idle redraw detection. The footer reports visible items (including directories). The connection prompt replaces the sidebar action row; opening a tile preloads the latest target for that kind, and Ctrl-P/Ctrl-N cycle separate in-session SSH or Docker histories. Creation controls open the centered filename prompt with Ctrl+A/B/D/E/F readline editing. The sidebar auto-sizes within 280–480 drawable pixels and remains manually resizable per workspace; M-q also creates a missing filename and opens it with document focus, ready to type. Only the current keyboard owner presents focus chrome: the tree receives a theme-blue outline, while the document caret, secondary carets, IME target, and completion panel are absent whenever another surface owns input.
+Files created through the sidebar, M-x `create file`, or a nonmatching M-q query
+open as pinned buffers immediately. Switching to Scratch or another file retains
+the new buffer before its first edit; directory creation only refreshes Explorer.
 The selected SSH/Docker tile stays highlighted while its target input replaces the action row below. The input has a blue focus outline and a blinking text caret at the end of the visible target; long targets scroll horizontally to keep the caret visible. Clicking another tile switches the selected target. Clicking outside the input row closes it and routes that click to the file tree, editor, or terminal; the focus outline or caret follows the clicked surface.
 The file tree begins alongside the buffer-tab row, filling the sidebar from the top chrome edge while document tabs and content retain their own geometry.
 Interactive sessions hide the top performance strip to keep editor space clear. Scripted `run --frames N` sessions retain it for deterministic captures and diagnostics; exit-time `RunStats` remain available for automated checks. The bottom bar contains only spaced workspace chips on the left, local time on the right, and the current basename centered when those edge groups leave room. Top buffer tabs have padded labels, explicit boundaries, an active underline, and ellipses for clipped names or overflow.

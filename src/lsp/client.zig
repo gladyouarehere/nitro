@@ -800,6 +800,8 @@ pub const Client = struct {
 
     // Drained results, owned by the client until taken by the caller.
     diagnostics: ?Diagnostics = null,
+    /// Advances only for accepted publications, including same-version refreshes.
+    diagnostics_revision: u64 = 0,
     responses: std.ArrayList(Response) = .empty,
     failures: std.ArrayList(Failure) = .empty,
 
@@ -1242,7 +1244,7 @@ pub const Client = struct {
     // -- receive side (main thread) --
 
     /// Drains the receive ring, applying staleness rules (risk #6):
-    /// diagnostics whose version mismatches the current document version
+    /// diagnostics whose URI differs or version mismatches the current document
     /// and responses no longer matching the latest issued request of their
     /// kind are dropped (and freed) by comparison. Survivors update the
     /// client state: latest diagnostics and the response/failure queues.
@@ -1251,6 +1253,10 @@ pub const Client = struct {
             switch (event) {
                 .diagnostics => |d| {
                     var diag = d;
+                    if (!std.mem.eql(u8, diag.uri, self.uri)) {
+                        diag.deinit(self.gpa);
+                        continue;
+                    }
                     if (diag.version) |version| {
                         if (version != self.doc_version) {
                             diag.deinit(self.gpa);
@@ -1260,6 +1266,7 @@ pub const Client = struct {
                     // version == null: server could not echo a version; accept.
                     if (self.diagnostics) |*old| old.deinit(self.gpa);
                     self.diagnostics = diag;
+                    self.diagnostics_revision += 1;
                 },
                 .response => |r| {
                     var resp = r;
@@ -1715,6 +1722,47 @@ test "stale diagnostics (old version) are dropped by comparison" {
     try client.poll();
     try testing.expectEqual(@as(?i64, 2), client.latestDiagnostics().?.version);
     try testing.expectEqualStrings("current", client.latestDiagnostics().?.items[0].message);
+}
+
+test "diagnostic revisions refresh same version and reject stale or foreign publications" {
+    var mem = MemoryTransport.init(testing.allocator);
+    defer mem.deinit();
+    var server = FakeServer.init(testing.allocator, &mem);
+    defer server.deinit();
+    var client = try Client.init(testing.allocator, "file:///test.zig", "zig");
+    defer client.deinit();
+    try client.attachWorker(mem.transport(), .{}, false);
+    try testing.expectEqual(@as(u64, 0), client.diagnostics_revision);
+    try client.openDocument("one");
+    _ = try client.worker.?.pump();
+    try server.serve();
+
+    try server.notifyDiagnosticsUri(client.uri, client.doc_version, "[{\"message\":\"first\"}]");
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try testing.expectEqual(@as(u64, 1), client.diagnostics_revision);
+    try server.notifyDiagnosticsUri(client.uri, client.doc_version, "[{\"message\":\"revised\"}]");
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try testing.expectEqual(@as(u64, 2), client.diagnostics_revision);
+    try testing.expectEqualStrings("revised", client.latestDiagnostics().?.items[0].message);
+
+    try server.notifyDiagnosticsUri(client.uri, client.doc_version - 1, "[{\"message\":\"stale\"}]");
+    try server.notifyDiagnosticsUri("file:///other.zig", client.doc_version, "[{\"message\":\"foreign\"}]");
+    try server.notifyDiagnosticsUri("file:///other.zig", null, "[{\"message\":\"unversioned foreign\"}]");
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try testing.expectEqual(@as(u64, 2), client.diagnostics_revision);
+    try testing.expectEqualStrings("revised", client.latestDiagnostics().?.items[0].message);
+
+    try server.notifyDiagnosticsUri(client.uri, null, "[]");
+    _ = try client.worker.?.pump();
+    try client.poll();
+    try testing.expectEqual(@as(u64, 3), client.diagnostics_revision);
+    try testing.expectEqual(@as(usize, 0), client.latestDiagnostics().?.items.len);
+    try client.setDocument("file:///new.zig", "zig");
+    try testing.expect(client.latestDiagnostics() == null);
+    try testing.expectEqual(@as(u64, 3), client.diagnostics_revision);
 }
 
 test "hover: byte offset maps to UTF-16 position on the wire" {

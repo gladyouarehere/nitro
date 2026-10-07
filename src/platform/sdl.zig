@@ -656,47 +656,38 @@ pub const Platform = struct {
             },
             c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => {
                 if (ev.button.button == c.SDL_BUTTON_LEFT) {
-                    // The release position can be newer than the last motion
-                    // event, especially on a quick text-selection drag.
-                    // Deliver it while the runner still owns the drag.
-                    if (ev.type == c.SDL_EVENT_MOUSE_BUTTON_UP and self.mouse_left_down) {
-                        events.append(self.allocator, .{ .mouse_motion = .{
-                            .x = ev.button.x,
-                            .y = ev.button.y,
-                        } }) catch |err| {
-                            std.log.err("dropping final drag motion on allocation failure: {s}", .{@errorName(err)});
+                    const mouse = harness.MouseButton{
+                        .x = ev.button.x,
+                        .y = ev.button.y,
+                        .button = ev.button.button,
+                        .clicks = ev.button.clicks,
+                    };
+                    if (ev.type == c.SDL_EVENT_MOUSE_BUTTON_UP) {
+                        self.releaseMouse(mouse, true, events);
+                    } else {
+                        self.mouse_left_down = true;
+                        events.append(self.allocator, .{ .mouse_button_down = mouse }) catch |err| {
+                            std.log.err("dropping mouse button event on allocation failure: {s}", .{@errorName(err)});
                         };
                     }
-                    self.mouse_left_down = ev.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN;
-                    events.append(self.allocator, if (ev.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN)
-                        .{ .mouse_button_down = .{
-                            .x = ev.button.x,
-                            .y = ev.button.y,
-                            .button = ev.button.button,
-                            .clicks = ev.button.clicks,
-                        } }
-                    else
-                        .{ .mouse_button_up = .{
-                            .x = ev.button.x,
-                            .y = ev.button.y,
-                            .button = ev.button.button,
-                            .clicks = ev.button.clicks,
-                        } }) catch |err| {
-                        std.log.err("dropping mouse button event on allocation failure: {s}", .{@errorName(err)});
-                    };
                 }
             },
             c.SDL_EVENT_MOUSE_MOTION => {
                 // Hover is not editor input. Keeping only button-held
                 // motion makes a drag cheap and avoids a queue entry for
                 // every idle pointer move.
-                if ((ev.motion.state & c.SDL_BUTTON_LMASK) != 0) {
+                if (self.mouse_left_down and (ev.motion.state & c.SDL_BUTTON_LMASK) != 0) {
                     events.append(self.allocator, .{ .mouse_motion = .{
                         .x = ev.motion.x,
                         .y = ev.motion.y,
                     } }) catch |err| {
                         std.log.err("dropping mouse motion on allocation failure: {s}", .{@errorName(err)});
                     };
+                }
+                if (self.mouse_left_down and (ev.motion.state & c.SDL_BUTTON_LMASK) == 0) {
+                    // Recover a missed release before later queued keys or
+                    // clicks can operate on a stale selection gesture.
+                    self.pollMouse(false, ev.motion.x, ev.motion.y, events);
                 }
             },
             c.SDL_EVENT_MOUSE_WHEEL => {
@@ -712,6 +703,14 @@ pub const Platform = struct {
                     } }) catch |err| {
                         std.log.err("dropping mouse wheel event on allocation failure: {s}", .{@errorName(err)});
                     };
+                }
+            },
+            c.SDL_EVENT_WINDOW_FOCUS_LOST => {
+                // A release delivered to another window must not leave a
+                // selection gesture armed when this window receives focus.
+                if (self.mouse_left_down) {
+                    // This cancels capture, not a drag to a fabricated (0, 0).
+                    self.releaseMouse(.{ .x = 0, .y = 0, .button = c.SDL_BUTTON_LEFT }, false, events);
                 }
             },
             else => {},
@@ -742,32 +741,41 @@ pub const Platform = struct {
             self.handleEvent(ev, events, text_buf, &result);
         }
 
-        // Some compositors/backends can coalesce a button transition while
-        // the window is being moved or entering focus. Polling closes that
-        // small hole without replacing SDL's event path: only a transition
-        // absent from the queue is synthesized, while held-button motion is
-        // refreshed once per pump for reliable drag selection.
+        // Polling may recover a missed release, but only a real button-down
+        // event can start a gesture. Backend button state on focus entry can
+        // otherwise turn independent touchpad taps into an unintended drag.
         var mouse_x: f32 = 0;
         var mouse_y: f32 = 0;
         const mouse_buttons = c.SDL_GetMouseState(&mouse_x, &mouse_y);
         const polled_left = (mouse_buttons & c.SDL_BUTTON_LMASK) != 0;
-        if (polled_left != self.mouse_left_down) {
-            events.append(self.allocator, if (polled_left)
-                .{ .mouse_button_down = .{
-                    .x = mouse_x,
-                    .y = mouse_y,
-                    .button = c.SDL_BUTTON_LEFT,
-                } }
-            else
-                .{ .mouse_button_up = .{
-                    .x = mouse_x,
-                    .y = mouse_y,
-                    .button = c.SDL_BUTTON_LEFT,
-                } }) catch |err| {
-                std.log.err("dropping polled mouse transition on allocation failure: {s}", .{@errorName(err)});
+        self.pollMouse(polled_left, mouse_x, mouse_y, events);
+        return result;
+    }
+
+    fn releaseMouse(self: *Platform, mouse: harness.MouseButton, final_motion: bool, events: *std.ArrayList(harness.InputEvent)) void {
+        const was_down = self.mouse_left_down;
+        self.mouse_left_down = false;
+        // Only an actual release carries its final drag position. A polled
+        // pointer may have moved after release; cancellation must not select it.
+        if (was_down and final_motion) {
+            events.append(self.allocator, .{ .mouse_motion = .{ .x = mouse.x, .y = mouse.y } }) catch |err| {
+                std.log.err("dropping final drag motion on allocation failure: {s}", .{@errorName(err)});
             };
         }
-        if (polled_left) {
+        events.append(self.allocator, .{ .mouse_button_up = mouse }) catch |err| {
+            std.log.err("dropping mouse release on allocation failure: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn pollMouse(self: *Platform, polled_left: bool, mouse_x: f32, mouse_y: f32, events: *std.ArrayList(harness.InputEvent)) void {
+        if (!self.mouse_left_down) return;
+        if (!polled_left) {
+            self.releaseMouse(.{
+                .x = mouse_x,
+                .y = mouse_y,
+                .button = c.SDL_BUTTON_LEFT,
+            }, false, events);
+        } else {
             events.append(self.allocator, .{ .mouse_motion = .{
                 .x = mouse_x,
                 .y = mouse_y,
@@ -775,8 +783,6 @@ pub const Platform = struct {
                 std.log.err("dropping polled mouse motion on allocation failure: {s}", .{@errorName(err)});
             };
         }
-        self.mouse_left_down = polled_left;
-        return result;
     }
 
     /// Keeps the IME candidate window anchored at the caret: the text input
@@ -1099,7 +1105,138 @@ test "mouse release delivers its final drag position before ending the drag" {
     try testing.expectEqual(@as(usize, 2), events.items.len);
     try testing.expectEqual(harness.MousePoint{ .x = 120.5, .y = 44.25 }, events.items[0].mouse_motion);
     try testing.expectEqual(@as(f32, 120.5), events.items[1].mouse_button_up.x);
+    try testing.expectEqual(@as(f32, 44.25), events.items[1].mouse_button_up.y);
     try testing.expect(!platform.mouse_left_down);
+    // A delayed duplicate release must not manufacture another drag motion.
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 3), events.items.len);
+    try testing.expect(events.items[2] == .mouse_button_up);
+}
+
+test "polled button state never starts a drag and focus loss releases capture" {
+    var platform = Platform{ .allocator = testing.allocator, .window_ptr = undefined };
+    var events: std.ArrayList(harness.InputEvent) = .empty;
+    defer events.deinit(testing.allocator);
+    platform.pollMouse(true, 120, 44, &events);
+    try testing.expectEqual(@as(usize, 0), events.items.len);
+    try testing.expect(!platform.mouse_left_down);
+    var text_buf: std.ArrayList(u8) = .empty;
+    defer text_buf.deinit(testing.allocator);
+    var result = Platform.PumpResult{ .quit = false, .resized = false };
+    var ev: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+    ev.motion.type = c.SDL_EVENT_MOUSE_MOTION;
+    ev.motion.state = c.SDL_BUTTON_LMASK;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 0), events.items.len);
+    ev = std.mem.zeroes(c.SDL_Event);
+    ev.button.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
+    ev.button.button = c.SDL_BUTTON_LEFT;
+    ev.button.x = 120.5;
+    ev.button.y = 44.25;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expect(platform.mouse_left_down);
+    events.clearRetainingCapacity();
+    ev = std.mem.zeroes(c.SDL_Event);
+    ev.type = c.SDL_EVENT_WINDOW_FOCUS_LOST;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 1), events.items.len);
+    try testing.expect(events.items[0] == .mouse_button_up);
+    try testing.expect(!platform.mouse_left_down);
+    platform.pollMouse(true, 240, 88, &events);
+    try testing.expectEqual(@as(usize, 1), events.items.len);
+    ev = std.mem.zeroes(c.SDL_Event);
+    ev.motion.type = c.SDL_EVENT_MOUSE_MOTION;
+    ev.motion.state = c.SDL_BUTTON_LMASK;
+    ev.motion.x = 900;
+    ev.motion.y = 600;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 1), events.items.len);
+    ev.type = c.SDL_EVENT_WINDOW_FOCUS_LOST;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 1), events.items.len);
+}
+
+test "missed release polling ends capture without selecting a later hover position" {
+    var platform = Platform{ .allocator = testing.allocator, .window_ptr = undefined };
+    var events: std.ArrayList(harness.InputEvent) = .empty;
+    defer events.deinit(testing.allocator);
+    var text_buf: std.ArrayList(u8) = .empty;
+    defer text_buf.deinit(testing.allocator);
+    var result = Platform.PumpResult{ .quit = false, .resized = false };
+    var ev: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+    ev.button.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
+    ev.button.button = c.SDL_BUTTON_LEFT;
+    ev.button.x = 120.5;
+    ev.button.y = 44.25;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expect(platform.mouse_left_down);
+    try testing.expectEqual(@as(usize, 1), events.items.len);
+    platform.pollMouse(false, 900.75, 600.5, &events);
+    try testing.expectEqual(@as(usize, 2), events.items.len);
+    try testing.expectEqual(@as(f32, 900.75), events.items[1].mouse_button_up.x);
+    try testing.expectEqual(@as(f32, 600.5), events.items[1].mouse_button_up.y);
+    try testing.expect(!platform.mouse_left_down);
+    platform.pollMouse(false, 10, 10, &events);
+    platform.pollMouse(true, 800, 500, &events);
+    try testing.expectEqual(@as(usize, 2), events.items.len);
+    try testing.expect(!platform.mouse_left_down);
+}
+
+test "button-free motion recovers a missed release before a later queued key" {
+    var platform = Platform{ .allocator = testing.allocator, .window_ptr = undefined };
+    var events: std.ArrayList(harness.InputEvent) = .empty;
+    defer events.deinit(testing.allocator);
+    var text_buf: std.ArrayList(u8) = .empty;
+    defer text_buf.deinit(testing.allocator);
+    var result = Platform.PumpResult{ .quit = false, .resized = false };
+    var ev: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+    ev.button.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
+    ev.button.button = c.SDL_BUTTON_LEFT;
+    ev.button.x = 120.5;
+    ev.button.y = 44.25;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    ev = std.mem.zeroes(c.SDL_Event);
+    ev.motion.type = c.SDL_EVENT_MOUSE_MOTION;
+    ev.motion.x = 900.75;
+    ev.motion.y = 600.5;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    ev = std.mem.zeroes(c.SDL_Event);
+    ev.key.type = c.SDL_EVENT_KEY_DOWN;
+    ev.key.key = c.SDLK_RIGHT;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 3), events.items.len);
+    try testing.expect(events.items[0] == .mouse_button_down);
+    try testing.expect(events.items[1] == .mouse_button_up);
+    try testing.expect(events.items[2] == .cursor_right);
+    try testing.expect(!platform.mouse_left_down);
+
+    // Stale held-button state cannot restart capture; only a fresh DOWN can.
+    ev = std.mem.zeroes(c.SDL_Event);
+    ev.motion.type = c.SDL_EVENT_MOUSE_MOTION;
+    ev.motion.state = c.SDL_BUTTON_LMASK;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    platform.pollMouse(true, 700, 500, &events);
+    try testing.expectEqual(@as(usize, 3), events.items.len);
+    ev = std.mem.zeroes(c.SDL_Event);
+    ev.button.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
+    ev.button.button = c.SDL_BUTTON_LEFT;
+    ev.button.x = 60.25;
+    ev.button.y = 80.5;
+    ev.button.clicks = 2;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 4), events.items.len);
+    try testing.expectEqual(@as(u8, 2), events.items[3].mouse_button_down.clicks);
+    try testing.expect(platform.mouse_left_down);
+    ev = std.mem.zeroes(c.SDL_Event);
+    ev.motion.type = c.SDL_EVENT_MOUSE_MOTION;
+    ev.motion.state = c.SDL_BUTTON_LMASK;
+    ev.motion.x = 62.25;
+    ev.motion.y = 80.5;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 5), events.items.len);
+    // Logical-coordinate jitter is passed through unchanged; the editor owns
+    // the three-logical-pixel drag threshold and drawable conversion.
+    try testing.expectEqual(harness.MousePoint{ .x = 62.25, .y = 80.5 }, events.items[4].mouse_motion);
 }
 
 test "user bindings win by mode and by later declaration" {

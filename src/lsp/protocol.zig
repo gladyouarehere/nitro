@@ -111,6 +111,7 @@ pub const CompletionItem = struct {
 pub const CompletionTextEdit = struct {
     range: Range,
     new_text: []u8,
+    is_insert_replace: bool = false,
 
     pub fn deinit(self: *CompletionTextEdit, gpa: Allocator) void {
         gpa.free(self.new_text);
@@ -264,6 +265,7 @@ pub const client_capabilities = .{
             .contextSupport = false,
             .completionItem = .{
                 .snippetSupport = false,
+                .insertReplaceSupport = true,
                 .documentationFormat = [_][]const u8{"plaintext"},
             },
         },
@@ -488,7 +490,6 @@ pub fn parseDiagnostics(gpa: Allocator, params: std.json.Value) ParseError!Diagn
                 if (entry != .object) continue;
                 const d = entry.object;
                 const message = (try dupString(gpa, d.get("message"))) orelse continue;
-                errdefer gpa.free(message);
                 var diag = Diagnostic{
                     .range = parseRange(d.get("range")),
                     .severity = null,
@@ -513,8 +514,10 @@ pub fn parseDiagnostics(gpa: Allocator, params: std.json.Value) ParseError!Diagn
             }
         }
     }
+    const owned_uri = try gpa.dupe(u8, uri.string);
+    errdefer gpa.free(owned_uri);
     return .{
-        .uri = try gpa.dupe(u8, uri.string),
+        .uri = owned_uri,
         .version = getInt(obj.get("version")),
         .items = try items.toOwnedSlice(gpa),
     };
@@ -593,7 +596,6 @@ pub fn parseCompletionItems(gpa: Allocator, result: std.json.Value) ParseError![
         if (entry != .object) continue;
         const o = entry.object;
         const label = (try dupString(gpa, o.get("label"))) orelse continue; // required
-        errdefer gpa.free(label);
         var item = CompletionItem{ .label = label, .server_rank = @intCast(items.items.len) };
         errdefer item.deinit(gpa);
         item.kind = blk: {
@@ -611,9 +613,12 @@ pub fn parseCompletionItems(gpa: Allocator, result: std.json.Value) ParseError![
                 const range_value = edit.get("replace") orelse edit.get("range");
                 const new_text = edit.get("newText");
                 if (range_value != null and new_text != null and new_text.? == .string) {
+                    const range = try requiredRange(range_value);
+                    const replacement_text = try gpa.dupe(u8, new_text.?.string);
                     item.text_edit = .{
-                        .range = try requiredRange(range_value),
-                        .new_text = try gpa.dupe(u8, new_text.?.string),
+                        .range = range,
+                        .new_text = replacement_text,
+                        .is_insert_replace = edit.get("replace") != null,
                     };
                 }
             }
@@ -805,6 +810,53 @@ test "parseCompletionItems: bare array, wrapped object, item fields" {
         testing.allocator.free(wrapped);
     }
     try testing.expectEqual(@as(usize, 1), wrapped.len);
+}
+
+test "completion insert-replace preserves the explicit replacement boundary" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const items = try parseCompletionItems(testing.allocator, try parse(arena.allocator(),
+        \\[{"label":"import","textEdit":{"insert":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"replace":{"start":{"line":0,"character":1},"end":{"line":0,"character":7}},"newText":"import"}},
+        \\ {"label":"ordinary","textEdit":{"range":{"start":{"line":2,"character":0},"end":{"line":4,"character":2}},"newText":"explicit"}}]
+    ));
+    defer {
+        for (items) |*item| item.deinit(testing.allocator);
+        testing.allocator.free(items);
+    }
+    try testing.expect(items[0].text_edit.?.is_insert_replace);
+    try testing.expectEqual(@as(u32, 1), items[0].text_edit.?.range.start.character);
+    try testing.expectEqual(@as(u32, 7), items[0].text_edit.?.range.end.character);
+    try testing.expect(!items[1].text_edit.?.is_insert_replace);
+    try testing.expectEqual(@as(u32, 2), items[1].text_edit.?.range.start.line);
+    try testing.expectEqual(@as(u32, 4), items[1].text_edit.?.range.end.line);
+}
+
+fn diagnosticOwnershipAllocationFailures(gpa: Allocator, params: std.json.Value) !void {
+    var diagnostics = try parseDiagnostics(gpa, params);
+    defer diagnostics.deinit(gpa);
+    try testing.expectEqualStrings("owned diagnostic", diagnostics.items[0].message);
+}
+
+fn completionOwnershipAllocationFailures(gpa: Allocator, params: std.json.Value) !void {
+    const items = try parseCompletionItems(gpa, params);
+    defer {
+        for (items) |*item| item.deinit(gpa);
+        gpa.free(items);
+    }
+    try testing.expect(items[0].text_edit.?.is_insert_replace);
+}
+
+test "diagnostic and completion ownership survives every allocation failure" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const diagnostics = try parse(arena.allocator(),
+        \\{"uri":"file:///owned.zig","version":1,"diagnostics":[{"message":"owned diagnostic","code":42,"source":"zls"},{"message":"second","code":"E1","source":"other"}]}
+    );
+    try testing.checkAllAllocationFailures(testing.allocator, diagnosticOwnershipAllocationFailures, .{diagnostics});
+    const completions = try parse(arena.allocator(),
+        \\[{"label":"owned","detail":"detail","insertText":"insert","filterText":"filter","sortText":"001","textEdit":{"insert":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"replace":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}},"newText":"replacement"}},{"label":"second","detail":"detail"}]
+    );
+    try testing.checkAllAllocationFailures(testing.allocator, completionOwnershipAllocationFailures, .{completions});
 }
 
 test "parseReferences owns locations and accepts null" {

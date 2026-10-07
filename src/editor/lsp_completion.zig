@@ -154,6 +154,28 @@ pub fn prefixStart(line: []const u8, cursor: usize) usize {
     return start;
 }
 
+/// Completion replaces an identifier, including the suffix to the right of
+/// the caret. Servers without InsertReplaceEdit often send only its prefix.
+pub fn identifierEnd(line: []const u8, cursor: usize) usize {
+    var end = @min(cursor, line.len);
+    while (end < line.len and identifierByte(line[end])) end += 1;
+    return end;
+}
+
+pub const Replacement = struct { start: usize, end: usize, is_insert_replace: bool = false };
+
+pub fn replacement(line: []const u8, line_start: usize, cursor: usize, server: ?Replacement) Replacement {
+    const col = cursor -| line_start;
+    const prefix = line_start + prefixStart(line, col);
+    var range = server orelse Replacement{ .start = prefix, .end = cursor };
+    // Preserve edits outside the current identifier (e.g. imports), and
+    // already-complete replacement ranges supplied by the language server.
+    if (!range.is_insert_replace and range.start == prefix and range.end == cursor) {
+        range.end = line_start + identifierEnd(line, col);
+    }
+    return range;
+}
+
 /// Automatic requests begin after two identifier bytes or immediately after
 /// member access. Ctrl+Space bypasses this predicate.
 pub fn shouldAutoRequest(line: []const u8, cursor: usize) bool {
@@ -176,6 +198,18 @@ test "automatic request threshold and prefix" {
     try std.testing.expect(shouldAutoRequest("value.", 6));
     try std.testing.expect(!shouldAutoRequest("value ", 6));
     try std.testing.expectEqual(@as(usize, 4), prefixStart("x = pri", 7));
+}
+
+test "completion replaces typo suffixes and preserves explicit server edits" {
+    const t = std.testing;
+    try t.expectEqual(Replacement{ .start = 0, .end = 5 }, replacement("impot", 0, 4, null));
+    try t.expectEqual(Replacement{ .start = 10, .end = 15 }, replacement("impot", 10, 14, .{ .start = 10, .end = 14 }));
+    try t.expectEqual(Replacement{ .start = 6, .end = 10 }, replacement("value.prnt()", 0, 8, null));
+    try t.expectEqual(Replacement{ .start = 6, .end = 10 }, replacement("value.prnt()", 0, 6, null));
+    try t.expectEqual(Replacement{ .start = 0, .end = 8 }, replacement("préfixe", 0, 4, null));
+    try t.expectEqual(Replacement{ .start = 0, .end = 2 }, replacement("x = impot", 0, 8, .{ .start = 0, .end = 2 }));
+    try t.expectEqual(Replacement{ .start = 4, .end = 9 }, replacement("x = impot", 0, 8, .{ .start = 4, .end = 9 }));
+    try t.expectEqual(Replacement{ .start = 0, .end = 4, .is_insert_replace = true }, replacement("impot", 0, 4, .{ .start = 0, .end = 4, .is_insert_replace = true }));
 }
 
 test "menu clamps movement and releases adopted items" {
