@@ -149,6 +149,9 @@ const persistence_mod = @import("persistence.zig");
 const ghost_mod = @import("ghost.zig");
 const state_mod = @import("state.zig");
 const document_mod = @import("document.zig");
+const notebook_mod = @import("notebook.zig");
+const notebook_session_mod = @import("notebook_session.zig");
+const notebook_view_mod = @import("notebook_view.zig");
 const markdown_view = @import("markdown_view.zig");
 const ai_client_mod = @import("../ai/client.zig");
 const ai_protocol = @import("../ai/protocol.zig");
@@ -723,6 +726,14 @@ fn windowsFileUri(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 }
 
 pub fn fileUriFor(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    if (std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".ipynb")) {
+        const virtual = try std.fmt.allocPrint(allocator, "{s}.nitro.py", .{path});
+        defer allocator.free(virtual);
+        return sourceFileUriFor(allocator, io, virtual);
+    }
+    return sourceFileUriFor(allocator, io, path);
+}
+fn sourceFileUriFor(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
     var cwd_buf: [4096]u8 = undefined;
     if (@import("builtin").os.tag == .windows) {
         // Windows: resolve the cwd through the Io abstraction (no POSIX
@@ -783,7 +794,75 @@ pub fn filePathFromUri(allocator: std.mem.Allocator, uri: []const u8) !?[]u8 {
 
 fn isPythonPath(path: []const u8) bool {
     const ext = std.fs.path.extension(path);
-    return std.ascii.eqlIgnoreCase(ext, ".py") or std.ascii.eqlIgnoreCase(ext, ".pyi");
+    return std.ascii.eqlIgnoreCase(ext, ".py") or std.ascii.eqlIgnoreCase(ext, ".pyi") or std.ascii.eqlIgnoreCase(ext, ".ipynb");
+}
+fn notebookBufferId(slot: usize, path: ?[]const u8) u64 {
+    return std.hash.Wyhash.hash(@intCast(slot), path orelse "");
+}
+fn notebookVisibleLines(lines: []const []const u8, path: ?[]const u8, known_notebook: bool) usize {
+    if (lines.len == 0) return 0;
+    const owned = known_notebook or notebook_mod.isNotebook(path) or
+        std.mem.indexOf(u8, lines[0], "nitro-cell=") != null or
+        std.mem.startsWith(u8, lines[0], "# nitro-notebook-v1: ");
+    if (!owned) return lines.len;
+    var i = lines.len;
+    var inspected: usize = 0;
+    while (i != 0 and inspected < 2) : (inspected += 1) {
+        i -= 1;
+        if (std.mem.startsWith(u8, lines[i], "# nitro-notebook-v1: ")) return i;
+    }
+    return lines.len;
+}
+fn notebookOutputRect(right: f32, left: f32, top: f32, height: f32) batcher_mod.Rect {
+    const width = @min(@max(240, (right - left) * 0.4), @max(0, right - left - 160));
+    return .{ .x = right - width, .y = top, .w = width, .h = height };
+}
+fn notebookOutputHeight(cell: notebook_view_mod.Cell, rect: batcher_mod.Rect, row_h: f32) f32 {
+    var image_h: f32 = 0;
+    for (cell.plots) |plot| image_h += (@max(1, rect.w - 24) / @as(f32, @floatFromInt(plot.width))) * @as(f32, @floatFromInt(plot.height)) + 8;
+    return @as(f32, @floatFromInt(cell.lines.len)) * row_h + image_h + 24;
+}
+fn drawNotebookOutput(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: *outline_mod.Font, result: *const notebook_view_mod.Result, cursor: usize, rect: batcher_mod.Rect, font_px: u32, busy: bool, scroll: f32, scroll_x: f32) !void {
+    if (rect.w <= 0 or rect.h <= 0) return;
+    batcher.quad(rect, .{ 23, 27, 35, 255 });
+    batcher.quad(.{ .x = rect.x, .y = rect.y, .w = 1, .h = rect.h }, picker_border_color);
+    batcher.pushScissor(rect);
+    defer batcher.popScissor();
+    const index = result.at(cursor) orelse {
+        _ = try drawText(arena, batcher, font, "Notebook — insert a cell with M-x", rect.x + 12, rect.y + baselineOffset(font_px), picker_detail_color);
+        return;
+    };
+    const cell = result.cells[index];
+    var label: [128]u8 = undefined;
+    const count = if (cell.count) |number| std.fmt.bufPrint(label[64..], "{d}", .{number}) catch "?" else " ";
+    const title = std.fmt.bufPrint(label[0..64], "Cell {d} · In [{s}] · {s}", .{ index + 1, count, if (cell.truncated) "preview limited" else if (cell.failed) "error" else if (busy) "kernel busy" else "idle" }) catch "Notebook outputs";
+    _ = try drawText(arena, batcher, font, title, rect.x + 12, rect.y + baselineOffset(font_px) + 8, if (cell.failed) status_modified_color else cursor_color);
+    const row_h = lineHeight(font_px);
+    const content = batcher_mod.Rect{ .x = rect.x + 8, .y = rect.y + row_h + 16, .w = @max(0, rect.w - 16), .h = @max(0, rect.h - row_h - 16) };
+    batcher.pushScissor(content);
+    defer batcher.popScissor();
+    const first: usize = @min(cell.lines.len, @as(usize, @intFromFloat(@floor(@max(0, scroll) / row_h))));
+    const shown: usize = @min(cell.lines.len - first, @as(usize, @intFromFloat(@ceil(content.h / row_h))) + 2);
+    for (cell.lines[first..][0..shown], first..) |line, row| {
+        const text = cell.text[line.start..line.end];
+        const columns: usize = @intFromFloat(@max(0, scroll_x) / @max(1, (try font.glyph('M')).advance));
+        var start = @min(text.len, columns);
+        while (start < text.len and (text[start] & 0xc0) == 0x80) start += 1;
+        var end = @min(text.len, start + 2048);
+        while (end > start and end < text.len and (text[end] & 0xc0) == 0x80) end -= 1;
+        _ = try drawText(arena, batcher, font, text[start..end], content.x + 4, content.y + @as(f32, @floatFromInt(row)) * row_h - scroll + baselineOffset(font_px), if (cell.failed) status_modified_color else text_color);
+    }
+    const width = @max(1, content.w - 8);
+    var image_y = content.y + @as(f32, @floatFromInt(cell.lines.len)) * row_h - scroll + 8;
+    for (cell.plots, 0..) |plot, plot_index| {
+        const height = width * @as(f32, @floatFromInt(plot.height)) / @as(f32, @floatFromInt(plot.width));
+        if (image_y + height >= content.y and image_y < content.y + content.h) {
+            const identity = [5]u64{ result.buffer_id, result.generation, result.revision, @intCast(index), @intCast(plot_index) };
+            batcher.image(.{ .x = content.x + 4, .y = image_y, .w = width, .h = height }, plot.image(std.hash.Wyhash.hash(0x4e4f5445, std.mem.asBytes(&identity))));
+        }
+        image_y += height + 8;
+    }
+    if (cell.lines.len == 0 and cell.plots.len == 0) _ = try drawText(arena, batcher, font, if (busy) "Executing explicitly requested cell…" else "No outputs · Ctrl+Enter runs this cell", content.x + 4, content.y + baselineOffset(font_px), picker_detail_color);
 }
 
 const DefinitionTarget = struct {
@@ -2356,6 +2435,10 @@ pub const FrameStateSummary = struct {
     scheme_result_line: usize = 0,
     scheme_result_ok: bool = false,
     scheme_result_text: []const u8 = "",
+    notebook_revision: u64 = 0,
+    notebook_cache_generation: u64 = 0,
+    notebook_scroll_bits: u32 = 0,
+    notebook_scroll_x_bits: u32 = 0,
     clojure_alpha_bits: u32 = 0,
     clojure_result_line: usize = 0,
     clojure_result_ok: bool = false,
@@ -2563,6 +2646,10 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.scheme_result_line);
     hashStateField(&h, s.scheme_result_ok);
     hashStateBytes(&h, s.scheme_result_text);
+    hashStateField(&h, s.notebook_revision);
+    hashStateField(&h, s.notebook_cache_generation);
+    hashStateField(&h, s.notebook_scroll_bits);
+    hashStateField(&h, s.notebook_scroll_x_bits);
     hashStateField(&h, s.clojure_alpha_bits);
     hashStateField(&h, s.clojure_result_line);
     hashStateField(&h, s.clojure_result_ok);
@@ -3231,8 +3318,10 @@ fn formatBeforeSave(
     path: []const u8,
     child_environ: ?*const std.process.Environ.Map,
 ) FormatSaveOutcome {
+    if (notebook_mod.isNotebook(path)) return .unsupported;
     const current = h.editor().buffer.bytes(allocator) catch return .failed;
     defer allocator.free(current);
+    if (notebook_mod.capsuleStart(current) != null) return .unsupported;
     var result = formatter_mod.run(allocator, io, path, current, child_environ) catch |err| switch (err) {
         error.UnsupportedLanguage => return .unsupported,
         error.FormatterNotFound => return .unavailable,
@@ -3276,11 +3365,15 @@ pub fn adoptExternalChange(
     journal: ?*persistence_mod.Journal,
     path: []const u8,
 ) ReloadOutcome {
-    const disk = persistence_mod.readSource(allocator, io, path, source_read_limit) catch return .failed;
+    const loaded = persistence_mod.readSourceWithHash(allocator, io, path, source_read_limit) catch return .failed;
+    const disk = loaded.bytes;
     defer allocator.free(disk);
     const current = h.editor().buffer.bytes(allocator) catch return .failed;
     defer allocator.free(current);
-    if (std.mem.eql(u8, current, disk)) return .unchanged;
+    if (std.mem.eql(u8, current, disk)) {
+        if (journal) |j| j.rebaseHash(loaded.base_hash);
+        return .unchanged;
+    }
 
     const range = changedRange(current, disk);
     var ops: [2]commands_mod.EditOp = undefined;
@@ -3307,7 +3400,7 @@ pub fn adoptExternalChange(
     highlight.provideFullSource(owned); // takes ownership
     highlight.schedule(h.editor().history.generation());
     // Later WAL records must recover from what the file holds now.
-    if (journal) |j| j.rebase(disk);
+    if (journal) |j| j.rebaseHash(loaded.base_hash);
     return .reloaded;
 }
 
@@ -3824,6 +3917,12 @@ fn startLanguageServer(
             command_name = managed;
         }
     }
+    if (builtin_python) if (python_environment) |environment| {
+        client.configurePython(environment.interpreter) catch {
+            deinitClient(client, allocator);
+            return null;
+        };
+    };
     client.spawn(argv) catch |err| {
         std.debug.print(
             "nitro: {s} language server unavailable ({s}); install {s} or configure editor.language\n",
@@ -5036,6 +5135,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     defer if (document_result) |*result| result.deinit(allocator);
     var document_key: ?[5]u64 = null;
     var document_request_id: u64 = 0;
+    var notebook_session = try notebook_session_mod.Session.init(allocator, io);
+    defer notebook_session.deinit();
+    const notebook_worker = try notebook_view_mod.Worker.create(allocator, io);
+    defer notebook_worker.destroy();
+    var notebook_result: ?notebook_view_mod.Result = null;
+    defer if (notebook_result) |*result| result.deinit(allocator);
+    var notebook_requested: ?[3]u64 = null;
+    var notebook_output_scroll: f32 = 0;
+    var notebook_output_scroll_x: f32 = 0;
+    var notebook_output_spring = spring_mod.Spring.init(0, .{});
+    var notebook_output_x_spring = spring_mod.Spring.init(0, .{});
+    var notebook_notice: [std.Io.Dir.max_path_bytes + 64]u8 = undefined;
     var document_height: f32 = 0;
     var document_max_horizontal: f32 = 0;
     var document_spring = spring_mod.Spring.init(0, .{});
@@ -5805,7 +5916,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // A structure-aware edit must see all earlier events from this
             // SDL batch (e.g. typing a colon and immediately pressing Enter).
             _ = try h.run();
-            const event = events.items[event_index];
+            var event = events.items[event_index];
+            if (event == .notebook_run_cell or event == .notebook_run_advance) {
+                const python_document = open_path != null and isPythonPath(open_path.?) and documentFocused(.{
+                    .pane_kind = pane_tree.activeKind(),
+                    .terminal = terminal.focused,
+                    .tree_visible = file_tree.isVisible(),
+                    .tree = file_tree.focused,
+                    .find = find.isOpen(),
+                    .agent_prompt = agent_prompt_open,
+                }) and !picker.open and !close_prompt_open and modal.mode != .command_line;
+                if (!python_document) event = .newline;
+            }
             syncToastLifecycle(&status_message, &status_seen, &status_deadline_ns, &status_select_drag, &status_copied, &status_selection_start, &status_selection_end, frame_start);
             const completion_tab_before = active_tab_slot;
             const completion_workspace_before = active_workspace;
@@ -5884,6 +6006,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const caret = renderedCaretAt(cursor_x_spring.value, cursor_y_spring.value, scroll_spring.value, doc_left, top);
                     if (completionPanelLayout(viewport_w_now, doc_left, top, bottom - terminal_height, lineHeight(layout_font_px), caret, lsp_completion.items.len, lsp_completion.selected, lsp_completion.scroll)) |layout| viewports.completion = .{ .x = layout.rect.x, .y = layout.rect.y, .w = layout.rect.w, .h = layout.rect.h };
                 }
+                if (!picker.open and !close_prompt_open) if (notebook_result) |*result| {
+                    if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == h.editor().history.generation() and
+                        (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
+                    {
+                        const rect = notebookOutputRect(viewport_w_now - if (chat_visible) @as(f32, 320) else 0, doc_left, top, @max(0, bottom - terminal_height - top));
+                        if (pointInRect(px, py, rect)) if (result.at(h.editor().cursor)) |index| {
+                            surface_scroll.tuneWheelSpring(&notebook_output_spring, wheel.y);
+                            surface_scroll.tuneWheelSpring(&notebook_output_x_spring, wheel.x);
+                            notebook_output_scroll = std.math.clamp(notebook_output_scroll - wheel.y * lineHeight(layout_font_px) * 3, 0, @max(0, notebookOutputHeight(result.cells[index], rect, lineHeight(layout_font_px)) - rect.h + lineHeight(layout_font_px) + 16));
+                            notebook_output_scroll_x = @max(0, notebook_output_scroll_x - wheel.x * lineHeight(layout_font_px) * 3);
+                            wheel_input_this_frame = true;
+                            continue;
+                        };
+                    }
+                };
                 switch (viewports.at(px, py)) {
                     .tree => {
                         wheel_input_this_frame = true;
@@ -6643,7 +6780,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .delete_forward => terminal.enqueueInputActive("\x1b[3~") catch {
                         status_message = "terminal input unavailable";
                     },
-                    .newline => terminal.enqueueInputActive("\r") catch {
+                    .newline, .notebook_run_cell, .notebook_run_advance => terminal.enqueueInputActive("\r") catch {
                         status_message = "terminal input unavailable";
                     },
                     .cursor_left, .cursor_left_select => terminal.enqueueInputActive("\x1b[D") catch {
@@ -6957,6 +7094,71 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     else => {},
                 }
             }
+            if (event == .notebook_run_cell or event == .notebook_run_advance or event == .notebook_run_all or
+                event == .notebook_interrupt or event == .notebook_restart or event == .notebook_clear_outputs or
+                event == .notebook_export_python or event == .notebook_export_ipynb or
+                event == .notebook_next_cell or event == .notebook_previous_cell or
+                event == .notebook_insert_code or event == .notebook_insert_markdown)
+            {
+                if (read_only or open_path == null or !isPythonPath(open_path.?)) {
+                    if ((event == .notebook_run_cell or event == .notebook_run_advance) and !read_only) try h.push(.newline) else status_message = "Notebook commands require an editable Python or ipynb buffer";
+                    continue;
+                }
+                if (notebook_session.switchBuffer(notebookBufferId(active_tab_slot, open_path)) catch {
+                    status_message = "Notebook cleanup queue busy; retry command";
+                    continue;
+                }) status_message = "Notebook kernel stopped on buffer switch";
+                switch (event) {
+                    .notebook_run_cell, .notebook_run_advance, .notebook_run_all => {
+                        notebook_session.run(h.editor(), notebookBufferId(active_tab_slot, open_path), event == .notebook_run_all, event == .notebook_run_advance, if (python_environment) |env| env.interpreter else "python3", if (python_environment) |env| env.project_root else initial_cwd, options.child_environ) catch |err| {
+                            status_message = if (err == error.KernelBusy) "Notebook kernel is busy — interrupt or wait" else "Could not run notebook cell";
+                            continue;
+                        };
+                        status_message = if (notebook_session.busy()) "Notebook kernel busy" else "Notebook markdown/raw cell advanced without execution";
+                    },
+                    .notebook_interrupt => {
+                        notebook_session.interrupt() catch {
+                            status_message = "No running notebook kernel";
+                            continue;
+                        };
+                        status_message = "Notebook interrupt requested";
+                    },
+                    .notebook_restart => {
+                        notebook_session.restart() catch {
+                            status_message = "No running notebook kernel";
+                            continue;
+                        };
+                        status_message = "Notebook kernel restarted; variables cleared";
+                    },
+                    .notebook_export_python, .notebook_export_ipynb => {
+                        if (notebook_worker.busy) {
+                            status_message = "Notebook output worker busy — retry export";
+                            continue;
+                        }
+                        const path = open_path.?;
+                        const extension = std.fs.path.extension(path);
+                        const target = try std.fmt.allocPrint(allocator, "{s}{s}", .{ path[0 .. path.len - extension.len], if (event == .notebook_export_python) ".py" else ".ipynb" });
+                        var snapshot = h.editor().buffer.contentSnapshot();
+                        if (!notebook_worker.submit(.{ .buffer_id = notebookBufferId(active_tab_slot, open_path), .generation = h.editor().history.generation(), .snapshot = snapshot, .path = target })) {
+                            snapshot.deinit();
+                            allocator.free(target);
+                            status_message = "Notebook export worker unavailable";
+                        } else status_message = "Exporting current unsaved notebook source…";
+                    },
+                    else => {
+                        _ = notebook_session_mod.editCommand(allocator, h.editor(), event) catch {
+                            status_message = "Notebook cell command failed; source preserved";
+                            continue;
+                        };
+                    },
+                }
+                _ = try refreshDisplayIfStale(&h);
+                notebook_output_scroll = 0;
+                notebook_output_scroll_x = 0;
+                follow_cursor = true;
+                lsp_completion.clear();
+                continue;
+            }
             // Overlays and terminal routing win; owned menu navigation must
             // not enter a document mutation or modal dispatch path.
             if ((!modal.enabled or modal.mode == .insert) and
@@ -7255,6 +7457,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         continue;
                     }
                     const tabs_doc_left = content_left_px + (if (file_tree.isVisible()) file_tree_width_px else 0);
+                    if (notebook_result) |*result| {
+                        if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == h.editor().history.generation() and
+                            (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
+                        {
+                            const size = platform.pixelSize();
+                            const chat_shown = agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing());
+                            const rect = notebookOutputRect(@as(f32, @floatFromInt(size[0])) - if (chat_shown) @as(f32, 320) else 0, tabs_doc_left, document_top, @max(0, statusBarTopPx(size[1], chrome_layout_font_px) - document_top - if (terminal.isVisible()) @as(f32, 184) else 0));
+                            if (pointInRect(px, py, rect)) {
+                                mouse_drag_active = false;
+                                continue;
+                            }
+                        }
+                    }
                     const doc_kind = document_mod.kind(open_path);
                     const control = documentControlRect(@floatFromInt(platform.pixelSize()[0]), document_top, chrome_layout_font_px, doc_kind);
                     if (doc_kind != .source and pointInRect(px, py, control)) {
@@ -8402,6 +8617,50 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
         _ = try h.run();
         _ = try refreshDisplayIfStale(&h);
+        const source_lines_now = notebookVisibleLines(h.display().lines, open_path, if (notebook_result) |result| result.notebook and result.buffer_id == notebookBufferId(active_tab_slot, open_path) else false);
+        if (source_lines_now < h.display().lines.len and h.display().cursor_line >= source_lines_now) {
+            var source_end: usize = 0;
+            for (h.display().lines[0..source_lines_now]) |line| source_end += line.len + 1;
+            try h.editor().cursorTo(source_end -| 1);
+            try h.refreshDisplay();
+        }
+        if (notebook_session.poll(h.editor(), notebookBufferId(active_tab_slot, open_path), if (python_environment) |env| env.interpreter else "python3", if (python_environment) |env| env.project_root else initial_cwd, options.child_environ) catch "Notebook cleanup/output processing unavailable; source preserved") |message| status_message = message;
+        _ = try refreshDisplayIfStale(&h);
+        if (notebook_worker.poll()) |out| {
+            var result = out;
+            if (result.export_done) {
+                status_message = std.fmt.bufPrint(&notebook_notice, "{s}: {s}", .{ result.message, result.path }) catch result.message;
+                result.deinit(allocator);
+            } else if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == h.editor().history.generation()) {
+                if (notebook_result) |*old| old.deinit(allocator);
+                notebook_result = result;
+                notebook_session.revision +%= 1;
+            } else result.deinit(allocator);
+        }
+        const notebook_key = [3]u64{ notebookBufferId(active_tab_slot, open_path), h.editor().history.generation(), notebook_session.live_revision };
+        if (notebook_result) |*result| if (result.buffer_id != notebook_key[0]) {
+            result.deinit(allocator);
+            notebook_result = null;
+            notebook_output_scroll = 0;
+            notebook_output_scroll_x = 0;
+            notebook_output_spring.snap(0);
+            notebook_output_x_spring.snap(0);
+        };
+        if (open_path != null and isPythonPath(open_path.?) and !notebook_worker.busy and
+            (notebook_requested == null or !std.mem.eql(u64, &notebook_requested.?, &notebook_key)))
+        {
+            var snapshot = h.editor().buffer.contentSnapshot();
+            var request = notebook_view_mod.Request{ .buffer_id = notebook_key[0], .generation = notebook_key[1], .revision = notebook_key[2], .snapshot = snapshot };
+            if (notebook_session.live) |live| if (live.generation == notebook_key[1]) {
+                request.live_json = try allocator.dupe(u8, live.json);
+                request.live_index = live.index;
+                request.live_count = live.count;
+            };
+            if (notebook_worker.submit(request)) notebook_requested = notebook_key else {
+                snapshot.deinit();
+                allocator.free(request.live_json);
+            }
+        }
         if (terminal.activeTabId()) |terminal_id| {
             // A shell can emit several chunks for one input event. Read a
             // bounded burst, then discard the raw transport copy: rendering
@@ -8827,6 +9086,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 // never computed against. Leave the stamp alone and retry later.
                 const busy = edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0;
                 if (moved and !busy) {
+                    const previous_stamp = source_stamp;
                     source_stamp = current;
                     if (ghost.cancel()) |id| {
                         if (ai_client) |client| client.cancel(id);
@@ -8840,7 +9100,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             external_reloads += 1;
                         },
                         .unchanged => {},
-                        .failed => status_message = "the file changed on disk but could not be re-read",
+                        .failed => {
+                            source_stamp = previous_stamp;
+                            status_message = "the file changed on disk but could not be re-read";
+                        },
                     }
                 }
             }
@@ -9077,6 +9340,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
 
         // -- 4. cursor-follow targets ---------------------------------------
         const display = h.display();
+        const visible_source_lines = notebookVisibleLines(display.lines, open_path, if (notebook_result) |result| result.notebook and result.buffer_id == notebookBufferId(active_tab_slot, open_path) else false);
         const px_size = platform.pixelSize();
         const content_top_px = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
         // A visible tree takes its column out of the document area instead
@@ -9091,7 +9355,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             1;
         const max_scroll_px = @max(
             0.0,
-            @as(f32, @floatFromInt(display.lines.len)) * line_h_px - content_h_px,
+            @as(f32, @floatFromInt(visible_source_lines)) * line_h_px - content_h_px,
         );
         scroll_target_px = std.math.clamp(scroll_target_px, 0.0, max_scroll_px);
         const target_top = if (line_h_px > 0)
@@ -9103,7 +9367,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 target_top,
                 display.cursor_line,
                 visible_rows,
-                display.lines.len,
+                @max(1, visible_source_lines),
                 scroll_margin_lines,
             );
             scroll_top = followed_top;
@@ -9279,6 +9543,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             doc_lines = doc.lines;
             doc_starts = doc.starts;
             ghost_window = ghost.range();
+        }
+        if (staged_window == null and ghost_window == null) {
+            doc_lines = if (visible_source_lines == 0) &.{""} else doc_lines[0..@min(visible_source_lines, doc_lines.len)];
         }
 
         // -- 5.0 review scroll-follow ----------------------------------------
@@ -9753,6 +10020,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         scheme_result_spring.step(animation_dt);
+        notebook_output_spring.retarget(notebook_output_scroll);
+        notebook_output_x_spring.retarget(notebook_output_scroll_x);
+        notebook_output_spring.step(animation_dt);
+        notebook_output_x_spring.step(animation_dt);
         clojure_result_spring.step(animation_dt);
         if (ghost.visible()) {
             const alpha = ghost.opacity.value;
@@ -9918,6 +10189,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .scheme_result_line = if (scheme_result) |result| result.line else 0,
             .scheme_result_ok = if (scheme_result) |result| result.ok else false,
             .scheme_result_text = if (scheme_result) |result| result.text else "",
+            .notebook_revision = notebook_session.revision,
+            .notebook_cache_generation = if (notebook_result) |result| result.generation else 0,
+            .notebook_scroll_bits = @bitCast(notebook_output_spring.value),
+            .notebook_scroll_x_bits = @bitCast(notebook_output_x_spring.value),
             .remote_prompt_kind = remote_connect_prompt.kind,
             .remote_prompt_text = remote_connect_prompt.text(),
             .remote_prompt_failed = remote_connect_prompt.failed,
@@ -9962,7 +10237,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 external_check_ns,
                 caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
-            if (tree_refresh_active or document_worker.busy) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            if (tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             continue;
         }
 
@@ -10059,10 +10334,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         font.setPixelHeight(editor_font_px);
+        const notebook_chat_shown = agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing());
+        const notebook_rect: ?batcher_mod.Rect = if (notebook_result) |result|
+            if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == display.generation and
+                (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
+                notebookOutputRect(@as(f32, @floatFromInt(px_size[0])) - if (notebook_chat_shown) @as(f32, 320) else 0, content_left, content_top_px, content_h_px)
+            else
+                null
+        else
+            null;
         batcher.pushScissor(.{
             .x = 0,
             .y = content_top_px,
-            .w = @floatFromInt(px_size[0]),
+            .w = if (notebook_rect) |rect| rect.x else @as(f32, @floatFromInt(px_size[0])),
             .h = content_h_px,
         });
 
@@ -10091,6 +10375,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         if (open_path != null and isPythonPath(open_path.?)) {
             for (syntax_spans) |span| {
                 if (span.kind == .suite_colon) continue;
+                if (notebook_result) |*result| {
+                    if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == display.generation and !result.native(span.start)) continue;
+                }
                 try visible_diagnostics.append(arena, .{ .start = span.start, .end = span.end, .severity = 1 });
             }
         }
@@ -10104,6 +10391,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     scroll_spring.value,
                     layout_font_px,
                 ) + baselineOffset(layout_font_px);
+                if (notebook_result) |*result| {
+                    if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == display.generation and (result.notebook or notebook_mod.isNotebook(open_path))) {
+                        for (result.cells, 0..) |cell, cell_index| if (cell.line == line_index) {
+                            batcher.quad(.{ .x = content_left, .y = baseline - baselineOffset(layout_font_px), .w = @max(0, batcher.activeScissor().w - content_left), .h = line_h_px }, .{ 28, 36, 48, 255 });
+                            var execution: [64]u8 = undefined;
+                            const label = std.fmt.bufPrint(&execution, "Cell {d} · {s}", .{ cell_index + 1, if (cell.failed) "error" else if (notebook_session.pending != null and notebook_session.pending.?.index == cell_index) "busy" else "ready" }) catch "Cell";
+                            _ = try drawText(arena, &batcher, &font, label, @max(content_left + 100, batcher.activeScissor().w - 220), baseline, picker_detail_color);
+                        };
+                    }
+                }
                 const cps = try shape.decode(arena, line);
                 // Per-codepoint syntax kinds for this line (frame-arena owned).
                 const kinds = try highlight_mod.lineKinds(arena, hl_tokens, line, line_start);
@@ -10547,6 +10844,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         batcher.popScissor();
+        if (notebook_result) |*result| {
+            if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == h.editor().history.generation() and
+                (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
+            {
+                if (notebook_rect) |rect| try drawNotebookOutput(arena, &batcher, &font, result, h.editor().cursor, rect, layout_font_px, notebook_session.busy(), notebook_output_spring.value, notebook_output_x_spring.value);
+            }
+        }
 
         // -- 9. LSP completion menu ----------------------------------------
         // Response storage is persistent and immutable; this frame only
@@ -11514,7 +11818,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 external_check_ns,
                 caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
-            if (tree_refresh_active or document_worker.busy) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            if (tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             continue;
         }
         platform.idle_wait_ms = 0;
@@ -11743,6 +12047,30 @@ const testing = std.testing;
 fn atomicTestRewrite(tmp: *testing.TmpDir, temporary: []const u8, target: []const u8, data: []const u8) !void {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = temporary, .data = data });
     try tmp.dir.rename(temporary, tmp.dir, target, testing.io);
+}
+
+test "notebook consumers use Python tooling URI without changing disk identity" {
+    const a = testing.allocator;
+    var runtime = try extensions_mod.Runtime.init(a);
+    defer runtime.deinit();
+    try testing.expectEqualStrings("python", runtime.language("science.ipynb").?.name);
+    try testing.expect(isPythonPath("science.ipynb"));
+    const uri = try fileUriFor(a, testing.io, "/tmp/science.ipynb");
+    defer a.free(uri);
+    try testing.expectEqualStrings("file:///tmp/science.ipynb.nitro.py", uri);
+    try testing.expect(notebookBufferId(0, "/tmp/one.ipynb") != notebookBufferId(0, "/tmp/two.ipynb"));
+    try testing.expect(notebookBufferId(0, "/tmp/one.ipynb") != notebookBufferId(1, "/tmp/one.ipynb"));
+    const lines = [_][]const u8{ "# %% nitro-cell=0", "x = 1", "", "# nitro-notebook-v1: preserved", "" };
+    try testing.expectEqual(@as(usize, 3), notebookVisibleLines(&lines, "science.ipynb", false));
+    const literal = [_][]const u8{ "text = '''", "# nitro-notebook-v1: literal", "'''" };
+    try testing.expectEqual(@as(usize, 3), notebookVisibleLines(&literal, "script.py", false));
+}
+
+test "empty and edited Python notebook projections keep preservation data off the source surface" {
+    const empty = [_][]const u8{ "# nitro-notebook-v1: preserved", "" };
+    try testing.expectEqual(@as(usize, 0), notebookVisibleLines(&empty, "empty.py", false));
+    const inserted = [_][]const u8{ "# %%", "new code", "# %% nitro-cell=0", "old code", "# nitro-notebook-v1: preserved", "" };
+    try testing.expectEqual(@as(usize, 4), notebookVisibleLines(&inserted, "edited.py", true));
 }
 
 test "fractional outline zoom keeps a pixel-crisp layout cadence" {

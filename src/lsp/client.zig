@@ -282,6 +282,7 @@ pub const Outbound = union(enum) {
     /// Poison: the worker stops processing further entries immediately.
     quit,
     initialize: struct { id: i64, doc_version: i64, root_uri: []u8 },
+    configure_python: []u8,
     /// Handshake step 3, sent automatically after the initialize response.
     initialized,
     did_open: struct { uri: []u8, language_id: []u8, version: i64, text: []u8 },
@@ -298,6 +299,7 @@ pub const Outbound = union(enum) {
     pub fn deinit(self: Outbound, gpa: Allocator) void {
         switch (self) {
             .initialize => |p| gpa.free(p.root_uri),
+            .configure_python => |interpreter| gpa.free(interpreter),
             .did_open => |p| {
                 gpa.free(p.uri);
                 gpa.free(p.language_id);
@@ -372,6 +374,7 @@ pub const Worker = struct {
     idle_sleep_ms: i64 = 50,
     running: bool = true,
     server_uri: ?[]u8 = null,
+    python_interpreter: ?[]u8 = null,
     pending: [max_pending_requests]?PendingRequest = @splat(null),
     read_buf: [8192]u8 = undefined,
 
@@ -392,6 +395,7 @@ pub const Worker = struct {
     pub fn deinit(self: *Worker) void {
         self.reader.deinit();
         if (self.server_uri) |uri| self.gpa.free(uri);
+        if (self.python_interpreter) |interpreter| self.gpa.free(interpreter);
         self.transport.deinitFn(self.transport.ctx);
         self.* = undefined;
     }
@@ -444,6 +448,10 @@ pub const Worker = struct {
                     self.running = false;
                     return true;
                 },
+                .configure_python => |interpreter| {
+                    if (self.python_interpreter) |old| self.gpa.free(old);
+                    self.python_interpreter = interpreter;
+                },
                 .initialize => |p| {
                     defer self.gpa.free(p.root_uri);
                     const folder = .{ .uri = p.root_uri, .name = p.root_uri };
@@ -472,6 +480,12 @@ pub const Worker = struct {
                     // LSP requires the initialized params to be an object.
                     const body = try protocol.encodeNotification(self.gpa, "initialized", std.json.Value{ .object = .empty });
                     try self.send(body);
+                    if (self.python_interpreter) |interpreter| {
+                        const settings = try protocol.encodeNotification(self.gpa, "workspace/didChangeConfiguration", .{
+                            .settings = .{ .python = .{ .pythonPath = interpreter } },
+                        });
+                        try self.send(settings);
+                    }
                 },
                 .did_open => |p| {
                     if (self.server_uri) |old| self.gpa.free(old);
@@ -655,8 +669,8 @@ pub const Worker = struct {
             } else if (obj.get("id")) |req_id| {
                 // A server→client REQUEST (e.g. workspace/configuration).
                 // Protocol correctness: never leave the server waiting.
-                // This client implements no server-to-client methods, so
-                // every one of them gets MethodNotFound (-32601).
+                // Configuration and progress creation are supported; other
+                // requests receive MethodNotFound instead of hanging.
                 switch (req_id) {
                     .integer => |id| {
                         if (std.mem.eql(u8, method.string, "workspace/configuration")) {
@@ -664,13 +678,24 @@ pub const Worker = struct {
                             if (params != .object) return;
                             const items = params.object.get("items") orelse return;
                             if (items != .array) return;
-                            // An empty object per item, never null: nitro carries
-                            // no per-language server settings, and `null` makes
-                            // servers that index into the result crash instead of
-                            // falling back to their defaults.
-                            const values = try self.gpa.alloc(struct {}, items.array.items.len);
-                            defer self.gpa.free(values);
-                            @memset(values, .{});
+                            const values = try self.gpa.alloc(std.json.Value, items.array.items.len);
+                            defer {
+                                for (values) |*value| if (value.* == .object) value.object.deinit(self.gpa);
+                                self.gpa.free(values);
+                            }
+                            @memset(values, .{ .object = .empty });
+                            for (items.array.items, values) |item, *value| {
+                                if (item != .object) continue;
+                                const section = item.object.get("section") orelse continue;
+                                if (section != .string) continue;
+                                if (self.python_interpreter) |interpreter| {
+                                    if (std.mem.eql(u8, section.string, "python")) {
+                                        try value.object.put(self.gpa, "pythonPath", .{ .string = interpreter });
+                                    } else if (std.mem.eql(u8, section.string, "python.pythonPath")) {
+                                        value.* = .{ .string = interpreter };
+                                    }
+                                }
+                            }
                             const reply = try std.json.Stringify.valueAlloc(self.gpa, .{ .jsonrpc = "2.0", .id = id, .result = values }, .{});
                             try self.send(reply);
                             return;
@@ -970,7 +995,12 @@ pub const Client = struct {
         errdefer index.deinit();
         const mirror = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(mirror);
-        const text_copy = try self.gpa.dupe(u8, text);
+        const notebook_mirror = std.mem.eql(u8, self.language_id, "python") and
+            @import("../editor/notebook_lsp.zig").needsProjection(self.uri, text);
+        const text_copy = if (notebook_mirror)
+            try @import("../editor/notebook_lsp.zig").project(self.gpa, text)
+        else
+            try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(text_copy);
         const uri_copy = try self.gpa.dupe(u8, self.uri);
         errdefer self.gpa.free(uri_copy);
@@ -1120,7 +1150,13 @@ pub const Client = struct {
 
         // Build the wire payload before touching client state: every
         // fallible step is up front, the commit below cannot fail.
-        const full_wire = !send_ranged;
+        // Notebook-only syntax can change ownership across a cell boundary,
+        // so its wire mirror uses one full sync. The original mirror/index
+        // remain authoritative for all editor byte and UTF-16 mappings.
+        const notebook_mirror = std.mem.eql(u8, self.language_id, "python") and
+            (@import("../editor/notebook_lsp.zig").needsProjection(self.uri, text) or
+                @import("../editor/notebook_lsp.zig").needsProjection(self.uri, self.doc));
+        const full_wire = !send_ranged or notebook_mirror;
         const wire = try self.gpa.alloc(WireChange, if (full_wire) 1 else changes.len);
         var wire_len: usize = 0;
         errdefer {
@@ -1128,7 +1164,10 @@ pub const Client = struct {
             self.gpa.free(wire);
         }
         if (full_wire) {
-            wire[0] = .{ .text = try self.gpa.dupe(u8, text) };
+            wire[0] = .{ .text = if (notebook_mirror)
+                try @import("../editor/notebook_lsp.zig").project(self.gpa, text)
+            else
+                try self.gpa.dupe(u8, text) };
             wire_len = 1;
         } else {
             for (changes) |change| {
@@ -1224,6 +1263,14 @@ pub const Client = struct {
     /// server may answer with a cancelled error or a normal response).
     pub fn cancelRequest(self: *Client, id: i64) !void {
         try self.pushSend(.{ .cancel = .{ .id = id } });
+    }
+
+    /// Select the same interpreter used by notebook execution and module discovery.
+    /// Queue before initialize; worker-owned settings survive document switches.
+    pub fn configurePython(self: *Client, interpreter: []const u8) !void {
+        const owned = try self.gpa.dupe(u8, interpreter);
+        errdefer self.gpa.free(owned);
+        try self.pushSend(.{ .configure_python = owned });
     }
 
     /// Starts the LSP initialize handshake.

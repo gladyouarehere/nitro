@@ -44,6 +44,10 @@ pub fn run(
     source: []const u8,
     environ_map: ?*const std.process.Environ.Map,
 ) !Result {
+    // Whole-file Python formatters may rewrite structural percent markers and
+    // trailing cell newlines. Explicit notebook save preserves these bytes.
+    if (hasExtension(path, &.{ ".py", ".pyi", ".ipynb" }) and
+        @import("notebook_lsp.zig").needsProjection(path, source)) return Error.UnsupportedLanguage;
     var args: [4][]const u8 = undefined;
     var candidates: [2]Candidate = undefined;
     var count: usize = 0;
@@ -143,4 +147,9 @@ test "formatter selection recognizes C Python and Rust paths" {
     try std.testing.expect(hasExtension("script.py", &.{ ".py", ".pyi" }));
     try std.testing.expect(hasExtension("src/main.rs", &.{".rs"}));
     try std.testing.expect(!hasExtension("README.md", &.{ ".c", ".py", ".rs" }));
+}
+
+test "whole-file format cannot rewrite notebook cells or preservation capsule" {
+    try std.testing.expectError(Error.UnsupportedLanguage, run(std.testing.allocator, std.testing.io, "cells.py", "# %%\nx = 1\n", null));
+    try std.testing.expectError(Error.UnsupportedLanguage, run(std.testing.allocator, std.testing.io, "cells.ipynb", "# %% nitro-cell=0\nx = 1\n# nitro-notebook-v1: capsule\n", null));
 }

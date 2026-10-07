@@ -122,6 +122,9 @@ tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual re
 ./zig-out/bin/nitro replay [seed] [events]       # headless deterministic replay
 ./zig-out/bin/nitro extensions                   # what ~/.config/nitro/init.lua loaded: settings, commands, keys, languages, and any error
 ./zig-out/bin/nitro lsp-check PATH [diagnostics|hover]  # drive one real language server through the editor's own client
+./zig-out/bin/nitro notebook convert analysis.ipynb analysis.py # self-contained percent-cell export; never overwrites
+./zig-out/bin/nitro notebook convert analysis.py restored.ipynb # restore cells, metadata, attachments, and outputs
+NITRO_PYTHON=/absolute/project/.venv/bin/python ./zig-out/bin/nitro analysis.ipynb # explicit selected kernel interpreter
 ./zig-out/bin/nitro login openrouter|chatgpt|claude    # browser OAuth; stores a mode-0600 credential in ~/.config/nitro/auth.json
 ./zig-out/bin/nitro logout openrouter|chatgpt|claude   # remove one browser-login credential
 ./zig-out/bin/nitro auth                              # show browser-login status without exposing tokens
@@ -158,6 +161,23 @@ paths still resolve from the caller's original directory. Back opens the parent
 shown in Explorer and Forward returns to the previous directory while the
 opened document stays in its pane. Reserved subcommand names can be opened as
 paths using `./name` or `-- name`.
+
+Python notebooks (`.ipynb`, nbformat v4) open as editable percent-cell sources:
+`# %%` for code, `# %% [markdown]` and `# %% [raw]` for other cells. A hidden,
+versioned comment footer makes exported `.py` files self-contained; preserve it
+and the marker identities to round-trip metadata, IDs, attachments and outputs.
+Conversion needs no Python packages and never executes cells. Actual execution
+uses the selected interpreter with `ipykernel` and `jupyter_client` installed
+explicitly in that environment. Ctrl+Enter runs a cell; Shift+Enter runs and
+advances. M-x exposes run-all, interrupt, restart, cell navigation/insertion,
+output clearing, and non-overwriting sibling-format exports of unsaved text.
+Native output previews show text, errors and PNG plots; HTML/JavaScript remain
+inert. Outputs are saved in notebook JSON through the existing WAL protocol and
+are undoable. Source edits invalidate that cell's outputs/count. Kernel state
+stops on buffer switch while source/output/undo state remains parked; opening
+never executes code. Cell-marked sources skip whole-file format-on-save.
+See `EXTENDING.md` → Python notebooks for commands, safety and preview limits.
+
 
 Windows x64 (PowerShell; downloads the pinned Zig archive on first use, verifies its SHA-256,
 then builds `nitro.exe`, `sidecar.exe`, and copies the vendored `SDL3.dll` beside them):
@@ -622,6 +642,8 @@ nitro/
 │   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig, terminal.zig + Linux PTY / Windows ConPTY transports,
 │   │                  #   python_env.zig + python_tools.zig + python_modules.zig (worker-cached import candidates),
 │   │                  #   python_indent.zig (literal/logical-statement context), formatter.zig, document.zig + markdown_view.zig
+│   │                  #   notebook.zig + notebook_cli.zig (loss-preserving percent codec/export), notebook_lsp.zig,
+│   │                  #   notebook_session.zig + notebook_kernel.zig/.py + notebook_view.zig + notebook_png.c (kernel and native output cache)
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI, Scheme, and Clojure clients). `setDocument`
 │   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client

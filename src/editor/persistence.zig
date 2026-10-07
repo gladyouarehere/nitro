@@ -20,6 +20,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const rope_mod = @import("../buffer/rope.zig");
 const spsc = @import("../core/spsc.zig");
+const notebook = @import("notebook.zig");
 
 const Rope = rope_mod.Rope;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -27,7 +28,9 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const ContentHash = [32]u8;
 
 pub const LoadResult = struct {
+    /// Editable text: notebook sources are projected to Python percent cells.
     bytes: []u8,
+    /// Hash of the actual source bytes on disk, never of a notebook projection.
     base_hash: ContentHash,
     recovered: bool,
 };
@@ -37,6 +40,10 @@ const version: u16 = 2;
 const session_id_len: usize = 16;
 const header_len: usize = 108;
 const max_payload_bytes: usize = 16 * 1024 * 1024;
+// The editable projection includes a base64 preservation capsule plus cell
+// delimiters and commented Markdown. Bound materialization separately from
+// the actual JSON payload limit, which is enforced again after serialization.
+const max_notebook_projection_bytes: usize = 4 * max_payload_bytes;
 const request_capacity = 8;
 const completion_capacity = 8;
 const worker_idle_ns: u64 = 250_000;
@@ -55,6 +62,22 @@ fn contentHash(bytes: []const u8) ContentHash {
     var digest: ContentHash = undefined;
     Sha256.hash(bytes, &digest, .{});
     return digest;
+}
+
+// A newly created notebook can be zero bytes before its first explicit save.
+// Project it as an empty notebook while retaining the hash of those real bytes.
+const empty_notebook = "{\"cells\":[],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}";
+
+fn projectNotebook(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    return notebook.toPython(allocator, if (raw.len == 0) empty_notebook else raw);
+}
+
+/// Takes ownership on success only; ordinary files retain their original allocation.
+fn projectOwnedSource(allocator: std.mem.Allocator, path: []const u8, raw: []u8) ![]u8 {
+    if (!notebook.isNotebook(path)) return raw;
+    const projected = try projectNotebook(allocator, raw);
+    allocator.free(raw);
+    return projected;
 }
 
 fn payloadByteLimit(limit: std.Io.Limit) usize {
@@ -128,9 +151,9 @@ pub fn sourceStamp(io: std.Io, path: []const u8) ?SourceStamp {
     return .{ .inode = stat.inode, .size = stat.size, .mtime_ns = stat.mtime.nanoseconds };
 }
 
-/// The bytes on disk right now, with no WAL involvement. `load` is the
-/// session-opening path and folds in this session's own journal; adopting an
-/// external write wants the file itself and nothing else.
+/// Editable bytes on disk right now, with no WAL involvement. Notebook JSON
+/// is projected to Python; use `readSourceWithHash` when adopting an external
+/// write so its exact raw source identity travels with the projection.
 pub fn readSource(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -139,13 +162,35 @@ pub fn readSource(
 ) ![]u8 {
     var file = try openRegularFile(io, path);
     defer file.close(io);
-    return readOpenedSourceAlloc(allocator, io, file, limit);
+    const raw = try readOpenedSourceAlloc(allocator, io, file, limit);
+    errdefer allocator.free(raw);
+    return projectOwnedSource(allocator, path, raw);
 }
 
-/// Loads the source and, when safe, exposes the byte-exact payload of its WAL.
-/// Invalid, unsupported, oversized, or conflicting WALs are reported and left
-/// untouched. A valid WAL whose payload is already the source is stale and is
-/// removed.
+/// Reads and hashes the same raw bytes before projection, avoiding a second
+/// filesystem read (and its race) when an external edit rebases the journal.
+pub fn readSourceWithHash(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    limit: std.Io.Limit,
+) !LoadResult {
+    var file = try openRegularFile(io, path);
+    defer file.close(io);
+    const raw = try readOpenedSourceAlloc(allocator, io, file, limit);
+    errdefer allocator.free(raw);
+    const hash = contentHash(raw);
+    return .{
+        .bytes = try projectOwnedSource(allocator, path, raw),
+        .base_hash = hash,
+        .recovered = false,
+    };
+}
+
+/// Loads raw source/WAL bytes, then exposes editable text (Python percent cells
+/// for notebooks). All conflict, payload-size, and checksum checks use raw disk
+/// bytes. Invalid, unsupported, oversized, or conflicting WALs are left untouched.
+/// A valid WAL already matching the source is stale and removed after projection.
 pub fn load(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -168,13 +213,21 @@ pub fn load(
         journalReadLimit(limit),
         error.JournalTooLarge,
     ) catch |err| switch (err) {
-        error.FileNotFound => return .{ .bytes = source, .base_hash = source_hash, .recovered = false },
+        error.FileNotFound => return .{
+            .bytes = try projectOwnedSource(allocator, path, source),
+            .base_hash = source_hash,
+            .recovered = false,
+        },
         else => return err,
     };
     defer allocator.free(wal_bytes);
 
     const record = try parseRecord(wal_bytes, walPayloadReadLimit(limit));
     if (std.mem.eql(u8, &source_hash, &record.payload_hash)) {
+        // Validate/project before unlinking: even a checksum-valid WAL must
+        // not hide an unsupported or malformed notebook.
+        const projected = if (notebook.isNotebook(path)) try notebook.toPython(allocator, source) else null;
+        errdefer if (projected) |bytes| allocator.free(bytes);
         const wal_fingerprint = contentHash(wal_bytes);
         try requirePathFingerprint(
             io,
@@ -185,13 +238,17 @@ pub fn load(
         );
         try cwd.deleteFile(io, wal_path);
         try syncParent(io, wal_path);
-        return .{ .bytes = source, .base_hash = source_hash, .recovered = false };
+        if (projected != null) allocator.free(source);
+        return .{ .bytes = projected orelse source, .base_hash = source_hash, .recovered = false };
     }
     if (!std.mem.eql(u8, &source_hash, &record.base_hash)) return error.SourceConflict;
 
-    const recovered = try allocator.dupe(u8, record.payload);
+    const projected = if (notebook.isNotebook(path))
+        try notebook.toPython(allocator, record.payload)
+    else
+        try allocator.dupe(u8, record.payload);
     allocator.free(source);
-    return .{ .bytes = recovered, .base_hash = source_hash, .recovered = true };
+    return .{ .bytes = projected, .base_hash = source_hash, .recovered = true };
 }
 
 /// Re-take this file after a parked buffer needs to become writable.
@@ -407,13 +464,17 @@ pub const Journal = struct {
         self.pending = work;
     }
 
-    /// Non-blocking owner-thread progress: drains worker completions and
-    /// surfaces one asynchronous error per call. It never submits work and
-    /// never touches the filesystem.
-    /// Adopt `source` as the content this session's WAL records recover from.
-    /// Called after the buffer follows an external write of the file.
+    /// Adopt raw source bytes as this session's recovery base. Never pass a
+    /// notebook's editable Python projection here: external adoption uses
+    /// `readSourceWithHash` and `rebaseHash` to preserve exact disk identity.
     pub fn rebase(self: *Journal, source: []const u8) void {
-        self.wanted_base_hash = contentHash(source);
+        self.rebaseHash(contentHash(source));
+    }
+
+    /// Adopts the raw-byte hash obtained alongside an external projection.
+    /// This owner-thread operation enqueues only a fixed-size worker message.
+    pub fn rebaseHash(self: *Journal, base_hash: ContentHash) void {
+        self.wanted_base_hash = base_hash;
         self.pushRebase();
     }
 
@@ -718,9 +779,17 @@ pub const Journal = struct {
     };
 
     fn writeWal(self: *Journal, snapshot: *const Rope, generation: u64) !DurableWal {
-        if (snapshot.length() > max_payload_bytes) return error.PayloadTooLarge;
-        const payload = try snapshot.bytes(std.heap.page_allocator);
-        defer std.heap.page_allocator.free(payload);
+        const is_notebook = notebook.isNotebook(self.path);
+        const snapshot_limit = if (is_notebook) max_notebook_projection_bytes else max_payload_bytes;
+        if (snapshot.length() > snapshot_limit) return error.PayloadTooLarge;
+        const python = try snapshot.bytes(std.heap.page_allocator);
+        defer std.heap.page_allocator.free(python);
+        const payload = if (is_notebook)
+            try notebook.toNotebook(std.heap.page_allocator, python)
+        else
+            python;
+        defer if (is_notebook) std.heap.page_allocator.free(payload);
+        if (payload.len > max_payload_bytes) return error.PayloadTooLarge;
         const payload_hash = contentHash(payload);
 
         var header: [header_len]u8 = undefined;
@@ -763,6 +832,10 @@ pub const Journal = struct {
         };
         defer std.heap.page_allocator.free(bytes);
         const record = try parseRecord(bytes, .limited(max_payload_bytes + 1));
+        if (notebook.isNotebook(self.path)) {
+            const projected = try notebook.toPython(std.heap.page_allocator, record.payload);
+            std.heap.page_allocator.free(projected);
+        }
         if (!std.mem.eql(u8, &record.base_hash, &self.worker_base_hash) and
             !std.mem.eql(u8, &record.payload_hash, &self.worker_base_hash))
         {
@@ -1966,4 +2039,297 @@ test "persistence retake refuses a WAL whose base no longer matches the source" 
     defer allocator.free(preserved);
     const record = try parseRecord(preserved, .limited(max_payload_bytes + 1));
     try std.testing.expectEqualStrings("moved", record.payload);
+}
+
+const test_notebook =
+    \\{
+    \\  "cells": [
+    \\    {"cell_type":"markdown","metadata":{"tag":"keep"},"source":["# Heading\n"]},
+    \\    {"cell_type":"code","metadata":{},"execution_count":7,"outputs":[{"output_type":"stream","name":"stdout","text":["old output\n"]}],"source":["value = 1\n"]}
+    \\  ],
+    \\  "metadata": {"kernelspec":{"name":"python3","display_name":"Python 3","language":"python"},"custom":{"keep":true}},
+    \\  "nbformat": 4,
+    \\  "nbformat_minor": 5
+    \\}
+;
+
+fn testEditedNotebookRope(allocator: std.mem.Allocator, projection: []const u8) !Rope {
+    var rope = Rope.init(allocator);
+    errdefer rope.deinit();
+    try rope.insert(0, projection);
+    const offset = std.mem.indexOf(u8, projection, "value = 1") orelse return error.TestUnexpectedResult;
+    try rope.insert(offset + "value = 1".len, " + 1");
+    return rope;
+}
+
+test "notebook persistence projects source while retaining the exact raw source hash" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, &tmp, "source.ipynb");
+    defer a.free(path);
+    try testWrite(path, test_notebook);
+    const expected = try notebook.toPython(a, test_notebook);
+    defer a.free(expected);
+
+    const loaded = try load(a, std.testing.io, path, .unlimited);
+    defer a.free(loaded.bytes);
+    try std.testing.expectEqualStrings(expected, loaded.bytes);
+    try std.testing.expectEqual(contentHash(test_notebook), loaded.base_hash);
+    try std.testing.expect(!loaded.recovered);
+    const external = try readSourceWithHash(a, std.testing.io, path, .unlimited);
+    defer a.free(external.bytes);
+    try std.testing.expectEqualStrings(expected, external.bytes);
+    try std.testing.expectEqual(loaded.base_hash, external.base_hash);
+    const plain_read = try readSource(a, std.testing.io, path, .unlimited);
+    defer a.free(plain_read);
+    try std.testing.expectEqualStrings(expected, plain_read);
+    const raw = try testRead(a, path);
+    defer a.free(raw);
+    try std.testing.expectEqualStrings(test_notebook, raw);
+}
+
+test "notebook persistence initializes a zero-byte new notebook on explicit save" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, &tmp, "new.ipynb");
+    defer a.free(path);
+    const loaded = try load(a, std.testing.io, path, .unlimited);
+    defer a.free(loaded.bytes);
+    try std.testing.expectEqual(contentHash(""), loaded.base_hash);
+    const expected = try notebook.toPython(a, empty_notebook);
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, loaded.bytes);
+    const before = try testRead(a, path);
+    defer a.free(before);
+    try std.testing.expectEqual(@as(usize, 0), before.len);
+    var rope = Rope.init(a);
+    defer rope.deinit();
+    try rope.insert(0, loaded.bytes);
+    const journal = try Journal.create(a, std.testing.io, path, loaded.base_hash, false);
+    defer journal.destroy();
+    journal.note(&rope, 1);
+    try journal.flush();
+    const raw = try testRead(a, path);
+    defer a.free(raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 4), parsed.value.object.get("nbformat").?.integer);
+    try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("cells").?.array.items.len);
+}
+
+test "notebook WAL stores JSON and recovery retake checkpoints raw JSON" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, &tmp, "recover.ipynb");
+    defer a.free(path);
+    const wal_path = try makePath(a, path, ".nitro-wal");
+    defer a.free(wal_path);
+    try testWrite(path, test_notebook);
+    const loaded = try load(a, std.testing.io, path, .unlimited);
+    defer a.free(loaded.bytes);
+    var rope = try testEditedNotebookRope(a, loaded.bytes);
+    defer rope.deinit();
+    const python = try rope.bytes(a);
+    defer a.free(python);
+    const expected_raw = try notebook.toNotebook(a, python);
+    defer a.free(expected_raw);
+    const expected_projection = try notebook.toPython(a, expected_raw);
+    defer a.free(expected_projection);
+    const dead = try Journal.create(a, std.testing.io, path, loaded.base_hash, false);
+    defer dead.destroy();
+    dead.note(&rope, 1);
+    try dead.flushWalOnly();
+    const wal = try testRead(a, wal_path);
+    defer a.free(wal);
+    const record = try parseRecord(wal, .limited(max_payload_bytes + 1));
+    try std.testing.expectEqualStrings(expected_raw, record.payload);
+    try std.testing.expectEqual(contentHash(test_notebook), record.base_hash);
+    try std.testing.expectEqual(contentHash(expected_raw), record.payload_hash);
+    try std.testing.expectEqual(@as(u64, @intCast(expected_raw.len)), std.mem.readInt(u64, wal[52..][0..8], .little));
+    const untouched = try testRead(a, path);
+    defer a.free(untouched);
+    try std.testing.expectEqualStrings(test_notebook, untouched);
+    const recovered = try load(a, std.testing.io, path, .unlimited);
+    defer a.free(recovered.bytes);
+    try std.testing.expect(recovered.recovered);
+    try std.testing.expectEqualStrings(expected_projection, recovered.bytes);
+    try std.testing.expectEqual(loaded.base_hash, recovered.base_hash);
+    switch (try retakeLock(a, std.testing.io, path, .unlimited)) {
+        .held => return error.TestUnexpectedResult,
+        .retaken => |taken| {
+            defer taken.journal.destroy();
+            defer a.free(taken.bytes);
+            try std.testing.expect(taken.recovered);
+            try std.testing.expectEqualStrings(expected_projection, taken.bytes);
+            var recovered_rope = Rope.init(a);
+            defer recovered_rope.deinit();
+            try recovered_rope.insert(0, taken.bytes);
+            taken.journal.note(&recovered_rope, 1);
+            try taken.journal.flush();
+            const saved = try testRead(a, path);
+            defer a.free(saved);
+            try std.testing.expectEqualStrings(expected_raw, saved);
+            try std.testing.expect(!testExists(wal_path));
+        },
+    }
+}
+
+test "notebook stale WAL is projected before removal" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, &tmp, "stale.ipynb");
+    defer a.free(path);
+    const wal_path = try makePath(a, path, ".nitro-wal");
+    defer a.free(wal_path);
+    try testWrite(path, test_notebook);
+    try testWriteRecord(wal_path, contentHash(empty_notebook), 4, [_]u8{0} ** 16, test_notebook);
+    const loaded = try load(a, std.testing.io, path, .unlimited);
+    defer a.free(loaded.bytes);
+    const expected = try notebook.toPython(a, test_notebook);
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, loaded.bytes);
+    try std.testing.expectEqual(contentHash(test_notebook), loaded.base_hash);
+    try std.testing.expect(!loaded.recovered);
+    try std.testing.expect(!testExists(wal_path));
+}
+
+test "notebook external adoption rebases using the exact whitespace-sensitive raw hash" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, &tmp, "adopt.ipynb");
+    defer a.free(path);
+    try testWrite(path, test_notebook);
+    const journal = try Journal.create(a, std.testing.io, path, contentHash(test_notebook), false);
+    defer journal.destroy();
+    const external_raw = try std.mem.concat(a, u8, &.{ "\n ", test_notebook, "\n" });
+    defer a.free(external_raw);
+    try testWrite(path, external_raw);
+    const adopted = try readSourceWithHash(a, std.testing.io, path, .unlimited);
+    defer a.free(adopted.bytes);
+    try std.testing.expectEqual(contentHash(external_raw), adopted.base_hash);
+    try std.testing.expect(!std.mem.eql(u8, &adopted.base_hash, &contentHash(test_notebook)));
+    journal.rebaseHash(adopted.base_hash);
+    var rope = try testEditedNotebookRope(a, adopted.bytes);
+    defer rope.deinit();
+    const python = try rope.bytes(a);
+    defer a.free(python);
+    const expected_raw = try notebook.toNotebook(a, python);
+    defer a.free(expected_raw);
+    journal.note(&rope, 1);
+    try journal.flush();
+    const saved = try testRead(a, path);
+    defer a.free(saved);
+    try std.testing.expectEqualStrings(expected_raw, saved);
+}
+
+test "notebook raw source conflicts preserve external bytes and the durable JSON WAL" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, &tmp, "conflict.ipynb");
+    defer a.free(path);
+    const wal_path = try makePath(a, path, ".nitro-wal");
+    defer a.free(wal_path);
+    try testWrite(path, test_notebook);
+    const projection = try notebook.toPython(a, test_notebook);
+    defer a.free(projection);
+    var rope = try testEditedNotebookRope(a, projection);
+    defer rope.deinit();
+    const journal = try Journal.create(a, std.testing.io, path, contentHash(test_notebook), false);
+    defer journal.destroy();
+    journal.note(&rope, 1);
+    try journal.flushWalOnly();
+    const wal_before = try testRead(a, wal_path);
+    defer a.free(wal_before);
+    const external_raw = try std.mem.concat(a, u8, &.{ test_notebook, "\n" });
+    defer a.free(external_raw);
+    try testWrite(path, external_raw);
+    try std.testing.expectError(error.SourceConflict, journal.flush());
+    try std.testing.expectError(error.SourceConflict, load(a, std.testing.io, path, .unlimited));
+    const source_after = try testRead(a, path);
+    defer a.free(source_after);
+    try std.testing.expectEqualStrings(external_raw, source_after);
+    const wal_after = try testRead(a, wal_path);
+    defer a.free(wal_after);
+    try std.testing.expectEqualStrings(wal_before, wal_after);
+}
+
+test "notebook corrupt unsupported source and stale WAL are never overwritten or cleaned" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, &tmp, "invalid.ipynb");
+    defer a.free(path);
+    const wal_path = try makePath(a, path, ".nitro-wal");
+    defer a.free(wal_path);
+    const invalid_sources = [_]struct { raw: []const u8, err: anyerror }{
+        .{ .raw = "{", .err = error.InvalidNotebookJson },
+        .{ .raw = "{\"cells\":[],\"metadata\":{},\"nbformat\":3,\"nbformat_minor\":0}", .err = error.UnsupportedNotebookFormat },
+    };
+    for (invalid_sources) |case| {
+        const invalid = case.raw;
+        const expected_error = case.err;
+        try testWrite(path, invalid);
+        try std.testing.expectError(expected_error, load(a, std.testing.io, path, .unlimited));
+        try std.testing.expectError(expected_error, readSourceWithHash(a, std.testing.io, path, .unlimited));
+        const source = try testRead(a, path);
+        defer a.free(source);
+        try std.testing.expectEqualStrings(invalid, source);
+
+        // Its checksum may be valid, but a notebook payload must decode before
+        // a stale record can be removed.
+        try testWriteRecord(wal_path, contentHash(test_notebook), 1, [_]u8{0} ** 16, invalid);
+        const wal_before = try testRead(a, wal_path);
+        defer a.free(wal_before);
+        try std.testing.expectError(expected_error, load(a, std.testing.io, path, .unlimited));
+        const wal_after = try testRead(a, wal_path);
+        defer a.free(wal_after);
+        try std.testing.expectEqualStrings(wal_before, wal_after);
+        try std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path);
+    }
+}
+
+test "notebook corrupt unsupported recovery payload cannot be adopted or replaced by a save" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, &tmp, "invalid-wal.ipynb");
+    defer a.free(path);
+    const wal_path = try makePath(a, path, ".nitro-wal");
+    defer a.free(wal_path);
+    try testWrite(path, test_notebook);
+    const projection = try notebook.toPython(a, test_notebook);
+    defer a.free(projection);
+    var rope = try testEditedNotebookRope(a, projection);
+    defer rope.deinit();
+    const invalid_payloads = [_]struct { raw: []const u8, err: anyerror }{
+        .{ .raw = "", .err = error.InvalidNotebookJson },
+        .{ .raw = "{", .err = error.InvalidNotebookJson },
+        .{ .raw = "{\"cells\":[],\"metadata\":{},\"nbformat\":3,\"nbformat_minor\":0}", .err = error.UnsupportedNotebookFormat },
+    };
+    for (invalid_payloads) |case| {
+        const invalid = case.raw;
+        const expected_error = case.err;
+        try testWriteRecord(wal_path, contentHash(test_notebook), 1, [_]u8{0} ** 16, invalid);
+        const wal_before = try testRead(a, wal_path);
+        defer a.free(wal_before);
+        try std.testing.expectError(expected_error, load(a, std.testing.io, path, .unlimited));
+        try std.testing.expectError(expected_error, retakeLock(a, std.testing.io, path, .unlimited));
+        const journal = try Journal.create(a, std.testing.io, path, contentHash(test_notebook), false);
+        defer journal.destroy();
+        journal.note(&rope, 1);
+        try std.testing.expectError(expected_error, journal.flushWalOnly());
+        const wal_after = try testRead(a, wal_path);
+        defer a.free(wal_after);
+        try std.testing.expectEqualStrings(wal_before, wal_after);
+        const source = try testRead(a, path);
+        defer a.free(source);
+        try std.testing.expectEqualStrings(test_notebook, source);
+        try std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path);
+    }
 }

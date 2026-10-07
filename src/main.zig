@@ -62,6 +62,8 @@ fn printUsage() void {
             "             | auth\n" ++
             "             | extensions\n" ++
             "             | lsp-check PATH [diagnostics|hover]\n" ++
+            "             | notebook convert INPUT.ipynb OUTPUT.py\n" ++
+            "             | notebook convert INPUT.py OUTPUT.ipynb\n" ++
             "             | version]\n",
         .{},
     );
@@ -75,7 +77,7 @@ fn isLoginProvider(name: []const u8) bool {
 
 fn isEditorPathArgument(arg: []const u8) bool {
     if (std.mem.startsWith(u8, arg, "-")) return false;
-    for ([_][]const u8{ "run", "stream", "ghost", "morph", "replay", "graph", "login", "logout", "auth", "extensions", "lsp-check", "version" }) |command| {
+    for ([_][]const u8{ "run", "stream", "ghost", "morph", "replay", "graph", "login", "logout", "auth", "extensions", "lsp-check", "notebook", "version" }) |command| {
         if (std.mem.eql(u8, arg, command)) return false;
     }
     return true;
@@ -152,6 +154,15 @@ pub fn main(init: std.process.Init) !void {
         _ = try editor.run.run(init.gpa, init.io, .{});
         return;
     };
+    if (std.mem.eql(u8, sub, "notebook")) {
+        const action = args.next() orelse return error.ExpectedNotebookAction;
+        if (!std.mem.eql(u8, action, "convert")) return error.UnknownNotebookAction;
+        const input = args.next() orelse return error.ExpectedInputPath;
+        const output = args.next() orelse return error.ExpectedOutputPath;
+        if (args.next() != null) return error.UnexpectedArgument;
+        try @import("editor/notebook_cli.zig").convert(init.gpa, init.io, input, output);
+        return;
+    }
     if (std.mem.eql(u8, sub, "auth")) {
         if (args.next() != null) {
             printUsage();

@@ -397,6 +397,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       page count, zoom, and smooth vertical/horizontal scrolling; Poppler runs
       on a cancellable worker and PDF bytes never enter text recovery/save
       paths (2026-09-17)
+- [x] Native Python notebook workflow: editable percent cells, real selected-
+      interpreter Jupyter execution with text/errors/PNG plots, JSON-safe durability,
+      and self-contained loss-preserving `.ipynb` ↔ `.py` conversion (2026-10-07).
 
 ### Verification debt (things claimed but not proven on this host)
 
@@ -425,6 +428,10 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       the fixed-capacity D3D12 image pipeline, and its DXC-built shaders
       cross-compile; actual Windows Poppler discovery, page rendering, tab
       switching, resize, and device-loss recovery still need a Windows run
+- [ ] Windows notebook runtime verification — conversion, the kernel bridge,
+      percent-cell UI and PNG decoding cross-compile; actual Windows Python/kernel
+      discovery, busy interrupt/restart, process teardown and plotted output need
+      a Windows run.
 
 ## Non-goals (until further notice)
 

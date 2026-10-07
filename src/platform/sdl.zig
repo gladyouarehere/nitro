@@ -80,6 +80,8 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
         c.SDLK_RETURN, c.SDLK_KP_ENTER => {
             if (repeat or composition_len > 0) return null;
             if (alt) return .hunk_accept;
+            if (ctrl) return .notebook_run_cell;
+            if (shift) return .notebook_run_advance;
             return .newline;
         },
         c.SDLK_E => {
@@ -843,6 +845,10 @@ test "key mapping matrix" {
     try expectMap(c.SDLK_RETURN, none, true, 0, null);
     try expectMap(c.SDLK_RETURN, none, false, 3, null);
     try expectMap(c.SDLK_KP_ENTER, none, false, 1, null);
+    try expectMap(c.SDLK_RETURN, ctrl, false, 0, .notebook_run_cell);
+    try expectMap(c.SDLK_RETURN, shift, false, 0, .notebook_run_advance);
+    try expectMap(c.SDLK_KP_ENTER, shift, false, 0, .notebook_run_advance);
+    try expectMap(c.SDLK_RETURN, ctrl, false, 1, null);
     try expectMap(c.SDLK_F12, none, false, 0, .goto_definition);
     try expectMap(c.SDLK_F12, shift, false, 0, .find_references);
     try expectMap(c.SDLK_F12, none, true, 0, null);

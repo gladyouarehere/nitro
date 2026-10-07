@@ -23,6 +23,12 @@ pub const staging = @import("staging.zig");
 pub const sexp = @import("sexp.zig");
 pub const stream = @import("stream.zig");
 pub const streaming = @import("streaming.zig");
+pub const notebook = @import("notebook.zig");
+pub const notebook_kernel = @import("notebook_kernel.zig");
+pub const notebook_session = @import("notebook_session.zig");
+pub const notebook_view = @import("notebook_view.zig");
+pub const notebook_cli = @import("notebook_cli.zig");
+pub const notebook_lsp = @import("notebook_lsp.zig");
 
 pub const panes = @import("panes.zig");
 pub const file_tree = @import("file_tree.zig");
@@ -52,6 +58,12 @@ test {
     _ = sexp;
     _ = stream;
     _ = streaming;
+    _ = notebook;
+    _ = notebook_kernel;
+    _ = notebook_session;
+    _ = notebook_view;
+    _ = notebook_cli;
+    _ = notebook_lsp;
     _ = panes;
     _ = file_tree;
     _ = terminal;

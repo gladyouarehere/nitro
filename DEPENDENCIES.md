@@ -186,6 +186,31 @@ master at the last commit touching the file; sha256 recorded in
 (`#define STB_TRUETYPE_IMPLEMENTATION` + cImport of declarations) with the
 `-Ivendor/stb` include path from build.zig. No rect-pack dependency.
 
+## Notebook Python runtime and PNG output
+
+Opening, editing, saving, and converting Python nbformat-v4 notebooks do not
+require Jupyter or Python packages. Cell execution uses Nitro's selected Python
+interpreter (`NITRO_PYTHON`, project `.venv`/`venv`, then global Python), with
+`ipykernel` and `jupyter_client` installed in that environment:
+
+```sh
+python -m pip install ipykernel jupyter_client
+```
+
+Use the environment's interpreter, not a system-wide privileged pip command.
+Nitro reports the selected interpreter's install command when dependencies are
+missing; it does not install or execute notebook code automatically.
+Matplotlib, pandas, and other analysis packages remain project dependencies.
+The bridge launches that interpreter directly rather than trusting a different
+Python from a kernelspec.
+
+Native PNG output uses the hash-pinned `vendor/stb/stb_image.h`, compiled by
+`src/editor/notebook_png.c` in PNG-only, memory-only mode. No Pillow, browser,
+or system image library is required by the viewer. Encoded images are limited
+to 16 MiB, dimensions to 4096 per edge, pixels to 4 Mi, and intermediate decoder
+allocations to 32 MiB each.
+
+
 ## Fonts — required at runtime
 
 Linux resolves the first installed face from JetBrains Mono, DejaVu Sans Mono,

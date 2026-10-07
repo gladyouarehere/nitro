@@ -66,7 +66,7 @@ stopped and reported rather than freezing the editor.
 Every built-in name shown by M-x can be passed unchanged to both `editor.run`
 and `editor.bind`. This includes surface commands such as `quit`, pane and
 workspace operations, file-tree creation, shell-command history, and the
-Scheme/Clojure commands. `commands` and `find` remain additional compatibility
+Scheme/Clojure commands and the notebook commands below. `commands` and `find` remain additional compatibility
 names for opening those two surfaces.
 
 ## Keys
@@ -129,7 +129,7 @@ a name from your config replaces the shipped default.
 
 ```lua
 editor.language("python", {
-  extensions = { ".py", ".pyi" },
+  extensions = { ".py", ".pyi", ".ipynb" },
   server = { "pyright-langserver", "--stdio" },
   tab_width = 4, -- optional language override of editor.settings.tab_width
 })
@@ -202,6 +202,97 @@ open, a real diagnostic or hover, then teardown — by:
 ./tools/lsp/test.sh --download   # install the pinned Node set into tools/lsp first
 ./tools/lsp/test.sh --strict     # a missing server is a failure, for CI
 ```
+
+## Python notebooks
+
+Open `.ipynb` directly. Nitro edits Python percent cells rather than notebook JSON:
+
+```python
+# %%
+values = [1, 2, 3]
+
+# %% [markdown]
+# # Analysis
+# Markdown stays a separate notebook cell.
+
+# %%
+sum(values)
+```
+
+`# %% [raw]` represents a raw cell. Notebook exports add stable marker identities
+and a versioned comment footer containing the preservation data. **Keep both.**
+The footer is hidden in Nitro's document surface; it makes the `.py` file
+self-contained, without a sidecar. Converting back preserves notebook/cell metadata,
+IDs, attachments, execution counts, rich output bundles, unknown JSON fields, and
+unchanged source line endings. Reordering identified cells retains their metadata.
+Python string contents remain unchanged, including multiline strings containing
+cell-like comments. Marker identities are opaque; do not rename them by hand.
+Editing code clears that cell's old outputs/count; unrelated cells keep theirs.
+JSON formatting is not preserved byte-for-byte.
+
+```sh
+nitro notebook convert analysis.ipynb analysis.py
+nitro notebook convert analysis.py restored.ipynb
+```
+
+Destinations must not exist; exports fail rather than overwrite them. These commands
+need no Jupyter installation and never execute code. In M-x, `notebook export python`
+and `notebook export ipynb` export the **current unsaved buffer** to the sibling
+filename, also without replacing an existing file.
+Headless conversion accepts notebooks up to 16 MiB and Python projections up to
+64 MiB, including their self-contained preservation footer.
+For an empty notebook, use M-x `notebook insert code cell` to create the first
+editable body before typing.
+
+Execution requires `ipykernel` and `jupyter_client` in the selected Python environment:
+
+```sh
+.venv/bin/python -m pip install ipykernel jupyter_client
+NITRO_PYTHON=.venv/bin/python nitro analysis.ipynb
+```
+
+Use an absolute `NITRO_PYTHON` path when launching a file outside the current
+directory. Without an override, Nitro selects the startup project's `.venv`/`venv`
+or global interpreter. Built-in Pyright receives the same selected interpreter,
+so notebook imports resolve against the execution environment. Matplotlib and
+other analysis libraries remain project dependencies. Missing execution dependencies
+produce an interpreter-specific remedy; Nitro does not install them automatically.
+
+| Command | Behavior |
+|---|---|
+| `notebook run cell` | Ctrl+Enter; run the current code cell without moving |
+| `notebook run cell and advance` | Shift+Enter; run and select the next cell, creating one at the end |
+| `notebook run all` | Execute code cells in source order; skip Markdown/raw and stop at the first error |
+| `notebook interrupt` | Interrupt active execution and stop run-all |
+| `notebook restart kernel` | Start a fresh namespace and reject old-session replies |
+| `notebook next cell` / `notebook previous cell` | Move between cell sources |
+| `notebook insert code cell` / `notebook insert markdown cell` | Insert an undoable cell boundary |
+| `notebook clear outputs` | Clear all cell outputs/counts in one undoable transaction |
+
+All names work with `editor.run` and `editor.bind`. Enter shortcuts are scoped to a
+focused Python/notebook document; they do not intercept terminal or picker input.
+Markdown/raw cells do not execute neighboring code when run individually.
+
+The native output pane shows execution state/counts, multiline stdout/stderr,
+tracebacks, text results and PNG plots, with independent hover scrolling. HTML and
+JavaScript remain inert; their MIME bundles still round-trip. Preview limits do not
+truncate saved outputs: text previews cap at 1 MiB/16,384 rows, and combined plots
+must fit the renderer's 16 MiB bitmap. Over-limit previews show a warning.
+The kernel limits output to 4 MiB/4096 items per cell and reports/interrupts overflows.
+
+One persistent kernel belongs to the **active buffer**. Switching buffers stops it;
+returning retains source, outputs and undo history, but execution starts a fresh
+namespace. Opening a notebook never runs its cells. Late replies after a source edit,
+buffer switch or restart cannot overwrite newer work. Completed outputs and clear
+operations are undoable. Explicit save writes notebook JSON through the existing
+WAL/checkpoint protocol; unsaved work is not autosaved.
+
+Cell-marked files skip whole-file format-on-save to preserve boundaries and exact
+sources. Python tooling uses a position-compatible mirror for Jupyter magic/shell
+lines and omits preservation payloads. Real Python errors remain visible. Files with
+IPython magics retain IPython syntax in their `.py` representation; execute those
+cells in the kernel rather than assuming every notebook is a standalone Python script.
+
 
 ## Buffers
 

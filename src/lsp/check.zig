@@ -15,9 +15,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, expect_di
     const length = try cwd.realPath(io, &directory);
     const absolute = try std.fs.path.resolve(allocator, &.{ directory[0..length], path });
     defer allocator.free(absolute);
-    const uri = try std.mem.concat(allocator, u8, &.{ "file://", absolute });
+    const notebook = @import("../editor/notebook.zig");
+    const uri = try std.mem.concat(allocator, u8, if (notebook.isNotebook(path))
+        &.{ "file://", absolute, ".nitro.py" }
+    else
+        &.{ "file://", absolute });
     defer allocator.free(uri);
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1024 * 1024));
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
+    const text = if (notebook.isNotebook(path)) blk: {
+        defer allocator.free(raw);
+        break :blk try notebook.toPython(allocator, raw);
+    } else raw;
     defer allocator.free(text);
     const server = try allocator.dupe([]const u8, language.server);
     defer allocator.free(server);

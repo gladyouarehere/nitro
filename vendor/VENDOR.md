@@ -30,6 +30,19 @@ Pinned by hash per GOAL.md risk #10 ("all C deps pinned by hash").
 - Why vendored: no system stb package exists (see DEPENDENCIES.md); pinned by
   hash per GOAL.md risk #10.
 
+## stb_image
+- Source URL: https://github.com/nothings/stb (file `stb_image.h`)
+- Commit: `013ac3beddff3dbffafd5177e7972067cd2b5083`
+- Fetched from: https://raw.githubusercontent.com/nothings/stb/013ac3beddff3dbffafd5177e7972067cd2b5083/stb_image.h
+- File sha256: `594c2fe35d49488b4382dbfaec8f98366defca819d916ac95becf3e75f4200b3`
+- Fetched: 2026-10-07
+- What is vendored: `vendor/stb/stb_image.h`; its upstream dual MIT/public-domain
+  license is included in the header.
+- Built by: `src/editor/notebook_png.c`, with PNG-only, memory-only decoding.
+  Notebook workers bound encoded bytes, image dimensions, pixel count, and
+  intermediate allocation size before publishing cached RGBA to native rendering.
+
+
 ## SDL3
 
 - Source URL: https://github.com/libsdl-org/SDL

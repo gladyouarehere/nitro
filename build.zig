@@ -167,6 +167,7 @@ fn coreModule(
     mod.addCSourceFile(.{ .file = b.path("vendor/tree-sitter-scheme/parser.c"), .flags = &.{"-std=gnu11"} });
     mod.addCSourceFile(.{ .file = b.path("src/editor/clojure_parser.c"), .flags = &.{"-std=gnu11"} });
     mod.addCSourceFile(.{ .file = b.path("src/text/stb_impl.c"), .flags = &.{"-std=c11"} });
+    mod.addCSourceFile(.{ .file = b.path("src/editor/notebook_png.c"), .flags = &.{"-std=c11"} });
     mod.addCSourceFile(.{ .file = b.path("src/editor/lua_budget.c"), .flags = &.{"-std=c11"} });
 
     mod.addIncludePath(b.path("vendor/lua54/src"));

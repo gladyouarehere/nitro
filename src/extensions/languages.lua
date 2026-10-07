@@ -45,7 +45,7 @@ local function tree_sitter(name)
   }
 end
 
-language("python", { ".py", ".pyi" }, { "pyright-langserver", "--stdio" }, { grammar = "builtin:python" })
+language("python", { ".py", ".pyi", ".ipynb" }, { "pyright-langserver", "--stdio" }, { grammar = "builtin:python" })
 language("typescript", { ".ts", ".mts", ".cts" }, { "typescript-language-server", "--stdio" })
 language("typescriptreact", { ".tsx" }, { "typescript-language-server", "--stdio" })
 language("javascript", { ".js", ".mjs", ".cjs" }, { "typescript-language-server", "--stdio" }, tree_sitter("javascript"))
