@@ -164,6 +164,8 @@ else
 const project_context_mod = @import("project_context.zig");
 const python_env_mod = @import("python_env.zig");
 const python_tools_mod = @import("python_tools.zig");
+const python_modules_mod = @import("python_modules.zig");
+const python_indent_mod = @import("python_indent.zig");
 const remote_workspace_mod = @import("remote_workspace.zig");
 const agent_chat_mod = @import("agent_chat.zig");
 
@@ -5183,6 +5185,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         };
         python_environment = python_env_mod.discover(allocator, python_input) catch null;
     }
+    var python_modules = python_modules_mod.Runtime.init(
+        allocator,
+        io,
+        options.child_environ,
+        if (python_environment) |environment| environment.interpreter else "python3",
+        project_root,
+    );
+    defer python_modules.deinit();
+    var python_modules_observed_ready = false;
     font.setPixelHeight(paneFontPx(&workspace_slots[0], .editor, initial_font_px));
     try renderer.uploadOutlines(font.curves);
 
@@ -9374,6 +9385,34 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     lsp_completion.clear();
                     lsp_completion_request_id = 0;
                 }
+                // A single immutable-cache publication can enrich the current
+                // response, never a dismissed, stale or unfocused popup.
+                if (!python_modules_observed_ready and python_modules.status() == .ready) {
+                    python_modules_observed_ready = true;
+                    // owns_items survives an empty server response, but every
+                    // dismissal releases it; late discovery cannot resurrect it.
+                    if (completion_owned and lsp_completion.owns_items and
+                        lsp_completion.generation == gen and lsp_completion.cursor == h.editor().cursor and
+                        open_path != null and isPythonPath(open_path.?))
+                    {
+                        if (python_indent_mod.modulePrefix(c.doc, h.editor().cursor)) |start| {
+                            const selected_label: ?[]const u8 = if (lsp_completion.selected > 0)
+                                lsp_completion.selectedItem().?.label
+                            else
+                                null;
+                            try lsp_completion.addModules(python_modules.names(), c.doc[start..h.editor().cursor]);
+                            try lsp_completion.filterAndRank(c.doc[start..h.editor().cursor]);
+                            // Existing matching labels remain owned through enrichment.
+                            if (selected_label) |label| for (lsp_completion.items, 0..) |item, index| {
+                                if (std.mem.eql(u8, item.label, label)) {
+                                    lsp_completion.select(index);
+                                    break;
+                                }
+                            };
+                            lsp_completion_items = @max(lsp_completion_items, lsp_completion.items.len);
+                        }
+                    }
+                }
                 if (gen != lsp_synced_gen and gen != lsp_dirty_gen) {
                     lsp_dirty_gen = gen;
                     lsp_dirty_since_ns = frame_start;
@@ -9421,6 +9460,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 defer allocator.free(text);
                                 try c.changeDocument(text);
                                 lsp_synced_gen = gen;
+                            }
+                            if (python_environment != null and open_path != null and isPythonPath(open_path.?) and
+                                python_indent_mod.modulePrefix(c.doc, h.editor().cursor) != null)
+                            {
+                                python_modules.ensure();
                             }
                             lsp_completion_request_id = c.completion(h.editor().cursor) catch 0;
                             if (lsp_completion_request_id != 0) {
@@ -9475,6 +9519,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const prefix_col = lsp_completion_mod.prefixStart(line, current_display.cursor_col);
                         const prefix_start = current_display.line_offsets[cursor_line] + prefix_col;
                         lsp_completion.adopt(items, gen, h.editor().cursor, prefix_start);
+                        const module_context = open_path != null and isPythonPath(open_path.?) and
+                            python_indent_mod.modulePrefix(c.doc, h.editor().cursor) != null;
+                        if (module_context) try lsp_completion.addModules(
+                            python_modules.names(),
+                            line[prefix_col..current_display.cursor_col],
+                        );
                         try lsp_completion.filterAndRank(line[prefix_col..current_display.cursor_col]);
                         lsp_completion_items = @max(lsp_completion_items, lsp_completion.items.len);
                         if (!lsp_completion.visible()) {

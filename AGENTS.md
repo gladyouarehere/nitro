@@ -196,6 +196,15 @@ Language-server completions open automatically after
 100ms of typing silence (Python waits for Pyright's first analysis result); Ctrl+Space requests one
 immediately. Suggestions use the file picker's subsequence fuzzy ranking, with LSP semantic order
 breaking near ties, so `sip` can find `SaveIfPositive` while locals and in-scope symbols stay favored.
+Normal subsequence matches precede bounded ASCII typo/transposition and suffix corrections.
+For Python root imports (`import pytorch`, `from pytorch`), a background pass indexes
+modules in Nitro's selected interpreter and startup project, so `torch` can appear even
+when the server filters it out. Discovery never imports candidate packages or changes the
+LSP document. The session caches this index; restart after installing new modules to refresh
+correction candidates. Dotted members, aliases, and `from … import` symbols remain server-owned.
+Tab replaces the complete typo identifier, including text after the caret; explicit server
+replacement ranges still take precedence. Interpreter discovery failure leaves normal LSP
+completion available. Unicode identifiers retain normal matching, without byte-level correction.
 Ctrl+P/Ctrl+N move through suggestions without moving the caret. Tab accepts the selected item;
 Enter inserts a newline. Escape dismisses and leaves Vim insert mode in the same action.
 Arrows, Home/End, and Shift-navigation dismiss and move/select normally. Acceptance and
@@ -611,7 +620,8 @@ nitro/
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
 │   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (M-q / M-x), palette.zig, tags.zig,
 │   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig, terminal.zig + Linux PTY / Windows ConPTY transports,
-│   │                  #   python_env.zig + python_tools.zig, formatter.zig, document.zig + markdown_view.zig
+│   │                  #   python_env.zig + python_tools.zig + python_modules.zig (worker-cached import candidates),
+│   │                  #   python_indent.zig (literal/logical-statement context), formatter.zig, document.zig + markdown_view.zig
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI, Scheme, and Clojure clients). `setDocument`
 │   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client

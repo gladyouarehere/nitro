@@ -61,22 +61,72 @@ pub const Menu = struct {
         self.revision +%= 1;
     }
 
-    /// Applies the file picker's subsequence scorer. Fuzzy score is primary;
-    /// LSP sortText and original response order break ties, retaining the
-    /// server's knowledge of locals, scope, and expected symbol kinds.
+    /// Enriches a retained response with root modules. Server entries win by
+    /// label, including their filter text and explicit replacement ranges.
+    /// Only live items are copied: storage's filtered tail no longer owns data.
+    /// Unrelated cached names are rejected before allocating owned items.
+    /// On allocation failure the original menu remains completely unchanged.
+    pub fn addModules(self: *Menu, names: []const []const u8, query: []const u8) !void {
+        if (names.len == 0) return;
+        var labels = std.StringHashMap(bool).init(self.allocator);
+        defer labels.deinit();
+        try labels.ensureTotalCapacity(@intCast(self.items.len));
+        for (self.items) |item| try labels.put(item.label, true);
+        var added: usize = 0;
+        for (names) |name| {
+            if (!fuzzy.matches(query, name) and correctionScore(query, name) == null) continue;
+            const entry = try labels.getOrPut(name);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = false;
+                added += 1;
+            }
+        }
+        if (added == 0) return;
+        const merged = try self.allocator.alloc(protocol.CompletionItem, self.items.len + added);
+        var initialized = self.items.len;
+        errdefer {
+            for (merged[self.items.len..initialized]) |*item| item.deinit(self.allocator);
+            self.allocator.free(merged);
+        }
+        @memcpy(merged[0..self.items.len], self.items);
+        for (names) |name| {
+            const present = labels.getPtr(name) orelse continue;
+            if (present.*) continue;
+            merged[initialized] = .{
+                .label = try self.allocator.dupe(u8, name),
+                // CompletionItem.kind stores the LSP numeric kind: Module = 9.
+                .kind = 9,
+                // insertText falls back to this owned label; no server range.
+                .server_rank = std.math.maxInt(u32),
+            };
+            initialized += 1;
+            present.* = true;
+        }
+        if (self.owns_items) self.allocator.free(self.storage);
+        self.storage = merged;
+        self.items = merged;
+        self.owns_items = true;
+        self.revision +%= 1;
+    }
+
+    /// Normal subsequence matches always precede bounded identifier corrections.
+    /// Within either tier, near score ties retain the server's semantic order.
     pub fn filterAndRank(self: *Menu, query: []const u8) !void {
         if (!self.owns_items or query.len == 0) return;
         const RankedItem = struct {
             item: protocol.CompletionItem,
             score: fuzzy.Score,
+            correction: bool,
+            order: usize,
         };
-        const ranked = try self.allocator.alloc(RankedItem, self.storage.len);
+        const ranked = try self.allocator.alloc(RankedItem, self.items.len);
         defer self.allocator.free(ranked);
         var write: usize = 0;
-        for (self.storage) |*item| {
+        for (self.items, 0..) |*item, order| {
             const candidate = item.filter_text orelse item.label;
-            if (fuzzy.score(query, candidate)) |score| {
-                ranked[write] = .{ .item = item.*, .score = score };
+            const normal = fuzzy.score(query, candidate);
+            if (normal orelse correctionScore(query, candidate)) |score| {
+                ranked[write] = .{ .item = item.*, .score = score, .correction = normal == null, .order = order };
                 write += 1;
             } else {
                 item.deinit(self.allocator);
@@ -84,6 +134,7 @@ pub const Menu = struct {
         }
         std.mem.sort(RankedItem, ranked[0..write], {}, struct {
             fn lessThan(_: void, a: RankedItem, b: RankedItem) bool {
+                if (a.correction != b.correction) return !a.correction;
                 // Tiny score differences describe similarly good acronym
                 // matches. In that band, trust the server's semantic rank
                 // (locals/scope/type expectation); outside it, the visibly
@@ -95,7 +146,8 @@ pub const Menu = struct {
                     if (order != .eq) return order == .lt;
                 }
                 if (a.item.server_rank != b.item.server_rank) return a.item.server_rank < b.item.server_rank;
-                return a.score > b.score;
+                if (a.score != b.score) return a.score > b.score;
+                return a.order < b.order;
             }
         }.lessThan);
         for (ranked[0..write], 0..) |entry, index| self.storage[index] = entry.item;
@@ -142,6 +194,78 @@ pub const Menu = struct {
         return &self.items[self.selected];
     }
 };
+// Fallback matching is ASCII identifier-only and bounded independently of the
+// generic scorer. Never truncate UTF-8 into byte-level typo candidates.
+const max_correction_len = 64;
+
+fn asciiIdentifier(text: []const u8) bool {
+    for (text) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;
+    }
+    return true;
+}
+
+fn correctionScore(query: []const u8, candidate: []const u8) ?fuzzy.Score {
+    if (query.len > max_correction_len or candidate.len > max_correction_len) return null;
+    if (!asciiIdentifier(query) or !asciiIdentifier(candidate)) return null;
+    var best: ?fuzzy.Score = null;
+    // Drop at most two leading extra characters, requiring a substantial
+    // contiguous candidate prefix (e.g. pytorch -> torch, without special names).
+    for (1..3) |extra| {
+        if (query.len < extra + 3) continue;
+        const suffix = query[extra..];
+        if (candidate.len < suffix.len) continue;
+        if (std.ascii.eqlIgnoreCase(suffix, candidate[0..suffix.len])) {
+            best = 120 - @as(fuzzy.Score, @intCast(extra * 16 + @min(candidate.len - suffix.len, 16)));
+        }
+    }
+    // Short identifiers cannot justify a typo. Longer ones allow two edits,
+    // but only against a similarly-sized prefix, never an arbitrary substring.
+    if (query.len < 4 or candidate.len < 4) return best;
+    const limit: u8 = if (query.len >= 8) 2 else 1;
+    const prefix_len = @min(candidate.len, query.len + limit);
+    const infinity: u8 = limit + 1;
+    var rows: [3][max_correction_len + 1]u8 = undefined;
+    var older = &rows[0];
+    var previous = &rows[1];
+    var current = &rows[2];
+    @memset(previous, infinity);
+    for (0..@min(prefix_len, limit) + 1) |j| previous[j] = @intCast(j);
+    for (query, 1..) |byte, i| {
+        @memset(current, infinity);
+        if (i <= limit) current[0] = @intCast(i);
+        const first = @max(1, i -| limit);
+        const last = @min(prefix_len, i + limit);
+        if (first <= last) {
+            for (first..last + 1) |j| {
+                const same = std.ascii.toLower(byte) == std.ascii.toLower(candidate[j - 1]);
+                var distance = @min(previous[j] + 1, current[j - 1] + 1);
+                distance = @min(distance, previous[j - 1] + @as(u8, if (same) 0 else 1));
+                if (i > 1 and j > 1 and
+                    std.ascii.toLower(byte) == std.ascii.toLower(candidate[j - 2]) and
+                    std.ascii.toLower(query[i - 2]) == std.ascii.toLower(candidate[j - 1]))
+                {
+                    distance = @min(distance, older[j - 2] + 1);
+                }
+                current[j] = @min(distance, infinity);
+            }
+        }
+        const reuse = older;
+        older = previous;
+        previous = current;
+        current = reuse;
+    }
+    const first = @max(4, query.len - limit);
+    if (first <= prefix_len) {
+        for (first..prefix_len + 1) |j| {
+            if (previous[j] > limit) continue;
+            const length_distance = if (j > query.len) j - query.len else query.len - j;
+            const score: fuzzy.Score = 112 - @as(fuzzy.Score, @intCast(previous[j] * 24 + length_distance * 4 + @min(candidate.len - j, 16)));
+            if (best == null or score > best.?) best = score;
+        }
+    }
+    return best;
+}
 
 fn identifierByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80;
@@ -248,4 +372,186 @@ test "fuzzy ranking narrows broad results and preserves server context ties" {
     try menu.filterAndRank("sip");
     try std.testing.expectEqual(@as(usize, 2), menu.items.len);
     try std.testing.expectEqualStrings("SaveIfPositive", menu.items[0].label);
+}
+
+fn adoptTestLabels(allocator: std.mem.Allocator, menu: *Menu, labels: []const []const u8) !void {
+    const items = try allocator.alloc(protocol.CompletionItem, labels.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (items[0..initialized]) |*item| item.deinit(allocator);
+        allocator.free(items);
+    }
+    for (labels, 0..) |label, i| {
+        items[i] = .{ .label = try allocator.dupe(u8, label), .server_rank = @intCast(i) };
+        initialized += 1;
+    }
+    menu.adopt(items, 1, 7, 0);
+}
+
+test "normal subsequences always precede suffix corrections" {
+    var menu = Menu.init(std.testing.allocator);
+    defer menu.deinit();
+    try adoptTestLabels(menu.allocator, &menu, &.{ "torch", "p_x_y_t_o_r_c_h", "torchvision", "unrelated" });
+    try menu.filterAndRank("pytorch");
+    try std.testing.expectEqual(@as(usize, 3), menu.items.len);
+    try std.testing.expectEqualStrings("p_x_y_t_o_r_c_h", menu.items[0].label);
+    try std.testing.expectEqualStrings("torch", menu.items[1].label);
+    try std.testing.expectEqualStrings("torchvision", menu.items[2].label);
+}
+
+test "completion corrects ASCII typos transpositions and candidate prefixes" {
+    const cases = [_]struct { query: []const u8, candidate: []const u8 }{
+        .{ .query = "xtorch", .candidate = "torch" },
+        .{ .query = "PYTORCH", .candidate = "torch" },
+        .{ .query = "pront", .candidate = "print" },
+        .{ .query = "pritn", .candidate = "print" },
+        .{ .query = "loggin", .candidate = "logging" },
+        .{ .query = "loggni", .candidate = "logging" },
+        .{ .query = "loggim", .candidate = "logging_config" },
+        .{ .query = "configurtaoin", .candidate = "configuration" },
+    };
+    for (cases) |case| {
+        var menu = Menu.init(std.testing.allocator);
+        defer menu.deinit();
+        try adoptTestLabels(menu.allocator, &menu, &.{case.candidate});
+        try menu.filterAndRank(case.query);
+        try std.testing.expectEqual(@as(usize, 1), menu.items.len);
+        try std.testing.expectEqualStrings(case.candidate, insertionText(menu.selectedItem().?));
+    }
+}
+
+test "completion corrections reject short unrelated nonidentifier and Unicode edits" {
+    const cases = [_]struct { query: []const u8, candidate: []const u8 }{
+        .{ .query = "cat", .candidate = "car" },
+        .{ .query = "pyto", .candidate = "to" },
+        .{ .query = "pytorch", .candidate = "threading" },
+        .{ .query = "törch", .candidate = "torch" },
+        .{ .query = "pytorch", .candidate = "törch" },
+        .{ .query = "pré", .candidate = "pre" },
+        .{ .query = "log-ni", .candidate = "logging" },
+        .{ .query = "pytorch", .candidate = "torch" ++ "_" ** 60 },
+        .{ .query = "x" ++ "a" ** 64, .candidate = "a" ** 64 },
+    };
+    for (cases) |case| {
+        var menu = Menu.init(std.testing.allocator);
+        defer menu.deinit();
+        try adoptTestLabels(menu.allocator, &menu, &.{case.candidate});
+        try menu.filterAndRank(case.query);
+        try std.testing.expect(!menu.visible());
+    }
+    var menu = Menu.init(std.testing.allocator);
+    defer menu.deinit();
+    try adoptTestLabels(menu.allocator, &menu, &.{"préfixe"});
+    try menu.filterAndRank("pré");
+    try std.testing.expectEqualStrings("préfixe", menu.selectedItem().?.label);
+}
+
+test "server filter text is authoritative for correction without changing insertion" {
+    var menu = Menu.init(std.testing.allocator);
+    defer menu.deinit();
+    try adoptTestLabels(menu.allocator, &menu, &.{ "torch", "display-only" });
+    menu.items[0].filter_text = try menu.allocator.dupe(u8, "unrelated");
+    menu.items[1].filter_text = try menu.allocator.dupe(u8, "torch");
+    menu.items[1].insert_text = try menu.allocator.dupe(u8, "server insertion");
+    try menu.filterAndRank("pytorch");
+    try std.testing.expectEqual(@as(usize, 1), menu.items.len);
+    try std.testing.expectEqualStrings("display-only", menu.selectedItem().?.label);
+    try std.testing.expectEqualStrings("server insertion", insertionText(menu.selectedItem().?));
+}
+
+test "module enrichment deduplicates live entries and preserves explicit server edit" {
+    var menu = Menu.init(std.testing.allocator);
+    defer menu.deinit();
+    try adoptTestLabels(menu.allocator, &menu, &.{ "torch", "discarded" });
+    const range = protocol.Range{
+        .start = .{ .line = 2, .character = 3 },
+        .end = .{ .line = 2, .character = 8 },
+    };
+    menu.items[0].text_edit = .{
+        .range = range,
+        .new_text = try menu.allocator.dupe(u8, "server replacement"),
+        .is_insert_replace = true,
+    };
+    try menu.filterAndRank("torch");
+    try menu.addModules(&.{ "torch", "torch", "torchvision", "torchvision" }, "torch");
+    try std.testing.expectEqual(@as(usize, 2), menu.items.len);
+    try std.testing.expectEqual(range, menu.items[0].text_edit.?.range);
+    try std.testing.expect(menu.items[0].text_edit.?.is_insert_replace);
+    try std.testing.expectEqualStrings("server replacement", insertionText(&menu.items[0]));
+    try std.testing.expectEqual(@as(?u8, 9), menu.items[1].kind);
+    try std.testing.expect(menu.items[1].text_edit == null);
+    try std.testing.expectEqualStrings("torchvision", insertionText(&menu.items[1]));
+    try menu.filterAndRank("pytorch");
+    try menu.addModules(&.{ "torch", "torchvision", "torchaudio" }, "pytorch");
+    try menu.filterAndRank("pytorch");
+    try std.testing.expectEqual(@as(usize, 3), menu.items.len);
+    try std.testing.expectEqualStrings("torch", menu.items[0].label);
+    try std.testing.expectEqualStrings("server replacement", insertionText(&menu.items[0]));
+}
+
+fn moduleMergeAllocationFailures(allocator: std.mem.Allocator, with_server: bool) !void {
+    var menu = Menu.init(allocator);
+    defer menu.deinit();
+    if (with_server) {
+        try adoptTestLabels(allocator, &menu, &.{ "torch", "discarded" });
+        menu.items[0].detail = try allocator.dupe(u8, "server detail");
+        menu.items[0].filter_text = try allocator.dupe(u8, "torch");
+        menu.items[0].sort_text = try allocator.dupe(u8, "001");
+        menu.items[0].insert_text = try allocator.dupe(u8, "server insertion");
+        const replacement_text = try allocator.dupe(u8, "server replacement");
+        menu.items[0].text_edit = .{
+            .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 7 } },
+            .new_text = replacement_text,
+        };
+        try menu.filterAndRank("torch");
+    }
+    const before_items = menu.items;
+    const before_storage = menu.storage;
+    const before_revision = menu.revision;
+    menu.addModules(&.{ "torch", "logging", "logging", "json", "torch" }, "") catch |err| {
+        try std.testing.expectEqual(before_items.ptr, menu.items.ptr);
+        try std.testing.expectEqual(before_storage.ptr, menu.storage.ptr);
+        try std.testing.expectEqual(before_items.len, menu.items.len);
+        try std.testing.expectEqual(before_revision, menu.revision);
+        if (with_server) try std.testing.expectEqualStrings("server replacement", insertionText(&menu.items[0]));
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 3), menu.items.len);
+    if (with_server) try std.testing.expectEqualStrings("server replacement", insertionText(&menu.items[0]));
+    try menu.addModules(&.{ "torch", "logging", "json" }, "");
+    try std.testing.expectEqual(@as(usize, 3), menu.items.len);
+    try menu.addModules(&.{ "pathlib", "logging", "pathlib" }, "");
+    try std.testing.expectEqual(@as(usize, 4), menu.items.len);
+}
+
+test "module enrichment survives every allocation failure with and without server items" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, moduleMergeAllocationFailures, .{true});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, moduleMergeAllocationFailures, .{false});
+}
+
+test "correction near ties retain server ranks and sort text after repeated filtering" {
+    var menu = Menu.init(std.testing.allocator);
+    defer menu.deinit();
+    try adoptTestLabels(menu.allocator, &menu, &.{ "prints", "print" });
+    try menu.filterAndRank("pritn");
+    try std.testing.expectEqualStrings("prints", menu.items[0].label);
+    menu.items[0].sort_text = try menu.allocator.dupe(u8, "002");
+    menu.items[1].sort_text = try menu.allocator.dupe(u8, "001");
+    try menu.filterAndRank("pritn");
+    try std.testing.expectEqualStrings("print", menu.items[0].label);
+}
+
+test "module enrichment filters cached names before creating completion items" {
+    var menu = Menu.init(std.testing.allocator);
+    defer menu.deinit();
+    try menu.addModules(&.{ "unrelated", "torch", "torchvision", "p_x_y_t_o_r_c_h", "törch" }, "pytorch");
+    try std.testing.expectEqual(@as(usize, 3), menu.items.len);
+    try menu.filterAndRank("pytorch");
+    try std.testing.expectEqualStrings("p_x_y_t_o_r_c_h", menu.items[0].label);
+    try std.testing.expectEqualStrings("torch", menu.items[1].label);
+    try std.testing.expectEqualStrings("torchvision", menu.items[2].label);
+    const revision = menu.revision;
+    try menu.addModules(&.{ "car", "dog", "törch" }, "cat");
+    try std.testing.expectEqual(revision, menu.revision);
+    try std.testing.expectEqual(@as(usize, 3), menu.items.len);
 }

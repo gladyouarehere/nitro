@@ -1,6 +1,18 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Forgiving import completion verified (2026-10-07):** `import pytorch` now
+  offers `torch` even when Pyright returns no matches. Normal subsequences stay
+  first; bounded ASCII suffix/typo/transposition recovery follows. A one-shot
+  selected-interpreter/project module index runs on a worker, never imports
+  candidate packages, and cannot reopen a dismissed or stale popup.
+  Full suite: 574 editor + 34 sidecar tests pass, 30 skips; ReleaseFast builds.
+  Native Sway proves import/from correction, middle-identifier replacement,
+  transposition recovery, one-step undo, and delayed discovery/dismissal.
+  Stable typing-only input-process→submit p99: 0.58ms vs 0.91ms previous binary
+  (120 samples each); photons remain estimated. Installed under `~/.local`;
+  restart existing sessions to load this build and its session-local module index.
+
 - **Queued interaction fixes verified (2026-10-07):** created files are pinned
   immediately; completion selection preserves the cursor, Tab replaces typo
   suffixes in one undo step, and dismissal/focus changes reject late responses.
@@ -320,6 +332,13 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-10-07 — Recover typo and suffix import completions
+- Phase: 6.1 — Goal: Forgiving completion with broader Python import-module candidates
+- Did: normal subsequence matches stay ahead of bounded ASCII typo/transposition/suffix corrections; Python root imports merge a deterministic immutable module index from the selected interpreter and project. Discovery runs once on a worker without importing candidates, downloads, or LSP document changes. Cached names are matched before allocating completion items; server duplicates retain their insertion/range semantics. Literal-aware context excludes aliases, dotted members, imported symbols, comments and multiline strings. Cache readiness enriches only a still-owned matching response, preserving a deliberately moved selection; Tab keeps whole-identifier one-transaction replacement and existing explicit server-range precedence.
+- Changed/deleted: `src/editor/lsp_completion.zig`, `src/editor/python_indent.zig`, `src/editor/run.zig`, new `src/editor/python_modules.zig`, `src/tests.zig`, `AGENTS.md`, `GOAL.md`, `PROGRESS.md`. Extension API and build commands are unchanged.
+- Verified: `python3 /tmp/nitro-import-probe.py` — warmed real Pyright returns no items at the beginning of `pytorch`, establishing that moving the request position is insufficient. `zig fmt src/editor/lsp_completion.zig src/editor/python_modules.zig src/editor/python_indent.zig src/editor/run.zig`; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` — 608/638 pass, 30 existing skips, all six build steps pass (including real selected-interpreter discovery, raising candidate modules that must not be imported, namespace/stub discovery, selected-interpreter failure, allocation failures, deduplication and ranking boundaries). `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — all five steps pass. `python3 /tmp/nitro-import-surface.py /home/user/nitro/zig-out/bin/nitro` — eight native scenarios pass after fixture corrections: exact `import torch`, replacement of `pytorch_tail` from an interior caret, `from torch import Tensor`, `loggni` → `logging`, undo restoring `pytorch`, three-second delayed interpreter results both appearing when still owned and staying closed after Escape, plus sustained typing. Captures inspected, native 1792×1250 framebuffer equals twice the 896×625 logical client surface; zero device-loss recoveries. Stable paired workload: `python3 /tmp/nitro-import-surface.py /home/user/.local/bin/nitro sustained-clean` before installation vs the same invocation using `zig-out/bin/nitro` — 272 individually injected characters with Explorer hidden, p99 input-process→submit 0.91ms previous / 0.58ms changed over 120 samples each, frame p50/p99 0.48/0.72ms previous / 0.47/0.83ms changed. `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds; SHA-256 build/installed editor pair `8ad7e4f11c3ce16c5076fa293b722d8781a91ed6dc339c19f635cba02659a014`, sidecar pair `bc936b601d607d7cd226c184d1bbefa37b3fece7ede736680dbbfa382c6ab81d`. `python3 /tmp/nitro-import-surface.py /home/user/.local/bin/nitro pytorch` — installed launcher shows the correction and saves exact `import torch`.
+- Notes/deviations: initial smoke grammar used unsupported bare letter actions and was corrected to `type:i`/`type:u`. A fixture named `pytorch.py` legitimately made `pytorch` a first-tier project module; renamed the fixture to `session.py` rather than weakening normal-match precedence. Sway decorations reduce a 900×650 outer window to a 896×625 client; scale is checked against actual client geometry. Save-inclusive smoke p99 ranges 5.64–20.87ms over 16–19 samples and includes formatting/durable-save work, not the typing-only comparison. Early Explorer-visible perf samples varied with growing evidence files (new 1.32–1.60ms vs previous 0.98–1.19ms); final comparison hides Explorer for a stable surface. No photon latency claim. Module cache is session-local; restart after environment/package changes. Supplemental discovery uses ASCII names, capped at 8192 roots/1MiB output/128 paths/65536 observations; non-ASCII names remain server-owned. Temporary scripts are removed after proof; PNG/runtime/protocol evidence stays under `/tmp/nitro-import-smoke` and `/tmp/nitro-import-probe-*`. Native runtime verification is Linux/Sway; no Windows runtime claim or physical input claim.
 
 ## 2026-10-07 — Deliver and clear the completed task queue
 - Phase: 6.1 — Goal: Commit and push the completed, verified queued work

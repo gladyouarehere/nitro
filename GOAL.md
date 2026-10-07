@@ -367,6 +367,10 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       respecting explicit server ranges; Enter inserts newline; Escape exits insert
       mode; navigation/focus/mode changes reject late responses, with fresh typing
       and manual requests still supported (2026-10-07)
+- [x] Forgiving completion: normal matches before bounded identifier typo/suffix
+      corrections; worker-cached selected-interpreter/project root modules recover
+      `pytorch` → `torch` despite server filtering, with whole-identifier acceptance,
+      one-step undo, and safe delayed discovery/dismissal (2026-10-07)
 - [x] Pointer capture recovery: independent timed clicks place the caret,
       deliberate drags select, and release/focus loss/overlay routing cannot
       retain an old document gesture (2026-10-07; native virtual-pointer input,
