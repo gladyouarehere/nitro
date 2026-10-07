@@ -15,7 +15,8 @@
   Native 250-keystroke smoke: frame p50/p99 1.02/2.13ms,
   input-process→submit p99 1.14ms over 120 samples; photons remain estimated.
   Editor and sidecar are now installed under `~/.local`; restart existing
-  sessions to load the new inodes. Upstream delivery is the remaining action.
+  sessions to load the new inodes. Verified fixes reached `origin/main` in
+  `c258a23c`; all queued task handoffs have been completed and removed.
 
 - **Compact empty-folder sidebar (2026-10-06):** an empty Explorer now shows
   a muted folder outline and centered `Empty` caption instead of the clipped
@@ -319,6 +320,13 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-10-07 — Deliver and clear the completed task queue
+- Phase: 6.1 — Goal: Commit and push the completed, verified queued work
+- Did: delivered the eight intended source/documentation files to `origin/main`, then removed the final delivery handoff. All 13 tasks from `next_tasks/` are complete and their files are removed.
+- Changed/deleted: `PROGRESS.md`; deleted `next_tasks/13-commit-and-push.md`. The task handoffs were initially untracked, so their removal does not create tracked Git deletions. The product changes, documentation, and installation evidence are in `c258a23c`.
+- Verified: `git add AGENTS.md GOAL.md PROGRESS.md src/editor/lsp_completion.zig src/editor/run.zig src/lsp/client.zig src/lsp/protocol.zig src/platform/sdl.zig && git -c user.name=Codex -c user.email=codex@localhost commit -m "Finish queued editor interaction fixes" && git push origin main` — commit `c258a23c`, eight files, 973 insertions/176 deletions; push advanced `origin/main` from `06dcf2e6` to `c258a23c` successfully. Installed completion and copy runtime logs report zero device-loss recoveries; inspected native installed captures show `impose`, no reopened completion menu, and the green copy glyph with neutral surrounding notification text.
+- Notes/deviations: no force push, reset, user-session termination, persistent compositor configuration, or global Git identity change. Temporary native-input binaries/sources, runtime configurations, the large loading fixture, and smoke scripts are removed; captured images, protocol traces, fixture bytes, and runtime/result logs remain in `/tmp` as evidence. This delivery record is the only follow-up documentation change; no product change or new build is involved.
 
 ## 2026-10-07 — Install the verified queued fixes
 - Phase: 6.1 — Goal: User-prefix installation of the verified editor and sidecar
