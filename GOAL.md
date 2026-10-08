@@ -409,6 +409,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [x] Reliable C++ editing and persistent appearance (2026-10-08): built-in C++
       highlighting, discoverable formatting, remembered workspace/pane typography
       and sidebar choices, and bundled JetBrains Mono Nerd Font across native surfaces.
+- [x] C source/header editing parity (2026-10-08): preprocessor, modern qualifier,
+      boolean and enum highlighting; verified project-style save/manual formatting,
+      one-step undo and shared remembered appearance for `.c` and `.h`.
 
 ### Verification debt (things claimed but not proven on this host)
 

@@ -1,6 +1,17 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **C source/header parity verified (2026-10-08):** filled the C query's missing
+  preprocessor, macro-definition, enum, boolean and modern qualifier/storage-class
+  captures, shared with C++. Native `.c` and `.h` checks confirm Ctrl+S and M-x
+  `format buffer` honor project `.clang-format` style and formatting is one-step
+  undoable. C opened through M-q starts highlighting and clangd; C/header reopening
+  retains shared font zoom/sidebar choices and the bundled JetBrains face.
+  Full suite: 668/698 tests pass, 30 existing skips; Linux ReleaseFast and Windows
+  x64 cross-build succeed. Paired C typing input-process→submit p99: 0.96/1.01ms
+  before/after; display-side photons remain unmeasured. Installed under `~/.local`;
+  restart existing Nitro processes to load this build.
+
 - **C++ and persistent appearance verified (2026-10-08):** C++ syntax now uses
   a bundled grammar, including templates, concepts, lambdas and raw strings.
   Ctrl+S and M-x `format buffer` use clang-format across regular, uppercase,
@@ -1177,6 +1188,16 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-08 — Complete C source/header highlighting and verify editing parity
+- Phase: 6.1 — Goal: C source/header editing parity
+- Did: filled missing C highlight captures for standard preprocessor directives and `defined`, object macro definitions, enum constants, true/false, grammar-owned storage classes/type qualifiers, alignment and generic selection. These cover `restrict`, `_Atomic`, `_Noreturn`, `register`, `thread_local`, `_Alignas`, `_Alignof` and `_Generic`; the same query compiles and paints correctly with both built-in C/C++ grammars. Removed C++'s now-redundant boolean capture. Added actual capture/identifier regression coverage and `.c`/`.h` grammar-policy checks. Corrected formatter documentation to include manual formatting. Verified C sources and headers use the existing project-style save/manual formatting, undo, bundled font and worker-persisted appearance paths.
+- Changed/deleted: modified `src/extensions/c/{highlights,cpp-highlights}.scm`, `src/editor/{highlight,extensions,formatter}.zig`, `EXTENDING.md`, `GOAL.md` and `PROGRESS.md`; no files created or deleted. Separate untracked `tasks.md` remains untouched. Native fixtures, logs and captures are under `/tmp/nitro-c-support-*`.
+- Verified: `zig build test -Dsystem-install=false --summary all` — 6/6 steps succeed, 668/698 tests pass (634 editor + 34 sidecar; 30 existing missing-tool/font/platform skips). The new query test checks exact token spans with both C/C++ grammars and retains unpainted ordinary identifiers. `zig build -Dsystem-install=false -Doptimize=ReleaseFast --prefix /tmp/nitro-c-support-final --summary all` — 6/6 steps succeed. `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --prefix /tmp/nitro-c-support-windows --summary all` — 7/7 steps succeed; no Windows runtime claim. Final `zig build -Dsystem-install=false -Doptimize=ReleaseFast --summary all` restores native local artifacts (6/6 cached steps). Logs: `/tmp/nitro-c-support-{tests,build,windows,local-build}.log`. `zig fmt --check src/editor/highlight.zig src/editor/extensions.zig src/editor/formatter.zig` and `git diff --check` pass.
+- Verified: `python3 /tmp/nitro-c-support-gui.py /tmp/nitro-c-support-final/bin/nitro` passes all native Wayland/Vulkan checks. For both `.c` and `.h`, source-region keyword-color pixels increase from 1,022 to 6,066 and constant-color pixels from 0 to 1,734 on the identical sample/face/scale. Real Ctrl+S saves and M-x manual-format results match clang-format byte-for-byte with a project Allman/four-space `.clang-format`; native one-step Ctrl+Z restores source-region pixels to the unformatted control. M-q opening from Scratch shows C colors and starts clangd. Inspected C/header, formatted and picker captures under `/tmp/nitro-c-support-ui`; result log `/tmp/nitro-c-support-gui.log`.
+- Verified: paired 250-character, 700-frame C typing smokes collect 120 input samples each. Previous build: frame p50/p99 0.48/0.81ms, input-process→submit p99 0.96ms. Updated query: frame 0.45/1.05ms, input-process→submit p99 1.01ms (+0.05ms on this proxy). Display-side input-to-photon remains unmeasured; startup/save/picker-inclusive events are not typing-latency evidence. Query parsing/capture collection stays on the existing worker and no frame-loop, layout, rope or allocation behavior was changed. Successful native runs report zero device-loss recoveries.
+- Verified: `./tools/install-system.sh /tmp/nitro-c-support-final/bin/nitro /tmp/nitro-c-support-final/bin/sidecar /home/user/.local` succeeds. Local, staged and installed editor SHA-256 match `b0449447958ad343bb5a6ed25d61d94e75064f012ac8545a5ee607951fe91fc8`; `nitro` resolves first to `/home/user/.local/bin/nitro`, whose target is `/home/user/.local/lib/nitro/nitro`. `python3 /tmp/nitro-c-support-gui.py /home/user/.local/bin/nitro --installed` passes the installed C capture. `python3 /tmp/nitro-c-support-gui.py /home/user/.local/bin/nitro --appearance` saves C pane zoom/sidebar visibility then reopens a header with exactly the same profile, confirming shared appearance persistence. Logs: `/tmp/nitro-c-support-{installed,appearance}.log`.
+- Notes/deviations: unlike C++, C already had a built-in grammar and normal `.c`/`.h` formatting. The remaining issue was incomplete token captures; the formatter and appearance fixes from the preceding session already apply to C. This session verifies those actual C paths instead of adding a second formatter/font/profile implementation. `.C`/`.H` retain their conventional C++ mapping. No system packages or user configuration changed. The initial sandbox-only suite could not access cache/socket fixtures; the approved run passes. Corrected the regression fixture's `#if` substring lookup, which initially matched `#ifndef`; the capture query itself compiled. Native tests own a private headless Sway compositor. Restart existing Nitro processes to load the installed executable.
 
 ## 2026-10-08 — Publish the C++ and appearance fixes
 - Phase: 6.1 — Goal: Reliable C++ editing and persistent appearance

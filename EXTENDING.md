@@ -48,6 +48,9 @@ explicitly selected. Unknown future or malformed profiles are reported and
 left untouched while the editor opens with defaults.
 
 C and C++ highlighting ships in the binary and needs no grammar installation.
+Shared captures include preprocessor directives, macro definitions, enum and
+boolean constants, storage classes, type qualifiers, alignment and generic
+selection keywords, including modern C spellings such as `_Atomic` and `restrict`.
 `.c` and `.h` use C; `.C`, `.H`, `.cc`, `.cpp`, `.cxx`, `.c++`, C++ headers,
 `.cppm`, `.ixx`, `.ipp`, `.tpp` and `.inl` use C++. Uppercase suffixes such as
 `.CPP` are recognized. Both use `clangd` for language services and

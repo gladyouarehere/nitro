@@ -967,6 +967,54 @@ test "highlights a fixed C snippet" {
     // Identifiers with no capture stay unpainted.
     try expectUnpainted(tokens, offsetOf(sample_c, "buf[256]"), "buf".len);
 }
+
+test "C highlights directives qualifiers and boolean constants with shared C++ query" {
+    const source =
+        \\#include <stdbool.h>
+        \\#ifndef DEMO_H
+        \\#define DEMO_H
+        \\#define LIMIT 42
+        \\#define SCALE(x) ((x) * 2)
+        \\#if defined(DEMO_H)
+        \\static _Atomic int counter;
+        \\thread_local int local_count;
+        \\enum State { READY, DONE };
+        \\_Noreturn void stop(void);
+        \\_Alignas(16) char data[32];
+        \\bool enabled = true;
+        \\bool disabled = false;
+        \\int inspect(const int *restrict input) {
+        \\    register int value = _Generic(*input, int: 1, default: 0);
+        \\    return value + _Alignof(int);
+        \\}
+        \\#else
+        \\int fallback;
+        \\#endif
+        \\#endif
+        \\
+    ;
+    var st = state_mod.EditorState.init(testing.allocator);
+    defer st.deinit();
+    try st.insertText(source);
+    for ([_]Builtin{ .c, .cpp }) |builtin| {
+        const h = try Highlighter.createGrammar(testing.allocator, false, .{
+            .builtin = builtin,
+            .query = if (builtin == .cpp) cpp_highlights else @embedFile("../extensions/c/highlights.scm"),
+        });
+        defer h.destroy();
+        try seedSync(h, &st, source);
+        const tokens = h.tokens() orelse return error.NoTokens;
+        for ([_][]const u8{ "#include", "#ifndef", "#define", "#else", "#endif", "defined", "static", "_Atomic", "thread_local", "_Noreturn", "_Alignas", "const", "restrict", "register", "_Generic", "_Alignof" }) |keyword| {
+            try expectSpan(tokens, offsetOf(source, keyword), keyword.len, .keyword);
+        }
+        try expectSpan(tokens, offsetOf(source, "#if defined"), 3, .keyword);
+        for ([_][]const u8{ "LIMIT", "READY", "DONE", "true", "false" }) |constant| try expectSpan(tokens, offsetOf(source, constant), constant.len, .constant);
+        try expectSpan(tokens, offsetOf(source, "SCALE"), 5, .function);
+        try expectSpan(tokens, offsetOf(source, "inspect"), 7, .function);
+        try expectUnpainted(tokens, offsetOf(source, "enabled"), 7);
+    }
+}
+
 test "bundled C++ highlights templates lambdas concepts and raw strings" {
     const source = "#include <vector>\nnamespace demo {\ntemplate<typename T> concept Sized = requires(T x) { x.size(); };\nclass Counter { public: constexpr int value() const { return 42; } };\nauto f = [](int x) { return x + 1; };\nauto text = R\"(raw string)\";\nauto empty = nullptr;\nbool ready = true;\n}\n";
     var st = state_mod.EditorState.init(testing.allocator);

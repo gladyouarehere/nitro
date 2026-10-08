@@ -306,6 +306,8 @@ test "C and C++ filename policy preserves case distinction and modules" {
     var runtime = try Runtime.initWithConfig(std.testing.allocator, false);
     defer runtime.deinit();
     try std.testing.expectEqualStrings("c", runtime.language("main.c").?.name);
+    try std.testing.expectEqualStrings("builtin:c", runtime.language("main.c").?.grammar.?);
+    try std.testing.expectEqualStrings("builtin:c", runtime.language("include/main.h").?.grammar.?);
     try std.testing.expectEqualStrings("cpp", runtime.language("main.C").?.name);
     for ([_][]const u8{ "main.cpp", "main.CPP", "main.c++", "main.cppm", "main.ixx", "main.hpp", "main.tpp" }) |path| {
         try std.testing.expectEqualStrings("builtin:cpp", runtime.language(path).?.grammar.?);

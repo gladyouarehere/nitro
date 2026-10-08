@@ -17,4 +17,3 @@
 ] @keyword
 
 (raw_string_literal) @string
-[(true) (false)] @constant

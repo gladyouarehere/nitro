@@ -1,6 +1,6 @@
-//! editor/formatter — bounded stdin/stdout formatters for explicit saves.
+//! editor/formatter — bounded stdin/stdout formatters for save/format commands.
 //!
-//! Formatters run only on a save command, never while drawing or handling an
+//! Formatters run only on explicit save/format commands, never while drawing or handling an
 //! ordinary keystroke. They receive the current buffer on stdin and return the
 //! complete replacement on stdout, so a failed formatter cannot partially write
 //! the source file.
