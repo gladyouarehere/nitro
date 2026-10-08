@@ -472,6 +472,12 @@ fn emptyCell(allocator: Allocator, kind: Kind) !Value {
 fn resetOutputs(allocator: Allocator, cell: *Value) !void {
     try cell.object.put(allocator, "outputs", .{ .array = std.array_list.Managed(Value).init(allocator) });
     try cell.object.put(allocator, "execution_count", .null);
+    if (cell.object.get("metadata")) |metadata| if (metadata == .object) {
+        if (metadata.object.getPtr(experiment_key)) |exp| if (exp.* == .object) {
+            _ = exp.object.swapRemove("upstream");
+            _ = exp.object.swapRemove("duration_ms");
+        };
+    };
 }
 
 fn convert(allocator: Allocator, python: []const u8, cells: []const Cell, capsule: ?Capsule) !Value {
@@ -557,6 +563,12 @@ fn updatedPython(allocator: Allocator, python: []const u8, cells: []const Cell, 
 }
 
 pub fn applyOutputs(allocator: Allocator, python: []const u8, cell_index: usize, outputs_json: []const u8, execution_count: ?i64) ![]u8 {
+    return applyOutputsImpl(allocator, python, cell_index, outputs_json, execution_count, null);
+}
+pub fn applyRecordedOutputs(allocator: Allocator, python: []const u8, cell_index: usize, outputs_json: []const u8, execution_count: ?i64, duration_ms: u64) ![]u8 {
+    return applyOutputsImpl(allocator, python, cell_index, outputs_json, execution_count, duration_ms);
+}
+fn applyOutputsImpl(allocator: Allocator, python: []const u8, cell_index: usize, outputs_json: []const u8, execution_count: ?i64, duration_ms: ?u64) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -575,7 +587,118 @@ pub fn applyOutputs(allocator: Allocator, python: []const u8, cell_index: usize,
     const cell = &(try field(root, "cells")).array.items[cell_index];
     try cell.object.put(a, "outputs", outputs);
     try cell.object.put(a, "execution_count", if (execution_count) |count| .{ .integer = count } else .null);
+    if (duration_ms) |duration| {
+        // A foreign value in our metadata slot must not discard an otherwise
+        // valid execution result or overwrite the notebook's existing data.
+        const exp: ?*Value = experiment(a, cell) catch |err| switch (err) {
+            error.ExperimentMetadataConflict => null,
+            else => return err,
+        };
+        if (exp) |record| {
+            const values = (try field(root, "cells")).array.items;
+            try record.object.put(a, "upstream", .{ .string = try std.fmt.allocPrint(a, "{x:0>16}", .{prefixHash(values, cell_index)}) });
+            try record.object.put(a, "duration_ms", .{ .integer = @intCast(@min(duration, std.math.maxInt(i64))) });
+        }
+    }
     return updatedPython(allocator, python, cells, root, capsule);
+}
+
+/// Hash only earlier code sources, with explicit boundaries. This reports
+/// upstream source drift, not a claim about arbitrary Python dependencies.
+pub fn prefixHash(values: []const Value, index: usize) u64 {
+    var hash = std.hash.Wyhash.init(0x4558504552494d);
+    for (values[0..@min(index, values.len)]) |cell| {
+        const kind = if (cell == .object) cell.object.get("cell_type") orelse .null else .null;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "code")) continue;
+        const source = cell.object.get("source") orelse .null;
+        var length: u64 = 0;
+        if (source == .string) length = source.string.len else if (source == .array) for (source.array.items) |part| {
+            if (part == .string) length +%= part.string.len;
+        };
+        // Explicit little-endian length keeps this fingerprint portable.
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, length, .little);
+        hash.update(&bytes);
+        if (source == .string) hash.update(source.string) else if (source == .array) for (source.array.items) |part| {
+            if (part == .string) hash.update(part.string);
+        };
+    }
+    return hash.final();
+}
+pub const experiment_key = "nitro.experiment.v1";
+fn experiment(a: Allocator, cell: *Value) !*Value {
+    const metadata = &cell.object.getPtr("metadata").?.*;
+    if (metadata.object.getPtr(experiment_key) == null) try metadata.object.put(a, experiment_key, .{ .object = .empty });
+    const exp = metadata.object.getPtr(experiment_key).?;
+    if (exp.* != .object) return error.ExperimentMetadataConflict;
+    return exp;
+}
+pub fn stampExecution(allocator: Allocator, python: []const u8, index: usize, duration_ms: u64) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const capsule = try readCapsule(a, python);
+    const cells = try parseCellsWithCapsule(a, python, capsule);
+    const root = try convert(a, python, cells, capsule);
+    const values = (try field(root, "cells")).array.items;
+    if (index >= values.len or cells[index].kind != .code) return error.InvalidExecutionCell;
+    const exp = try experiment(a, &values[index]);
+    try exp.object.put(a, "upstream", .{ .string = try std.fmt.allocPrint(a, "{x:0>16}", .{prefixHash(values, index)}) });
+    try exp.object.put(a, "duration_ms", .{ .integer = @intCast(@min(duration_ms, std.math.maxInt(i64))) });
+    return updatedPython(allocator, python, cells, root, capsule);
+}
+/// Pin/clear a persistent baseline without executing or changing cell source.
+pub fn baseline(allocator: Allocator, python: []const u8, index: usize, pin: bool) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const capsule = try readCapsule(a, python);
+    const cells = try parseCellsWithCapsule(a, python, capsule);
+    const root = try convert(a, python, cells, capsule);
+    const values = (try field(root, "cells")).array.items;
+    if (index >= values.len or cells[index].kind != .code) return error.InvalidExecutionCell;
+    const cell = &values[index];
+    const exp = try experiment(a, cell);
+    if (pin) {
+        const outputs = cell.object.get("outputs") orelse return error.NoBaselineOutputs;
+        if (outputs != .array or outputs.array.items.len == 0) return error.NoBaselineOutputs;
+        var snapshot: Value = .{ .object = .empty };
+        try snapshot.object.put(a, "source", cell.object.get("source").?);
+        try snapshot.object.put(a, "outputs", outputs);
+        try snapshot.object.put(a, "execution_count", cell.object.get("execution_count") orelse .null);
+        try snapshot.object.put(a, "upstream", exp.object.get("upstream") orelse .null);
+        try snapshot.object.put(a, "duration_ms", exp.object.get("duration_ms") orelse .null);
+        try exp.object.put(a, "baseline", snapshot);
+    } else _ = exp.object.swapRemove("baseline");
+    return updatedPython(allocator, python, cells, root, capsule);
+}
+
+/// Restore just the pinned source, retaining the baseline and clearing current
+/// execution data. This never claims that kernel memory was rolled back.
+pub fn restoreBaseline(allocator: Allocator, python: []const u8, index: usize) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const capsule = try readCapsule(a, python);
+    const cells = try parseCellsWithCapsule(a, python, capsule);
+    const root = try convert(a, python, cells, capsule);
+    const values = (try field(root, "cells")).array.items;
+    if (index >= values.len or cells[index].kind != .code) return error.InvalidExecutionCell;
+    const exp = try experiment(a, &values[index]);
+    const saved = exp.object.get("baseline") orelse return error.NoBaseline;
+    if (saved != .object) return error.NoBaseline;
+    const source = saved.object.get("source") orelse return error.NoBaseline;
+    if (source == .array) {
+        for (source.array.items) |part| if (part != .string) return error.InvalidNotebook;
+    } else if (source != .string) return error.InvalidNotebook;
+    // Validate the persisted source before it becomes document text.
+    var check: Value = .{ .object = .empty };
+    try check.object.put(a, "source", source);
+    const restored = try notebookSource(a, check);
+    if (!std.unicode.utf8ValidateSlice(restored)) return error.InvalidNotebook;
+    try values[index].object.put(a, "source", source);
+    try resetOutputs(a, &values[index]);
+    return exportNotebook(allocator, a, root);
 }
 
 pub fn clearOutputs(allocator: Allocator, python: []const u8) ![]u8 {
@@ -913,4 +1036,81 @@ test "standalone Python and notebook roundtrip preserve strings containing reser
     const parsed = try std.json.parseFromSlice(Value, a, restored, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings(source, parsed.value.object.get("cells").?.array.items[0].object.get("source").?.string);
+}
+
+test "experiment baseline survives source edits, output clearing and Python roundtrip" {
+    const a = std.testing.allocator;
+    const input = "# %%\nx = 1\n# %%\nprint(x)\n";
+    const run = try applyOutputs(a, input, 1, "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"1\\n\"}]", 1);
+    defer a.free(run);
+    const stamped = try stampExecution(a, run, 1, 37);
+    defer a.free(stamped);
+    const pinned = try baseline(a, stamped, 1, true);
+    defer a.free(pinned);
+    const edited = try std.mem.replaceOwned(u8, a, pinned, "x = 1", "x = 2");
+    defer a.free(edited);
+    const cleared = try clearOutputs(a, edited);
+    defer a.free(cleared);
+    const json = try toNotebook(a, cleared);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(Value, a, json, .{});
+    defer parsed.deinit();
+    const values = parsed.value.object.get("cells").?.array.items;
+    const exp = values[1].object.get("metadata").?.object.get(experiment_key).?;
+    try std.testing.expect(exp.object.get("duration_ms") == null);
+    try std.testing.expectEqual(@as(i64, 37), exp.object.get("baseline").?.object.get("duration_ms").?.integer);
+    try std.testing.expectEqual(@as(usize, 1), exp.object.get("baseline").?.object.get("outputs").?.array.items.len);
+    const prior = try std.fmt.parseInt(u64, exp.object.get("baseline").?.object.get("upstream").?.string, 16);
+    try std.testing.expect(prior != prefixHash(values, 1));
+    const restored = try toPython(a, json);
+    defer a.free(restored);
+    const again = try toNotebook(a, restored);
+    defer a.free(again);
+    try expectJsonEqual(a, json, again);
+    const removed = try baseline(a, restored, 1, false);
+    defer a.free(removed);
+    const removed_json = try toNotebook(a, removed);
+    defer a.free(removed_json);
+    const rp = try std.json.parseFromSlice(Value, a, removed_json, .{});
+    defer rp.deinit();
+    try std.testing.expect(rp.value.object.get("cells").?.array.items[1].object.get("metadata").?.object.get(experiment_key).?.object.get("baseline") == null);
+}
+
+test "foreign experiment metadata cannot prevent execution output persistence" {
+    const a = std.testing.allocator;
+    const python = try toPython(a, "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":[{\"cell_type\":\"code\",\"metadata\":{\"nitro.experiment.v1\":\"foreign\"},\"source\":\"print(1)\\n\",\"outputs\":[],\"execution_count\":null}]}");
+    defer a.free(python);
+    const updated = try applyRecordedOutputs(a, python, 0, "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"1\\n\"}]", 1, 8);
+    defer a.free(updated);
+    const json = try toNotebook(a, updated);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(Value, a, json, .{});
+    defer parsed.deinit();
+    const cell = parsed.value.object.get("cells").?.array.items[0];
+    try std.testing.expectEqualStrings("foreign", cell.object.get("metadata").?.object.get(experiment_key).?.string);
+    try std.testing.expectEqual(@as(i64, 1), cell.object.get("execution_count").?.integer);
+    try std.testing.expectEqual(@as(usize, 1), cell.object.get("outputs").?.array.items.len);
+}
+
+test "restore pinned source clears current output and keeps baseline" {
+    const a = std.testing.allocator;
+    const initial = try applyRecordedOutputs(a, "# %%\nscore = 1\n", 0, "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"1\\n\"}]", 1, 8);
+    defer a.free(initial);
+    const pin = try baseline(a, initial, 0, true);
+    defer a.free(pin);
+    const edit = try std.mem.replaceOwned(u8, a, pin, "score = 1", "score = 2");
+    defer a.free(edit);
+    const restored = try restoreBaseline(a, edit, 0);
+    defer a.free(restored);
+    const json = try toNotebook(a, restored);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(Value, a, json, .{});
+    defer parsed.deinit();
+    const cell = parsed.value.object.get("cells").?.array.items[0];
+    const text = try notebookSource(a, cell);
+    if (cell.object.get("source").? == .array) a.free(text);
+    try std.testing.expectEqualStrings("score = 1\n", text);
+    try std.testing.expect(cell.object.get("execution_count").? == .null);
+    try std.testing.expectEqual(@as(usize, 0), cell.object.get("outputs").?.array.items.len);
+    try std.testing.expect(cell.object.get("metadata").?.object.get(experiment_key).?.object.get("baseline") != null);
 }

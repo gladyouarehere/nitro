@@ -8,6 +8,7 @@ import signal
 import time
 import re
 import importlib.util
+import ast
 
 MAX_LINE = 2 * 1024 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
@@ -112,6 +113,14 @@ def start_kernel():
     client = manager.client()
     client.start_channels()
     client.wait_for_ready(timeout=20)
+    # Install the read-only inspector quietly: no user-history entry or count.
+    bootstrap_id = client.execute(KERNEL_LENS_SOURCE, silent=True, store_history=False)
+    while True:
+        reply = client.get_shell_msg(timeout=20)
+        if reply.get('parent_header', {}).get('msg_id') == bootstrap_id:
+            if reply['content'].get('status') != 'ok':
+                raise RuntimeError('Data lens initialization failed')
+            break
     return client
 
 
@@ -211,7 +220,9 @@ def execute(client, request):
     if not manager.is_alive():
         emit('failure', request, text='Jupyter kernel is stopped; restart it before executing', ok=False)
         return True
-    msg_id = client.execute(request.get('source', ''), allow_stdin=False, stop_on_error=True)
+    started = time.monotonic()
+    msg_id = client.execute(request.get('source', ''), allow_stdin=False, stop_on_error=True,
+                            user_expressions={'nitro_lens': '_nitro_data_lens_v1()'})
     outputs, display_ids = [], {}
     record = dict(request=request, outputs=outputs, display_ids=display_ids, count=None, msg_id=msg_id)
     display_cells.pop(cell_key(request), None)
@@ -331,9 +342,26 @@ def execute(client, request):
             evalue='Output history exceeds 64 MiB or 256 cells; restart the kernel to continue', traceback=[]))
         snapshot(record, kind='complete', ok=False)
         raise RuntimeError('Output history limit reached; restart the kernel')
+    lens_reply = reply.get('user_expressions', {}).get('nitro_lens', {})
+    if lens_reply.get('status') == 'ok':
+        try:
+            encoded = lens_reply.get('data', {}).get('text/plain', '')
+            if len(encoded) > 256 * 1024:
+                raise ValueError('Data lens response too large')
+            lens = json.loads(ast.literal_eval(encoded))
+            extra = dict(output_type='display_data', metadata={},
+                         data={'application/vnd.nitro.lens+json': lens})
+            next_size = len(json.dumps(outputs + [extra], ensure_ascii=True))
+            retained_size = sum(len(json.dumps(item['outputs'], ensure_ascii=True))
+                                for item in display_cells.values())
+            if len(outputs) < MAX_OUTPUTS and next_size <= MAX_OUTPUT and retained_size + next_size <= 64 * 1024 * 1024:
+                outputs.append(extra)
+        except (ValueError, TypeError, SyntaxError, MemoryError):
+            pass  # Inspection failure never changes the execution result.
     display_cells[cell_key(request)] = record
     emit('complete', request, outputs_json=json.dumps(outputs, ensure_ascii=True, separators=(',', ':')),
-         execution_count=count, text=readable(outputs), ok=reply.get('status') == 'ok' and not limited)
+         execution_count=count, duration_ms=round((time.monotonic() - started) * 1000),
+         text=readable(outputs), ok=reply.get('status') == 'ok' and not limited)
     return True
 
 

@@ -5956,6 +5956,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const id = notebookBufferId(active_tab_slot, open_path);
                 const cache: ?*const notebook_view_mod.Result = if (notebook_result) |*result| if (result.buffer_id == id) result else null else null;
                 notebook_canvas.generation = current.generation;
+                notebook_canvas.lens_cell = h.editor().notebook_lens_cell;
+                notebook_canvas.lens_object = h.editor().notebook_lens_object;
                 notebook_canvas.rebuild(current.lines, notebookVisibleLines(current.lines, open_path, true), notebook_canvas.rect, lineHeight(layout_font_px), cache, h.editor().notebook_markdown_edit, current.cursor_line, id);
             }
             var event = events.items[event_index];
@@ -7164,7 +7166,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     if (notebook_canvas.cells[index].kind == .markdown) h.editor().notebook_markdown_edit = index;
                 }
             }
-            if (event == .notebook_run_cell or event == .notebook_run_advance or event == .notebook_run_all or
+            if (event == .notebook_run_cell or event == .notebook_run_advance or event == .notebook_run_all or event == .notebook_run_through or event == .notebook_pin_baseline or event == .notebook_clear_baseline or event == .notebook_inspect_data or event == .notebook_restore_baseline or
                 event == .notebook_interrupt or event == .notebook_restart or event == .notebook_clear_outputs or
                 event == .notebook_export_python or event == .notebook_export_ipynb or
                 event == .notebook_next_cell or event == .notebook_previous_cell or
@@ -7179,12 +7181,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     continue;
                 }) status_message = "Notebook kernel stopped on buffer switch";
                 switch (event) {
-                    .notebook_run_cell, .notebook_run_advance, .notebook_run_all => {
-                        notebook_session.run(h.editor(), notebookBufferId(active_tab_slot, open_path), event == .notebook_run_all, event == .notebook_run_advance, if (python_environment) |env| env.interpreter else "python3", if (python_environment) |env| env.project_root else initial_cwd, options.child_environ) catch |err| {
+                    .notebook_run_cell, .notebook_run_advance, .notebook_run_all, .notebook_run_through => {
+                        notebook_session.run(h.editor(), notebookBufferId(active_tab_slot, open_path), event == .notebook_run_all, event == .notebook_run_advance, event == .notebook_run_through, if (python_environment) |env| env.interpreter else "python3", if (python_environment) |env| env.project_root else initial_cwd, options.child_environ) catch |err| {
                             status_message = if (err == error.KernelBusy) "Notebook kernel is busy — interrupt or wait" else "Could not run notebook cell";
                             continue;
                         };
                         status_message = if (notebook_session.busy()) "Notebook kernel busy" else "Notebook markdown/raw cell advanced without execution";
+                    },
+                    .notebook_inspect_data => {
+                        if (!notebook_mod.isNotebook(open_path)) {
+                            status_message = "Open an ipynb buffer to inspect its native data lens";
+                            continue;
+                        }
+                        const source = try h.editor().buffer.bytes(allocator);
+                        defer allocator.free(source);
+                        const cells = try notebook_mod.parseCells(allocator, source);
+                        defer notebook_mod.freeCells(allocator, cells);
+                        if (notebook_mod.cellAt(cells, h.editor().cursor)) |i| {
+                            h.editor().notebook_lens_cell = if (h.editor().notebook_lens_cell == i) null else i;
+                            h.editor().notebook_lens_object = 0;
+                            status_message = "Data lens toggled; run the cell to refresh its snapshot";
+                        }
                     },
                     .notebook_interrupt => {
                         notebook_session.interrupt() catch {
@@ -7216,8 +7233,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         } else status_message = "Exporting current unsaved notebook source…";
                     },
                     else => {
-                        _ = notebook_session_mod.editCommand(allocator, h.editor(), event) catch {
-                            status_message = "Notebook cell command failed; source preserved";
+                        if ((event == .notebook_pin_baseline or event == .notebook_clear_baseline or event == .notebook_restore_baseline) and notebook_session.busy()) {
+                            status_message = "Wait for execution to finish before changing a baseline";
+                            continue;
+                        }
+                        _ = notebook_session_mod.editCommand(allocator, h.editor(), event) catch |err| {
+                            status_message = if (err == error.NoBaselineOutputs) "Run this cell before pinning a baseline" else if (err == error.NoBaseline) "Pin a result before restoring its source" else "Notebook cell command failed; source preserved";
                             continue;
                         };
                     },
@@ -7555,7 +7576,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             file_tree.focused = false;
                             mouse_drag_active = false;
                             const cell_index: ?usize = switch (action) {
-                                .run, .edit, .select => |index| index,
+                                .run, .edit, .select, .through, .pin, .unpin, .restore => |index| index,
+                                .inspect => |inspect| inspect.cell,
                                 else => null,
                             };
                             if (cell_index) |index| if (index < notebook_canvas.count) {
@@ -7569,11 +7591,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         h.editor().notebook_markdown_edit = if (h.editor().notebook_markdown_edit == index) null else index;
                                         if (modal.enabled) modal.mode = if (h.editor().notebook_markdown_edit != null) .insert else .normal;
                                     }
+                                    if (action == .inspect) {
+                                        h.editor().notebook_lens_cell = if (action.inspect.object != null) index else null;
+                                        h.editor().notebook_lens_object = action.inspect.object orelse 0;
+                                    }
                                     try h.refreshDisplay();
                                 }
                             };
                             const command: ?harness_mod.InputEvent = switch (action) {
                                 .run => .notebook_run_cell,
+                                .through => .notebook_run_through,
+                                .pin => .notebook_pin_baseline,
+                                .unpin => .notebook_clear_baseline,
+                                .restore => .notebook_restore_baseline,
                                 .run_all => .notebook_run_all,
                                 .interrupt => .notebook_interrupt,
                                 .restart => .notebook_restart,
@@ -9478,6 +9508,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         notebook_canvas.enabled = notebook_mod.isNotebook(open_path) and !edit_controller.active() and !edit_controller.reviewing() and !ghost.visible() and staging.live().len == 0;
         const notebook_cache: ?*const notebook_view_mod.Result = if (notebook_result) |*result| if (result.buffer_id == notebookBufferId(active_tab_slot, open_path)) result else null else null;
         notebook_canvas.generation = display.generation;
+        notebook_canvas.lens_cell = h.editor().notebook_lens_cell;
+        notebook_canvas.lens_object = h.editor().notebook_lens_object;
         if (notebook_canvas.enabled) notebook_canvas.rebuild(display.lines, visible_source_lines, .{ .x = document_left, .y = document_top, .w = @max(0, @as(f32, @floatFromInt(px_size[0])) - document_left - if (notebook_chat_visible) @as(f32, 320) else 0), .h = document_h }, line_h_px, notebook_cache, h.editor().notebook_markdown_edit, display.cursor_line, notebookBufferId(active_tab_slot, open_path));
         if (notebook_canvas.enabled and notebook_canvas.count != 0) {
             const cell = notebook_canvas.cells[notebook_canvas.selected];

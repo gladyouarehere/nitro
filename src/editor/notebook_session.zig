@@ -13,6 +13,7 @@ pub const Session = struct {
     buffer_id: ?u64 = null,
     pending: ?struct { request: u64, generation: u64, index: usize, cell_id: u64, advance_end: bool = false } = null,
     run_all: bool = false,
+    run_stop: ?usize = null,
     revision: u64 = 0,
     live_revision: u64 = 0,
     error_text: [4096]u8 = undefined,
@@ -58,7 +59,7 @@ pub const Session = struct {
         if (self.client == null) self.client = try kernel.Client.create(self.allocator, self.io, interpreter, root, environ);
         return self.client.?;
     }
-    pub fn run(self: *Session, editor: *state.EditorState, id: u64, all: bool, advance: bool, interpreter: []const u8, root: []const u8, environ: ?*const std.process.Environ.Map) !void {
+    pub fn run(self: *Session, editor: *state.EditorState, id: u64, all: bool, advance: bool, through: bool, interpreter: []const u8, root: []const u8, environ: ?*const std.process.Environ.Map) !void {
         _ = try self.switchBuffer(id);
         if (self.busy()) return error.KernelBusy;
         if (self.expected_generation != null and self.expected_generation.? != editor.history.generation()) self.completed = @splat(.{});
@@ -67,10 +68,12 @@ pub const Session = struct {
         defer self.allocator.free(source);
         const cells = try codec.parseCells(self.allocator, source);
         defer codec.freeCells(self.allocator, cells);
-        const index = if (all) @as(usize, 0) else codec.cellAt(cells, editor.cursor) orelse return error.NoCell;
-        self.run_all = all;
+        const selected = codec.cellAt(cells, editor.cursor) orelse return error.NoCell;
+        const index = if (all or through) @as(usize, 0) else selected;
+        self.run_all = all or through;
+        self.run_stop = if (through) selected else null;
         if (cells.len != 0 and cells[index].kind == .markdown) editor.notebook_markdown_edit = null;
-        if (all or cells[index].kind == .code) try self.execute(editor, source, cells, index, interpreter, root, environ);
+        if (all or through or cells[index].kind == .code) try self.execute(editor, source, cells, index, interpreter, root, environ);
         if (advance) {
             if (index + 1 < cells.len) try editor.cursorTo(cells[index + 1].source_start) else {
                 try editor.cursorTo(cells[index].source_end);
@@ -81,7 +84,7 @@ pub const Session = struct {
     fn execute(self: *Session, editor: *state.EditorState, source: []const u8, cells: []const codec.Cell, start: usize, interpreter: []const u8, root: []const u8, environ: ?*const std.process.Environ.Map) !void {
         var index = start;
         while (index < cells.len and cells[index].kind != .code) : (index += 1) {}
-        if (index == cells.len) {
+        if (index == cells.len or (self.run_stop != null and index > self.run_stop.?)) {
             self.run_all = false;
             return;
         }
@@ -170,7 +173,7 @@ pub const Session = struct {
             const index = if (pending_matches) self.pending.?.index else completed_match.?.index;
             const source = try editor.buffer.bytes(self.allocator);
             defer self.allocator.free(source);
-            const updated = try codec.applyOutputs(self.allocator, source, index, event.outputs_json, event.execution_count);
+            const updated = if (event.kind == .complete) try codec.applyRecordedOutputs(self.allocator, source, index, event.outputs_json, event.execution_count, event.duration_ms) else try codec.applyOutputs(self.allocator, source, index, event.outputs_json, event.execution_count);
             defer self.allocator.free(updated);
             const output_cursor = try projectedCursor(self.allocator, source, updated, editor.cursor);
             try replaceAt(editor, source, updated, if (event.kind == .complete) "notebook cell outputs" else "notebook display update", output_cursor);
@@ -268,7 +271,7 @@ pub fn insertCell(editor: *state.EditorState, at: usize, markdown: bool) !void {
 }
 pub fn editCommand(allocator: std.mem.Allocator, editor: *state.EditorState, event: harness.InputEvent) !bool {
     switch (event) {
-        .notebook_next_cell, .notebook_previous_cell, .notebook_insert_code, .notebook_insert_markdown, .notebook_clear_outputs => {},
+        .notebook_next_cell, .notebook_previous_cell, .notebook_insert_code, .notebook_insert_markdown, .notebook_clear_outputs, .notebook_pin_baseline, .notebook_clear_baseline, .notebook_restore_baseline => {},
         else => return false,
     }
     const source = try editor.buffer.bytes(allocator);
@@ -291,6 +294,18 @@ pub fn editCommand(allocator: std.mem.Allocator, editor: *state.EditorState, eve
             try editor.cursorTo(cells[index - 1].source_start);
         },
         .notebook_insert_code, .notebook_insert_markdown => try insertCell(editor, cells[index].source_end, event == .notebook_insert_markdown),
+        .notebook_restore_baseline => {
+            const updated = try codec.restoreBaseline(allocator, source, index);
+            defer allocator.free(updated);
+            const restored = try codec.parseCells(allocator, updated);
+            defer codec.freeCells(allocator, restored);
+            try replaceAt(editor, source, updated, "notebook restore baseline source", restored[index].source_start);
+        },
+        .notebook_pin_baseline, .notebook_clear_baseline => {
+            const updated = try codec.baseline(allocator, source, index, event == .notebook_pin_baseline);
+            defer allocator.free(updated);
+            try replace(editor, source, updated, if (event == .notebook_pin_baseline) "notebook pin baseline" else "notebook clear baseline");
+        },
         .notebook_clear_outputs => {
             const updated = try codec.clearOutputs(allocator, source);
             defer allocator.free(updated);
@@ -416,11 +431,105 @@ test "markdown run and advance never execute neighboring Python implicitly" {
     var session = try Session.init(a, std.testing.io);
     defer session.deinit();
     const generation = editor.history.generation();
-    try session.run(&editor, 1, false, false, "unavailable-python", ".", null);
+    try session.run(&editor, 1, false, false, false, "unavailable-python", ".", null);
     try std.testing.expect(session.client == null);
     try std.testing.expectEqual(@as(usize, 0), editor.cursor);
-    try session.run(&editor, 1, false, true, "unavailable-python", ".", null);
+    try session.run(&editor, 1, false, true, false, "unavailable-python", ".", null);
     try std.testing.expect(session.client == null);
     try std.testing.expect(editor.cursor > 30);
     try std.testing.expectEqual(generation, editor.history.generation());
+}
+
+test "scoped replay skips Markdown and stops after the selected code cell" {
+    const a = std.testing.allocator;
+    var editor = state.EditorState.init(a);
+    defer editor.deinit();
+    try editor.insertText("# %% [markdown]\n# experiment\n# %%\nx = 21\n# %%\nprint(x * 2)\n# %%\nraise Exception('excluded')\n");
+    const source = try editor.buffer.bytes(a);
+    defer a.free(source);
+    const cells = try codec.parseCells(a, source);
+    defer codec.freeCells(a, cells);
+    try editor.cursorTo(cells[2].source_start);
+    var session = try Session.init(a, std.testing.io);
+    defer session.deinit();
+    _ = try session.switchBuffer(9);
+    const client = try a.create(kernel.Client);
+    client.* = .{ .allocator = a, .io = std.testing.io, .interpreter = try a.dupe(u8, "python3"), .project_root = try a.dupe(u8, "."), .environ = null };
+    session.client = client;
+    try session.run(&editor, 9, false, false, true, "python3", ".", null);
+    try std.testing.expectEqual(@as(?usize, 2), session.run_stop);
+    try std.testing.expectEqual(@as(usize, 1), session.pending.?.index);
+    for ([_]usize{ 1, 2 }) |index| {
+        const pending = session.pending.?;
+        try std.testing.expectEqual(index, pending.index);
+        try client.inbound.push(.{ .kind = .complete, .id = pending.request, .tag = .{ .buffer_id = 9, .version = pending.generation, .cell_id = pending.cell_id }, .outputs_json = try a.dupe(u8, "[]"), .text = try a.dupe(u8, ""), .ok = true, .execution_count = @intCast(index) });
+        _ = try session.poll(&editor, 9, "python3", ".", null);
+    }
+    try std.testing.expect(session.pending == null and !session.run_all);
+    const updated = try editor.buffer.bytes(a);
+    defer a.free(updated);
+    const json = try codec.toNotebook(a, updated);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(std.json.Value.null, parsed.value.object.get("cells").?.array.items[3].object.get("execution_count").?);
+}
+
+test "pin and clear baseline are individually undoable without changing source" {
+    const a = std.testing.allocator;
+    var editor = state.EditorState.init(a);
+    defer editor.deinit();
+    const projected = try codec.applyRecordedOutputs(a, "# %%\nprint(42)\n", 0, "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"42\\n\"}]", 1, 8);
+    defer a.free(projected);
+    try editor.insertText(projected);
+    try editor.cursorTo(0);
+    const generation = editor.history.generation();
+    try std.testing.expect(try editCommand(a, &editor, .notebook_pin_baseline));
+    const pinned = try editor.buffer.bytes(a);
+    defer a.free(pinned);
+    try std.testing.expectEqual(generation + 1, editor.history.generation());
+    try std.testing.expectEqualStrings(projected[0..codec.capsuleStart(projected).?], pinned[0..codec.capsuleStart(pinned).?]);
+    try std.testing.expect(try editCommand(a, &editor, .notebook_clear_baseline));
+    try std.testing.expect(try editor.undo());
+    const restored = try editor.buffer.bytes(a);
+    defer a.free(restored);
+    try std.testing.expectEqualStrings(pinned, restored);
+    try std.testing.expect(try editor.undo());
+    const original = try editor.buffer.bytes(a);
+    defer a.free(original);
+    try std.testing.expectEqualStrings(projected, original);
+}
+
+test "source restoration and undo retain pinned results without starting a kernel" {
+    const a = std.testing.allocator;
+    const output = "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"1\\n\"}]";
+    const initial = try codec.applyRecordedOutputs(a, "# %%\nscore = 1\n", 0, output, 1, 8);
+    defer a.free(initial);
+    const pinned = try codec.baseline(a, initial, 0, true);
+    defer a.free(pinned);
+    const changed = try std.mem.replaceOwned(u8, a, pinned, "score = 1", "score = 2");
+    defer a.free(changed);
+    var editor = state.EditorState.init(a);
+    defer editor.deinit();
+    try editor.insertText(changed);
+    try editor.cursorTo(0);
+    try std.testing.expect(try editCommand(a, &editor, .notebook_restore_baseline));
+    const restored = try editor.buffer.bytes(a);
+    defer a.free(restored);
+    const json = try codec.toNotebook(a, restored);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const cell = parsed.value.object.get("cells").?.array.items[0];
+    try std.testing.expect(cell.object.get("execution_count").? == .null);
+    try std.testing.expectEqual(@as(usize, 0), cell.object.get("outputs").?.array.items.len);
+    try std.testing.expect(cell.object.get("metadata").?.object.get(codec.experiment_key).?.object.get("baseline") != null);
+    try std.testing.expect(try editor.undo());
+    const undone = try editor.buffer.bytes(a);
+    defer a.free(undone);
+    try std.testing.expectEqualStrings(changed, undone);
+    try std.testing.expect(try editor.redo());
+    const redone = try editor.buffer.bytes(a);
+    defer a.free(redone);
+    try std.testing.expectEqualStrings(restored, redone);
 }

@@ -403,6 +403,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [x] Native visual notebook canvas: editable cell cards and execution controls,
       rendered Markdown, inline text/error/PNG output, shared source hit testing,
       cell-boundary protection and spring presentation (2026-10-08).
+- [x] Experiment notebook workspace: bounded native data/schema/distribution
+      lenses, persistent result baselines and scalar deltas, undoable pinned-source
+      restoration, upstream source provenance and scoped prefix execution (2026-10-08).
 
 ### Verification debt (things claimed but not proven on this host)
 

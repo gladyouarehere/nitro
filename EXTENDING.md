@@ -221,6 +221,49 @@ Mouse placement, dragging, selection, diagnostics, IME and completion placement
 share the canvas's source-row coordinates. Source/output/undo remain ordinary
 buffer transactions, and explicit save still writes notebook JSON.
 
+Each code cell also has an experiment row. **Run through** executes the code
+prefix through that cell, skipping text cells and stopping on error; later cells
+stay untouched. It uses the current kernel namespace. Restart first when an
+experiment needs a clean namespace.
+
+**Pin baseline** remembers the current source, outputs, data snapshot and elapsed
+time in that cell's notebook metadata. Change the code and run again to compare
+current and pinned text/plots side by side; narrow panes stack the comparison.
+Changed text rows are highlighted, and scalar values in Data Lens show numeric
+deltas against the pin. **Update pin** explicitly replaces it; **Unpin** removes
+it. **Restore source** restores the pinned code and clears current outputs without
+executing or rolling back kernel memory. Pinning, clearing and source restoration
+are undoable and survive explicit save/reopen and self-contained Python export.
+Ordinary source edits and Clear outputs retain the pin and clear the current
+execution count, timing and source-provenance stamp.
+
+Successful runs capture a **Data Lens** of the kernel namespace without requiring
+`print`, `head` or `describe` in the cell. Expand the mint-colored section and
+select an object to see its type/shape, column schema, sampled null/nonfinite
+counts, min/mean/max, native histograms and preview rows. Supported values are
+integer/float/boolean/text scalars, lists/tuples/dictionaries, exact NumPy arrays and pandas
+DataFrames/Series; custom objects and subclasses are skipped without calling their
+representations. Optional analysis libraries are inspected only when already
+loaded. The snapshot records the namespace after that cell's run, including
+variables created by earlier cells; it is not a continuously updated watch.
+Inspection failure leaves cell execution usable.
+Obvious credential-named variables, mapping keys and table columns (such as
+passwords, API keys and access tokens) show `[redacted]` before snapshot
+serialization. This filter uses names; explicit cell outputs keep ordinary
+notebook behavior.
+Open `examples/experiment_lab.ipynb` for a saved, executable walkthrough of
+scalar comparison, source restoration and DataFrame inspection.
+
+Lens previews are bounded to 24 objects, six columns, the first 1024 values per
+column, five preview rows and 64 KiB of JSON. Statistics describe that sample;
+the UI shows the sampled/total size. Sampling checks a 75ms deadline between
+objects, with omitted objects reported. Saved snapshots render without starting
+Python. Lens parsing and baseline image decoding run on the notebook worker.
+The **Recorded** label includes kernel/transport/inspection elapsed time;
+**Upstream edited** means an earlier code source differs from the prefix recorded
+at execution. This source provenance does not infer Python dependencies or
+guarantee that mutable kernel state, external data or random inputs are unchanged.
+
 Python exports and cell-marked `.py` buffers use the percent-cell source format:
 
 ```python
@@ -279,6 +322,10 @@ produce an interpreter-specific remedy; Nitro does not install them automaticall
 | `notebook run cell` | Ctrl+Enter; run the current code cell without moving |
 | `notebook run cell and advance` | Shift+Enter; run and select the next cell, creating one at the end |
 | `notebook run all` | Execute code cells in source order; skip Markdown/raw and stop at the first error |
+| `notebook run through cell` | Execute the code prefix through the selected cell; leave later cells untouched |
+| `notebook inspect data` | Toggle the selected cell's saved Data Lens in the native `.ipynb` canvas |
+| `notebook pin baseline` / `notebook clear baseline` | Store or remove a persistent experimental comparison |
+| `notebook restore baseline source` | Restore pinned code, clear current outputs, retain the pin; never execute |
 | `notebook interrupt` | Interrupt active execution and stop run-all |
 | `notebook restart kernel` | Start a fresh namespace and reject old-session replies |
 | `notebook next cell` / `notebook previous cell` | Move between cell sources |

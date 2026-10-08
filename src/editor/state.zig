@@ -38,6 +38,8 @@ pub const EditorState = struct {
     /// Presentation belongs to the buffer and survives tab/workspace switches.
     markdown_preview: bool = false,
     notebook_markdown_edit: ?usize = null,
+    notebook_lens_cell: ?usize = null,
+    notebook_lens_object: usize = 0,
     document_scroll: f32 = 0,
     document_scroll_x: f32 = 0,
     pdf_page: u32 = 1,

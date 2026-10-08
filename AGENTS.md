@@ -125,6 +125,7 @@ tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual re
 ./zig-out/bin/nitro notebook convert analysis.ipynb analysis.py # self-contained percent-cell export; never overwrites
 ./zig-out/bin/nitro notebook convert analysis.py restored.ipynb # restore cells, metadata, attachments, and outputs
 NITRO_PYTHON=/absolute/project/.venv/bin/python ./zig-out/bin/nitro analysis.ipynb # explicit selected kernel interpreter
+nitro examples/experiment_lab.ipynb              # saved experiment comparisons and Data Lens walkthrough; opening executes nothing
 ./zig-out/bin/nitro login openrouter|chatgpt|claude    # browser OAuth; stores a mode-0600 credential in ~/.config/nitro/auth.json
 ./zig-out/bin/nitro logout openrouter|chatgpt|claude   # remove one browser-login credential
 ./zig-out/bin/nitro auth                              # show browser-login status without exposing tokens
@@ -132,6 +133,7 @@ NITRO_PYTHON=/absolute/project/.venv/bin/python ./zig-out/bin/nitro analysis.ipy
 ./tools/languages/install.sh                     # install pinned Babashka + Chez into ~/.local/share/nitro/languages
 ./tools/lsp/test.sh [--download] [--strict]      # every configured server against a fixture; SKIP for ones not installed
 ./tools/lsp/test-python.sh [--download] [--strict] # Python syntax/semantic diagnostics, hover, and save-time formatting
+.venv/bin/python tools/test-notebook-lens.py --strict # real selected-kernel lens checks; no downloads, NumPy/pandas optional
 ./zig-out/bin/sidecar                            # stdio JSON-lines AI daemon, protocol v1 (src/ai) — driven by the editor; probe manually by piping JSON lines
 ```
 
@@ -167,6 +169,14 @@ rendered Markdown cards, clickable per-cell run controls, execution counts,
 inline text/error/PNG output, and a responsive Run all/Stop/Restart/+ Code/+ Text/
 Clear toolbar. Click Markdown or Edit to edit it; Done or Ctrl+Enter renders it.
 Cell selection, kernel activity and output arrival use critically damped springs.
+An experiment row offers Run through, Pin/Update baseline, Restore source and
+Unpin. Pins preserve source/results in notebook metadata and compare text/plots
+side by side, with scalar deltas in the expandable Data Lens. Successful runs
+capture bounded scalars, collections, NumPy arrays and pandas tables for native
+schema/sample/histogram inspection; reopening saved lenses does not start Python.
+Obvious credential names are redacted before automatic snapshots are serialized.
+Source provenance flags an edited upstream code prefix. Pins and source restores
+are undoable; restoring code never rolls back kernel memory or executes it.
 Cell geometry drives pointer placement, selection, caret/IME, completion and
 scrolling; ordinary deletion cannot consume a hidden boundary. Python exports
 and cell-marked `.py` buffers retain percent-cell sources (`# %%` for code,
@@ -636,6 +646,7 @@ nitro/
 ├── install_fedora_packages.sh # provision Fedora (DNF deps + managed tools; existing Zig)
 ├── build_windows.ps1  # checksum-verified Zig bootstrap + dependency-free Windows build
 ├── tools/             # install-system.sh, test-install-system.sh, nitro.desktop; visual/language verification tools
+├── examples/          # experiment_lab.ipynb: native data inspection and persistent experimental comparisons
 ├── vendor/            # hash-pinned: Vulkan-Headers, SDL3 Windows devel/runtime, stb, Lua, tree-sitter + grammars
 ├── src/
 │   ├── main.zig       # dispatch: default=editor, run, stream, ghost, replay, version
@@ -651,7 +662,8 @@ nitro/
 │   │                  #   python_indent.zig (literal/logical-statement context), formatter.zig, document.zig + markdown_view.zig
 │   │                  #   notebook.zig + notebook_cli.zig (loss-preserving percent codec/export), notebook_lsp.zig,
 │   │                  #   notebook_session.zig + notebook_kernel.zig/.py + notebook_view.zig + notebook_png.c (kernel and native output cache),
-│   │                  #   notebook_canvas.zig (bounded cell geometry, controls, inline output and spring presentation)
+│   │                  #   notebook_canvas.zig (bounded cell geometry, experiments, inline output and spring presentation),
+│   │                  #   notebook_lens.zig/.py (bounded kernel snapshots, schema/sample/distribution inspection)
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI, Scheme, and Clojure clients). `setDocument`
 │   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client

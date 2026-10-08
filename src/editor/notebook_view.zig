@@ -2,6 +2,7 @@
 //! immutable cell text/pixels are consumed by native rendering without parsing.
 const std = @import("std");
 const codec = @import("notebook.zig");
+const lens = @import("notebook_lens.zig");
 const rope = @import("../buffer/rope.zig");
 const spsc = @import("../core/spsc.zig");
 const batcher = @import("../ui/batcher.zig");
@@ -30,12 +31,24 @@ pub const Cell = struct {
     source_hash: u64 = 0,
     markdown: ?document.Markdown = null,
     count: ?i64 = null,
+    duration_ms: ?u64 = null,
+    upstream_changed: bool = false,
+    lens: ?lens.Lens = null,
+    baseline: ?*Cell = null,
     failed: bool = false,
     text: []u8,
     lines: []Line = &.{},
     plots: []Plot = &.{},
     truncated: bool = false,
     pub fn deinit(self: Cell, allocator: std.mem.Allocator) void {
+        if (self.lens) |value| {
+            var l = value;
+            l.deinit();
+        }
+        if (self.baseline) |previous| {
+            previous.deinit(allocator);
+            allocator.destroy(previous);
+        }
         if (self.markdown) |value| {
             var markdown = value;
             markdown.deinit();
@@ -221,15 +234,10 @@ pub const Worker = struct {
         var scanned_offset: usize = 0;
         var source_line: usize = 0;
         for (markers, 0..) |marker, index| {
-            var text: std.ArrayList(u8) = .empty;
-            defer text.deinit(self.allocator);
-            var plots: std.ArrayList(Plot) = .empty;
-            defer plots.deinit(self.allocator);
-            errdefer for (plots.items) |plot| self.allocator.free(plot.pixels);
             source_line += std.mem.countScalar(u8, source[scanned_offset..marker.marker_start], '\n');
             scanned_offset = marker.marker_start;
             var cell = Cell{ .start = marker.marker_start, .end = marker.source_end, .line = source_line, .kind = marker.kind, .identity = identityHash(marker.id, index), .source_hash = std.hash.Wyhash.hash(0, source[marker.source_start..marker.source_end]), .text = &.{} };
-            errdefer if (cell.markdown) |*markdown| markdown.deinit();
+            errdefer cell.deinit(self.allocator);
             if (marker.kind == .markdown) if (self.fonts) |fonts| {
                 const body = try codec.cellSource(self.allocator, source, marker);
                 defer self.allocator.free(body);
@@ -249,68 +257,100 @@ pub const Worker = struct {
                 };
                 if (index == request.live_index and live != null) cell.count = request.live_count;
                 const output_value = if (index == request.live_index and live != null) live.?.value else value.object.get("outputs") orelse .null;
-                if (output_value == .array) {
-                    for (output_value.array.items) |output| {
-                        if (output != .object) continue;
-                        if (output.object.get("text")) |stream| try appendValue(self.allocator, &text, stream);
-                        if (output.object.get("data")) |data| if (data == .object) {
-                            if (data.object.get("image/png") == null) {
-                                if (data.object.get("text/plain")) |plain| try appendValue(self.allocator, &text, plain);
-                            }
-                            if (data.object.get("image/png")) |png| {
-                                var plot: Plot = .{};
-                                decodePng(self.allocator, png, &plot) catch {
-                                    try text.appendSlice(self.allocator, "[PNG output unavailable or exceeds image limit]\n");
-                                };
-                                if (plot.pixels.len != 0) {
-                                    if (pixel_count + plot.pixels.len > 16 * 1024 * 1024) {
-                                        self.allocator.free(plot.pixels);
-                                        try text.appendSlice(self.allocator, "[PNG preview cache limit reached; notebook retains the image]\n");
-                                    } else {
-                                        plots.append(self.allocator, plot) catch |err| {
-                                            self.allocator.free(plot.pixels);
-                                            return err;
-                                        };
-                                        pixel_count += plot.pixels.len;
-                                    }
-                                }
-                            }
+                try self.hydrate(&cell, output_value, &pixel_count);
+                const metadata = value.object.get("metadata") orelse .null;
+                const exp = if (metadata == .object) metadata.object.get(codec.experiment_key) orelse .null else .null;
+                if (exp == .object) {
+                    if (exp.object.get("duration_ms")) |d| if (d == .integer and d.integer >= 0) {
+                        cell.duration_ms = @intCast(d.integer);
+                    };
+                    if (exp.object.get("upstream")) |u| if (u == .string) {
+                        const recorded = std.fmt.parseInt(u64, u.string, 16) catch null;
+                        if (recorded) |hash| cell.upstream_changed = hash != codec.prefixHash(values, index);
+                    };
+                    if (exp.object.get("baseline")) |b| if (b == .object) {
+                        const previous = try self.allocator.create(Cell);
+                        previous.* = .{ .start = cell.start, .end = cell.end, .line = cell.line, .text = &.{} };
+                        cell.baseline = previous;
+                        if (b.object.get("execution_count")) |count| if (count == .integer) {
+                            previous.count = count.integer;
                         };
-                        if (output.object.get("output_type")) |kind| if (kind == .string and std.mem.eql(u8, kind.string, "error")) {
-                            cell.failed = true;
-                            if (output.object.get("traceback")) |traceback| try appendValue(self.allocator, &text, traceback) else {
-                                if (output.object.get("ename")) |name| try appendValue(self.allocator, &text, name);
-                                if (output.object.get("evalue")) |message| try appendValue(self.allocator, &text, message);
-                            }
+                        if (b.object.get("duration_ms")) |d| if (d == .integer and d.integer >= 0) {
+                            previous.duration_ms = @intCast(d.integer);
                         };
-                    }
+                        try self.hydrate(previous, b.object.get("outputs") orelse .null, &pixel_count);
+                    };
                 }
-            }
-            if (plots.items.len > 1) try composePlots(self.allocator, &plots, &text);
-            cell.text = try text.toOwnedSlice(self.allocator);
-            errdefer self.allocator.free(cell.text);
-            cell.lines = try lineRanges(self.allocator, cell.text);
-            errdefer self.allocator.free(cell.lines);
-            cell.truncated = cell.text.len >= 1024 * 1024 or cell.lines.len == 16384;
-            cell.plots = try plots.toOwnedSlice(self.allocator);
-            errdefer {
-                for (cell.plots) |plot| self.allocator.free(plot.pixels);
-                self.allocator.free(cell.plots);
             }
             try cells.append(self.allocator, cell);
         }
         result.cells = try cells.toOwnedSlice(self.allocator);
         try self.packPlots(result);
     }
+    fn hydrate(self: *Worker, cell: *Cell, output_value: std.json.Value, pixel_count: *usize) !void {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.allocator);
+        var plots: std.ArrayList(Plot) = .empty;
+        defer plots.deinit(self.allocator);
+        errdefer for (plots.items) |plot| self.allocator.free(plot.pixels);
+        if (output_value == .array) for (output_value.array.items) |output| {
+            if (output != .object) continue;
+            if (output.object.get("text")) |stream| try appendValue(self.allocator, &text, stream);
+            if (output.object.get("data")) |data| if (data == .object) {
+                if (data.object.get(lens.mime)) |snapshot| {
+                    const next = lens.Lens.parse(self.allocator, snapshot) catch null;
+                    if (next) |valid| {
+                        if (cell.lens) |*old| old.deinit();
+                        cell.lens = valid;
+                    }
+                }
+                if (data.object.get("image/png") == null and data.object.get(lens.mime) == null) {
+                    if (data.object.get("text/plain")) |plain| try appendValue(self.allocator, &text, plain);
+                }
+                if (data.object.get("image/png")) |png| {
+                    var plot: Plot = .{};
+                    decodePng(self.allocator, png, &plot) catch {
+                        try text.appendSlice(self.allocator, "[PNG output unavailable or exceeds image limit]\n");
+                    };
+                    if (plot.pixels.len != 0) {
+                        if (pixel_count.* + plot.pixels.len > 16 * 1024 * 1024) {
+                            self.allocator.free(plot.pixels);
+                            try text.appendSlice(self.allocator, "[PNG preview cache limit reached; notebook retains the image]\n");
+                        } else {
+                            plots.append(self.allocator, plot) catch |err| {
+                                self.allocator.free(plot.pixels);
+                                return err;
+                            };
+                            pixel_count.* += plot.pixels.len;
+                        }
+                    }
+                }
+            };
+            if (output.object.get("output_type")) |kind| if (kind == .string and std.mem.eql(u8, kind.string, "error")) {
+                cell.failed = true;
+                if (output.object.get("traceback")) |traceback| try appendValue(self.allocator, &text, traceback) else {
+                    if (output.object.get("ename")) |name| try appendValue(self.allocator, &text, name);
+                    if (output.object.get("evalue")) |message| try appendValue(self.allocator, &text, message);
+                }
+            };
+        };
+        if (plots.items.len > 1) try composePlots(self.allocator, &plots, &text);
+        cell.text = try text.toOwnedSlice(self.allocator);
+        cell.lines = try lineRanges(self.allocator, cell.text);
+        cell.truncated = cell.text.len >= 1024 * 1024 or cell.lines.len == 16384;
+        cell.plots = try plots.toOwnedSlice(self.allocator);
+    }
     fn packPlots(self: *Worker, result: *Result) !void {
         var width: usize = 0;
-        for (result.cells) |cell| for (cell.plots) |plot| {
-            width = @max(width, plot.width);
+        for (0..2) |version| for (result.cells) |*entry| {
+            const cell = if (version == 0) entry else entry.baseline orelse continue;
+            for (cell.plots) |plot| width = @max(width, plot.width);
         };
         if (width == 0) return;
         const max_pixels = (batcher.image_capacity_bytes - 8) / 4;
         var height: usize = 0;
-        for (result.cells) |*cell| {
+        for (0..2) |version| for (result.cells) |*entry| {
+            const cell = if (version == 0) entry else entry.baseline orelse continue;
             var omitted = false;
             for (cell.plots) |*plot| {
                 const next = height + plot.height + 1;
@@ -334,15 +374,18 @@ pub const Worker = struct {
                 cell.lines = ranges;
                 cell.truncated = true;
             }
-        }
+        };
         if (height == 0) return;
         const pixels = try self.allocator.alloc(u32, width * height);
         @memset(pixels, 0xff211913);
-        for (result.cells) |*cell| for (cell.plots) |*plot| {
-            if (plot.width == 0) continue;
-            for (0..plot.height) |y| @memcpy(pixels[(@as(usize, plot.atlas_y) + y) * width ..][0..plot.width], plot.pixels[y * plot.width ..][0..plot.width]);
-            self.allocator.free(plot.pixels);
-            plot.pixels = &.{};
+        for (0..2) |version| for (result.cells) |*entry| {
+            const cell = if (version == 0) entry else entry.baseline orelse continue;
+            for (cell.plots) |*plot| {
+                if (plot.width == 0) continue;
+                for (0..plot.height) |y| @memcpy(pixels[(@as(usize, plot.atlas_y) + y) * width ..][0..plot.width], plot.pixels[y * plot.width ..][0..plot.width]);
+                self.allocator.free(plot.pixels);
+                plot.pixels = &.{};
+            }
         };
         result.atlas = .{ .pixels = pixels, .width = @intCast(width), .height = @intCast(height) };
     }
@@ -558,4 +601,50 @@ test "plots in different cells share the bitmap without aliasing their pixels" {
     result.drawPlot(&batch, result.cells[0].plots[0], .{ .x = 10, .y = 10, .w = 20, .h = 10 });
     result.drawPlot(&batch, result.cells[1].plots[0], .{ .x = 10, .y = 30, .w = 20, .h = 10 });
     try std.testing.expectEqual(result.atlas.pixels.ptr, batch.image_source.?.pixels.ptr);
+}
+
+test "saved experiment cache owns baseline and lens and flags upstream source drift" {
+    const a = std.testing.allocator;
+    const initial = try codec.applyRecordedOutputs(a, "# %%\nx = 1\n# %%\nprint(x)\n", 1, "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"1\\n\"},{\"output_type\":\"display_data\",\"metadata\":{},\"data\":{\"application/vnd.nitro.lens+json\":{\"version\":1,\"objects\":[{\"name\":\"x\",\"kind\":\"scalar\",\"type\":\"int\",\"summary\":\"1\",\"number\":1}]}}}]", 1, 12);
+    defer a.free(initial);
+    const pinned = try codec.baseline(a, initial, 1, true);
+    defer a.free(pinned);
+    const edited = try std.mem.replaceOwned(u8, a, pinned, "x = 1", "x = 2");
+    defer a.free(edited);
+    var buffer = rope.Rope.init(a);
+    defer buffer.deinit();
+    try buffer.insert(0, edited);
+    var worker = Worker{ .allocator = a, .io = std.testing.io };
+    var result = Result{ .buffer_id = 1, .generation = 2, .snapshot = buffer.contentSnapshot() };
+    defer result.deinit(a);
+    try worker.build(&result, edited, .{ .buffer_id = 1, .generation = 2, .snapshot = result.snapshot });
+    try std.testing.expect(result.cells[1].upstream_changed);
+    try std.testing.expectEqual(@as(?u64, 12), result.cells[1].duration_ms);
+    try std.testing.expectEqual(@as(?f64, 1), result.cells[1].lens.?.find("x").?.number);
+    try std.testing.expectEqualStrings("1\n", result.cells[1].baseline.?.text);
+    try std.testing.expectEqual(@as(?f64, 1), result.cells[1].baseline.?.lens.?.find("x").?.number);
+}
+
+test "current and pinned plot pixels share one atlas without overwriting each other" {
+    const a = std.testing.allocator;
+    var result = Result{ .buffer_id = 7, .generation = 3, .snapshot = rope.Rope.init(a) };
+    defer result.deinit(a);
+    result.cells = try a.alloc(Cell, 1);
+    const current = &result.cells[0];
+    current.* = .{ .start = 0, .end = 1, .line = 0, .text = &.{} };
+    const previous = try a.create(Cell);
+    previous.* = .{ .start = 0, .end = 1, .line = 0, .text = &.{} };
+    current.baseline = previous;
+    for ([_]*Cell{ current, previous }, 0..) |cell, i| {
+        cell.plots = try a.alloc(Plot, 1);
+        const pixels = try a.alloc(u32, 2);
+        @memset(pixels, if (i == 0) @as(u32, 0xff0000ff) else 0xff00ff00);
+        cell.plots[0] = .{ .width = 2, .height = 1, .pixels = pixels };
+    }
+    var worker = Worker{ .allocator = a, .io = std.testing.io };
+    try worker.packPlots(&result);
+    try std.testing.expectEqual(@as(u32, 0xff0000ff), result.atlas.pixels[0]);
+    try std.testing.expectEqual(@as(u32, 0xff00ff00), result.atlas.pixels[4]);
+    try std.testing.expectEqual(@as(u32, 0), current.plots[0].atlas_y);
+    try std.testing.expectEqual(@as(u32, 2), previous.plots[0].atlas_y);
 }

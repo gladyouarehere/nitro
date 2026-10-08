@@ -3,6 +3,7 @@
 const std = @import("std");
 const codec = @import("notebook.zig");
 const outputs = @import("notebook_view.zig");
+const lens = @import("notebook_lens.zig");
 const ui = @import("../ui/batcher.zig");
 const outline = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
@@ -24,6 +25,11 @@ pub const Cell = struct {
     identity: u64 = 0,
     owned: bool = false,
     output: ?usize = null,
+    cached: ?usize = null,
+    experiment_top: f32 = 0,
+    lens_top: f32 = 0,
+    lens_height: f32 = 0,
+    lens_count: usize = 0,
     top: f32 = 0,
     source_top: f32 = 0,
     source_height: f32 = 0,
@@ -40,6 +46,11 @@ pub const Action = union(enum) {
     insert_markdown,
     clear,
     run: usize,
+    through: usize,
+    pin: usize,
+    unpin: usize,
+    restore: usize,
+    inspect: struct { cell: usize, object: ?usize },
     edit: usize,
     select: usize,
 };
@@ -62,7 +73,9 @@ pub const Model = struct {
     last_buffer: u64 = 0,
     last_pending: ?usize = null,
     generation: u64 = 0,
-    geometry_key: ?[12]u64 = null,
+    lens_cell: ?usize = null,
+    lens_object: usize = 0,
+    geometry_key: ?[14]u64 = null,
 
     pub fn toolbarHeight(self: *const Model) f32 {
         return self.row * (if (self.rect.w < self.row * 22) @as(f32, 3.7) else 2.5);
@@ -80,7 +93,7 @@ pub const Model = struct {
     pub fn rebuild(self: *Model, lines: []const []const u8, visible_lines: usize, rect: ui.Rect, row: f32, result: ?*const outputs.Result, edit_cell: ?usize, cursor_line: usize, buffer_id: u64) void {
         self.rect = rect;
         self.row = row;
-        const key = [12]u64{ buffer_id, self.generation, visible_lines, @as(u32, @bitCast(rect.x)), @as(u32, @bitCast(rect.y)), @as(u32, @bitCast(rect.w)), @as(u32, @bitCast(rect.h)), @as(u32, @bitCast(row)), if (result) |cache| cache.generation +% 1 else 0, if (result) |cache| cache.revision else 0, edit_cell orelse std.math.maxInt(u64), cursor_line };
+        const key = [14]u64{ buffer_id, self.generation, visible_lines, @as(u32, @bitCast(rect.x)), @as(u32, @bitCast(rect.y)), @as(u32, @bitCast(rect.w)), @as(u32, @bitCast(rect.h)), @as(u32, @bitCast(row)), if (result) |cache| cache.generation +% 1 else 0, if (result) |cache| cache.revision else 0, edit_cell orelse std.math.maxInt(u64), cursor_line, self.lens_cell orelse std.math.maxInt(u64), self.lens_object };
         if (self.geometry_key) |previous| if (std.mem.eql(u64, &key, &previous)) return;
         self.geometry_key = key;
         self.count = 0;
@@ -97,6 +110,7 @@ pub const Model = struct {
             if (candidate != null and (lex.quote == 0 or owned)) {
                 if (self.count == max_cells) {
                     self.overflow = true;
+                    self.cells[self.count - 1].end = i;
                     break;
                 }
                 if (self.count != 0) self.cells[self.count - 1].end = i;
@@ -136,6 +150,7 @@ pub const Model = struct {
                 }
                 if (match) |k| {
                     cache_index = k + 1;
+                    cell.cached = k;
                     if (cache.cells[k].source_hash == source_hash) cell.output = k;
                 }
             }
@@ -146,16 +161,22 @@ pub const Model = struct {
             // Keep empty source rows stable while the caret moves. Selection
             // and output springs never resize or reflow the source layout.
             cell.source_height = if (cell.preview) @max(row, cached.?.markdown.?.height) else @as(f32, @floatFromInt(@max(1, cell.end -| cell.body))) * row;
-            cell.output_top = cell.source_top + cell.source_height + row * 0.45;
-            var output_height: f32 = 0;
-            if (cached) |value| if (value.lines.len != 0 or value.plots.len != 0) {
-                output_height = row * 1.45 + @as(f32, @floatFromInt(value.lines.len)) * row;
-                for (value.plots) |plot| if (plot.width != 0) {
-                    output_height += self.plotWidth(plot) * @as(f32, @floatFromInt(plot.height)) / @as(f32, @floatFromInt(plot.width)) + row * 0.4;
-                };
-                output_height += row * 0.45;
+            cell.experiment_top = cell.source_top + cell.source_height + row * 0.25;
+            cell.output_top = cell.experiment_top + (if (cell.kind == .code) row * 1.2 else row * 0.2);
+            const baseline = if (cell.cached) |k| result.?.cells[k].baseline else null;
+            const split = baseline != null and self.textWidth() >= row * 20;
+            const output_width = if (split) (self.textWidth() - row * 0.6) / 2 else self.textWidth();
+            var output_height = if (cached) |value| outputHeight(value, output_width, row) else @as(f32, 0);
+            if (baseline) |previous| {
+                const previous_height = @max(row * 2.6, outputHeight(previous.*, output_width, row));
+                output_height = if (split) @max(@max(row * 2.6, output_height), previous_height) else @max(row * 2.6, output_height) + previous_height + row * 0.4;
+            }
+            cell.lens_top = cell.output_top + output_height + row * 0.25;
+            if (cached) |value| if (value.lens) |*snapshot| {
+                cell.lens_count = snapshot.objects.len;
+                cell.lens_height = lens.height(snapshot, if (self.lens_cell == index) self.lens_object else null, self.textWidth(), row);
             };
-            cell.height = cell.output_top - y + output_height + row * 0.55;
+            cell.height = cell.lens_top - y + cell.lens_height + row * 0.55;
             y += cell.height + row * 0.7;
         }
         self.height = @max(y + row, row * 5);
@@ -189,7 +210,9 @@ pub const Model = struct {
     }
     pub fn fingerprint(self: *const Model) u64 {
         const values = [_]f32{ self.selection_y.value, self.selection_h.value, self.activity.value, self.arrival.value, @floatFromInt(self.selected), self.height };
-        return std.hash.Wyhash.hash(@intFromBool(self.enabled), std.mem.asBytes(&values));
+        const lens_state = [_]u64{ self.lens_cell orelse std.math.maxInt(u64), self.lens_object };
+        const seed = std.hash.Wyhash.hash(@intFromBool(self.enabled), std.mem.asBytes(&lens_state));
+        return std.hash.Wyhash.hash(seed, std.mem.asBytes(&values));
     }
     pub fn cellAtLine(self: *const Model, line: usize) ?usize {
         if (self.count == 0) return null;
@@ -248,6 +271,11 @@ pub const Model = struct {
         const w = @min(self.row * 4.1, (available - @as(f32, @floatFromInt(columns - 1)) * gap) / @as(f32, @floatFromInt(columns)));
         return .{ .x = self.rect.x + gap + @as(f32, @floatFromInt(index % columns)) * (w + gap), .y = self.rect.y + self.row * (0.2 + @as(f32, @floatFromInt(index / columns)) * 1.2), .w = @max(1, w), .h = self.row * 1.05 };
     }
+    pub fn experimentButton(self: *const Model, cell: Cell, index: usize, scroll: f32) ui.Rect {
+        const available = self.textWidth();
+        const w = @min(self.row * 4.6, (available - self.row * 0.6) / 4);
+        return .{ .x = self.textLeft() + @as(f32, @floatFromInt(index)) * (w + self.row * 0.2), .y = self.bodyRect().y + cell.experiment_top - scroll, .w = @max(1, w), .h = self.row };
+    }
     pub fn actionAt(self: *const Model, x: f32, y: f32, scroll: f32) Action {
         if (!contains(self.rect, x, y)) return .none;
         if (y < self.bodyRect().y) {
@@ -263,6 +291,23 @@ pub const Model = struct {
         }
         const local = y - self.bodyRect().y + scroll;
         for (self.cells[0..self.count], 0..) |cell, i| {
+            if (cell.kind == .code and local >= cell.experiment_top and local < cell.output_top) {
+                for (0..4) |j| if (contains(self.experimentButton(cell, j, scroll), x, y)) return switch (j) {
+                    0 => .{ .through = i },
+                    1 => .{ .pin = i },
+                    2 => .{ .restore = i },
+                    else => .{ .unpin = i },
+                };
+            }
+            if (cell.lens_height > 0 and local >= cell.lens_top and local < cell.lens_top + cell.lens_height) {
+                const offset = local - cell.lens_top;
+                if (offset < self.row * 1.5) return .{ .inspect = .{ .cell = i, .object = if (self.lens_cell == i) null else 0 } };
+                if (self.lens_cell == i) {
+                    const object: usize = @intFromFloat(@floor(@max(0, offset - self.row * 1.6) / (self.row * 0.95)));
+                    if (object < cell.lens_count) return .{ .inspect = .{ .cell = i, .object = object } };
+                }
+                return .{ .select = i };
+            }
             if (local >= cell.top and local < cell.source_top) {
                 if (x < self.textLeft() and cell.kind == .code) return .{ .run = i };
                 if (cell.kind == .markdown) return .{ .edit = i };
@@ -344,38 +389,90 @@ pub fn draw(model: *const Model, arena: std.mem.Allocator, batch: *ui.Batcher, f
             markdown.draw(batch, m, .{ .x = model.textLeft() - 24, .y = source_y, .w = model.textWidth() + 24, .h = cell.source_height }, 0);
             batch.popScissor();
         }
-        if (value) |output| if (output.lines.len != 0 or output.plots.len != 0) {
-            const alpha = if (model.arrival_cell == index) model.arrival.value else @as(f32, 1);
-            const y = rect.y + cell.output_top - scroll;
-            const h = cell.height - (cell.output_top - cell.top) - model.row * 0.4;
-            batch.quad(.{ .x = r.x + 1, .y = y, .w = @max(0, r.w - 2), .h = h }, if (output.failed) .{ 39, 26, 34, 255 } else .{ 19, 25, 33, 255 });
-            batch.quad(.{ .x = model.textLeft(), .y = y, .w = model.textWidth(), .h = 1 }, .{ 44, 55, 70, 255 });
-            font.setPixelHeight(size * 0.72);
-            try text(arena, batch, font, if (output.failed) "TRACEBACK" else if (output.truncated) "OUTPUT  ·  preview limited" else "OUTPUT", model.textLeft(), y + model.row, colorAlpha(if (output.failed) red else muted, alpha));
+        const cached = if (cell.cached) |k| result.?.cells[k] else null;
+        const baseline = if (cached) |c| c.baseline else null;
+        if (cell.kind == .code) {
+            const labels = [_][]const u8{ "Run through", if (baseline != null) "Update pin" else "Pin baseline", "Restore source", "Unpin" };
+            font.setPixelHeight(size * 0.66);
+            for (labels, 0..) |label_text, i| {
+                const control = model.experimentButton(cell, i, scroll);
+                const clip = lens.intersect(control, rect);
+                if (clip.w <= 0 or clip.h <= 0) continue;
+                style.rounded(batch, control, .{ 31, 42, 54, 255 });
+                batch.pushScissor(clip);
+                const compact = [_][]const u8{ "Run to", "Pin", "Restore", "Unpin" };
+                var label_width: f32 = 0;
+                for (label_text) |cp| label_width += (try font.glyph(cp)).advance;
+                try text(arena, batch, font, if (label_width + model.row * 0.44 > control.w) compact[i] else label_text, control.x + model.row * 0.22, control.y + model.row * 0.71, if (i >= 2 and baseline == null) .{ 76, 91, 108, 255 } else if (i == 1) .{ 173, 161, 227, 255 } else muted);
+                batch.popScissor();
+            }
+            if (value) |v| {
+                const x = model.experimentButton(cell, 3, scroll).x + model.experimentButton(cell, 3, scroll).w + model.row * 0.4;
+                var info: [96]u8 = undefined;
+                const provenance = if (v.upstream_changed) "Upstream edited" else if (v.duration_ms) |d| std.fmt.bufPrint(&info, "Recorded · {d}ms", .{d}) catch "Recorded" else "";
+                if (x + @as(f32, @floatFromInt(provenance.len)) * size * 0.42 < r.x + r.w) try text(arena, batch, font, provenance, x, rect.y + cell.experiment_top - scroll + model.row * 0.71, if (v.upstream_changed) .{ 232, 185, 113, 255 } else muted);
+            }
             font.setPixelHeight(size);
-            const output_y = y + model.row * 1.45 + (1 - alpha) * 6;
-            batch.pushScissor(.{ .x = model.textLeft(), .y = @max(rect.y, y), .w = model.textWidth(), .h = @max(0, @min(y + h, rect.y + rect.h) - @max(rect.y, y)) });
-            const first_row: usize = @min(output.lines.len, @as(usize, @intFromFloat(@floor(@max(0, rect.y - output_y - model.row) / model.row))));
-            const last_row: usize = @min(output.lines.len, first_row + @as(usize, @intFromFloat(@ceil(rect.h / model.row))) + 3);
-            for (output.lines[first_row..last_row], first_row..) |line, row| {
-                const line_y = output_y + @as(f32, @floatFromInt(row)) * model.row;
-                if (line_y + model.row < rect.y or line_y >= rect.y + rect.h) continue;
-                try text(arena, batch, font, output.text[line.start..line.end], model.textLeft(), line_y + size * 1.1, colorAlpha(if (output.failed) red else ink, alpha));
-            }
-            var image_y = output_y + @as(f32, @floatFromInt(output.lines.len)) * model.row;
-            for (output.plots) |plot| {
-                if (plot.width == 0) continue;
-                const w = model.plotWidth(plot);
-                const image_h = w * @as(f32, @floatFromInt(plot.height)) / @as(f32, @floatFromInt(plot.width));
-                if (image_y + image_h >= rect.y and image_y < rect.y + rect.h) {
-                    result.?.drawPlot(batch, plot, .{ .x = model.textLeft(), .y = image_y, .w = w, .h = image_h });
-                }
-                image_y += image_h + model.row * 0.4;
-            }
-            batch.popScissor();
+        }
+        const output_y = rect.y + cell.output_top - scroll;
+        const split = baseline != null and model.textWidth() >= model.row * 20;
+        const output_width = if (split) (model.textWidth() - model.row * 0.6) / 2 else model.textWidth();
+        const current_height = if (value) |v| outputHeight(v, output_width, model.row) else @as(f32, 0);
+        if (baseline) |previous| {
+            const previous_height = @max(model.row * 2.6, outputHeight(previous.*, output_width, model.row));
+            const panel_height = if (split) @max(@max(model.row * 2.6, current_height), previous_height) else @max(model.row * 2.6, current_height);
+            try drawOutput(arena, batch, font, result.?, value, previous, .{ .x = model.textLeft(), .y = output_y, .w = output_width, .h = panel_height }, rect, model.row, size, "CURRENT", if (model.arrival_cell == index) model.arrival.value else 1);
+            try drawOutput(arena, batch, font, result.?, previous.*, if (value) |*v| v else null, .{ .x = if (split) model.textLeft() + output_width + model.row * 0.6 else model.textLeft(), .y = if (split) output_y else output_y + panel_height + model.row * 0.4, .w = output_width, .h = if (split) panel_height else previous_height }, rect, model.row, size, "BASELINE", 1);
+        } else if (value) |output| if (current_height > 0) {
+            try drawOutput(arena, batch, font, result.?, output, null, .{ .x = model.textLeft(), .y = output_y, .w = output_width, .h = current_height }, rect, model.row, size, if (output.failed) "TRACEBACK" else "OUTPUT", if (model.arrival_cell == index) model.arrival.value else 1);
+        };
+        if (value) |v| if (v.lens) |*snapshot| {
+            try lens.draw(snapshot, if (baseline) |b| if (b.lens) |*l| l else null else null, if (model.lens_cell == index) model.lens_object else null, arena, batch, font, .{ .x = model.textLeft(), .y = rect.y + cell.lens_top - scroll, .w = model.textWidth(), .h = cell.lens_height }, model.row, size);
         };
     }
     if (model.count != 0 and focused) style.rounded(batch, .{ .x = model.card_x - model.row * 0.25, .y = rect.y + model.selection_y.value - scroll + model.row * 0.25, .w = @max(2, model.row * 0.1), .h = @max(0, model.selection_h.value - model.row * 0.5) }, style.accent);
+}
+
+fn outputHeight(value: outputs.Cell, width: f32, row: f32) f32 {
+    if (value.lines.len == 0 and value.plots.len == 0) return 0;
+    var h = row * (1.8 + @as(f32, @floatFromInt(value.lines.len)));
+    for (value.plots) |plot| if (plot.width != 0) {
+        h += @min(width, @as(f32, @floatFromInt(plot.width))) * @as(f32, @floatFromInt(plot.height)) / @as(f32, @floatFromInt(plot.width)) + row * 0.4;
+    };
+    return h;
+}
+fn drawOutput(arena: std.mem.Allocator, batch: *ui.Batcher, font: *outline.Font, result: *const outputs.Result, value: ?outputs.Cell, other: ?*const outputs.Cell, r: ui.Rect, viewport: ui.Rect, row: f32, size: f32, heading: []const u8, alpha: f32) !void {
+    if (r.y + r.h < viewport.y or r.y >= viewport.y + viewport.h) return;
+    const top = @max(viewport.y, r.y);
+    const bottom = @min(viewport.y + viewport.h, r.y + r.h);
+    batch.pushScissor(.{ .x = r.x, .y = top, .w = r.w, .h = @max(0, bottom - top) });
+    defer batch.popScissor();
+    batch.quad(r, if (std.mem.eql(u8, heading, "BASELINE")) .{ 29, 26, 43, 255 } else .{ 18, 27, 35, 255 });
+    font.setPixelHeight(size * 0.65);
+    var label: [128]u8 = undefined;
+    const title = if (value) |v| if (v.duration_ms) |d| std.fmt.bufPrint(&label, "{s} · {d}ms", .{ heading, d }) catch heading else heading else heading;
+    try text(arena, batch, font, title, r.x + row * 0.2, r.y + row, colorAlpha(if (std.mem.eql(u8, heading, "BASELINE")) .{ 173, 161, 227, 255 } else muted, alpha));
+    font.setPixelHeight(size * (if (other != null) @as(f32, 0.83) else 1));
+    defer font.setPixelHeight(size);
+    const output = value orelse {
+        try text(arena, batch, font, "Run to compare", r.x + row * 0.2, r.y + row * 2.2, muted);
+        return;
+    };
+    const output_y = r.y + row * 1.45 + (1 - alpha) * 6;
+    const first: usize = @min(output.lines.len, @as(usize, @intFromFloat(@floor(@max(0, viewport.y - output_y - row) / row))));
+    const last = @min(output.lines.len, first + @as(usize, @intFromFloat(@ceil(viewport.h / row))) + 3);
+    for (output.lines[first..last], first..) |line, i| {
+        const changed = if (other) |old| i >= old.lines.len or !std.mem.eql(u8, output.text[line.start..line.end], old.text[old.lines[i].start..old.lines[i].end]) else false;
+        try text(arena, batch, font, output.text[line.start..line.end], r.x + row * 0.2, output_y + @as(f32, @floatFromInt(i)) * row + size, colorAlpha(if (output.failed) red else if (changed) .{ 142, 220, 185, 255 } else ink, alpha));
+    }
+    var y = output_y + @as(f32, @floatFromInt(output.lines.len)) * row;
+    for (output.plots) |plot| {
+        if (plot.width == 0) continue;
+        const w = @min(r.w, @as(f32, @floatFromInt(plot.width)));
+        const h = w * @as(f32, @floatFromInt(plot.height)) / @as(f32, @floatFromInt(plot.width));
+        if (y + h >= viewport.y and y < viewport.y + viewport.h) result.drawPlot(batch, plot, .{ .x = r.x, .y = y, .w = w, .h = h });
+        y += h + row * 0.4;
+    }
 }
 
 pub fn drawToolbar(model: *const Model, arena: std.mem.Allocator, batch: *ui.Batcher, font: *outline.Font, size: f32, busy: bool, started: bool, interpreter: []const u8) !void {
@@ -397,9 +494,9 @@ pub fn drawToolbar(model: *const Model, arena: std.mem.Allocator, batch: *ui.Bat
     style.rounded(batch, .{ .x = r.x + model.row * 0.45, .y = y - size * 0.4, .w = size * 0.28, .h = size * 0.28 }, if (busy) style.accent else if (started) green else muted);
     var status: [512]u8 = undefined;
     const kernel = if (r.w < model.row * 22)
-        std.fmt.bufPrint(&status, "{s} · {d} cells", .{ if (busy) "Running" else if (started) "Ready" else "Not started", model.count }) catch "Notebook"
+        std.fmt.bufPrint(&status, "{s} · {d} {s}", .{ if (busy) "Running" else if (started) "Ready" else "Not started", model.count, if (model.count == 1) "cell" else "cells" }) catch "Notebook"
     else
-        std.fmt.bufPrint(&status, "{s} · {s} · {d} cells", .{ if (busy) "Running" else if (started) "Kernel ready" else "Kernel not started", std.fs.path.basename(interpreter), model.count }) catch "Notebook";
+        std.fmt.bufPrint(&status, "{s} · {s} · {d} {s}", .{ if (busy) "Running" else if (started) "Kernel ready" else "Kernel not started", std.fs.path.basename(interpreter), model.count, if (model.count == 1) "cell" else "cells" }) catch "Notebook";
     try text(arena, batch, font, kernel, r.x + model.row * 0.9, y, muted);
     if (r.w > model.row * 34) try text(arena, batch, font, "Ctrl+Enter  run    Shift+Enter  next", r.x + r.w - model.row * 15.5, y, muted);
     if (model.overflow) try text(arena, batch, font, "Notebook exceeds 4096 visual cells; export Python to view all cells", r.x + model.row, y, red);
@@ -473,6 +570,16 @@ pub fn routeInput(model: *const Model, editor: *@import("state.zig").EditorState
         return true;
     }
     return false;
+}
+
+test "equal-height data lens selections invalidate idle rendering" {
+    var model = Model{ .enabled = true, .lens_cell = 0 };
+    const first = model.fingerprint();
+    model.lens_object = 1;
+    try std.testing.expect(first != model.fingerprint());
+    const second = model.fingerprint();
+    model.lens_cell = 1;
+    try std.testing.expect(second != model.fingerprint());
 }
 
 test "cell editing protects hidden boundaries and arrow navigation skips them" {

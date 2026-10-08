@@ -4,7 +4,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const spsc = @import("../core/spsc.zig");
 const lsp = @import("../lsp/client.zig");
-const script = @embedFile("notebook_kernel.py");
+const script = @embedFile("notebook_lens.py") ++ "\n" ++ @embedFile("notebook_kernel.py");
 pub const max_request_bytes = 2 * 1024 * 1024;
 pub const max_event_bytes = 24 * 1024 * 1024;
 pub const Tag = struct { buffer_id: u64 = 0, version: u64 = 0, cell_id: u64 = 0 };
@@ -15,6 +15,7 @@ pub const Event = struct {
     session: u64 = 1,
     tag: Tag = .{},
     execution_count: ?i64 = null,
+    duration_ms: u64 = 0,
     outputs_json: []u8,
     text: []u8,
     ok: bool = false,
@@ -279,6 +280,7 @@ pub fn parseEvent(allocator: Allocator, line: []const u8) !Event {
         if (ok == .bool) event.ok = ok.bool;
     }
     event.execution_count = getSigned(root, "execution_count");
+    event.duration_ms = getUnsigned(root, "duration_ms") orelse 0;
     if (root.object.get("tag")) |tag| {
         event.tag = .{ .buffer_id = getUnsigned(tag, "buffer_id") orelse 0, .version = getUnsigned(tag, "version") orelse 0, .cell_id = getUnsigned(tag, "cell_id") orelse 0 };
     }
