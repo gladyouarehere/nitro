@@ -8,9 +8,8 @@
 #
 #   vulkan-icd-loader    runtime: the editor dlopens libvulkan.so.1; the GPU
 #                        driver package pulls this in automatically
-#   ttf-dejavu           src/editor/run.zig default font_path is
-#                        /usr/share/fonts/TTF/DejaVuSans.ttf; the text/outline
-#                        and text/shape tests skip without it
+#   ttf-dejavu           reference face for historical outline/shape tests;
+#                        editor runtime embeds JetBrains Mono Nerd Font
 #   <vendor ICD>         a Vulkan driver, or the editor finds no device at all
 #   glslang              AGENTS.md shader regen (glslangValidator -> pinned .spv)
 #   vulkan-validation-layers  the debug renderer picks the layer up automatically
@@ -22,7 +21,7 @@
 #
 # Language servers, formatters, evaluator runtimes, and the dynamic grammars
 # used by the shipped language table are part of the default editor install.
-# The editor's C/Python/Scheme/Clojure grammars remain vendored; the system
+# The editor's C/C++/Python/Scheme/Clojure grammars remain vendored; the system
 # tree-sitter packages provide version-matched grammars and highlight queries
 # for the other shipped syntax entries.
 # The base-devel meta-package is not required. Clang and Make are explicit

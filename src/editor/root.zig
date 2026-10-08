@@ -33,6 +33,7 @@ pub const notebook_cli = @import("notebook_cli.zig");
 pub const notebook_lsp = @import("notebook_lsp.zig");
 
 pub const panes = @import("panes.zig");
+pub const ui_preferences = @import("ui_preferences.zig");
 pub const file_tree = @import("file_tree.zig");
 pub const terminal = @import("terminal.zig");
 pub const terminal_runtime_windows = @import("terminal_runtime_windows.zig");
@@ -69,6 +70,7 @@ test {
     _ = notebook_cli;
     _ = notebook_lsp;
     _ = panes;
+    _ = ui_preferences;
     _ = file_tree;
     _ = terminal;
     _ = terminal_runtime_windows;

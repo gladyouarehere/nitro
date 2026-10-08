@@ -172,7 +172,7 @@ vulkan_icds() {
   printf '%s\n' "${paths[@]}"
 }
 info 'verifying prerequisites'
-probe 'default monospace font' font_path
+probe 'reference monospace test font' font_path
 probe 'Vulkan loader' sh -c '/sbin/ldconfig -p | grep "libvulkan.so.1"'
 probe 'Vulkan ICD' vulkan_icds
 probe 'validation layer' test -r /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json

@@ -5,7 +5,7 @@ editor.language("c", {
   grammar = "builtin:c",
 })
 editor.language("cpp", {
-  extensions = { ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx" },
+  extensions = { ".C", ".H", ".cc", ".cpp", ".cxx", ".c++", ".hpp", ".hh", ".hxx", ".h++", ".cppm", ".ixx", ".ipp", ".tpp", ".inl" },
   server = { "clangd" },
-  -- A proper C++ grammar can be supplied by a local package.
+  grammar = "builtin:cpp",
 })

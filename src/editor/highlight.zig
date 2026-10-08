@@ -49,6 +49,7 @@ const ts = @cImport({
 /// vendor/tree-sitter-scheme, vendor/tree-sitter-clojure, see vendor/VENDOR.md);
 /// linked statically into the editor binary.
 extern fn tree_sitter_c() ?*const ts.TSLanguage;
+extern fn tree_sitter_cpp() ?*const ts.TSLanguage;
 extern fn tree_sitter_python() ?*const ts.TSLanguage;
 extern fn tree_sitter_scheme() ?*const ts.TSLanguage;
 extern fn tree_sitter_clojure() ?*const ts.TSLanguage;
@@ -72,7 +73,8 @@ pub const Grammar = struct {
     builtin: Builtin = .c,
 };
 
-pub const Builtin = enum { c, python, scheme, clojure };
+pub const Builtin = enum { c, cpp, python, scheme, clojure };
+pub const cpp_highlights = @embedFile("../extensions/c/highlights.scm") ++ "\n" ++ @embedFile("../extensions/c/cpp-highlights.scm");
 
 /// Maps standard tree-sitter highlight capture families to nitro's compact
 /// token palette. Qualifiers such as `@keyword.return` and
@@ -265,7 +267,7 @@ pub const Highlighter = struct {
         errdefer ts.ts_parser_delete(self.parser);
         errdefer if (@import("builtin").os.tag != .windows) if (self.library) |*lib| lib.close();
         const language = if (grammar.library) |path| blk: {
-            // Zig 0.16's std.DynLib has no Windows backend. The four shipped
+            // Zig 0.16's std.DynLib has no Windows backend. The shipped
             // grammars below remain native built-ins on every platform; only
             // user-supplied dynamic grammar packages are unavailable here.
             if (@import("builtin").os.tag == .windows) return error.LanguageMissing;
@@ -275,6 +277,7 @@ pub const Highlighter = struct {
             break :blk entry() orelse return error.LanguageMissing;
         } else switch (grammar.builtin) {
             .c => tree_sitter_c() orelse return error.LanguageMissing,
+            .cpp => tree_sitter_cpp() orelse return error.LanguageMissing,
             .python => tree_sitter_python() orelse return error.LanguageMissing,
             .scheme => tree_sitter_scheme() orelse return error.LanguageMissing,
             .clojure => tree_sitter_clojure() orelse return error.LanguageMissing,
@@ -964,6 +967,24 @@ test "highlights a fixed C snippet" {
     // Identifiers with no capture stay unpainted.
     try expectUnpainted(tokens, offsetOf(sample_c, "buf[256]"), "buf".len);
 }
+test "bundled C++ highlights templates lambdas concepts and raw strings" {
+    const source = "#include <vector>\nnamespace demo {\ntemplate<typename T> concept Sized = requires(T x) { x.size(); };\nclass Counter { public: constexpr int value() const { return 42; } };\nauto f = [](int x) { return x + 1; };\nauto text = R\"(raw string)\";\nauto empty = nullptr;\nbool ready = true;\n}\n";
+    var st = state_mod.EditorState.init(testing.allocator);
+    defer st.deinit();
+    try st.insertText(source);
+    const h = try Highlighter.createGrammar(testing.allocator, false, .{ .builtin = .cpp, .query = cpp_highlights });
+    defer h.destroy();
+    try seedSync(h, &st, source);
+    const tokens = h.tokens() orelse return error.NoTokens;
+    for ([_][]const u8{ "namespace", "template", "typename", "concept", "requires", "class", "public", "constexpr", "return" }) |keyword| try expectSpan(tokens, offsetOf(source, keyword), keyword.len, .keyword);
+    try expectSpan(tokens, offsetOf(source, "<vector>"), "<vector>".len, .string);
+    try expectSpan(tokens, offsetOf(source, "R\"(raw string)\""), "R\"(raw string)\"".len, .string);
+    try expectSpan(tokens, offsetOf(source, "42"), 2, .number);
+    try expectSpan(tokens, offsetOf(source, "nullptr"), 7, .constant);
+    try expectSpan(tokens, offsetOf(source, "true"), 4, .constant);
+    try expectSpan(tokens, offsetOf(source, "value"), 5, .function);
+}
+
 test "highlights a fixed Python snippet without system packages" {
     const source =
         \\import math

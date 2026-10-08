@@ -1,5 +1,5 @@
 -- Public extension API v1. The host calls only protected Lua entry points.
-editor = { api_version = 1, settings = { vim = false, caret_blink = true }, _commands = {}, _bindings = {}, _languages = {}, _events = {} }
+editor = { api_version = 1, settings = { caret_blink = true }, _commands = {}, _bindings = {}, _languages = {}, _events = {} }
 -- Data root: XDG on POSIX; %LOCALAPPDATA% on Windows. Lua's package.config
 -- first byte is the platform directory separator, which is the portable way
 -- to tell the two apart.

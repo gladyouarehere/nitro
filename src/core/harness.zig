@@ -103,6 +103,7 @@ pub const InputEvent = union(enum) {
     /// Ctrl+S: explicit save of a file-backed session.
     save,
     font_increase,
+    format_buffer,
     font_decrease,
     font_reset,
     font_increase_all,
@@ -316,6 +317,7 @@ pub const Harness = struct {
             .chat_request,
             .modal_visual_block,
             .save,
+            .format_buffer,
             .font_increase,
             .font_decrease,
             .font_reset,

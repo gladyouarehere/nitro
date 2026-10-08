@@ -211,15 +211,15 @@ to 16 MiB, dimensions to 4096 per edge, pixels to 4 Mi, and intermediate decoder
 allocations to 32 MiB each.
 
 
-## Fonts — required at runtime
+## Fonts — bundled at runtime
 
-Linux resolves the first installed face from JetBrains Mono, DejaVu Sans Mono,
-Liberation Mono, then DejaVu Sans. On Arch, **`ttf-dejavu`** provides the hard
-fallback (`pacman -Qoq` → `ttf-dejavu 2.37+18+g9b5d1b2f-8`). The outline and
-shape fixtures skip their font coverage when DejaVu is absent. Windows resolves
-Consolas first, then Cascadia variants from `C:/Windows/Fonts`; these are
-normal system fonts, so the Windows package does not need to ship another font
-binary.
+Every native binary embeds JetBrains Mono Nerd Font regular TTF from Nerd Fonts
+v3.4.0 (JetBrains Mono 2.304), under the included SIL Open Font License. No
+installed font is required to launch on Linux or Windows. All surfaces and
+graph labels use this face by default; `editor.settings.font_path` or `--font`
+can select a custom TTF. Asset hashes and source URLs are in `vendor/VENDOR.md`.
+Some historical outline/shape comparison fixtures still require Arch's
+`ttf-dejavu` and skip when that reference font is absent.
 
 ## Pin policy
 
@@ -229,7 +229,7 @@ record: sdl3 3.4.14, vulkan-icd-loader 1.4.357, tree-sitter 0.26.9, zig
 0.16.0); a rebuild of this machine or a contributor on a different distro
 re-resolves through the pinned-tarball fallbacks described per section. The
 `vendor/` already hosts the Vulkan-Headers tree and the tree-sitter runtime
-plus C/Python/Scheme/Clojure grammars, all pinned by SHA-256 in
+plus C/C++/Python/Scheme/Clojure grammars, all pinned by SHA-256 in
 `vendor/VENDOR.md`; `stb_truetype` is also vendored. There is no
 package-manager coupling for these compiled dependencies.
 
@@ -253,7 +253,7 @@ display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
 
 Package set and the reason each one is needed:
 
-Editor build requirements: **zig 0.16.0, a font** (`ttf-dejavu`), and the X11
+Editor build requirements: **zig 0.16.0** and the X11
 header packages (`libx11`, `libxext`, `libxcursor`, `libxi`, `libxfixes`,
 `libxrandr`, `libxss`). SDL3, Lua, tree-sitter and stb sources are vendored and
 compiled from `vendor/`. The full provisioner also installs Clang and Make to

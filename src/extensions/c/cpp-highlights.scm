@@ -1,0 +1,20 @@
+; C++-specific captures, composed after the shared C captures. Adapted from
+; tree-sitter-cpp v0.23.4; all namespace names have a type color.
+(namespace_identifier) @type
+(auto) @type
+
+(call_expression function: (qualified_identifier name: (identifier) @function))
+(template_function name: (identifier) @function)
+(template_method name: (field_identifier) @function)
+(function_declarator declarator: (qualified_identifier name: (identifier) @function))
+(function_declarator declarator: (field_identifier) @function)
+
+[
+  "catch" "class" "co_await" "co_return" "co_yield" "constexpr"
+  "constinit" "consteval" "delete" "explicit" "final" "friend" "mutable"
+  "namespace" "noexcept" "new" "override" "private" "protected" "public"
+  "template" "throw" "try" "typename" "using" "concept" "requires" "virtual"
+] @keyword
+
+(raw_string_literal) @string
+[(true) (false)] @constant

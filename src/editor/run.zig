@@ -146,6 +146,7 @@ const streaming_mod = @import("streaming.zig");
 const highlight_mod = @import("highlight.zig");
 const rope_mod = @import("../buffer/rope.zig");
 const persistence_mod = @import("persistence.zig");
+const ui_preferences = @import("ui_preferences.zig");
 const ghost_mod = @import("ghost.zig");
 const state_mod = @import("state.zig");
 const document_mod = @import("document.zig");
@@ -193,6 +194,31 @@ const WorkspaceChrome = struct {
     tree_scroll: surface_scroll.Scroll = .{},
     chat_scroll: surface_scroll.Scroll = .{},
 };
+
+fn restoreWorkspacePreferences(slot: *WorkspaceChrome, saved: ui_preferences.Workspace, base: f32, restore_fonts: bool) void {
+    if (!saved.configured) return;
+    slot.initialized = true;
+    if (restore_fonts) {
+        for (&slot.pane_font_px, saved.font_scale) |*px, scale| px.* = std.math.clamp(base * scale, min_font_px, max_font_px);
+        slot.chrome_font_px = std.math.clamp(base * saved.chrome_scale, min_font_px, max_font_px);
+    }
+    slot.tree_visible = saved.tree_visible;
+    slot.tree_width_manual = saved.tree_width != null;
+    slot.tree_width_px = saved.tree_width orelse 0;
+}
+
+fn currentUIPreferences(slots: []const WorkspaceChrome, active: usize, tree: *const file_tree_mod.FileTree, tree_width: f32, base: f32, modal: bool, modal_default: bool) ui_preferences.Preferences {
+    var p = ui_preferences.Preferences{ .active_workspace = active, .modal = modal, .modal_default = modal_default };
+    for (slots, &p.workspaces, 0..) |slot, *saved, i| {
+        saved.configured = slot.initialized;
+        if (!slot.initialized) continue;
+        for (slot.pane_font_px, &saved.font_scale) |px, *scale| scale.* = if (px > 0) px / base else 1;
+        saved.chrome_scale = if (slot.chrome_font_px > 0) slot.chrome_font_px / base else 1;
+        saved.tree_visible = if (i == active) tree.isVisible() else slot.tree_visible;
+        saved.tree_width = if (slot.tree_width_manual) (if (i == active) tree_width else slot.tree_width_px) else null;
+    }
+    return p;
+}
 
 const tree_scan_mod = @import("file_tree_scan.zig");
 
@@ -630,6 +656,11 @@ pub const RunOptions = struct {
     text_sharpen: f32 = renderer_mod.default_text_sharpen,
     /// Start in vim-style modal editing by default (also toggled from the palette).
     modal: bool = true,
+    modal_explicit: bool = false,
+    /// Interactive runs remember UI choices. --frames is deterministic unless
+    /// an explicit profile is selected with --ui-state PATH.
+    persist_ui: bool = true,
+    ui_state_path: ?[]const u8 = null,
     /// Deterministic scripted input, one action per presented frame. Drives
     /// the real key-binding table, so a smoke exercises what a keyboard does.
     script: ?[]const u8 = null,
@@ -637,14 +668,14 @@ pub const RunOptions = struct {
     capture_path: ?[]const u8 = null,
     /// Which presented frame to capture; defaults to the run's last frame.
     capture_frame: ?u64 = null,
-    /// Explicit font. Null means "walk `font_candidates`", which is how a
-    /// default install gets a monospace face without hard-coding one path
-    /// that may not exist on the machine.
+    /// Explicit TTF override. Null uses the configured font_path or the
+    /// bundled JetBrains Mono Nerd Font, independently of system fonts.
     font_path: ?[]const u8 = null,
     font_px: u32 = 20,
     /// Static outline zoom. Geometry remains fractional; no raster atlas is
     /// regenerated because the GPU evaluates the same immutable curves.
     zoom: f32 = 1.0,
+    zoom_explicit: bool = false,
     /// HDR swapchain request. `on` fails loudly when the surface cannot
     /// provide it, so a verification run cannot pass while presenting SDR.
     hdr: renderer_mod.HdrRequest = .off,
@@ -706,10 +737,11 @@ test "diagnostic cache consumes accepted same-version revisions" {
 pub fn languageIdForPath(path: []const u8) ?[]const u8 {
     const ext_start = std.mem.lastIndexOfScalar(u8, path, '.') orelse return null;
     const ext = path[ext_start + 1 ..];
+    if (std.mem.eql(u8, ext, "C") or std.mem.eql(u8, ext, "H")) return "cpp";
     for ([_][]const u8{ "c", "h" }) |e| {
         if (std.ascii.eqlIgnoreCase(ext, e)) return "c";
     }
-    for ([_][]const u8{ "cpp", "cxx", "cc", "c++", "hpp", "hxx", "hh" }) |e| {
+    for ([_][]const u8{ "cpp", "cxx", "cc", "c++", "hpp", "hxx", "hh", "h++", "cppm", "ixx", "ipp", "tpp", "inl" }) |e| {
         if (std.ascii.eqlIgnoreCase(ext, e)) return "cpp";
     }
     return null;
@@ -1632,31 +1664,6 @@ pub fn tokenColor(kind: highlight_mod.TokenKind) [4]u8 {
 
 pub const font_read_limit: std.Io.Limit = .limited(64 * 1024 * 1024);
 
-/// Default font search, in order. A code editor wants a MONOSPACE face: every
-/// column lines up, and the stems of a face drawn for code are heavier than a
-/// UI sans at the same size, which is most of what "crisp" means at 20px.
-/// DejaVuSans is last only so a machine with none of the others still opens.
-pub const font_candidates: []const []const u8 = if (@import("builtin").os.tag == .windows) &.{
-    "C:/Windows/Fonts/consola.ttf",
-    "C:/Windows/Fonts/CascadiaCode.ttf",
-    "C:/Windows/Fonts/CascadiaMono.ttf",
-    "C:/Windows/Fonts/CascadiaCodePL.ttf",
-    "C:/Windows/Fonts/CascadiaMonoPL.ttf",
-    // Last resort only so a machine with none of the others still fails with
-    // the honest "font not found" error rather than a confusing index.
-    "C:/Windows/Fonts/DejaVuSansMono.ttf",
-} else &.{
-    "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-    "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
-    "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-    "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-};
-
 fn documentControlRect(width: f32, top: f32, font_px: u32, kind: document_mod.Kind) batcher_mod.Rect {
     const em: f32 = @floatFromInt(font_px);
     const w = if (kind == .pdf) em * 14 else em * 5.8;
@@ -1759,24 +1766,9 @@ fn binaryNotice(allocator: std.mem.Allocator, io: std.Io, path: []const u8, form
     );
 }
 
-/// First candidate that exists, so every entry point (editor, headless
-/// demos) picks the same face. Falls back to the last candidate so the error
-/// a caller sees is the honest "that font is not installed".
-pub fn resolveFontPath(io: std.Io) []const u8 {
-    for (font_candidates) |path| {
-        std.Io.Dir.cwd().access(io, path, .{}) catch continue;
-        return path;
-    }
-    return font_candidates[font_candidates.len - 1];
-}
-
-/// Reads the configured font, or the resolved default.
+/// Reads the configured TTF or the bundled JetBrains Mono Nerd Font.
 fn readFont(allocator: std.mem.Allocator, io: std.Io, configured: ?[]const u8) ![]u8 {
-    const path = configured orelse resolveFontPath(io);
-    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, font_read_limit) catch |err| switch (err) {
-        error.FileNotFound => error.FontNotFound,
-        else => err,
-    };
+    return @import("../text/default_font.zig").read(allocator, io, configured);
 }
 /// Read limit for `--file` seeding.
 pub const source_read_limit: std.Io.Limit = .limited(16 * 1024 * 1024);
@@ -3734,6 +3726,8 @@ fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extension
         if (language.grammar) |grammar| {
             const builtin: ?highlight_mod.Builtin = if (std.mem.eql(u8, grammar, "builtin:c"))
                 .c
+            else if (std.mem.eql(u8, grammar, "builtin:cpp"))
+                .cpp
             else if (std.mem.eql(u8, grammar, "builtin:python"))
                 .python
             else if (std.mem.eql(u8, grammar, "builtin:scheme"))
@@ -3748,6 +3742,8 @@ fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extension
                 language.query
             else if (builtin == .c)
                 @embedFile("../extensions/c/highlights.scm")
+            else if (builtin == .cpp)
+                highlight_mod.cpp_highlights
             else if (builtin == .python)
                 @embedFile("../extensions/python/highlights.scm")
             else if (builtin == .scheme)
@@ -4798,6 +4794,7 @@ fn terminalGlobalEvent(event: harness_mod.InputEvent) bool {
         .palette,
         .quit,
         .toggle_modal,
+        .format_buffer,
         .file_tree_toggle,
         .tree_create_file,
         .tree_create_directory,
@@ -5118,9 +5115,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     if (extensions.font_size) |size| {
         if (options.font_px == (RunOptions{}).font_px) options.font_px = size;
     }
+    if (options.font_path == null) options.font_path = extensions.font_path;
     if (extensions.text_sharpen) |sharpen| {
         if (options.text_sharpen == (RunOptions{}).text_sharpen) options.text_sharpen = sharpen;
     }
+    var preferences: ?*ui_preferences.Store = null;
+    if (options.persist_ui and (options.max_frames == null or options.ui_state_path != null)) {
+        const path = if (options.ui_state_path) |path| try allocator.dupe(u8, path) else try ui_preferences.defaultPath(allocator);
+        defer allocator.free(path);
+        preferences = ui_preferences.Store.create(allocator, io, path) catch |err| blk: {
+            std.debug.print("nitro: UI preferences unavailable: {s}\n", .{@errorName(err)});
+            break :blk null;
+        };
+    }
+    defer if (preferences) |store| store.destroy();
     // -- long-lived setup --------------------------------------------------
     var platform = try platform_mod.Platform.init(allocator, options.window_size);
     defer platform.deinit();
@@ -5254,7 +5262,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         .tree_width_px = file_tree_width_px,
     };
     var active_workspace: usize = 0;
-    var chrome_layout_font_px = chromeLayoutFontPx(&workspace_slots[0], initial_font_px);
+    if (preferences) |store| {
+        for (&workspace_slots, store.loaded.workspaces) |*slot, saved| restoreWorkspacePreferences(slot, saved, initial_font_px, !options.zoom_explicit);
+        active_workspace = store.loaded.active_workspace;
+        if (!workspace_slots[active_workspace].initialized) workspace_slots[active_workspace] = workspace_slots[0];
+        pane_tree = try workspace_layouts.switchTo(active_workspace);
+        const slot = workspace_slots[active_workspace];
+        file_tree.setVisible(slot.tree_visible);
+        file_tree_width_px = if (slot.tree_width_px > 0) slot.tree_width_px else file_tree_width_px;
+    }
+    var chrome_layout_font_px = chromeLayoutFontPx(&workspace_slots[active_workspace], initial_font_px);
     var project_context = try project_context_mod.ProjectContext.init(allocator, project_root, .{});
     defer project_context.deinit();
     var context_scan = project_context.beginScan();
@@ -5340,7 +5357,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     );
     defer python_modules.deinit();
     var python_modules_observed_ready = false;
-    font.setPixelHeight(paneFontPx(&workspace_slots[0], .editor, initial_font_px));
+    font.setPixelHeight(paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px));
     try renderer.uploadOutlines(font.curves);
 
     var h = harness_mod.Harness.init(allocator);
@@ -5422,7 +5439,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var quit_command = false;
     var modal = modal_mod.Modal.init(allocator);
     defer modal.deinit();
-    modal.enabled = options.modal or extensions.vim;
+    const modal_default = if (extensions.vim_configured) extensions.vim else options.modal;
+    modal.enabled = if (options.modal_explicit) options.modal else modal_default;
+    if (!options.modal_explicit) if (preferences) |store| {
+        if (store.loaded.modal_default == modal_default) if (store.loaded.modal) |enabled| {
+            modal.enabled = enabled;
+        };
+    };
     // What the view highlights. Recomputed after every modal key from the
     // same text the engine saw, so the highlight is byte-for-byte the range
     // an operator would consume — a selection that draws one span and deletes
@@ -8684,6 +8707,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 },
                 .edit_request => edit_requested = true,
                 .save => save_requested = true,
+                .format_buffer => {
+                    if (open_path) |path| {
+                        if (read_only) {
+                            status_message = "this document is read-only";
+                        } else {
+                            status_message = switch (formatBeforeSave(allocator, io, &h, path, options.child_environ)) {
+                                .formatted => "buffer formatted — Ctrl+S saves",
+                                .unchanged => "buffer already formatted",
+                                .unsupported => "no formatter configured for this file type",
+                                .unavailable => "formatter unavailable — install clang-format, ruff/black, or rustfmt",
+                                .failed => "formatter failed — buffer retained",
+                            };
+                        }
+                    } else status_message = "open a file to select its formatter";
+                },
                 .quit => quit_command = true,
                 .toggle_modal => {
                     modal.enabled = !modal.enabled;
@@ -8795,6 +8833,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const notebook_row = lineHeight(layout_font_px);
         const notebook_card_width = @max(1, @min(notebook_available - 2 * @min(notebook_row * 0.8, notebook_available * 0.04), notebook_row * 48));
         const notebook_markdown_width = @max(1, notebook_card_width - notebook_row * 2.5) + 24;
+        if (preferences) |store| {
+            store.submit(currentUIPreferences(&workspace_slots, active_workspace, &file_tree, file_tree_width_px, initial_font_px, modal.enabled, modal_default));
+            if (store.failed.swap(false, .acq_rel)) status_message = "UI preferences could not be saved";
+        }
         const notebook_font = paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px);
         const notebook_key = [5]u64{ notebookBufferId(active_tab_slot, open_path), h.editor().history.generation(), notebook_session.live_revision, @as(u32, @bitCast(notebook_markdown_width)), @as(u32, @bitCast(notebook_font)) };
         if (notebook_result) |*result| if (result.buffer_id != notebook_key[0]) {
@@ -14097,7 +14139,9 @@ test "tokenColor maps every kind to a distinct opaque palette entry" {
 
 test "languageIdForPath maps C-family extensions only" {
     try testing.expectEqual(@as(?[]const u8, "c"), languageIdForPath("/tmp/a.c"));
-    try testing.expectEqual(@as(?[]const u8, "c"), languageIdForPath("foo.H"));
+    try testing.expectEqual(@as(?[]const u8, "cpp"), languageIdForPath("foo.H"));
+    try testing.expectEqual(@as(?[]const u8, "cpp"), languageIdForPath("foo.C"));
+    try testing.expectEqual(@as(?[]const u8, "cpp"), languageIdForPath("foo.cppm"));
     try testing.expectEqual(@as(?[]const u8, "cpp"), languageIdForPath("x.cpp"));
     try testing.expectEqual(@as(?[]const u8, "cpp"), languageIdForPath("x.CPP"));
     try testing.expectEqual(@as(?[]const u8, "cpp"), languageIdForPath("x.hpp"));
@@ -14227,6 +14271,27 @@ test "Python typo presentation keeps the primary error and preserves raw diagnos
         item.range.end.line += 2;
     }
     try testing.expect(!pythonDiagnosticCascade(unrelated, diagnostics.items, elsewhere));
+}
+
+test "saved workspace typography restores separately and follows configured base" {
+    var slot: WorkspaceChrome = .{};
+    const saved = ui_preferences.Workspace{ .configured = true, .font_scale = .{ 1.5, 1, 1.25, 0.8 }, .chrome_scale = 1.1, .tree_visible = false, .tree_width = 410 };
+    restoreWorkspacePreferences(&slot, saved, 20, true);
+    try testing.expectEqual([4]f32{ 30, 20, 25, 16 }, slot.pane_font_px);
+    try testing.expectEqual(@as(f32, 22), slot.chrome_font_px);
+    try testing.expect(!slot.tree_visible and slot.tree_width_manual);
+    var tree = file_tree_mod.FileTree.init(testing.allocator);
+    defer tree.deinit();
+    tree.setVisible(false);
+    var slots: [panes_mod.max_workspaces]WorkspaceChrome = @splat(.{});
+    slots[0] = slot;
+    const p = currentUIPreferences(&slots, 0, &tree, 410, 20, false, true);
+    try testing.expectEqual(saved, p.workspaces[0]);
+    restoreWorkspacePreferences(&slot, p.workspaces[0], 24, true);
+    try testing.expectEqual(@as(f32, 36), slot.pane_font_px[0]);
+    var explicit: WorkspaceChrome = .{ .pane_font_px = @splat(40), .chrome_font_px = 40 };
+    restoreWorkspacePreferences(&explicit, saved, 20, false);
+    try testing.expectEqual(@as(f32, 40), explicit.pane_font_px[0]);
 }
 
 test "mouse columns match rendered glyph advances across HiDPI and pane zoom" {

@@ -2,6 +2,36 @@
 
 Pinned by hash per GOAL.md risk #10 ("all C deps pinned by hash").
 
+## JetBrains Mono Nerd Font
+
+- Source: https://github.com/ryanoasis/nerd-fonts
+- Release: `v3.4.0`, JetBrains Mono `2.304`.
+- Archive: https://github.com/ryanoasis/nerd-fonts/releases/download/v3.4.0/JetBrainsMono.tar.xz
+- Archive sha256: `ef552a3e638f25125c6ad4c51176a6adcdce295ab1d2ffacf0db060caf8c1582`.
+- TTF sha256: `0ec29a68b539ece7078fc714cebff0c0accb2f4948f8f7963d9f5e86633b12d9`.
+- Fetched: 2026-10-08. `vendor/fonts/jetbrains-mono-nerd/` retains the original
+  `JetBrainsMonoNerdFont-Regular.ttf`, `OFL.txt` and release `README.md`.
+- License: SIL Open Font License 1.1, as distributed by upstream. The file is
+  unmodified. `font.zig` embeds it behind the `bundled_font` build-module seam;
+  `src/text/default_font.zig` supplies every native surface, graph and CLI stream.
+  This avoids system-font dependencies and source-directory paths at runtime.
+  Builds and the native installer place `JetBrainsMonoNerdFont-OFL.txt` beside
+  the executable; retain that notice when distributing the binaries.
+
+## tree-sitter-cpp
+
+- Source: https://github.com/tree-sitter/tree-sitter-cpp
+- Tag: `v0.23.4`.
+- Archive: https://github.com/tree-sitter/tree-sitter-cpp/releases/download/v0.23.4/tree-sitter-cpp.tar.xz
+- Archive sha256: `4333032439bef29e71c4d7a8d3acb0c4a498dc9d767980419859ed6fbeeeef29`.
+- Parser sha256: `2a35a43b4af6c9f7b69624ac00c2c50808912591450dc79c05dea03ac1bae814`.
+- Scanner sha256: `cf60387d290271f4d2fb558d0569b2b9ef879cb72206a9df5cc73b0b1a4b20ff`.
+- Fetched: 2026-10-08. Vendored `src/parser.c`, `src/scanner.c`, their three
+  `src/tree_sitter/` headers, `queries/highlights.scm` and upstream MIT `LICENSE`.
+- Built statically on Linux and Windows by `build.zig`. Nitro composes its
+  existing C captures with `src/extensions/c/cpp-highlights.scm`, adapted from
+  upstream to the compact palette; C++ syntax does not depend on distro grammars.
+
 ## Vulkan-Headers
 
 - Source URL: https://github.com/KhronosGroup/Vulkan-Headers

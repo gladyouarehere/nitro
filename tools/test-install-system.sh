@@ -13,6 +13,8 @@ bash "$installer" "$fixture/source files/nitro" "$fixture/source files/sidecar" 
 [[ $(readlink -- "$prefix/bin/nitro") == "$prefix/lib/nitro/nitro" ]]
 [[ $(stat -c %a -- "$prefix/lib/nitro/nitro") == 755 ]]
 [[ $(stat -c %a -- "$prefix/lib/nitro/sidecar") == 755 ]]
+[[ $(stat -c %a -- "$prefix/lib/nitro/JetBrainsMonoNerdFont-OFL.txt") == 644 ]]
+cmp -- "$(dirname -- "$installer")/../vendor/fonts/jetbrains-mono-nerd/OFL.txt" "$prefix/lib/nitro/JetBrainsMonoNerdFont-OFL.txt"
 [[ $(stat -c %a -- "$prefix/share/applications/nitro.desktop") == 644 ]]
 
 # An unchanged installation leaves executable inodes untouched.

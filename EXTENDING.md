@@ -1,6 +1,6 @@
 # Extending nitro
 
-Everything configurable lives in one Lua file:
+User-authored configuration lives in one Lua file:
 
 ```
 ~/.config/nitro/init.lua          # your config; loaded at startup if present
@@ -24,9 +24,36 @@ rest of the editor comes up with defaults.
 editor.settings.vim = true          -- modal editing on from the first frame
 editor.settings.caret_blink = false -- keep the caret solid; avoids periodic redraws
 editor.settings.font_size = 18      -- 8..96 (default 20)
+-- Optional custom TTF; the default is the bundled JetBrains Mono Nerd Font.
+editor.settings.font_path = "/absolute/path/to/font.ttf"
 editor.settings.tab_width = 4       -- 1..16 display columns; indentation uses literal tabs
 editor.settings.text_sharpen = 0.4  -- 0..1; --text-sharpen on the command line wins
 ```
+
+Interactive sessions automatically remember each workspace's pane font zoom,
+shared chrome zoom, Explorer width/visibility, selected workspace and modal-mode
+toggle in `~/.config/nitro/ui.json` (`$XDG_CONFIG_HOME/nitro/ui.json`, or
+`%APPDATA%/nitro/ui.json` on Windows). Saves are atomic and happen on a worker;
+pending changes flush on normal exit. Nitro never rewrites `init.lua`.
+Remembered zoom is relative to `font_size`, so changing that base retains your
+pane proportions. Ctrl+0 resets the current pane to the configured base;
+Ctrl+Shift+0 resets the workspace's fonts and chrome. A changed `vim` default
+in `init.lua` supersedes the remembered toggle. An explicit `--vim` or `--zoom`
+also takes precedence at launch. Tabs, status, Explorer, terminal, chat, pickers,
+document/notebook previews and graph labels share the bundled face.
+`--font PATH` overrides `font_path` for a launch. `--no-ui-state` ignores saved
+UI preferences and disables their writes. `--ui-state PATH` selects a separate
+profile. Deterministic `--frames` runs ignore UI preferences unless a profile is
+explicitly selected. Unknown future or malformed profiles are reported and
+left untouched while the editor opens with defaults.
+
+C and C++ highlighting ships in the binary and needs no grammar installation.
+`.c` and `.h` use C; `.C`, `.H`, `.cc`, `.cpp`, `.cxx`, `.c++`, C++ headers,
+`.cppm`, `.ixx`, `.ipp`, `.tpp` and `.inl` use C++. Uppercase suffixes such as
+`.CPP` are recognized. Both use `clangd` for language services and
+`clang-format` on Ctrl+S. M-x **format buffer** formats without saving and is
+undoable. Clang-format discovers project style from the file's path; a missing
+or failing formatter leaves source intact and reports the problem.
 
 ## Commands
 
@@ -149,7 +176,7 @@ editor.language("ruby", {
 | `extensions` | file suffixes this language claims |
 | `tab_width` | 1..16 display columns per tab; defaults to `editor.settings.tab_width` (4) |
 | `server` | the language server argv; omit for no server |
-| `grammar` | path to a tree-sitter grammar shared library, or `"builtin:c"` |
+| `grammar` | path to a tree-sitter grammar shared library, or `"builtin:c"`, `"builtin:cpp"`, `"builtin:python"`, `"builtin:scheme"`, `"builtin:clojure"` |
 | `symbol` | the grammar's entry point, e.g. `tree_sitter_ruby` |
 | `highlights` | an inline tree-sitter highlight query for that grammar |
 | `highlights_file` | path to a tree-sitter highlight query; inline `highlights` wins |

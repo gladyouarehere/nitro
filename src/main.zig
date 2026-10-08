@@ -49,6 +49,7 @@ fn printUsage() void {
             "       nitro PATH [editor options]\n" ++
             "       nitro [run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT] [--cps F] [--chunk N] [--chunk-frames N]\n" ++
             "                  [--zoom FLOAT] [--window WxH] [--hdr off|auto|on] [--sdr-white NITS]\n" ++
+            "                  [--font PATH] [--ui-state PATH] [--no-ui-state]\n" ++
             "                  [--ghost TEXT] [--ghost-accept-frame N] [--save-frame N]\n" ++
             "                  [--edit TEXT] [--edit-revise TEXT] [--edit-all] [--edit-decisions ar...]\n" ++
             "                  [--ai-provider NAME] [--ai-model NAME] [--ai-base-url URL] [--sidecar PATH]\n" ++
@@ -206,6 +207,7 @@ pub fn main(init: std.process.Init) !void {
         defer runtime.deinit();
         std.debug.print("settings: vim={} caret_blink={}", .{ runtime.vim, runtime.caret_blink });
         if (runtime.font_size) |size| std.debug.print(" font_size={d}", .{size});
+        if (runtime.font_path) |path| std.debug.print(" font_path={s}", .{path});
         if (runtime.text_sharpen) |sharpen| std.debug.print(" text_sharpen={d:.2}", .{sharpen});
         std.debug.print("\ncommands ({d}):\n", .{runtime.names.items.len});
         for (runtime.names.items) |name| std.debug.print("  {s}\n", .{name});
@@ -284,6 +286,19 @@ pub fn main(init: std.process.Init) !void {
                 };
             } else if (std.mem.eql(u8, arg, "--vim")) {
                 options.modal = true;
+                options.modal_explicit = true;
+            } else if (std.mem.eql(u8, arg, "--no-ui-state")) {
+                options.persist_ui = false;
+            } else if (std.mem.eql(u8, arg, "--ui-state")) {
+                options.ui_state_path = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--font")) {
+                options.font_path = args.next() orelse {
+                    printUsage();
+                    return;
+                };
             } else if (std.mem.eql(u8, arg, "--script")) {
                 options.script = args.next() orelse {
                     printUsage();
@@ -341,6 +356,7 @@ pub fn main(init: std.process.Init) !void {
                     return;
                 }
                 options.zoom = z;
+                options.zoom_explicit = true;
             } else if (std.mem.eql(u8, arg, "--hdr")) {
                 const v = args.next() orelse {
                     printUsage();
@@ -591,6 +607,8 @@ pub fn main(init: std.process.Init) !void {
             // Arena-owned argument paths live until the CLI session exits.
             if (options.capture_path) |path| options.capture_path = try absoluteArgumentPath(init.arena.allocator(), init.io, path);
             if (options.sidecar_path) |path| options.sidecar_path = try absoluteArgumentPath(init.arena.allocator(), init.io, path);
+            if (options.font_path) |path| options.font_path = try absoluteArgumentPath(init.arena.allocator(), init.io, path);
+            if (options.ui_state_path) |path| options.ui_state_path = try absoluteArgumentPath(init.arena.allocator(), init.io, path);
             try std.process.setCurrentPath(init.io, target.directory);
         }
         try runEditor(init, options);
@@ -648,8 +666,8 @@ pub fn main(init: std.process.Init) !void {
             printUsage();
             return;
         }
-        // Single-source the font path with the interactive runner.
-        const font_path = editor.run.resolveFontPath(init.io);
+        // Use the same bundled face as the interactive editor.
+        const font_path: ?[]const u8 = null;
         const stats = try editor.stream.runWithFont(
             init.gpa,
             init.io,

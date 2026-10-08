@@ -301,18 +301,10 @@ pub fn runScripted(allocator: std.mem.Allocator, font: *outline.Font, options: O
 fn loadFont(
     allocator: std.mem.Allocator,
     io: std.Io,
-    font_path: []const u8,
+    font_path: ?[]const u8,
     font_px: u32,
 ) !struct { bytes: []u8, font: outline.Font } {
-    const font_bytes = std.Io.Dir.cwd().readFileAlloc(
-        io,
-        font_path,
-        allocator,
-        std.Io.Limit.limited(64 * 1024 * 1024),
-    ) catch |err| switch (err) {
-        error.FileNotFound => return error.FontNotFound,
-        else => return err,
-    };
+    const font_bytes = try @import("../text/default_font.zig").read(allocator, io, font_path);
     errdefer allocator.free(font_bytes);
 
     const font = try outline.Font.init(allocator, font_bytes, font_px);
@@ -324,7 +316,7 @@ fn loadFont(
 pub fn runWithFont(
     allocator: std.mem.Allocator,
     io: std.Io,
-    font_path: []const u8,
+    font_path: ?[]const u8,
     options: Options,
 ) !Stats {
     var loaded = try loadFont(allocator, io, font_path, options.font_px);
@@ -382,7 +374,7 @@ pub fn runCollapse(
 pub fn runCollapseWithFont(
     allocator: std.mem.Allocator,
     io: std.Io,
-    font_path: []const u8,
+    font_path: ?[]const u8,
     options: CollapseOptions,
 ) !CollapseStats {
     var loaded = try loadFont(allocator, io, font_path, options.font_px);

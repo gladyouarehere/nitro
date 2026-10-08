@@ -56,7 +56,7 @@ pub fn run(
     defer if (owned_ruff) |owned_path| allocator.free(owned_path);
     defer if (owned_black) |owned_path| allocator.free(owned_path);
 
-    if (hasExtension(path, &.{ ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx" })) {
+    if (hasExtension(path, &.{ ".c", ".h", ".cc", ".cpp", ".cxx", ".c++", ".hpp", ".hh", ".hxx", ".h++", ".cppm", ".ixx", ".ipp", ".tpp", ".inl" })) {
         args[0] = "--assume-filename";
         args[1] = path;
         candidates[0] = .{ .program = "clang-format", .name = "clang-format", .args = args[0..2] };
@@ -138,12 +138,14 @@ pub fn run(
 }
 
 fn hasExtension(path: []const u8, extensions: []const []const u8) bool {
-    for (extensions) |extension| if (std.mem.endsWith(u8, path, extension)) return true;
+    const ext = std.fs.path.extension(path);
+    for (extensions) |extension| if (std.ascii.eqlIgnoreCase(ext, extension)) return true;
     return false;
 }
 
 test "formatter selection recognizes C Python and Rust paths" {
     try std.testing.expect(hasExtension("main.c", &.{".c"}));
+    for ([_][]const u8{ "main.cpp", "main.CPP", "module.cppm", "module.ixx", "main.C", "main.c++" }) |path| try std.testing.expect(hasExtension(path, &.{ ".c", ".cpp", ".cppm", ".ixx", ".c++" }));
     try std.testing.expect(hasExtension("script.py", &.{ ".py", ".pyi" }));
     try std.testing.expect(hasExtension("src/main.rs", &.{".rs"}));
     try std.testing.expect(!hasExtension("README.md", &.{ ".c", ".py", ".rs" }));

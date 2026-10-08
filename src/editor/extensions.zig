@@ -49,6 +49,8 @@ pub const Runtime = struct {
     /// twice a second forever.
     caret_blink: bool = true,
     font_size: ?u32 = null,
+    font_path: ?[]const u8 = null,
+    vim_configured: bool = false,
     tab_width: u8 = 4,
     text_sharpen: ?f32 = null,
     message: [512]u8 = undefined,
@@ -123,6 +125,7 @@ pub const Runtime = struct {
         self.server_bin = try self.field(-1, "_server_bin");
         _ = c.lua_getfield(l, -1, "settings");
         _ = c.lua_getfield(l, -1, "vim");
+        self.vim_configured = c.lua_type(l, -1) == c.LUA_TBOOLEAN;
         self.vim = c.lua_toboolean(l, -1) != 0;
         c.lua_settop(l, -2);
         _ = c.lua_getfield(l, -1, "caret_blink");
@@ -132,6 +135,8 @@ pub const Runtime = struct {
         const size = c.lua_tonumberx(l, -1, null);
         if (std.math.isFinite(size) and size >= 8 and size <= 96) self.font_size = @intFromFloat(size);
         c.lua_settop(l, -2);
+        const font_path = try self.field(-1, "font_path");
+        self.font_path = if (font_path.len != 0) font_path else null;
         _ = c.lua_getfield(l, -1, "tab_width");
         const tab_width = c.lua_tointegerx(l, -1, null);
         if (tab_width >= 1 and tab_width <= 16) self.tab_width = @intCast(tab_width);
@@ -185,6 +190,14 @@ pub const Runtime = struct {
     }
     pub fn language(self: *const Runtime, path: []const u8) ?Language {
         const ext = std.fs.path.extension(path);
+        // Preserve C's case-sensitive .c/.C distinction before the general
+        // case-insensitive fallback for extensions such as .CPP.
+        var exact = self.languages.items.len;
+        while (exact > 0) {
+            exact -= 1;
+            const lang = self.languages.items[exact];
+            for (lang.extensions) |suffix| if (std.mem.eql(u8, ext, suffix)) return lang;
+        }
         var i = self.languages.items.len;
         while (i > 0) {
             i -= 1;
@@ -287,6 +300,20 @@ pub fn action(name: []const u8) ?InputEvent {
     };
     inline for (names, values) |n, value| if (std.mem.eql(u8, name, n)) return value;
     return null;
+}
+
+test "C and C++ filename policy preserves case distinction and modules" {
+    var runtime = try Runtime.initWithConfig(std.testing.allocator, false);
+    defer runtime.deinit();
+    try std.testing.expectEqualStrings("c", runtime.language("main.c").?.name);
+    try std.testing.expectEqualStrings("cpp", runtime.language("main.C").?.name);
+    for ([_][]const u8{ "main.cpp", "main.CPP", "main.c++", "main.cppm", "main.ixx", "main.hpp", "main.tpp" }) |path| {
+        try std.testing.expectEqualStrings("builtin:cpp", runtime.language(path).?.grammar.?);
+    }
+    try runtime.evaluate("editor.settings.vim = false; editor.settings.font_path = '/fonts/custom.ttf'");
+    try runtime.catalog();
+    try std.testing.expect(runtime.vim_configured and !runtime.vim);
+    try std.testing.expectEqualStrings("/fonts/custom.ttf", runtime.font_path.?);
 }
 
 test "extension command edits through undo and errors leave the document intact" {

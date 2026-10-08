@@ -11,6 +11,7 @@ const InputEvent = @import("../core/harness.zig").InputEvent;
 /// What executing a command does. The runner owns the implementations.
 pub const Action = enum {
     save,
+    format_buffer,
     quit,
     open_file,
     open_buffers,
@@ -95,6 +96,7 @@ pub const Command = struct {
 /// The table. Names are lowercase words separated by spaces: they are matched
 pub const commands = [_]Command{
     .{ .name = "save file", .action = .save, .binding = "Ctrl+S" },
+    .{ .name = "format buffer", .action = .format_buffer },
     .{ .name = "open file", .action = .open_file, .binding = "Meta+Q" },
     .{ .name = "open buffers", .action = .open_buffers, .binding = "Meta+W" },
     .{ .name = "close buffer", .action = .buffer_close, .binding = "Meta+Shift+K" },
@@ -176,6 +178,7 @@ pub const commands = [_]Command{
 pub fn inputEvent(action: Action) InputEvent {
     return switch (action) {
         .save => .save,
+        .format_buffer => .format_buffer,
         .quit => .quit,
         .open_file => .picker_files,
         .open_buffers => .picker_buffers,

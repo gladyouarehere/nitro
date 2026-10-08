@@ -27,10 +27,7 @@ pub const Options = struct {
     /// Directory to scan (the repository root by default).
     dir: []const u8 = ".",
     max_frames: ?u64 = null,
-    font_path: []const u8 = if (@import("builtin").os.tag == .windows)
-        "C:/Windows/Fonts/segoeui.ttf"
-    else
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    font_path: ?[]const u8 = null,
     font_px: u32 = 16,
     /// Force-solve iterations. Fixed, not converged-until-stable: a
     /// deterministic count is what makes two runs identical.
@@ -446,12 +443,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
     var renderer = try renderer_mod.Renderer.init(allocator, platform.window(), .{ .depth = true });
     defer renderer.deinit();
 
-    const font_bytes = try std.Io.Dir.cwd().readFileAlloc(
-        io,
-        options.font_path,
-        allocator,
-        .limited(64 * 1024 * 1024),
-    );
+    const font_bytes = try @import("../text/default_font.zig").read(allocator, io, options.font_path);
     defer allocator.free(font_bytes);
     var font = try outline_mod.Font.init(allocator, font_bytes, options.font_px);
     defer font.deinit();

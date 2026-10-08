@@ -100,6 +100,9 @@ nitro -- -filename                              # -- ends option parsing for fil
 SDL_VIDEO_DRIVER=wayland ./zig-out/bin/nitro run --frames 300 --capture native.png # force native Wayland
 SDL_VIDEODRIVER=x11 ./zig-out/bin/nitro run --frames 300 --type "…" # force X11 (uses XWayland inside a Wayland session)
 ./zig-out/bin/nitro run --vim                    # start in modal (vim-style) editing
+nitro --font /absolute/path/to/custom.ttf        # override bundled JetBrains Mono Nerd Font
+nitro --ui-state /tmp/nitro-profile.json         # use a separate persistent UI profile (also works with --frames)
+nitro --no-ui-state                             # ignore saved UI choices and disable UI preference writes
 ./zig-out/bin/nitro run --frames N --script "C-p|type:ve.c|enter|wait:20"  # scripted keys, one action per presented frame
 ./zig-out/bin/nitro run --frames N --script "click:80,190|down:470,240|move:390,240|up:390,240" # pointer gestures in logical window coordinates
 ./zig-out/bin/nitro run --frames N --script "wheel:80,250,0,-3|wait:120" # pointer x,y + wheel x,y; hover scrolls without changing focus
@@ -139,7 +142,9 @@ nitro examples/experiment_lab.ipynb              # saved experiment comparisons 
 
 Native Linux builds copy `nitro` and `sidecar` into `/usr/local/lib/nitro/`,
 link `/usr/local/bin/nitro` to the editor, and install the application-menu entry
-at `/usr/local/share/applications/nitro.desktop`. Compilation stays unprivileged;
+at `/usr/local/share/applications/nitro.desktop`. The bundled font's OFL notice
+is installed beside the editor as `JetBrainsMonoNerdFont-OFL.txt`, including
+local and Windows build artifacts. Compilation stays unprivileged;
 only the completed installation step uses sudo, and unchanged builds skip that
 step's writes and password prompt. `-Dsystem-prefix=PATH` changes this destination.
 Explicit `-Dtarget`, custom `--prefix`, and `DESTDIR` disable automatic system
@@ -504,10 +509,15 @@ Fonts (2026-09-06): `font_px` is the EM size, which is what every other program
 means by "font size". stb's `ScaleForPixelHeight` maps ascent−descent instead
 and rendered a quarter smaller than the number said — thin stems on fractional
 pixel positions, which is what "the text looks blurry" turned out to be. The
-default face is monospace, resolved from `run.font_candidates` (JetBrains Mono,
-then DejaVu Sans Mono, Liberation Mono, DejaVu Sans) rather than one hard-coded
-path. Fedora's split font-package directories and older `dejavu/` directory
-are also searched.
+default face is the bundled JetBrains Mono Nerd Font regular TTF (Nerd Fonts
+v3.4.0 / JetBrains Mono 2.304), shared by all editor surfaces and graph labels
+on Linux and Windows. `editor.settings.font_path` and `--font PATH` override it.
+Interactive pane/chrome zoom, Explorer width/visibility, selected workspace and
+modal-mode choices persist through a worker in the user's `nitro/ui.json` config
+profile, independently of source-file saves and without rewriting `init.lua`.
+Scripted `--frames` runs ignore this state unless `--ui-state PATH` is supplied.
+C/C++ grammar sources are built in; Ctrl+S and M-x `format buffer` use installed
+`clang-format`, including uppercase and C++ module suffixes.
 
 Persistence model (2026-09-06): file-backed sessions are explicit-save. Between saves nothing is
 written to disk — no debounced WAL, no auto-checkpoint. Ctrl+S runs the full durability protocol
@@ -653,10 +663,10 @@ nitro/
 │   ├── core/          # headless harness: input queue → editor core → display list; SPSC primitive; math.zig (Vec3/Mat4/Camera)
 │   ├── gpu/           # comptime renderer seam; raw Vulkan + GLSL/SPIR-V on Linux, raw D3D12 + HLSL/DXIL on Windows
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
-│   ├── text/          # stb_truetype outline extraction, identity shaper, line layout
+│   ├── text/          # stb_truetype outline extraction, identity shaper, line layout, default_font.zig (bundled TTF)
 │   ├── ui/            # solid + analytic-glyph + document-image batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
-│   │                  #   graph.zig (3D codebase view), modal.zig (vim), fuzzy.zig + picker.zig (M-q / M-x), palette.zig, tags.zig,
+│   │                  #   graph.zig (3D codebase view), modal.zig (vim), ui_preferences.zig (worker-persisted appearance), fuzzy.zig + picker.zig (M-q / M-x), palette.zig, tags.zig,
 │   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig, terminal.zig + Linux PTY / Windows ConPTY transports,
 │   │                  #   python_env.zig + python_tools.zig + python_modules.zig (worker-cached import candidates),
 │   │                  #   python_indent.zig (literal/logical-statement context), formatter.zig, document.zig + markdown_view.zig

@@ -118,6 +118,8 @@ pub fn build(b: *std.Build) void {
     const run_sidecar_tests = b.addRunArtifact(sidecar_tests);
     test_step.dependOn(&run_sidecar_tests.step);
 
+    const font_license = b.addInstallFileWithDir(b.path("vendor/fonts/jetbrains-mono-nerd/OFL.txt"), .{ .custom = "bin" }, "JetBrainsMonoNerdFont-OFL.txt");
+    b.getInstallStep().dependOn(&font_license.step);
     if (windows) {
         const copy_sdl3 = b.addInstallFileWithDir(
             b.path("vendor/SDL3-windows-3.4.14/bin/SDL3.dll"),
@@ -141,6 +143,11 @@ fn coreModule(
         .optimize = optimize,
     });
     mod.link_libc = true;
+    mod.addImport("bundled_font", b.createModule(.{
+        .root_source_file = b.path("vendor/fonts/jetbrains-mono-nerd/font.zig"),
+        .target = target,
+        .optimize = optimize,
+    }));
 
     if (!windows) {
         mod.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
@@ -158,10 +165,13 @@ fn coreModule(
     mod.addIncludePath(b.path("vendor/tree-sitter/lib/include"));
     mod.addIncludePath(b.path("vendor/tree-sitter/lib/src"));
     mod.addIncludePath(b.path("vendor/tree-sitter-c/src"));
+    mod.addIncludePath(b.path("vendor/tree-sitter-cpp/src"));
     mod.addIncludePath(b.path("vendor/tree-sitter-python/src"));
     mod.addIncludePath(b.path("vendor/tree-sitter-scheme"));
     mod.addCSourceFile(.{ .file = b.path("vendor/tree-sitter/lib/src/lib.c"), .flags = &.{"-std=gnu11"} });
     mod.addCSourceFile(.{ .file = b.path("vendor/tree-sitter-c/src/parser.c"), .flags = &.{"-std=gnu11"} });
+    mod.addCSourceFile(.{ .file = b.path("vendor/tree-sitter-cpp/src/parser.c"), .flags = &.{"-std=gnu11"} });
+    mod.addCSourceFile(.{ .file = b.path("vendor/tree-sitter-cpp/src/scanner.c"), .flags = &.{"-std=gnu11"} });
     mod.addCSourceFile(.{ .file = b.path("vendor/tree-sitter-python/src/parser.c"), .flags = &.{"-std=gnu11"} });
     mod.addCSourceFile(.{ .file = b.path("vendor/tree-sitter-python/src/scanner.c"), .flags = &.{"-std=gnu11"} });
     mod.addCSourceFile(.{ .file = b.path("vendor/tree-sitter-scheme/parser.c"), .flags = &.{"-std=gnu11"} });
