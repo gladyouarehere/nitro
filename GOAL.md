@@ -400,6 +400,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [x] Native Python notebook workflow: editable percent cells, real selected-
       interpreter Jupyter execution with text/errors/PNG plots, JSON-safe durability,
       and self-contained loss-preserving `.ipynb` ↔ `.py` conversion (2026-10-07).
+- [x] Native visual notebook canvas: editable cell cards and execution controls,
+      rendered Markdown, inline text/error/PNG output, shared source hit testing,
+      cell-boundary protection and spring presentation (2026-10-08).
 
 ### Verification debt (things claimed but not proven on this host)
 
@@ -429,7 +432,7 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       cross-compile; actual Windows Poppler discovery, page rendering, tab
       switching, resize, and device-loss recovery still need a Windows run
 - [ ] Windows notebook runtime verification — conversion, the kernel bridge,
-      percent-cell UI and PNG decoding cross-compile; actual Windows Python/kernel
+      native cell canvas and PNG decoding cross-compile; actual Windows Python/kernel
       discovery, busy interrupt/restart, process teardown and plotted output need
       a Windows run.
 

@@ -152,6 +152,7 @@ const document_mod = @import("document.zig");
 const notebook_mod = @import("notebook.zig");
 const notebook_session_mod = @import("notebook_session.zig");
 const notebook_view_mod = @import("notebook_view.zig");
+const notebook_canvas_mod = @import("notebook_canvas.zig");
 const markdown_view = @import("markdown_view.zig");
 const ai_client_mod = @import("../ai/client.zig");
 const ai_protocol = @import("../ai/protocol.zig");
@@ -819,7 +820,9 @@ fn notebookOutputRect(right: f32, left: f32, top: f32, height: f32) batcher_mod.
 }
 fn notebookOutputHeight(cell: notebook_view_mod.Cell, rect: batcher_mod.Rect, row_h: f32) f32 {
     var image_h: f32 = 0;
-    for (cell.plots) |plot| image_h += (@max(1, rect.w - 24) / @as(f32, @floatFromInt(plot.width))) * @as(f32, @floatFromInt(plot.height)) + 8;
+    for (cell.plots) |plot| if (plot.width != 0) {
+        image_h += (@max(1, rect.w - 24) / @as(f32, @floatFromInt(plot.width))) * @as(f32, @floatFromInt(plot.height)) + 8;
+    };
     return @as(f32, @floatFromInt(cell.lines.len)) * row_h + image_h + 24;
 }
 fn drawNotebookOutput(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: *outline_mod.Font, result: *const notebook_view_mod.Result, cursor: usize, rect: batcher_mod.Rect, font_px: u32, busy: bool, scroll: f32, scroll_x: f32) !void {
@@ -854,11 +857,11 @@ fn drawNotebookOutput(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, f
     }
     const width = @max(1, content.w - 8);
     var image_y = content.y + @as(f32, @floatFromInt(cell.lines.len)) * row_h - scroll + 8;
-    for (cell.plots, 0..) |plot, plot_index| {
+    for (cell.plots) |plot| {
+        if (plot.width == 0) continue;
         const height = width * @as(f32, @floatFromInt(plot.height)) / @as(f32, @floatFromInt(plot.width));
         if (image_y + height >= content.y and image_y < content.y + content.h) {
-            const identity = [5]u64{ result.buffer_id, result.generation, result.revision, @intCast(index), @intCast(plot_index) };
-            batcher.image(.{ .x = content.x + 4, .y = image_y, .w = width, .h = height }, plot.image(std.hash.Wyhash.hash(0x4e4f5445, std.mem.asBytes(&identity))));
+            result.drawPlot(batcher, plot, .{ .x = content.x + 4, .y = image_y, .w = width, .h = height });
         }
         image_y += height + 8;
     }
@@ -2437,6 +2440,7 @@ pub const FrameStateSummary = struct {
     scheme_result_text: []const u8 = "",
     notebook_revision: u64 = 0,
     notebook_cache_generation: u64 = 0,
+    notebook_canvas_fingerprint: u64 = 0,
     notebook_scroll_bits: u32 = 0,
     notebook_scroll_x_bits: u32 = 0,
     clojure_alpha_bits: u32 = 0,
@@ -2648,6 +2652,7 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateBytes(&h, s.scheme_result_text);
     hashStateField(&h, s.notebook_revision);
     hashStateField(&h, s.notebook_cache_generation);
+    hashStateField(&h, s.notebook_canvas_fingerprint);
     hashStateField(&h, s.notebook_scroll_bits);
     hashStateField(&h, s.notebook_scroll_x_bits);
     hashStateField(&h, s.clojure_alpha_bits);
@@ -3042,14 +3047,40 @@ pub const ModalRequests = struct {
     confirm_discard: *?u64,
     status_message: *[]const u8,
     clipboard: *platform_mod.Platform,
+    edit_bounds: ?notebook_canvas_mod.codecRange = null,
 };
+
+fn fencedNotebookEffect(effect: modal_mod.Effect, bounds: notebook_canvas_mod.codecRange) modal_mod.Effect {
+    const failure: modal_mod.Effect = .{ .command_failed = "Notebook editing stays inside the current cell" };
+    switch (effect) {
+        .delete, .change => |range| {
+            const clipped: modal_mod.Effect.Range = .{ .start = std.math.clamp(range.start, bounds.start, bounds.end), .end = std.math.clamp(range.end, bounds.start, bounds.end) };
+            return if (effect == .delete) .{ .delete = clipped } else .{ .change = clipped };
+        },
+        .insert, .open => |ins| {
+            const clipped: modal_mod.Effect.Insert = .{ .at = std.math.clamp(ins.at, bounds.start, bounds.end), .text = ins.text };
+            return if (effect == .insert) .{ .insert = clipped } else .{ .open = clipped };
+        },
+        .indent => |indent| return .{ .indent = .{ .range = .{ .start = std.math.clamp(indent.range.start, bounds.start, bounds.end), .end = std.math.clamp(indent.range.end, bounds.start, bounds.end) }, .direction = indent.direction } },
+        .replace => |change| if (change.range.start < bounds.start or change.range.end > bounds.end) return failure,
+        .substitute => |change| if (change.range.start < bounds.start or change.range.end > bounds.end) return failure,
+        .block_operator => |block| {
+            if (block.operator != 'y') for (block.ranges) |range| {
+                if (range.start < bounds.start or range.end > bounds.end) return failure;
+            };
+        },
+        else => {},
+    }
+    return effect;
+}
 
 /// Applies one modal effect through the command layer (decision #15).
 pub fn applyModalEffect(
     h: *harness_mod.Harness,
-    effect: modal_mod.Effect,
+    original_effect: modal_mod.Effect,
     requests: ModalRequests,
 ) !void {
+    const effect = if (requests.edit_bounds) |bounds| fencedNotebookEffect(original_effect, bounds) else original_effect;
     const editor = h.editor();
     switch (effect) {
         .none, .passthrough => return,
@@ -5141,7 +5172,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     defer notebook_worker.destroy();
     var notebook_result: ?notebook_view_mod.Result = null;
     defer if (notebook_result) |*result| result.deinit(allocator);
-    var notebook_requested: ?[3]u64 = null;
+    notebook_worker.fonts = .{ .regular = font, .italic = italic_font };
+    const notebook_canvas = try allocator.create(notebook_canvas_mod.Model);
+    notebook_canvas.* = .{};
+    defer allocator.destroy(notebook_canvas);
+    var notebook_requested: ?[5]u64 = null;
     var notebook_output_scroll: f32 = 0;
     var notebook_output_scroll_x: f32 = 0;
     var notebook_output_spring = spring_mod.Spring.init(0, .{});
@@ -5916,6 +5951,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // A structure-aware edit must see all earlier events from this
             // SDL batch (e.g. typing a colon and immediately pressing Enter).
             _ = try h.run();
+            if (notebook_mod.isNotebook(open_path) and notebook_canvas.enabled and (notebook_canvas.last_buffer != notebookBufferId(active_tab_slot, open_path) or notebook_canvas.generation != h.editor().history.generation())) {
+                const current = h.display();
+                const id = notebookBufferId(active_tab_slot, open_path);
+                const cache: ?*const notebook_view_mod.Result = if (notebook_result) |*result| if (result.buffer_id == id) result else null else null;
+                notebook_canvas.generation = current.generation;
+                notebook_canvas.rebuild(current.lines, notebookVisibleLines(current.lines, open_path, true), notebook_canvas.rect, lineHeight(layout_font_px), cache, h.editor().notebook_markdown_edit, current.cursor_line, id);
+            }
             var event = events.items[event_index];
             if (event == .notebook_run_cell or event == .notebook_run_advance) {
                 const python_document = open_path != null and isPythonPath(open_path.?) and documentFocused(.{
@@ -6003,10 +6045,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 if (close_prompt_open and pointInRect(px, py, closePromptRect(viewport_w_now, @floatFromInt(size[1]), chrome_layout_font_px))) continue;
                 if (!picker.open and documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .find = find.isOpen(), .agent_prompt = agent_prompt_open }) and lsp_completion.visible()) {
-                    const caret = renderedCaretAt(cursor_x_spring.value, cursor_y_spring.value, scroll_spring.value, doc_left, top);
+                    const caret = renderedCaretAt(cursor_x_spring.value, cursor_y_spring.value, scroll_spring.value, if (notebook_canvas.enabled) notebook_canvas.textLeft() else doc_left, if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else top);
                     if (completionPanelLayout(viewport_w_now, doc_left, top, bottom - terminal_height, lineHeight(layout_font_px), caret, lsp_completion.items.len, lsp_completion.selected, lsp_completion.scroll)) |layout| viewports.completion = .{ .x = layout.rect.x, .y = layout.rect.y, .w = layout.rect.w, .h = layout.rect.h };
                 }
-                if (!picker.open and !close_prompt_open) if (notebook_result) |*result| {
+                if (!notebook_mod.isNotebook(open_path) and !picker.open and !close_prompt_open) if (notebook_result) |*result| {
                     if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == h.editor().history.generation() and
                         (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
                     {
@@ -6058,7 +6100,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             h.editor().document_scroll_x = std.math.clamp(h.editor().document_scroll_x - wheel.x * lineHeight(layout_font_px) * 3, 0, document_max_horizontal);
                         } else {
                             surface_scroll.tuneWheelSpring(&scroll_spring, wheel.y);
-                            scroll_target_px = wheelScrollTarget(scroll_target_px, wheel.y, lineHeight(layout_font_px), viewports.document.h, h.display().lines.len);
+                            scroll_target_px = if (notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path))
+                                std.math.clamp(scroll_target_px - wheel.y * lineHeight(layout_font_px) * 3, 0, @max(0, notebook_canvas.height - notebook_canvas.bodyRect().h))
+                            else
+                                wheelScrollTarget(scroll_target_px, wheel.y, lineHeight(layout_font_px), viewports.document.h, h.display().lines.len);
                             scroll_top = @intFromFloat(@floor(scroll_target_px / lineHeight(layout_font_px)));
                             follow_cursor = false;
                         }
@@ -7094,6 +7139,31 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     else => {},
                 }
             }
+            if (notebook_mod.isNotebook(open_path) and notebook_canvas.enabled and notebook_canvas.count == 0) {
+                switch (event) {
+                    .insert_text => |bytes| {
+                        if (modal.enabled and modal.mode != .insert) {
+                            if (bytes.len == 1 and std.mem.indexOfScalar(u8, "iIaA", bytes[0]) != null) modal.mode = .insert;
+                            continue;
+                        }
+                        _ = try notebook_session_mod.editCommand(allocator, h.editor(), .notebook_insert_code);
+                        try h.refreshDisplay();
+                    },
+                    .newline, .completion_accept => {
+                        _ = try notebook_session_mod.editCommand(allocator, h.editor(), .notebook_insert_code);
+                        try h.refreshDisplay();
+                        if (modal.enabled) modal.mode = .insert;
+                        continue;
+                    },
+                    .backspace, .delete_forward => continue,
+                    else => {},
+                }
+            }
+            if (notebook_mod.isNotebook(open_path) and notebook_canvas.enabled and event == .insert_text and (!modal.enabled or modal.mode == .insert)) {
+                if (notebook_canvas.cellAtLine(h.display().cursor_line)) |index| {
+                    if (notebook_canvas.cells[index].kind == .markdown) h.editor().notebook_markdown_edit = index;
+                }
+            }
             if (event == .notebook_run_cell or event == .notebook_run_advance or event == .notebook_run_all or
                 event == .notebook_interrupt or event == .notebook_restart or event == .notebook_clear_outputs or
                 event == .notebook_export_python or event == .notebook_export_ipynb or
@@ -7153,6 +7223,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     },
                 }
                 _ = try refreshDisplayIfStale(&h);
+                if (modal.enabled and (event == .notebook_insert_code or event == .notebook_insert_markdown)) modal.mode = .insert;
                 notebook_output_scroll = 0;
                 notebook_output_scroll_x = 0;
                 follow_cursor = true;
@@ -7163,6 +7234,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // not enter a document mutation or modal dispatch path.
             if ((!modal.enabled or modal.mode == .insert) and
                 moveCompletionForEvent(&lsp_completion, event, h.editor().history.generation(), h.editor().cursor)) continue;
+            if (notebook_canvas.enabled and notebook_mod.isNotebook(open_path) and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_canvas.generation == h.editor().history.generation()) {
+                const current = h.display();
+                if (try notebook_canvas_mod.routeInput(notebook_canvas, h.editor(), event, current.lines, current.line_offsets, current.cursor_line)) {
+                    try h.refreshDisplay();
+                    continue;
+                }
+            }
             h.editor().tabs_for_indent = true;
             if (open_path != null and isPythonPath(open_path.?)) {
                 const edits_indent = switch (event) {
@@ -7193,6 +7271,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .confirm_discard = &close_confirm_gen,
                     .status_message = &status_message,
                     .clipboard = &platform,
+                    .edit_bounds = if (notebook_canvas.enabled and notebook_mod.isNotebook(open_path) and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path)) notebook_canvas.editBounds(h.display().lines, h.display().line_offsets, h.display().cursor_line) else null,
                 };
                 var consumed = true;
                 switch (event) {
@@ -7387,9 +7466,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     }
                     if (!terminal.focused and !picker.open and lsp_completion.visible()) {
                         const current_px = platform.pixelSize();
-                        const completion_content_left = content_left_px +
+                        const completion_content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else content_left_px +
                             (if (file_tree.isVisible()) file_tree_width_px else 0);
-                        const completion_content_top = documentTopPx(chrome_layout_font_px, metrics_shown, false);
+                        const completion_content_top = if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else documentTopPx(chrome_layout_font_px, metrics_shown, false);
                         const completion_content_bottom = statusBarTopPx(current_px[1], chrome_layout_font_px) -
                             if (terminal.isVisible()) @as(f32, 184) else 0;
                         const completion_font_px = paneLayoutFontPx(
@@ -7457,7 +7536,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         continue;
                     }
                     const tabs_doc_left = content_left_px + (if (file_tree.isVisible()) file_tree_width_px else 0);
-                    if (notebook_result) |*result| {
+                    if (!notebook_mod.isNotebook(open_path)) if (notebook_result) |*result| {
                         if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == h.editor().history.generation() and
                             (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
                         {
@@ -7468,6 +7547,43 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 mouse_drag_active = false;
                                 continue;
                             }
+                        }
+                    };
+                    if (notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_mod.isNotebook(open_path)) {
+                        const action = notebook_canvas.actionAt(px, py, scroll_spring.value);
+                        if (action != .none) {
+                            file_tree.focused = false;
+                            mouse_drag_active = false;
+                            const cell_index: ?usize = switch (action) {
+                                .run, .edit, .select => |index| index,
+                                else => null,
+                            };
+                            if (cell_index) |index| if (index < notebook_canvas.count) {
+                                const cell = notebook_canvas.cells[index];
+                                const current = h.display();
+                                if (cell.body < current.lines.len) {
+                                    const prefix_len = notebook_canvas.prefix(cell.body, current.lines[cell.body]);
+                                    try h.editor().cursorTo(current.line_offsets[cell.body] + prefix_len);
+                                    h.editor().clearSelection();
+                                    if (action == .edit) {
+                                        h.editor().notebook_markdown_edit = if (h.editor().notebook_markdown_edit == index) null else index;
+                                        if (modal.enabled) modal.mode = if (h.editor().notebook_markdown_edit != null) .insert else .normal;
+                                    }
+                                    try h.refreshDisplay();
+                                }
+                            };
+                            const command: ?harness_mod.InputEvent = switch (action) {
+                                .run => .notebook_run_cell,
+                                .run_all => .notebook_run_all,
+                                .interrupt => .notebook_interrupt,
+                                .restart => .notebook_restart,
+                                .insert_code => .notebook_insert_code,
+                                .insert_markdown => .notebook_insert_markdown,
+                                .clear => .notebook_clear_outputs,
+                                else => null,
+                            };
+                            if (command) |next| try events.insert(allocator, event_index + 1, next);
+                            continue;
                         }
                     }
                     const doc_kind = document_mod.kind(open_path);
@@ -7618,24 +7734,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const doc_left = content_left_px +
                         (if (file_tree.isVisible()) file_tree_width_px else 0);
                     const current_content_h = contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
-                    const line = documentLineAtTop(
+                    const native_notebook = notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_mod.isNotebook(open_path);
+                    const line = (if (native_notebook) notebook_canvas.lineAt(py, scroll_spring.value) else documentLineAtTop(
                         py,
                         scroll_spring.value,
                         layout_font_px,
                         current_display.lines.len,
                         current_content_h,
                         current_top,
-                    ) orelse continue;
-                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line], mouse.x, scale, doc_left);
-                    const offset = current_display.line_offsets[line] + hit.caret;
+                    )) orelse continue;
+                    if (line >= current_display.lines.len) continue;
+                    const prefix_len = if (native_notebook) notebook_canvas.prefix(line, current_display.lines[line]) else 0;
+                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line][prefix_len..], mouse.x, scale, if (native_notebook) notebook_canvas.textLeft() else doc_left);
+                    const offset = current_display.line_offsets[line] + prefix_len + hit.caret;
                     try h.editor().cursorTo(offset);
                     h.editor().clearSelection();
                     if (modal.mode == .visual or modal.mode == .visual_line or modal.mode == .visual_block) modal.mode = .normal;
                     visual_blocks = &.{};
                     visual_block_anchor = null;
                     try h.refreshDisplay();
-                    mouse_anchor_start = current_display.line_offsets[line] + hit.cell_start;
-                    mouse_anchor_end = current_display.line_offsets[line] + hit.cell_end;
+                    mouse_anchor_start = current_display.line_offsets[line] + prefix_len + hit.cell_start;
+                    mouse_anchor_end = current_display.line_offsets[line] + prefix_len + hit.cell_end;
                     mouse_press = .{ .x = mouse.x, .y = mouse.y };
                     mouse_press_line = line;
                     mouse_drag_initial_mode = modal.mode;
@@ -7696,18 +7815,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const current_content_h = contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
                     const doc_left = content_left_px +
                         (if (file_tree.isVisible()) file_tree_width_px else 0);
-                    const line = documentLineAtTop(
+                    const native_notebook = notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_mod.isNotebook(open_path);
+                    const line = (if (native_notebook) notebook_canvas.lineAt(py, scroll_spring.value) else documentLineAtTop(
                         py,
                         scroll_spring.value,
                         layout_font_px,
                         current_display.lines.len,
                         current_content_h,
                         current_top,
-                    ) orelse continue;
+                    )) orelse continue;
+                    if (line >= current_display.lines.len) continue;
+                    const prefix_len = if (native_notebook) notebook_canvas.prefix(line, current_display.lines[line]) else 0;
                     const current: harness_mod.MousePoint = .{ .x = mouse.x, .y = mouse.y };
                     if (!mouse_drag_moved and !mouseDragThresholdPassed(mouse_press, current)) continue;
-                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line], mouse.x, scale, doc_left);
-                    const offset = current_display.line_offsets[line] + hit.caret;
+                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line][prefix_len..], mouse.x, scale, if (native_notebook) notebook_canvas.textLeft() else doc_left);
+                    const offset = current_display.line_offsets[line] + prefix_len + hit.caret;
                     const anchor = mouseDragAnchor(mouse_anchor_start, mouse_anchor_end, mouse_press, mouse_press_line, current, line);
                     if (offset == anchor) {
                         if (mouse_drag_moved and (h.editor().selection_anchor != null or h.editor().cursor != offset)) {
@@ -8637,7 +8759,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 notebook_session.revision +%= 1;
             } else result.deinit(allocator);
         }
-        const notebook_key = [3]u64{ notebookBufferId(active_tab_slot, open_path), h.editor().history.generation(), notebook_session.live_revision };
+        const notebook_size = platform.pixelSize();
+        const notebook_chat_visible = agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing());
+        const notebook_available: f32 = @as(f32, @floatFromInt(notebook_size[0])) - content_left_px - (if (file_tree.isVisible()) file_tree_width_px else 0) - (if (notebook_chat_visible) @as(f32, 320) else 0);
+        const notebook_row = lineHeight(layout_font_px);
+        const notebook_card_width = @max(1, @min(notebook_available - 2 * @min(notebook_row * 0.8, notebook_available * 0.04), notebook_row * 48));
+        const notebook_markdown_width = @max(1, notebook_card_width - notebook_row * 2.5) + 24;
+        const notebook_font = paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px);
+        const notebook_key = [5]u64{ notebookBufferId(active_tab_slot, open_path), h.editor().history.generation(), notebook_session.live_revision, @as(u32, @bitCast(notebook_markdown_width)), @as(u32, @bitCast(notebook_font)) };
         if (notebook_result) |*result| if (result.buffer_id != notebook_key[0]) {
             result.deinit(allocator);
             notebook_result = null;
@@ -8650,7 +8779,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             (notebook_requested == null or !std.mem.eql(u64, &notebook_requested.?, &notebook_key)))
         {
             var snapshot = h.editor().buffer.contentSnapshot();
-            var request = notebook_view_mod.Request{ .buffer_id = notebook_key[0], .generation = notebook_key[1], .revision = notebook_key[2], .snapshot = snapshot };
+            var request = notebook_view_mod.Request{ .buffer_id = notebook_key[0], .generation = notebook_key[1], .revision = notebook_key[2], .snapshot = snapshot, .width = notebook_markdown_width, .font_px = notebook_font };
             if (notebook_session.live) |live| if (live.generation == notebook_key[1]) {
                 request.live_json = try allocator.dupe(u8, live.json);
                 request.live_index = live.index;
@@ -9339,42 +9468,43 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         highlight.collect(h.display().generation);
 
         // -- 4. cursor-follow targets ---------------------------------------
-        const display = h.display();
+        var display = h.display();
         const visible_source_lines = notebookVisibleLines(display.lines, open_path, if (notebook_result) |result| result.notebook and result.buffer_id == notebookBufferId(active_tab_slot, open_path) else false);
         const px_size = platform.pixelSize();
-        const content_top_px = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
-        // A visible tree takes its column out of the document area instead
-        // of floating over the text; text and caret start right of the panel.
-        const content_left = content_left_px +
-            (if (file_tree.isVisible()) file_tree_width_px else 0);
-        const content_h_px = @max(0, contentHeightAtTopPx(@floatFromInt(px_size[1]), content_top_px, chrome_layout_font_px) - if (terminal.isVisible()) @as(f32, 184) else 0);
+        const document_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
+        const document_left = content_left_px + (if (file_tree.isVisible()) file_tree_width_px else 0);
+        const document_h = @max(0, contentHeightAtTopPx(@floatFromInt(px_size[1]), document_top, chrome_layout_font_px) - if (terminal.isVisible()) @as(f32, 184) else 0);
         const line_h_px = lineHeight(layout_font_px);
-        const visible_rows: usize = if (line_h_px > 0)
-            @max(1, @as(usize, @intFromFloat(@floor(content_h_px / line_h_px))))
-        else
-            1;
-        const max_scroll_px = @max(
-            0.0,
-            @as(f32, @floatFromInt(visible_source_lines)) * line_h_px - content_h_px,
-        );
-        scroll_target_px = std.math.clamp(scroll_target_px, 0.0, max_scroll_px);
-        const target_top = if (line_h_px > 0)
-            @as(usize, @intFromFloat(@floor(scroll_target_px / line_h_px)))
-        else
-            0;
-        if (follow_cursor) {
-            const followed_top = clampScroll(
-                target_top,
-                display.cursor_line,
-                visible_rows,
-                @max(1, visible_source_lines),
-                scroll_margin_lines,
-            );
+        notebook_canvas.enabled = notebook_mod.isNotebook(open_path) and !edit_controller.active() and !edit_controller.reviewing() and !ghost.visible() and staging.live().len == 0;
+        const notebook_cache: ?*const notebook_view_mod.Result = if (notebook_result) |*result| if (result.buffer_id == notebookBufferId(active_tab_slot, open_path)) result else null else null;
+        notebook_canvas.generation = display.generation;
+        if (notebook_canvas.enabled) notebook_canvas.rebuild(display.lines, visible_source_lines, .{ .x = document_left, .y = document_top, .w = @max(0, @as(f32, @floatFromInt(px_size[0])) - document_left - if (notebook_chat_visible) @as(f32, 320) else 0), .h = document_h }, line_h_px, notebook_cache, h.editor().notebook_markdown_edit, display.cursor_line, notebookBufferId(active_tab_slot, open_path));
+        if (notebook_canvas.enabled and notebook_canvas.count != 0) {
+            const cell = notebook_canvas.cells[notebook_canvas.selected];
+            if (display.cursor_line < cell.body and cell.body < display.lines.len) {
+                const prefix_len = notebook_canvas.prefix(cell.body, display.lines[cell.body]);
+                try h.editor().cursorTo(display.line_offsets[cell.body] + prefix_len);
+                try h.refreshDisplay();
+                display = h.display();
+            }
+        }
+        const content_top_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else document_top;
+        const content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else document_left;
+        const content_h_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().h else document_h;
+        const visible_rows: usize = @max(1, @as(usize, @intFromFloat(@floor(content_h_px / line_h_px))));
+        const max_scroll_px = @max(0, (if (notebook_canvas.enabled) notebook_canvas.height else @as(f32, @floatFromInt(visible_source_lines)) * line_h_px) - content_h_px);
+        scroll_target_px = std.math.clamp(scroll_target_px, 0, max_scroll_px);
+        const target_top: usize = @intFromFloat(@floor(scroll_target_px / line_h_px));
+        if (follow_cursor and notebook_canvas.enabled) {
+            const caret_y = notebook_canvas.lineY(display.cursor_line);
+            const margin = @min(line_h_px * 2, content_h_px * 0.2);
+            if (caret_y < scroll_target_px + margin) scroll_target_px = @max(0, caret_y - margin) else if (caret_y + line_h_px > scroll_target_px + content_h_px - margin) scroll_target_px = @min(max_scroll_px, caret_y + line_h_px - content_h_px + margin);
+            scroll_top = @intFromFloat(@floor(scroll_target_px / line_h_px));
+        } else if (follow_cursor) {
+            const followed_top = clampScroll(target_top, display.cursor_line, visible_rows, @max(1, visible_source_lines), scroll_margin_lines);
             scroll_top = followed_top;
             if (followed_top != target_top) scroll_target_px = @as(f32, @floatFromInt(followed_top)) * line_h_px;
-        } else {
-            scroll_top = target_top;
-        }
+        } else scroll_top = target_top;
 
         // -- 5. arena reset -> build the frame ------------------------------
         // Captured every frame, before the reset: the retained-capacity
@@ -9458,12 +9588,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // before visible-line culling. X excludes the static content inset;
         // y and scroll remain in document pixel coordinates.
         const cursor_line_text = display.lines[display.cursor_line];
-        const prefix = cursor_line_text[0..@min(display.cursor_col, cursor_line_text.len)];
+        const cursor_prefix_len = if (notebook_canvas.enabled) notebook_canvas.prefix(display.cursor_line, cursor_line_text) else 0;
+        const prefix = cursor_line_text[@min(cursor_prefix_len, display.cursor_col)..@min(display.cursor_col, cursor_line_text.len)];
         var cursor_x_target: f32 = 0;
         const prefix_cps = try shape.decode(arena, prefix);
         cursor_x_target += try shape.runWidth(&font, prefix_cps, &.{});
-        const cursor_y_target =
-            @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
+        const cursor_y_target = if (notebook_canvas.enabled) notebook_canvas.lineY(display.cursor_line) else @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
 
         // Document source: while an edit is staged the frame renders its
         // arena-owned preview instead of the harness display list. The
@@ -9963,7 +10093,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             } // server_alive
         }
 
-        const document_has_focus = !document_visual and documentFocused(.{
+        const document_has_focus = !document_visual and (!notebook_canvas.enabled or (notebook_canvas.count != 0 and !notebook_canvas.hidden(display.cursor_line))) and documentFocused(.{
             .pane_kind = pane_tree.activeKind(),
             .terminal = terminal.isFocused(),
             .tree_visible = file_tree.isVisible(),
@@ -10020,6 +10150,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         scheme_result_spring.step(animation_dt);
+        if (notebook_canvas.enabled) notebook_canvas.step(animation_dt, if (notebook_session.pending) |pending| pending.index else null);
         notebook_output_spring.retarget(notebook_output_scroll);
         notebook_output_x_spring.retarget(notebook_output_scroll_x);
         notebook_output_spring.step(animation_dt);
@@ -10191,6 +10322,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .scheme_result_text = if (scheme_result) |result| result.text else "",
             .notebook_revision = notebook_session.revision,
             .notebook_cache_generation = if (notebook_result) |result| result.generation else 0,
+            .notebook_canvas_fingerprint = if (notebook_canvas.enabled) notebook_canvas.fingerprint() else 0,
             .notebook_scroll_bits = @bitCast(notebook_output_spring.value),
             .notebook_scroll_x_bits = @bitCast(notebook_output_x_spring.value),
             .remote_prompt_kind = remote_connect_prompt.kind,
@@ -10241,22 +10373,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             continue;
         }
 
-        const visible = visibleLineRange(
-            scroll_spring.value,
-            doc_lines.len,
-            content_h_px,
-            line_h_px,
-        );
+        const visible: LineRange = if (notebook_canvas.enabled) block: {
+            const rows = notebook_canvas.visible(scroll_spring.value, doc_lines.len);
+            break :block .{ .first = rows.first, .count = rows.count };
+        } else visibleLineRange(scroll_spring.value, doc_lines.len, content_h_px, line_h_px);
         const chrome_line_h_px = lineHeight(chrome_layout_font_px);
-        const tabs_top = content_top_px - chrome_line_h_px;
+        const tabs_top = document_top - chrome_line_h_px;
         font.setPixelHeight(@floatFromInt(chrome_layout_font_px));
         batcher.quad(
-            .{ .x = content_left, .y = tabs_top, .w = @as(f32, @floatFromInt(px_size[0])) - content_left, .h = chrome_line_h_px },
+            .{ .x = document_left, .y = tabs_top, .w = @as(f32, @floatFromInt(px_size[0])) - document_left, .h = chrome_line_h_px },
             status_bar_color,
         );
         const viewport_right: f32 = if (document_kind == .source) @floatFromInt(px_size[0]) else documentControlRect(@floatFromInt(px_size[0]), content_top_px, chrome_layout_font_px, document_kind).x - 8;
         const tab_baseline = tabs_top + baselineOffset(chrome_layout_font_px);
-        var tab_x = content_left + top_tab_gap_px;
+        var tab_x = document_left + top_tab_gap_px;
         const cell_px = topTabCellPx(chrome_layout_font_px);
         const active_tab_name = if (open_path) |path| std.fs.path.basename(path) else "[scratch]";
         var inactive_index: usize = 0;
@@ -10335,7 +10465,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
         font.setPixelHeight(editor_font_px);
         const notebook_chat_shown = agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing());
-        const notebook_rect: ?batcher_mod.Rect = if (notebook_result) |result|
+        const notebook_rect: ?batcher_mod.Rect = if (notebook_canvas.enabled) null else if (notebook_result) |result|
             if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == display.generation and
                 (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
                 notebookOutputRect(@as(f32, @floatFromInt(px_size[0])) - if (notebook_chat_shown) @as(f32, 320) else 0, content_left, content_top_px, content_h_px)
@@ -10343,10 +10473,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 null
         else
             null;
+        if (notebook_canvas.enabled) try notebook_canvas_mod.draw(notebook_canvas, arena, &batcher, &font, notebook_cache, scroll_spring.value, editor_font_px, if (notebook_session.pending) |pending| pending.index else null, documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .picker = picker.open, .find = find.isOpen(), .remote_prompt = remote_connect_prompt.kind != null, .create_prompt = create_prompt.kind != null, .agent_prompt = agent_prompt_open, .close_prompt = close_prompt_open }));
         batcher.pushScissor(.{
-            .x = 0,
+            .x = if (notebook_canvas.enabled) content_left else 0,
             .y = content_top_px,
-            .w = if (notebook_rect) |rect| rect.x else @as(f32, @floatFromInt(px_size[0])),
+            .w = if (notebook_canvas.enabled) notebook_canvas.textWidth() else if (notebook_rect) |rect| rect.x else @as(f32, @floatFromInt(px_size[0])),
             .h = content_h_px,
         });
 
@@ -10382,25 +10513,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         if (!document_visual) {
-            for (doc_lines[visible.first..][0..visible.count], visible.first..) |line, line_index| {
-                const line_start = doc_line_start;
-                doc_line_start += line.len + 1;
-                const baseline = lineTopAt(
-                    content_top_px,
-                    line_index,
-                    scroll_spring.value,
-                    layout_font_px,
-                ) + baselineOffset(layout_font_px);
-                if (notebook_result) |*result| {
-                    if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == display.generation and (result.notebook or notebook_mod.isNotebook(open_path))) {
-                        for (result.cells, 0..) |cell, cell_index| if (cell.line == line_index) {
-                            batcher.quad(.{ .x = content_left, .y = baseline - baselineOffset(layout_font_px), .w = @max(0, batcher.activeScissor().w - content_left), .h = line_h_px }, .{ 28, 36, 48, 255 });
-                            var execution: [64]u8 = undefined;
-                            const label = std.fmt.bufPrint(&execution, "Cell {d} · {s}", .{ cell_index + 1, if (cell.failed) "error" else if (notebook_session.pending != null and notebook_session.pending.?.index == cell_index) "busy" else "ready" }) catch "Cell";
-                            _ = try drawText(arena, &batcher, &font, label, @max(content_left + 100, batcher.activeScissor().w - 220), baseline, picker_detail_color);
-                        };
-                    }
-                }
+            for (doc_lines[visible.first..][0..visible.count], visible.first..) |full_line, line_index| {
+                const prefix_len = if (notebook_canvas.enabled) notebook_canvas.prefix(line_index, full_line) else 0;
+                const line_start = doc_line_start + prefix_len;
+                doc_line_start += full_line.len + 1;
+                if (notebook_canvas.enabled and notebook_canvas.hidden(line_index)) continue;
+                const line = full_line[prefix_len..];
+                const rendered_line_top = content_top_px + (if (notebook_canvas.enabled) notebook_canvas.lineY(line_index) else @as(f32, @floatFromInt(line_index)) * line_h_px) - scroll_spring.value;
+                const baseline = rendered_line_top + baselineOffset(layout_font_px);
                 const cps = try shape.decode(arena, line);
                 // Per-codepoint syntax kinds for this line (frame-arena owned).
                 const kinds = try highlight_mod.lineKinds(arena, hl_tokens, line, line_start);
@@ -10463,7 +10583,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         if (x1 > x0) batcher.quad(
                             .{
                                 .x = x0,
-                                .y = lineTopAt(content_top_px, line_index, scroll_spring.value, layout_font_px),
+                                .y = rendered_line_top,
                                 .w = x1 - x0,
                                 .h = line_h_px,
                             },
@@ -10485,7 +10605,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         if (x1 > x0) batcher.quad(
                             .{
                                 .x = x0,
-                                .y = lineTopAt(content_top_px, line_index, scroll_spring.value, layout_font_px),
+                                .y = rendered_line_top,
                                 .w = x1 - x0,
                                 .h = line_h_px,
                             },
@@ -10564,7 +10684,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                     const last = placed[placed.len - 1];
                                     break :blk last.x + (last.glyph.advance - last.glyph.bearing_x) * last.scale_x;
                                 } else content_left;
-                                batcher.quad(.{ .x = x, .y = lineTopAt(content_top_px, line_index, scroll_spring.value, layout_font_px) + line_h_px - 3, .w = @max(6, (try font.glyph(' ')).advance), .h = 2 }, severityColor(span.severity));
+                                batcher.quad(.{ .x = x, .y = rendered_line_top + line_h_px - 3, .w = @max(6, (try font.glyph(' ')).advance), .h = 2 }, severityColor(span.severity));
                                 drew_diag = true;
                                 continue;
                             }
@@ -10582,7 +10702,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             batcher.quad(
                                 .{
                                     .x = x0,
-                                    .y = lineTopAt(content_top_px, line_index, scroll_spring.value, layout_font_px) + line_h_px - 3,
+                                    .y = rendered_line_top + line_h_px - 3,
                                     .w = @max(cursor_width_px, x1 - x0),
                                     .h = 2,
                                 },
@@ -10603,7 +10723,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         if (right - note_left >= 8 * em) {
                             const first_end = std.mem.indexOfAny(u8, note.message, "\r\n") orelse note.message.len;
                             font.setPixelHeight(em * 0.85);
-                            try drawTreeLabel(arena, &batcher, &font, note.message[0..first_end], note_left, lineTopAt(content_top_px, line_index, scroll_spring.value, layout_font_px), right, line_h_px, baselineOffset(layout_font_px), scaledColor(severityColor(note.severity), 0.72));
+                            try drawTreeLabel(arena, &batcher, &font, note.message[0..first_end], note_left, rendered_line_top, right, line_h_px, baselineOffset(layout_font_px), scaledColor(severityColor(note.severity), 0.72));
                             font.setPixelHeight(em);
                         }
                     }
@@ -10672,7 +10792,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 // never hand a partial UTF-8 sequence to shape.decode.
                 while (col > 0 and col < cursor_line.len and
                     (cursor_line[col] & 0xC0) == 0x80) col -= 1;
-                const secondary_prefix_cps = try shape.decode(arena, cursor_line[0..col]);
+                const secondary_prefix = if (notebook_canvas.enabled) notebook_canvas.prefix(cursor.line, cursor_line) else 0;
+                if (notebook_canvas.enabled and notebook_canvas.hidden(cursor.line)) continue;
+                const secondary_prefix_cps = try shape.decode(arena, cursor_line[@min(col, secondary_prefix)..col]);
                 const x = content_left + (try shape.runWidth(&font, secondary_prefix_cps, &.{}));
                 const secondary_cursor_width = caretWidth(
                     &font,
@@ -10683,7 +10805,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 batcher.quad(
                     .{
                         .x = x,
-                        .y = lineTopAt(content_top_px, cursor.line, scroll_spring.value, layout_font_px),
+                        .y = content_top_px + (if (notebook_canvas.enabled) notebook_canvas.lineY(cursor.line) else @as(f32, @floatFromInt(cursor.line)) * line_h_px) - scroll_spring.value,
                         .w = secondary_cursor_width,
                         .h = line_h_px,
                     },
@@ -10844,6 +10966,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         batcher.popScissor();
+        if (notebook_canvas.enabled) try notebook_canvas_mod.drawToolbar(notebook_canvas, arena, &batcher, &font, editor_font_px, notebook_session.busy(), notebook_session.client != null, if (python_environment) |env| env.interpreter else "python3");
         if (notebook_result) |*result| {
             if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == h.editor().history.generation() and
                 (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
@@ -14447,4 +14570,15 @@ test "PDF buffers keep their path without journaling binary bytes and preserve M
     const disk = try tmp.dir.readFileAlloc(testing.io, "second.pdf", a, .limited(1024));
     defer a.free(disk);
     try testing.expectEqualStrings("%PDF-1.4\n\x00binary bytes", disk);
+}
+
+test "notebook Vim ranges cannot delete or replace hidden cell metadata" {
+    const bounds = notebook_canvas_mod.codecRange{ .start = 5, .end = 12 };
+    const deletion = fencedNotebookEffect(.{ .delete = .{ .start = 0, .end = 100 } }, bounds);
+    try testing.expectEqual(@as(usize, 5), deletion.delete.start);
+    try testing.expectEqual(@as(usize, 12), deletion.delete.end);
+    const replacement = fencedNotebookEffect(.{ .replace = .{ .range = .{ .start = 0, .end = 100 }, .text = "replacement" } }, bounds);
+    try testing.expect(replacement == .command_failed);
+    const open = fencedNotebookEffect(.{ .open = .{ .at = 100, .text = "\n" } }, bounds);
+    try testing.expectEqual(@as(usize, 12), open.open.at);
 }

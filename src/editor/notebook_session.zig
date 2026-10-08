@@ -69,6 +69,7 @@ pub const Session = struct {
         defer codec.freeCells(self.allocator, cells);
         const index = if (all) @as(usize, 0) else codec.cellAt(cells, editor.cursor) orelse return error.NoCell;
         self.run_all = all;
+        if (cells.len != 0 and cells[index].kind == .markdown) editor.notebook_markdown_edit = null;
         if (all or cells[index].kind == .code) try self.execute(editor, source, cells, index, interpreter, root, environ);
         if (advance) {
             if (index + 1 < cells.len) try editor.cursorTo(cells[index + 1].source_start) else {
@@ -278,6 +279,7 @@ pub fn editCommand(allocator: std.mem.Allocator, editor: *state.EditorState, eve
         if (event == .notebook_insert_code or event == .notebook_insert_markdown) {
             try insertCell(editor, codec.capsuleStart(source) orelse source.len, event == .notebook_insert_markdown);
         }
+        if (event == .notebook_insert_markdown) editor.notebook_markdown_edit = 0;
         return true;
     }
     const index = codec.cellAt(cells, editor.cursor) orelse return error.NoCell;
@@ -296,6 +298,7 @@ pub fn editCommand(allocator: std.mem.Allocator, editor: *state.EditorState, eve
         },
         else => unreachable,
     }
+    if (event == .notebook_insert_markdown) editor.notebook_markdown_edit = index + 1 else if (event == .notebook_insert_code or event == .notebook_next_cell or event == .notebook_previous_cell) editor.notebook_markdown_edit = null;
     return true;
 }
 

@@ -5,6 +5,9 @@ const codec = @import("notebook.zig");
 const rope = @import("../buffer/rope.zig");
 const spsc = @import("../core/spsc.zig");
 const batcher = @import("../ui/batcher.zig");
+const document = @import("document.zig");
+const markdown_view = @import("markdown_view.zig");
+const outline = @import("../text/outline.zig");
 const export_file = @import("notebook_cli.zig").exportFile;
 extern fn nitro_png_decode(data: [*]const u8, len: c_int, width: *c_int, height: *c_int) ?[*]u8;
 extern fn nitro_png_free(pixels: ?*anyopaque) void;
@@ -13,6 +16,7 @@ pub const Plot = struct {
     pixels: []u32 = &.{},
     width: u32 = 0,
     height: u32 = 0,
+    atlas_y: u32 = 0,
     pub fn image(self: Plot, id: u64) batcher.Image {
         return .{ .id = id, .width = self.width, .height = self.height, .pixels = self.pixels };
     }
@@ -21,6 +25,10 @@ pub const Cell = struct {
     start: usize,
     end: usize,
     line: usize,
+    kind: codec.Kind = .code,
+    identity: u64 = 0,
+    source_hash: u64 = 0,
+    markdown: ?document.Markdown = null,
     count: ?i64 = null,
     failed: bool = false,
     text: []u8,
@@ -28,6 +36,10 @@ pub const Cell = struct {
     plots: []Plot = &.{},
     truncated: bool = false,
     pub fn deinit(self: Cell, allocator: std.mem.Allocator) void {
+        if (self.markdown) |value| {
+            var markdown = value;
+            markdown.deinit();
+        }
         allocator.free(self.text);
         allocator.free(self.lines);
         for (self.plots) |plot| allocator.free(plot.pixels);
@@ -39,6 +51,7 @@ pub const Result = struct {
     generation: u64,
     snapshot: rope.Rope,
     cells: []Cell = &.{},
+    atlas: Plot = .{},
     ignored: []Line = &.{},
     visible_end: usize = 0,
     visible_lines: usize = 1,
@@ -61,9 +74,26 @@ pub const Result = struct {
         self.snapshot.deinit();
         for (self.cells) |cell| cell.deinit(allocator);
         allocator.free(self.cells);
+        allocator.free(self.atlas.pixels);
         allocator.free(self.ignored);
         allocator.free(self.path);
         self.* = undefined;
+    }
+    /// All notebook plots share one worker-packed bitmap. Scissoring a scaled
+    /// atlas region reuses the renderer's single image slot on both backends.
+    pub fn drawPlot(self: *const Result, batch: *batcher.Batcher, plot: Plot, rect: batcher.Rect) void {
+        if (plot.width == 0 or self.atlas.pixels.len == 0) return;
+        const clip = batch.activeScissor();
+        const x = @max(clip.x, rect.x);
+        const y = @max(clip.y, rect.y);
+        const right = @min(clip.x + clip.w, rect.x + rect.w);
+        const bottom = @min(clip.y + clip.h, rect.y + rect.h);
+        if (right <= x or bottom <= y) return;
+        batch.pushScissor(.{ .x = x, .y = y, .w = right - x, .h = bottom - y });
+        defer batch.popScissor();
+        const scale = rect.w / @as(f32, @floatFromInt(plot.width));
+        const key = [_]u64{ self.buffer_id, self.generation, self.revision };
+        batch.image(.{ .x = rect.x, .y = rect.y - @as(f32, @floatFromInt(plot.atlas_y)) * scale, .w = @as(f32, @floatFromInt(self.atlas.width)) * scale, .h = @as(f32, @floatFromInt(self.atlas.height)) * scale }, self.atlas.image(std.hash.Wyhash.hash(0x4e4f5445, std.mem.asBytes(&key))));
     }
     pub fn at(self: *const Result, cursor: usize) ?usize {
         for (self.cells, 0..) |cell, index| if (cursor >= cell.start and (cursor < cell.end or index + 1 == self.cells.len)) return index;
@@ -79,6 +109,8 @@ pub const Request = struct {
     live_json: []u8 = &.{},
     live_index: usize = 0,
     live_count: ?i64 = null,
+    width: f32 = 800,
+    font_px: f32 = 24,
 };
 pub const Worker = struct {
     allocator: std.mem.Allocator,
@@ -88,6 +120,7 @@ pub const Worker = struct {
     results: spsc.Spsc(Result, 1) = .{},
     wake_epoch: std.atomic.Value(u32) = .init(0),
     busy: bool = false,
+    fonts: ?struct { regular: outline.Font, italic: outline.Font } = null,
     pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Worker {
         const self = try allocator.create(Worker);
         self.* = .{ .allocator = allocator, .io = io };
@@ -195,7 +228,20 @@ pub const Worker = struct {
             errdefer for (plots.items) |plot| self.allocator.free(plot.pixels);
             source_line += std.mem.countScalar(u8, source[scanned_offset..marker.marker_start], '\n');
             scanned_offset = marker.marker_start;
-            var cell = Cell{ .start = marker.marker_start, .end = marker.source_end, .line = source_line, .text = &.{} };
+            var cell = Cell{ .start = marker.marker_start, .end = marker.source_end, .line = source_line, .kind = marker.kind, .identity = identityHash(marker.id, index), .source_hash = std.hash.Wyhash.hash(0, source[marker.source_start..marker.source_end]), .text = &.{} };
+            errdefer if (cell.markdown) |*markdown| markdown.deinit();
+            if (marker.kind == .markdown) if (self.fonts) |fonts| {
+                const body = try codec.cellSource(self.allocator, source, marker);
+                defer self.allocator.free(body);
+                if (body.len <= 4 * 1024 * 1024) {
+                    var markdown = try document.Markdown.parse(self.allocator, body);
+                    errdefer markdown.deinit();
+                    var regular = fonts.regular;
+                    var italic = fonts.italic;
+                    try markdown_view.layout(&markdown, &regular, &italic, request.width, request.font_px);
+                    cell.markdown = markdown;
+                }
+            };
             if (index < values.len) {
                 const value = values[index];
                 if (value.object.get("execution_count")) |count| if (count == .integer) {
@@ -208,7 +254,9 @@ pub const Worker = struct {
                         if (output != .object) continue;
                         if (output.object.get("text")) |stream| try appendValue(self.allocator, &text, stream);
                         if (output.object.get("data")) |data| if (data == .object) {
-                            if (data.object.get("text/plain")) |plain| try appendValue(self.allocator, &text, plain);
+                            if (data.object.get("image/png") == null) {
+                                if (data.object.get("text/plain")) |plain| try appendValue(self.allocator, &text, plain);
+                            }
                             if (data.object.get("image/png")) |png| {
                                 var plot: Plot = .{};
                                 decodePng(self.allocator, png, &plot) catch {
@@ -252,6 +300,51 @@ pub const Worker = struct {
             try cells.append(self.allocator, cell);
         }
         result.cells = try cells.toOwnedSlice(self.allocator);
+        try self.packPlots(result);
+    }
+    fn packPlots(self: *Worker, result: *Result) !void {
+        var width: usize = 0;
+        for (result.cells) |cell| for (cell.plots) |plot| {
+            width = @max(width, plot.width);
+        };
+        if (width == 0) return;
+        const max_pixels = (batcher.image_capacity_bytes - 8) / 4;
+        var height: usize = 0;
+        for (result.cells) |*cell| {
+            var omitted = false;
+            for (cell.plots) |*plot| {
+                const next = height + plot.height + 1;
+                if (width * next > max_pixels) {
+                    self.allocator.free(plot.pixels);
+                    plot.* = .{};
+                    omitted = true;
+                } else {
+                    plot.atlas_y = @intCast(height);
+                    height = next;
+                }
+            }
+            if (omitted) {
+                const notice = "[Additional plots exceed the 16 MiB preview atlas; all images remain in the notebook]\n";
+                const updated = try std.mem.concat(self.allocator, u8, &.{ cell.text, notice });
+                errdefer self.allocator.free(updated);
+                const ranges = try lineRanges(self.allocator, updated);
+                self.allocator.free(cell.text);
+                self.allocator.free(cell.lines);
+                cell.text = updated;
+                cell.lines = ranges;
+                cell.truncated = true;
+            }
+        }
+        if (height == 0) return;
+        const pixels = try self.allocator.alloc(u32, width * height);
+        @memset(pixels, 0xff211913);
+        for (result.cells) |*cell| for (cell.plots) |*plot| {
+            if (plot.width == 0) continue;
+            for (0..plot.height) |y| @memcpy(pixels[(@as(usize, plot.atlas_y) + y) * width ..][0..plot.width], plot.pixels[y * plot.width ..][0..plot.width]);
+            self.allocator.free(plot.pixels);
+            plot.pixels = &.{};
+        };
+        result.atlas = .{ .pixels = pixels, .width = @intCast(width), .height = @intCast(height) };
     }
     fn composePlots(allocator: std.mem.Allocator, plots: *std.ArrayList(Plot), text: *std.ArrayList(u8)) !void {
         var width: usize = 0;
@@ -405,4 +498,64 @@ test "saved cell output hydration is native and never evaluates rich HTML" {
     try std.testing.expect(!result.native(std.mem.indexOf(u8, python, "%time").?));
     try std.testing.expect(result.native(std.mem.indexOf(u8, python, "broken python").?));
     try std.testing.expect(!result.native(codec.capsuleStart(python).?));
+}
+
+pub fn identityHash(id: []const u8, index: usize) u64 {
+    return std.hash.Wyhash.hash(if (id.len == 0) @intCast(index + 1) else 0, id);
+}
+
+test "visual cell cache retains untouched outputs and rejects changed source" {
+    const a = std.testing.allocator;
+    const python = try codec.toPython(a, "{\"cells\":[{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"x = 1\\n\",\"execution_count\":1,\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"kept\\n\"}]},{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"y = 2\\n\",\"execution_count\":null,\"outputs\":[]}],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}");
+    defer a.free(python);
+    var buffer = rope.Rope.init(a);
+    defer buffer.deinit();
+    try buffer.insert(0, python);
+    var worker = Worker{ .allocator = a, .io = std.testing.io };
+    var result = Result{ .buffer_id = 1, .generation = 2, .snapshot = buffer.contentSnapshot() };
+    defer result.deinit(a);
+    try worker.build(&result, python, .{ .buffer_id = 1, .generation = 2, .snapshot = result.snapshot });
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(a);
+    var split = std.mem.splitScalar(u8, python[0..result.visible_end], '\n');
+    while (split.next()) |line| try lines.append(a, line);
+    _ = lines.pop(); // Footer boundary is not a source row.
+    var model = @import("notebook_canvas.zig").Model{};
+    model.rebuild(lines.items, lines.items.len, .{ .x = 0, .y = 0, .w = 800, .h = 600 }, 28, &result, null, 1, 1);
+    try std.testing.expectEqual(@as(?usize, 0), model.cells[0].output);
+    try std.testing.expectEqual(@as(?usize, 1), model.cells[1].output);
+    const second_body = model.cells[1].body;
+    lines.items[second_body] = "y = 3";
+    model.generation += 1;
+    model.rebuild(lines.items, lines.items.len, model.rect, 28, &result, null, second_body, 1);
+    try std.testing.expectEqual(@as(?usize, 0), model.cells[0].output);
+    try std.testing.expectEqual(@as(?usize, null), model.cells[1].output);
+}
+
+test "plots in different cells share the bitmap without aliasing their pixels" {
+    const a = std.testing.allocator;
+    var result = Result{ .buffer_id = 7, .generation = 3, .snapshot = rope.Rope.init(a) };
+    defer result.deinit(a);
+    result.cells = try a.alloc(Cell, 2);
+    for (result.cells, 0..) |*cell, i| {
+        cell.* = .{ .start = i, .end = i + 1, .line = i, .text = &.{} };
+        cell.plots = try a.alloc(Plot, 1);
+        const pixels = try a.alloc(u32, 2);
+        @memset(pixels, if (i == 0) @as(u32, 0xff0000ff) else 0xff00ff00);
+        cell.plots[0] = .{ .width = 2, .height = 1, .pixels = pixels };
+    }
+    var worker = Worker{ .allocator = a, .io = std.testing.io };
+    try worker.packPlots(&result);
+    try std.testing.expectEqual(@as(u32, 2), result.atlas.width);
+    try std.testing.expectEqual(@as(u32, 4), result.atlas.height);
+    try std.testing.expectEqual(@as(u32, 0xff0000ff), result.atlas.pixels[0]);
+    try std.testing.expectEqual(@as(u32, 0xff00ff00), result.atlas.pixels[4]);
+    try std.testing.expectEqual(@as(u32, 2), result.cells[1].plots[0].atlas_y);
+    try std.testing.expectEqual(@as(usize, 0), result.cells[0].plots[0].pixels.len);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var batch = batcher.Batcher.init(arena.allocator());
+    result.drawPlot(&batch, result.cells[0].plots[0], .{ .x = 10, .y = 10, .w = 20, .h = 10 });
+    result.drawPlot(&batch, result.cells[1].plots[0], .{ .x = 10, .y = 30, .w = 20, .h = 10 });
+    try std.testing.expectEqual(result.atlas.pixels.ptr, batch.image_source.?.pixels.ptr);
 }

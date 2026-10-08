@@ -162,8 +162,15 @@ shown in Explorer and Forward returns to the previous directory while the
 opened document stays in its pane. Reserved subcommand names can be opened as
 paths using `./name` or `-- name`.
 
-Python notebooks (`.ipynb`, nbformat v4) open as editable percent-cell sources:
-`# %%` for code, `# %% [markdown]` and `# %% [raw]` for other cells. A hidden,
+Python notebooks (`.ipynb`, nbformat v4) open in a native cell canvas: code and
+rendered Markdown cards, clickable per-cell run controls, execution counts,
+inline text/error/PNG output, and a responsive Run all/Stop/Restart/+ Code/+ Text/
+Clear toolbar. Click Markdown or Edit to edit it; Done or Ctrl+Enter renders it.
+Cell selection, kernel activity and output arrival use critically damped springs.
+Cell geometry drives pointer placement, selection, caret/IME, completion and
+scrolling; ordinary deletion cannot consume a hidden boundary. Python exports
+and cell-marked `.py` buffers retain percent-cell sources (`# %%` for code,
+`# %% [markdown]` and `# %% [raw]` for other cells). A hidden,
 versioned comment footer makes exported `.py` files self-contained; preserve it
 and the marker identities to round-trip metadata, IDs, attachments and outputs.
 Conversion needs no Python packages and never executes cells. Actual execution
@@ -643,7 +650,8 @@ nitro/
 │   │                  #   python_env.zig + python_tools.zig + python_modules.zig (worker-cached import candidates),
 │   │                  #   python_indent.zig (literal/logical-statement context), formatter.zig, document.zig + markdown_view.zig
 │   │                  #   notebook.zig + notebook_cli.zig (loss-preserving percent codec/export), notebook_lsp.zig,
-│   │                  #   notebook_session.zig + notebook_kernel.zig/.py + notebook_view.zig + notebook_png.c (kernel and native output cache)
+│   │                  #   notebook_session.zig + notebook_kernel.zig/.py + notebook_view.zig + notebook_png.c (kernel and native output cache),
+│   │                  #   notebook_canvas.zig (bounded cell geometry, controls, inline output and spring presentation)
 │   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI, Scheme, and Clojure clients). `setDocument`
 │   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client

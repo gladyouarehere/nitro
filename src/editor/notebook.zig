@@ -73,8 +73,8 @@ pub const Lex = struct {
     }
 };
 
-const Marker = struct { kind: Kind, id: []const u8 };
-fn marker(line: []const u8) ?Marker {
+pub const Marker = struct { kind: Kind, id: []const u8 };
+pub fn marker(line: []const u8) ?Marker {
     if (!std.mem.startsWith(u8, line, "# %%")) return null;
     var tail = line[4..];
     if (tail.len > 0 and tail[0] != ' ' and tail[0] != '\t' and tail[0] != '\r') return null;

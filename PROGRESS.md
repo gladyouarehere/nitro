@@ -1,6 +1,22 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Native visual notebooks verified (2026-10-08):** `.ipynb` now opens as
+  editable cell cards with rendered Markdown, per-cell run controls, inline
+  text/errors/PNG plots, and a responsive execution/insertion toolbar. Selection,
+  kernel activity and completed text-output arrival use critically damped springs
+  without animated layout reflow. Shared cell geometry keeps caret, mouse,
+  selection, diagnostics, IME, completions and scrolling aligned; ordinary and Vim
+  source edits protect hidden cell boundaries. Percent-cell `.py` exports retain
+  the existing loss-preserving codec, explicit JSON save and active-buffer kernel
+  lifecycle. Opening never executes code. Full suite: 651/681 tests pass, 30
+  existing skips; Linux ReleaseFast and Windows x64 cross-build succeed. Native
+  Sway checks execution, creation, Markdown editing, save/reopen, narrow panes,
+  multiple distinct inline plots and Vim boundary protection. Paired 120-input
+  typing smoke: input-process→submit p99 0.60ms before / 0.91ms after; added
+  presentation costs 0.31ms in this run. Photon timing remains unmeasured.
+  Installed under `~/.local`; restart existing sessions to use this build.
+
 - **Bare-launch Python save crash fixed (2026-10-07):** the user's core proves
   SIGSEGV while the save formatter spawned, dereferencing a null entry in Zig's
   borrowed startup environment. `nitro` with no arguments now takes the same
@@ -9,21 +25,6 @@
   `:w` and repeated Ctrl+S format/save successfully and leave the editor alive;
   saved Python executes. Installed under `~/.local`; restart existing sessions.
   Notebook commit `2bdd68f4` reached `origin/main` on the bounded SSH retry.
-
-- **Native Python notebooks verified (2026-10-07):** direct `.ipynb` editing
-  uses percent cells, a real selected-interpreter Jupyter kernel, and native
-  text/error/PNG output. Self-contained `.ipynb` ↔ `.py` conversion preserves
-  metadata, IDs, attachments, rich outputs and unchanged source endings; edited
-  code invalidates only its own old outputs. Opening never executes cells.
-  Full suite: 611 editor + 34 sidecar tests pass, 30 existing skips; Linux
-  ReleaseFast and Windows x64 cross-build succeed. Native Sway proves execution,
-  conversion/export, new cells, save/reopen, interrupt/restart, undo and isolation.
-  Typing-only input-process→submit p99: Scratch 0.74ms (previous 0.71ms),
-  notebook 0.75ms, notebook with saved plot 1.96ms; 120 samples each, no photon
-  measurement. A buffer switch stops its kernel; returning starts a fresh
-  namespace while retaining source, outputs and undo. See `EXTENDING.md`.
-  The final editor/sidecar are installed under `~/.local`; restart existing
-  sessions to use the new binary. Installed-launcher conversion passes all 13 checks.
 
 - **Forgiving import completion verified (2026-10-07):** `import pytorch` now
   offers `torch` even when Pyright returns no matches. Normal subsequences stay
@@ -1150,6 +1151,17 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-08 — Native visual notebook canvas
+- Phase: 6.1 — Goal: Native visual notebook canvas with inline outputs and spring presentation
+- Did: replaced direct `.ipynb` percent-source presentation with native cell cards, per-cell run controls, execution counts/states, responsive Run all/Stop/Restart/+ Code/+ Text/Clear controls and inline text/error/PNG output. Markdown uses worker-built native rich layout and switches between editable source and preview. Fixed-capacity cell geometry drives rendering, mouse hit/drag, caret/IME/completion, selection, diagnostics and scroll-follow. Selection, busy activity and completed text output use critically damped springs without animated layout reflow. Ordinary and Vim source mutations are fenced at hidden cell boundaries; empty/new cells enter a safe editable body. Worker-side source/identity matching retains untouched outputs while another cell changes. One bounded shared bitmap atlas allows several cells' plots to appear in the same frame without aliasing the existing Vulkan/D3D12 image slot.
+- Changed/deleted: created `src/editor/notebook_canvas.zig`; modified `src/editor/{notebook,notebook_session,notebook_view,state,root,run}.zig`, `AGENTS.md`, `EXTENDING.md`, `GOAL.md` and `PROGRESS.md`. No project files deleted. Unrelated untracked `tasks.md` is untouched. Temporary native fixtures, scripts, logs and captures remain under `/tmp`.
+- Verified: `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` — six steps successful, 651/681 tests pass (617 editor + 34 sidecar; 30 existing skips). `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Dsystem-install=false -Doptimize=ReleaseFast --summary all` — five steps successful. `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast --prefix /tmp/nitro-notebook-windows --summary all` — six steps successful; no Windows runtime claim. `zig fmt --check src/editor/{notebook_canvas,notebook,notebook_session,notebook_view,state,root,run}.zig` and `git diff --check` pass.
+- Verified: `python3 /tmp/nitro-notebook-gui.py` — all native SDL/Vulkan Wayland assertions pass in an isolated headless Sway GLES2/GBM session, using the real disposable Jupyter/matplotlib interpreter. Toolbar run-all produces counts 1/2/3 while skipping Markdown; a cell's clickable run produces 42; pointer editing saves the exact expected code; + Code and + Text create valid editable cells; Done renders the new Markdown heading; narrow panes wrap the controls and Markdown; two different cells' PNGs each retain over 9,000 exact distinct-color pixels; Vim `ddx` cannot consume boundaries. Inspected overview, inline plot, new Markdown, narrow-pane, empty and multiple-plot captures. Saved output opening does not execute code. Zero device-loss recoveries in successful native runs.
+- Verified: the same harness performs a paired 250-character typing smoke, 700 frames and 120 measured inputs per binary. Previous binary: frame p50/p99 0.44/0.99ms, input-process→submit p99 0.60ms. Native canvas: frame p50/p99 0.61/1.12ms, input-process→submit p99 0.91ms. Added visual work costs 0.31ms on this submit proxy; this is not display-side input-to-photon evidence. Model geometry/spring updates use fixed storage without new persistent frame allocations; parsing, Markdown layout, PNG decoding and atlas packing stay on the worker. Logs: `/tmp/nitro-notebook-{tests-final,build-final,windows,ui-results}.log`; captures/fixtures: `/tmp/nitro-notebook-visual`.
+- Verified: restored the native artifacts after cross-build, then `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeded. `readlink -f /home/user/.local/bin/nitro` resolves to `/home/user/.local/lib/nitro/nitro`; SHA-256 `e86cdb556987fcf2dd081eeb7931e3f4a4edd6125b4d89858e87e7b367bbd783` matches the GUI-verified `/tmp/nitro-notebook-final`, local build and installed editor.
+- Verified: `/home/user/.local/bin/nitro notebook convert /tmp/nitro-notebook-visual/overview.ipynb /tmp/nitro-canvas-installed-o8zcf19g/export.py` and `/home/user/.local/bin/nitro notebook convert /tmp/nitro-canvas-installed-o8zcf19g/export.py /tmp/nitro-canvas-installed-o8zcf19g/restored.ipynb` succeed; Python deep JSON comparison confirms every original value survives the installed-launcher roundtrip.
+- Notes/deviations: the explicitly requested notebook presentation extends the already completed Phase 6.1 notebook workflow. Percent-source `.py` editing/export, JSON durability, undo and active-buffer kernel ownership remain supported. HTML/JavaScript MIME stays inert. The canvas bounds geometry to 4096 cells; preview plots share the existing 16 MiB bitmap limit and over-limit previews report a notice without changing saved MIME. During staged/ghost AI presentation the existing source view renders the proposal and the canvas returns afterward. Native Windows verification and display-side photon timing remain existing verification debt. Sandbox loopback restrictions initially blocked sidecar socket fixtures; the approved full test run passed. Native harness coordinates were corrected to hide the variable-width Explorer before clicks, and scripted source edits account for default Vim mode. No user sessions were killed, no global compositor rules changed, and no Jupyter packages were installed outside the disposable smoke environment. Restart Nitro to load the installed executable.
 
 ## 2026-10-06 — Retire the completed empty-folder task
 - Phase: 6.1 — Goal: Compact empty-folder sidebar indicator task cleanup

@@ -26,6 +26,7 @@ pub const streaming = @import("streaming.zig");
 pub const notebook = @import("notebook.zig");
 pub const notebook_kernel = @import("notebook_kernel.zig");
 pub const notebook_session = @import("notebook_session.zig");
+pub const notebook_canvas = @import("notebook_canvas.zig");
 pub const notebook_view = @import("notebook_view.zig");
 pub const notebook_cli = @import("notebook_cli.zig");
 pub const notebook_lsp = @import("notebook_lsp.zig");
@@ -62,6 +63,7 @@ test {
     _ = notebook_kernel;
     _ = notebook_session;
     _ = notebook_view;
+    _ = notebook_canvas;
     _ = notebook_cli;
     _ = notebook_lsp;
     _ = panes;

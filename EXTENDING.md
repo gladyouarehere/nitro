@@ -205,7 +205,23 @@ open, a real diagnostic or hover, then teardown — by:
 
 ## Python notebooks
 
-Open `.ipynb` directly. Nitro edits Python percent cells rather than notebook JSON:
+Open `.ipynb` directly into the native notebook canvas. Code, Markdown and raw
+cells have their own cards; markers and preservation data stay hidden. Each code
+cell has a clickable run control, execution count and state. The toolbar offers
+Run all, Stop, Restart, + Code, + Text and Clear, and wraps on narrow panes.
+Outputs and PNG plots stay directly beneath the cell that produced them. Cell
+selection, execution activity and newly completed text outputs use critically
+damped springs; output animation does not change the document's layout.
+
+Markdown renders headings, lists, emphasis, tables and code using the native
+Markdown renderer. Click its body or Edit to edit, and Done or Ctrl+Enter to
+render again. New text cells open ready to type. Ordinary arrows skip hidden
+cell boundaries; Backspace/Delete cannot erase them from a cell's source edge.
+Mouse placement, dragging, selection, diagnostics, IME and completion placement
+share the canvas's source-row coordinates. Source/output/undo remain ordinary
+buffer transactions, and explicit save still writes notebook JSON.
+
+Python exports and cell-marked `.py` buffers use the percent-cell source format:
 
 ```python
 # %%
@@ -273,12 +289,17 @@ All names work with `editor.run` and `editor.bind`. Enter shortcuts are scoped t
 focused Python/notebook document; they do not intercept terminal or picker input.
 Markdown/raw cells do not execute neighboring code when run individually.
 
-The native output pane shows execution state/counts, multiline stdout/stderr,
-tracebacks, text results and PNG plots, with independent hover scrolling. HTML and
+The notebook canvas shows multiline stdout/stderr, tracebacks, text results and
+PNG plots inline, sharing the document's hover scrolling. Cell-marked `.py`
+buffers retain their source view and independently scrolling output pane. HTML and
 JavaScript remain inert; their MIME bundles still round-trip. Preview limits do not
 truncate saved outputs: text previews cap at 1 MiB/16,384 rows, and combined plots
 must fit the renderer's 16 MiB bitmap. Over-limit previews show a warning.
 The kernel limits output to 4 MiB/4096 items per cell and reports/interrupts overflows.
+The native canvas has fixed storage for 4096 cells and reports overflow; export
+Python to inspect larger notebooks. Rich Markdown layout and output decoding run
+on the worker. During an AI staged/ghost presentation the existing source view
+renders the proposal, then the notebook canvas returns.
 
 One persistent kernel belongs to the **active buffer**. Switching buffers stops it;
 returning retains source, outputs and undo history, but execution starts a fresh
