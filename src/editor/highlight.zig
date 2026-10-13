@@ -210,6 +210,8 @@ pub const Highlighter = struct {
 
     // -- C state: worker thread only (once the thread exists) ---------------
     parser: *ts.TSParser,
+    initialized: bool = false,
+    startup: ?Grammar = null,
     library: ?std.DynLib = null,
     query: *ts.TSQuery,
     query_cursor: *ts.TSQueryCursor,
@@ -248,7 +250,8 @@ pub const Highlighter = struct {
 
     /// Heap-allocates the highlighter: the worker thread borrows the pointer,
     /// so a `Highlighter` must not move once running. `threaded` spawns the
-    /// parse worker; tests pass `false` and drive `processRequests`
+    /// parse worker, which also loads/compiles its grammar and query. The
+    /// startup inputs are copied before returning; tests pass `false` and drive `processRequests`
     /// synchronously for determinism.
     pub fn create(allocator: std.mem.Allocator, threaded: bool) !*Highlighter {
         return createGrammar(allocator, threaded, .{});
@@ -263,17 +266,28 @@ pub const Highlighter = struct {
             .query = undefined,
             .query_cursor = undefined,
         };
+        errdefer self.releaseParser();
+        errdefer self.freeStartup();
+        if (threaded) {
+            self.startup = try copyGrammar(allocator, grammar);
+            self.worker = try std.Thread.spawn(.{}, workerMain, .{self});
+        } else try self.prepare(grammar);
+        return self;
+    }
+
+    fn prepare(self: *Highlighter, grammar: Grammar) !void {
         self.parser = ts.ts_parser_new() orelse return error.ParserInitFailed;
         errdefer ts.ts_parser_delete(self.parser);
-        errdefer if (@import("builtin").os.tag != .windows) if (self.library) |*lib| lib.close();
+        var library: ?std.DynLib = null;
+        errdefer if (@import("builtin").os.tag != .windows) if (library) |*lib| lib.close();
         const language = if (grammar.library) |path| blk: {
             // Zig 0.16's std.DynLib has no Windows backend. The shipped
             // grammars below remain native built-ins on every platform; only
             // user-supplied dynamic grammar packages are unavailable here.
             if (@import("builtin").os.tag == .windows) return error.LanguageMissing;
-            self.library = try std.DynLib.open(path);
+            library = try std.DynLib.open(path);
             const symbol = grammar.symbol orelse return error.LanguageMissing;
-            const entry = self.library.?.lookup(*const fn () callconv(.c) ?*const ts.TSLanguage, symbol) orelse return error.LanguageMissing;
+            const entry = library.?.lookup(*const fn () callconv(.c) ?*const ts.TSLanguage, symbol) orelse return error.LanguageMissing;
             break :blk entry() orelse return error.LanguageMissing;
         } else switch (grammar.builtin) {
             .c => tree_sitter_c() orelse return error.LanguageMissing,
@@ -285,6 +299,7 @@ pub const Highlighter = struct {
         if (!ts.ts_parser_set_language(self.parser, language)) return error.LanguageMissing;
 
         var error_offset: u32 = 0;
+        var query_error_type: c_uint = ts.TSQueryErrorNone;
         self.query = ts.ts_query_new(
             language,
             grammar.query.ptr,
@@ -302,8 +317,36 @@ pub const Highlighter = struct {
         self.query_cursor = ts.ts_query_cursor_new() orelse return error.QueryCursorFailed;
         errdefer ts.ts_query_cursor_delete(self.query_cursor);
 
-        if (threaded) self.worker = try std.Thread.spawn(.{}, workerMain, .{self});
-        return self;
+        self.library = library;
+        self.initialized = true;
+    }
+
+    fn copyGrammar(allocator: std.mem.Allocator, grammar: Grammar) !Grammar {
+        const query = try allocator.dupe(u8, grammar.query);
+        errdefer allocator.free(query);
+        const library = if (grammar.library) |path| try allocator.dupe(u8, path) else null;
+        errdefer if (library) |path| allocator.free(path);
+        const symbol = if (grammar.symbol) |name| try allocator.dupeZ(u8, name) else null;
+        return .{ .query = query, .library = library, .symbol = symbol, .builtin = grammar.builtin };
+    }
+
+    fn freeStartup(self: *Highlighter) void {
+        if (self.startup) |grammar| {
+            self.allocator.free(grammar.query);
+            if (grammar.library) |path| self.allocator.free(path);
+            if (grammar.symbol) |symbol| self.allocator.free(symbol);
+            self.startup = null;
+        }
+    }
+
+    fn releaseParser(self: *Highlighter) void {
+        if (!self.initialized) return;
+        ts.ts_query_cursor_delete(self.query_cursor);
+        ts.ts_query_delete(self.query);
+        ts.ts_parser_delete(self.parser);
+        if (@import("builtin").os.tag != .windows) if (self.library) |*lib| lib.close();
+        self.library = null;
+        self.initialized = false;
     }
 
     /// Stops the worker (if any) and frees everything. Joins before any free
@@ -328,10 +371,8 @@ pub const Highlighter = struct {
         self.source.deinit(self.allocator);
         if (self.tree) |t| ts.ts_tree_delete(t);
         self.tree = null;
-        ts.ts_query_cursor_delete(self.query_cursor);
-        ts.ts_query_delete(self.query);
-        ts.ts_parser_delete(self.parser);
-        if (@import("builtin").os.tag != .windows) if (self.library) |*lib| lib.close();
+        self.releaseParser();
+        self.freeStartup();
         self.allocator.destroy(self);
     }
 
@@ -473,6 +514,14 @@ pub const Highlighter = struct {
         self.allocator.free(result.syntax);
     }
     fn workerMain(self: *Highlighter) void {
+        if (self.stop.load(.acquire)) return;
+        if (self.startup) |grammar| {
+            self.prepare(grammar) catch |err| {
+                std.debug.print("nitro: syntax preparation failed ({s}); using the default grammar\n", .{@errorName(err)});
+                self.prepare(.{}) catch return;
+            };
+            self.freeStartup();
+        }
         while (!self.stop.load(.acquire)) {
             if (self.requests.head.load(.acquire) != self.requests.tail.load(.acquire)) {
                 self.idle_poll_ns = idle_poll_min_ns;
@@ -706,8 +755,6 @@ pub const Highlighter = struct {
         return out;
     }
 };
-
-var query_error_type: c_uint = ts.TSQueryErrorNone;
 
 fn queryErrorName(code: c_uint) []const u8 {
     return switch (code) {
@@ -1282,6 +1329,26 @@ test "threaded worker publishes tokens for the current generation" {
     // "int" was typed at the cursor (end of document): the incremental
     // chain must have painted it as a type.
     try expectSpan(h.tokens().?, sample_c.len, "int".len, .type);
+}
+
+test "threaded preparation owns a temporary custom query until it is compiled" {
+    const a = testing.allocator;
+    const query = try a.dupe(u8, "(integer) @constant");
+    const h = try Highlighter.createGrammar(a, true, .{ .builtin = .python, .query = query });
+    defer h.destroy();
+    // File-backed extension queries are released as soon as create returns.
+    @memset(query, ' ');
+    a.free(query);
+    const source = "value = 42\n";
+    h.provideFullSource(try a.dupe(u8, source));
+    h.schedule(7);
+    for (0..1000) |_| {
+        h.collect(7);
+        if (h.tokens() != null) break;
+        sleepNs(5 * std.time.ns_per_ms);
+    }
+    try testing.expect(h.tokens() != null);
+    try expectSpan(h.tokens().?, 8, 2, .constant);
 }
 
 test "Python missing colon publishes syntax error without LSP and clears on repair" {

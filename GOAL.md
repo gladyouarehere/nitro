@@ -405,13 +405,21 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       cell-boundary protection and spring presentation (2026-10-08).
 - [x] Experiment notebook workspace: bounded native data/schema/distribution
       lenses, persistent result baselines and scalar deltas, undoable pinned-source
-      restoration, upstream source provenance and scoped prefix execution (2026-10-08).
+      restoration, upstream source provenance and scoped prefix execution (2026-10-08;
+      comparison/Data Lens controls and automatic namespace capture removed at user request,
+      2026-10-13; existing saved metadata still round-trips).
 - [x] Reliable C++ editing and persistent appearance (2026-10-08): built-in C++
       highlighting, discoverable formatting, remembered workspace/pane typography
       and sidebar choices, and bundled JetBrains Mono Nerd Font across native surfaces.
 - [x] C source/header editing parity (2026-10-08): preprocessor, modern qualifier,
       boolean and enum highlighting; verified project-style save/manual formatting,
       one-step undo and shared remembered appearance for `.c` and `.h`.
+
+- [x] Responsive cross-language file switching: language-server process lifecycle and
+      syntax-query preparation run on workers, including replaceable sidebar previews (2026-10-13).
+- [x] Straightforward notebook outputs: remove experiment/inspection controls and automatic
+      namespace snapshots, add click-to-copy, and allow final-cell result expressions without
+      unused-expression warnings while retaining real Python errors (2026-10-13).
 
 ### Verification debt (things claimed but not proven on this host)
 

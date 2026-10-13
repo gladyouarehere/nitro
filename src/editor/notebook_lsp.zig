@@ -38,6 +38,33 @@ pub fn nativeLine(source: []const u8, offset: usize) bool {
     return !scan.footer and !scan.cell_magic;
 }
 
+/// A top-level final expression is the cell's displayed result. Comments and
+/// blank rows may follow it; statements in a function or before another
+/// statement retain the ordinary unused-expression diagnostic.
+pub fn isCellResult(source: []const u8, start: usize, end: usize) bool {
+    if (start >= source.len or end > source.len or end < start) return false;
+    const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..start], '\n')) |newline| newline + 1 else 0;
+    if (start != line_start or !nativeLine(source, start)) return false;
+    var scan: Scan = .{};
+    var pos: usize = 0;
+    while (pos < start) {
+        const row_end = std.mem.indexOfScalarPos(u8, source, pos, '\n') orelse source.len;
+        _ = scan.line(source[pos..row_end]);
+        pos = if (row_end < source.len) row_end + 1 else row_end;
+    }
+    if (scan.lex.quote != 0 or scan.lex.bracket_depth != 0 or scan.lex.continued) return false;
+    const footer = codec.capsuleStart(source) orelse source.len;
+    pos = end;
+    while (pos < footer) {
+        const row_end = std.mem.indexOfScalarPos(u8, source, pos, '\n') orelse footer;
+        const row = std.mem.trim(u8, source[pos..@min(row_end, footer)], " \t\r");
+        if (isMarker(row)) return true;
+        if (row.len != 0 and row[0] != '#') return false;
+        pos = if (row_end < footer) row_end + 1 else footer;
+    }
+    return true;
+}
+
 pub fn project(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -122,6 +149,18 @@ test "Jupyter syntax ownership does not conceal real Python errors or strings" {
     try t.expect(!nativeLine(source, std.mem.indexOf(u8, source, "😀").?));
     try t.expect(nativeLine(source, std.mem.indexOf(u8, source, "real_python_error").?));
     try t.expect(!nativeLine(source, std.mem.indexOf(u8, source, "# nitro-notebook-v1: metadata").?));
+}
+
+test "only the final top-level expression in each notebook cell is a result" {
+    const source = "# %%\nunused\nvalue = 1\nvalue\n# comment\n\n# %%\ndef f():\n    value\n# %%\nvalue;\n";
+    const unused = std.mem.indexOf(u8, source, "unused").?;
+    try std.testing.expect(!isCellResult(source, unused, unused + 6));
+    const result = std.mem.indexOf(u8, source, "\nvalue\n").? + 1;
+    try std.testing.expect(isCellResult(source, result, result + 5));
+    const nested = std.mem.indexOf(u8, source, "    value").? + 4;
+    try std.testing.expect(!isCellResult(source, nested, nested + 5));
+    const silent = std.mem.indexOf(u8, source, "value;").?;
+    try std.testing.expect(!isCellResult(source, silent, silent + 5));
 }
 
 test "notebook projection preserves modulo continuations and omits unfinished-cell capsules" {

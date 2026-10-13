@@ -6,12 +6,14 @@
 const std = @import("std");
 
 pub const client = @import("client.zig");
+pub const lifecycle = @import("lifecycle.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
 pub const position = @import("position.zig");
 pub const protocol = @import("protocol.zig");
 
 test {
     _ = client;
+    _ = lifecycle;
     _ = jsonrpc;
     _ = position;
     _ = protocol;

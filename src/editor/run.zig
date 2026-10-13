@@ -154,6 +154,7 @@ const notebook_mod = @import("notebook.zig");
 const notebook_session_mod = @import("notebook_session.zig");
 const notebook_view_mod = @import("notebook_view.zig");
 const notebook_canvas_mod = @import("notebook_canvas.zig");
+const notebook_lsp_mod = @import("notebook_lsp.zig");
 const markdown_view = @import("markdown_view.zig");
 const ai_client_mod = @import("../ai/client.zig");
 const ai_protocol = @import("../ai/protocol.zig");
@@ -1043,10 +1044,13 @@ fn presentedDiagnosticSpans(
         for (spans.items) |span| allocator.free(span.message);
         spans.deinit(allocator);
     }
+    const notebook = python and notebook_lsp_mod.needsProjection("", text);
     for (items) |item| {
         if (python and pythonDiagnosticCascade(text, items, item)) continue;
         const start = position.positionToByte(text, index, item.range.start);
         const end = position.positionToByte(text, index, item.range.end);
+        if (notebook and std.mem.eql(u8, item.code orelse "", "reportUnusedExpression") and
+            notebook_lsp_mod.isCellResult(text, start, end)) continue;
         const message = try allocator.dupe(u8, item.message);
         errdefer allocator.free(message);
         try spans.append(allocator, .{
@@ -3222,6 +3226,7 @@ pub const OpenRequest = struct {
     lsp: *?*lsp_mod.client.Client,
     lsp_language: *?[]const u8,
     lsp_phase: *LspPhase,
+    lsp_lifecycle: ?*lsp_mod.lifecycle.Lifecycle = null,
     navigation_mode: NavigationMode = .lsp,
     read_only: *bool,
     source_stamp: *?persistence_mod.SourceStamp,
@@ -3432,6 +3437,9 @@ pub fn adoptExternalChange(
 pub const LspPhase = enum { initializing, ready, failed };
 
 pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
+    // Reserve both lifecycle messages before changing any buffer ownership.
+    // A burst of opens may defer language tooling, but never blocks input.
+    if (request.lsp_lifecycle) |lifecycle| if (!lifecycle.canQueue(2)) return .failed;
     var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var cwd_dir = try std.Io.Dir.cwd().openDir(request.io, ".", .{});
     defer cwd_dir.close(request.io);
@@ -3599,8 +3607,9 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         request.source_stamp.* = current;
     }
 
+    if (request.lsp_lifecycle) |lifecycle| lifecycle.cancel();
     if (binary_open or pdf_open or request.navigation_mode == .tags) {
-        if (request.lsp.*) |client| deinitClient(client, request.allocator);
+        if (request.lsp.*) |client| try releaseLanguageServer(request, client);
         request.lsp.* = null;
         request.lsp_language.* = null;
         request.lsp_phase.* = .failed;
@@ -3620,6 +3629,11 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         if (scratch or !client.server_alive or !serverServes(client, wanted)) break :reuse;
         const new_uri = fileUriFor(request.allocator, request.io, path) catch break :reuse;
         defer request.allocator.free(new_uri);
+        if (request.lsp_phase.* == .initializing) {
+            client.setDocument(new_uri, wanted.name) catch break :reuse;
+            request.lsp_language.* = wanted.name;
+            return .opened; // didOpen follows the initialize response.
+        }
         // Order matters: the server must be told to forget the old document
         // before it is told about the new one.
         client.closeDocument() catch break :reuse;
@@ -3628,18 +3642,22 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         defer request.allocator.free(text);
         client.openDocument(text) catch break :reuse;
         request.lsp_language.* = wanted.name;
-        request.lsp_phase.* = .ready;
         return .opened;
     }
-    if (request.lsp.*) |client| deinitClient(client, request.allocator);
+    if (request.lsp.*) |client| try releaseLanguageServer(request, client);
     request.lsp.* = if (scratch or python_tools_pending)
         null
     else
-        startLanguageServer(request.allocator, request.io, request.extensions, path, request.project_root, request.python_environment);
+        startLanguageServer(request.allocator, request.io, request.extensions, path, request.project_root, request.python_environment, request.lsp_lifecycle);
     request.lsp_language.* = if (language) |lang| lang.name else null;
-    request.lsp_phase.* = .initializing;
+    request.lsp_phase.* = if (request.lsp.* == null and !python_tools_pending and
+        (request.lsp_lifecycle == null or !request.lsp_lifecycle.?.pending)) .failed else .initializing;
 
     return .opened;
+}
+
+fn releaseLanguageServer(request: OpenRequest, client: *lsp_mod.client.Client) !void {
+    if (request.lsp_lifecycle) |lifecycle| try lifecycle.retire(client) else deinitClient(client, request.allocator);
 }
 
 /// Kills the active buffer: activates the oldest parked buffer, then destroys
@@ -3656,6 +3674,10 @@ fn closeActiveBuffer(
     journal_noted_gen: *u64,
     lsp_snapshot_version: *i64,
 ) !void {
+    if (request.lsp_lifecycle) |lifecycle| if (!lifecycle.canQueue(2)) {
+        if (request.status_message) |message| message.* = "Language tooling queue busy; retry close";
+        return;
+    };
     if (request.buffers.items.items.len == 0) {
         if (request.status_message) |message| message.* = "cannot close the last buffer";
         return;
@@ -3696,7 +3718,8 @@ fn closeActiveBuffer(
         request.open_path_owned.* = null;
         request.open_path.* = null;
         if (request.active_preview) |preview| preview.* = false;
-        if (request.lsp.*) |client| deinitClient(client, request.allocator);
+        if (request.lsp_lifecycle) |lifecycle| lifecycle.cancel();
+        if (request.lsp.*) |client| try releaseLanguageServer(request, client);
         request.lsp.* = null;
         request.lsp_language.* = null;
         request.lsp_phase.* = .failed;
@@ -3832,6 +3855,7 @@ fn startLanguageServer(
     path: []const u8,
     project_root: []const u8,
     python_environment: ?*const python_env_mod.Environment,
+    lifecycle: ?*lsp_mod.lifecycle.Lifecycle,
 ) ?*lsp_mod.client.Client {
     const language = extensions.language(path) orelse return null;
     if (language.server.len == 0) return null;
@@ -3950,6 +3974,18 @@ fn startLanguageServer(
             return null;
         };
     };
+    if (lifecycle) |worker| {
+        client.command = language.server;
+        client.initialize() catch {
+            deinitClient(client, allocator);
+            return null;
+        };
+        worker.start(client, argv) catch {
+            deinitClient(client, allocator);
+            return null;
+        };
+        return null; // The lifecycle worker returns ownership when spawn completes.
+    }
     client.spawn(argv) catch |err| {
         std.debug.print(
             "nitro: {s} language server unavailable ({s}); install {s} or configure editor.language\n",
@@ -5647,6 +5683,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // agent's write lands while the user is still looking at it, slow enough
     // that the syscall never shows up in a frame budget.
     const external_check_ns: u64 = 250 * std.time.ns_per_ms;
+    const lsp_lifecycle = try lsp_mod.lifecycle.Lifecycle.create(allocator);
+    defer lsp_lifecycle.destroy();
     var lsp_client: ?*lsp_mod.client.Client = null;
     var navigation_mode: NavigationMode = .lsp;
     const tags_worker = try tags_mod.Worker.create(allocator, io, project_root, "ctags");
@@ -5710,8 +5748,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 path,
                 project_root,
                 if (python_environment) |*environment| environment else null,
+                lsp_lifecycle,
             );
-            if (lsp_client == null) lsp_phase = .failed;
+            if (lsp_client == null and !lsp_lifecycle.pending) lsp_phase = .failed;
         }
     }
     // Lisp-family files prewarm their evaluator before the frame loop.
@@ -5979,8 +6018,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const id = notebookBufferId(active_tab_slot, open_path);
                 const cache: ?*const notebook_view_mod.Result = if (notebook_result) |*result| if (result.buffer_id == id) result else null else null;
                 notebook_canvas.generation = current.generation;
-                notebook_canvas.lens_cell = h.editor().notebook_lens_cell;
-                notebook_canvas.lens_object = h.editor().notebook_lens_object;
                 notebook_canvas.rebuild(current.lines, notebookVisibleLines(current.lines, open_path, true), notebook_canvas.rect, lineHeight(layout_font_px), cache, h.editor().notebook_markdown_edit, current.cursor_line, id);
             }
             var event = events.items[event_index];
@@ -6397,6 +6434,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .journal = &journal,
                                         .unsaved = &unsaved,
                                         .lsp = &lsp_client,
+                                        .lsp_lifecycle = lsp_lifecycle,
                                         .navigation_mode = navigation_mode,
                                         .lsp_language = &lsp_language,
                                         .lsp_phase = &lsp_phase,
@@ -6475,6 +6513,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .journal = &journal,
                                         .unsaved = &unsaved,
                                         .lsp = &lsp_client,
+                                        .lsp_lifecycle = lsp_lifecycle,
                                         .navigation_mode = navigation_mode,
                                         .lsp_language = &lsp_language,
                                         .lsp_phase = &lsp_phase,
@@ -6553,6 +6592,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .journal = &journal,
                                         .unsaved = &unsaved,
                                         .lsp = &lsp_client,
+                                        .lsp_lifecycle = lsp_lifecycle,
                                         .navigation_mode = navigation_mode,
                                         .lsp_language = &lsp_language,
                                         .lsp_phase = &lsp_phase,
@@ -6634,6 +6674,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .journal = &journal,
                                         .unsaved = &unsaved,
                                         .lsp = &lsp_client,
+                                        .lsp_lifecycle = lsp_lifecycle,
                                         .navigation_mode = navigation_mode,
                                         .lsp_language = &lsp_language,
                                         .lsp_phase = &lsp_phase,
@@ -7598,9 +7639,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         if (action != .none) {
                             file_tree.focused = false;
                             mouse_drag_active = false;
+                            if (action == .copy) {
+                                const cell = notebook_canvas.cells[action.copy];
+                                if (cell.output) |output_index| if (notebook_result) |*result| {
+                                    if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == h.editor().history.generation()) {
+                                        if (platform.setClipboardText(result.cells[output_index].text)) {
+                                            notebook_canvas.copied_output = cell.identity;
+                                        } else status_message = "Could not copy notebook output";
+                                    }
+                                };
+                                continue;
+                            }
                             const cell_index: ?usize = switch (action) {
-                                .run, .edit, .select, .through, .pin, .unpin, .restore => |index| index,
-                                .inspect => |inspect| inspect.cell,
+                                .run, .edit, .select => |index| index,
                                 else => null,
                             };
                             if (cell_index) |index| if (index < notebook_canvas.count) {
@@ -7614,19 +7665,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         h.editor().notebook_markdown_edit = if (h.editor().notebook_markdown_edit == index) null else index;
                                         if (modal.enabled) modal.mode = if (h.editor().notebook_markdown_edit != null) .insert else .normal;
                                     }
-                                    if (action == .inspect) {
-                                        h.editor().notebook_lens_cell = if (action.inspect.object != null) index else null;
-                                        h.editor().notebook_lens_object = action.inspect.object orelse 0;
-                                    }
                                     try h.refreshDisplay();
                                 }
                             };
                             const command: ?harness_mod.InputEvent = switch (action) {
                                 .run => .notebook_run_cell,
-                                .through => .notebook_run_through,
-                                .pin => .notebook_pin_baseline,
-                                .unpin => .notebook_clear_baseline,
-                                .restore => .notebook_restore_baseline,
                                 .run_all => .notebook_run_all,
                                 .interrupt => .notebook_interrupt,
                                 .restart => .notebook_restart,
@@ -8171,6 +8214,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .journal = &journal,
                             .unsaved = &unsaved,
                             .lsp = &lsp_client,
+                            .lsp_lifecycle = lsp_lifecycle,
                             .navigation_mode = navigation_mode,
                             .lsp_language = &lsp_language,
                             .lsp_phase = &lsp_phase,
@@ -9388,6 +9432,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .journal = &journal,
                             .unsaved = &unsaved,
                             .lsp = &lsp_client,
+                            .lsp_lifecycle = lsp_lifecycle,
                             .navigation_mode = navigation_mode,
                             .lsp_language = &lsp_language,
                             .lsp_phase = &lsp_phase,
@@ -9550,8 +9595,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         notebook_canvas.enabled = notebook_mod.isNotebook(open_path) and !edit_controller.active() and !edit_controller.reviewing() and !ghost.visible() and staging.live().len == 0;
         const notebook_cache: ?*const notebook_view_mod.Result = if (notebook_result) |*result| if (result.buffer_id == notebookBufferId(active_tab_slot, open_path)) result else null else null;
         notebook_canvas.generation = display.generation;
-        notebook_canvas.lens_cell = h.editor().notebook_lens_cell;
-        notebook_canvas.lens_object = h.editor().notebook_lens_object;
         if (notebook_canvas.enabled) notebook_canvas.rebuild(display.lines, visible_source_lines, .{ .x = document_left, .y = document_top, .w = @max(0, @as(f32, @floatFromInt(px_size[0])) - document_left - if (notebook_chat_visible) @as(f32, 320) else 0), .h = document_h }, line_h_px, notebook_cache, h.editor().notebook_markdown_edit, display.cursor_line, notebookBufferId(active_tab_slot, open_path));
         if (notebook_canvas.enabled and notebook_canvas.count != 0) {
             const cell = notebook_canvas.cells[notebook_canvas.selected];
@@ -9774,10 +9817,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
         const scroll_y_target = scroll_target_px;
 
+        if (lsp_lifecycle.poll()) |started| {
+            lsp_client = started.client;
+            if (started.err) |err| {
+                lsp_phase = .failed;
+                status_message = "Language server could not start; editing continues";
+                std.debug.print("nitro: language server startup failed ({s})\n", .{@errorName(err)});
+            }
+        }
+
         // Python tooling is provisioned after the file-open event on a worker.
         // Once it is ready, start the same LSP path used by every other
         // language; no package-manager work is allowed on this frame thread.
-        if (open_path) |path| if (navigation_mode == .lsp and isPythonPath(path) and lsp_client == null and lsp_phase == .initializing) {
+        if (open_path) |path| if (navigation_mode == .lsp and isPythonPath(path) and lsp_client == null and !lsp_lifecycle.pending and lsp_phase == .initializing) {
             switch (python_tooling.status()) {
                 .ready => {
                     lsp_client = startLanguageServer(
@@ -9787,8 +9839,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         path,
                         project_root,
                         if (python_environment) |*environment| environment else null,
+                        lsp_lifecycle,
                     );
-                    if (lsp_client == null) {
+                    if (lsp_client == null and !lsp_lifecycle.pending) {
                         lsp_phase = .failed;
                         status_message = "Python tools ready, but Pyright could not start";
                     } else {
@@ -10081,6 +10134,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .journal = &journal,
                             .unsaved = &unsaved,
                             .lsp = &lsp_client,
+                            .lsp_lifecycle = lsp_lifecycle,
                             .navigation_mode = navigation_mode,
                             .lsp_language = &lsp_language,
                             .lsp_phase = &lsp_phase,
@@ -10443,7 +10497,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 external_check_ns,
                 caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
-            if (tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            if (lsp_lifecycle.pending or tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             continue;
         }
 
@@ -12067,9 +12121,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // Process teardown can join the protocol worker and child. Deferring
         // restart until after this frame's submit keeps that work outside the
         // keypress-to-submit latency window while preserving ordered teardown.
-        if (lsp_restart_requested) {
+        if (lsp_restart_requested and lsp_lifecycle.canQueue(2)) {
             lsp_restart_requested = false;
-            if (lsp_client) |client| deinitClient(client, allocator);
+            lsp_lifecycle.cancel();
+            if (lsp_client) |client| try lsp_lifecycle.retire(client);
             lsp_client = null;
             lsp_phase = .initializing;
             definition_request_id = 0;
@@ -12095,10 +12150,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             path,
                             project_root,
                             if (python_environment) |*environment| environment else null,
+                            lsp_lifecycle,
                         );
                     if (wait_for_python_tools) lsp_phase = .initializing;
                 } else lsp_language = null;
-                if (lsp_client == null and !wait_for_python_tools) {
+                if (lsp_client == null and !lsp_lifecycle.pending and !wait_for_python_tools) {
                     lsp_phase = .failed;
                     status_message = if (lsp_language != null)
                         "LSP restart failed — server unavailable"
@@ -14271,6 +14327,26 @@ test "Python typo presentation keeps the primary error and preserves raw diagnos
         item.range.end.line += 2;
     }
     try testing.expect(!pythonDiagnosticCascade(unrelated, diagnostics.items, elsewhere));
+}
+
+test "notebook result diagnostics preserve undefined names and ordinary Python warnings" {
+    const source = "# %%\nvalue = 1\nvalue\n";
+    const items = [_]lsp_mod.protocol.Diagnostic{
+        .{ .range = .{ .start = .{ .line = 2, .character = 0 }, .end = .{ .line = 2, .character = 5 } }, .code = @constCast("reportUnusedExpression"), .message = @constCast("Expression value is unused") },
+        .{ .range = .{ .start = .{ .line = 2, .character = 0 }, .end = .{ .line = 2, .character = 5 } }, .code = @constCast("reportUndefinedVariable"), .message = @constCast("Name is not defined") },
+    };
+    var index = try lsp_mod.position.LineIndex.init(testing.allocator, source);
+    defer index.deinit();
+    const notebook = try presentedDiagnosticSpans(testing.allocator, source, &index, &items, true);
+    defer freeDiagnosticSpans(testing.allocator, notebook);
+    try testing.expectEqual(@as(usize, 1), notebook.len);
+    try testing.expectEqualStrings("Name is not defined", notebook[0].message);
+    const ordinary = "# comment\nvalue = 1\nvalue\n";
+    var ordinary_index = try lsp_mod.position.LineIndex.init(testing.allocator, ordinary);
+    defer ordinary_index.deinit();
+    const python = try presentedDiagnosticSpans(testing.allocator, ordinary, &ordinary_index, &items, true);
+    defer freeDiagnosticSpans(testing.allocator, python);
+    try testing.expectEqual(@as(usize, 2), python.len);
 }
 
 test "saved workspace typography restores separately and follows configured base" {

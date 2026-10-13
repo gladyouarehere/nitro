@@ -136,7 +136,7 @@ nitro examples/experiment_lab.ipynb              # saved experiment comparisons 
 ./tools/languages/install.sh                     # install pinned Babashka + Chez into ~/.local/share/nitro/languages
 ./tools/lsp/test.sh [--download] [--strict]      # every configured server against a fixture; SKIP for ones not installed
 ./tools/lsp/test-python.sh [--download] [--strict] # Python syntax/semantic diagnostics, hover, and save-time formatting
-.venv/bin/python tools/test-notebook-lens.py --strict # real selected-kernel lens checks; no downloads, NumPy/pandas optional
+python3 tools/test-notebook-output.py --strict # real selected-kernel output checks; no downloads, NumPy optional
 ./zig-out/bin/sidecar                            # stdio JSON-lines AI daemon, protocol v1 (src/ai) — driven by the editor; probe manually by piping JSON lines
 ```
 
@@ -174,14 +174,10 @@ rendered Markdown cards, clickable per-cell run controls, execution counts,
 inline text/error/PNG output, and a responsive Run all/Stop/Restart/+ Code/+ Text/
 Clear toolbar. Click Markdown or Edit to edit it; Done or Ctrl+Enter renders it.
 Cell selection, kernel activity and output arrival use critically damped springs.
-An experiment row offers Run through, Pin/Update baseline, Restore source and
-Unpin. Pins preserve source/results in notebook metadata and compare text/plots
-side by side, with scalar deltas in the expandable Data Lens. Successful runs
-capture bounded scalars, collections, NumPy arrays and pandas tables for native
-schema/sample/histogram inspection; reopening saved lenses does not start Python.
-Obvious credential names are redacted before automatic snapshots are serialized.
-Source provenance flags an edited upstream code prefix. Pins and source restores
-are undoable; restoring code never rolls back kernel memory or executes it.
+Each text output has a click-to-copy icon, with green success feedback. The canvas
+shows only the cell's own text/errors/plots, without comparison controls or a
+namespace inspection panel. A final top-level expression displays its value and
+is exempt from the unused-expression warning; real errors remain visible.
 Cell geometry drives pointer placement, selection, caret/IME, completion and
 scrolling; ordinary deletion cannot consume a hidden boundary. Python exports
 and cell-marked `.py` buffers retain percent-cell sources (`# %%` for code,
@@ -411,8 +407,9 @@ With nothing unsaved the buffer closes immediately, switching to the oldest
 parked one, including the untitled startup buffer. A memory-only buffer cannot be saved, so Yes there keeps it open
 and only No discards. `swap pane up` (formerly Meta+Shift+K) remains reachable
 from M-x. A language server is re-pointed with didClose/didOpen when the new
-file uses the same server command (`serverServes`) and only restarted when it
-does not.
+file uses the same server command (`serverServes`). Process startup and teardown
+for other languages run on the lifecycle worker; generation tags reject stale
+startup results after another file switch.
 
 Idle cost (2026-09-08): an interactive session draws only when the frame would
 differ from the one already on screen. `Batcher.fingerprintExcluding` hashes
@@ -672,9 +669,9 @@ nitro/
 │   │                  #   python_indent.zig (literal/logical-statement context), formatter.zig, document.zig + markdown_view.zig
 │   │                  #   notebook.zig + notebook_cli.zig (loss-preserving percent codec/export), notebook_lsp.zig,
 │   │                  #   notebook_session.zig + notebook_kernel.zig/.py + notebook_view.zig + notebook_png.c (kernel and native output cache),
-│   │                  #   notebook_canvas.zig (bounded cell geometry, experiments, inline output and spring presentation),
-│   │                  #   notebook_lens.zig/.py (bounded kernel snapshots, schema/sample/distribution inspection)
-│   ├── lsp/           # JSON-RPC client (Phase 3; transports shared with the AI, Scheme, and Clojure clients). `setDocument`
+│   │                  #   notebook_canvas.zig (bounded cell geometry, inline output, copy controls and spring presentation),
+│   │                  #   notebook_lens.zig (compatibility parsing for previously saved data snapshots)
+│   ├── lsp/           # JSON-RPC client + lifecycle.zig (worker-owned process startup/teardown); transports shared with AI/Lisp clients. `setDocument`
 │   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client
 │   ├── clojure/       # stateful Babashka/Clojure evaluator script and worker-thread client

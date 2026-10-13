@@ -1,6 +1,17 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Responsive language switches and clean notebook output verified (2026-10-13):**
+  language-server startup/teardown and syntax-query preparation run on workers.
+  Matching C++ → ipynb → Python sidebar previews improved input-process→submit
+  p99 from 791.39ms to 4.64ms; final frame p99 0.78ms. Notebook output shows the
+  cell's own text/errors/plots with a working copy icon, without experiment controls
+  or namespace inspection. Final top-level result expressions no longer show the
+  unused-expression warning; real Python errors remain visible. Full suite:
+  675/705 tests pass, 30 existing skips; real selected-kernel output checks and
+  Linux ReleaseFast/Windows x64 cross-build pass. Installed under `~/.local`;
+  restart existing Nitro sessions to load the update.
+
 - **C source/header parity verified (2026-10-08):** filled the C query's missing
   preprocessor, macro-definition, enum, boolean and modern qualifier/storage-class
   captures, shared with C++. Native `.c` and `.h` checks confirm Ctrl+S and M-x
@@ -394,6 +405,15 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-10-13 — Responsive language switching and straightforward notebook outputs
+- Phase: 6.1 — Goal: responsive cross-language file switching and straightforward notebook outputs
+- Did: moved LSP child startup/teardown to a bounded, generation-tagged lifecycle worker, rejecting obsolete starts and retaining correct initialize ordering when a same-server file is opened during the handshake. Syntax workers now own grammar loading/query compilation and copies of temporary query/library/symbol inputs; query error state is local to each preparation. Removed notebook experiment buttons, baseline comparisons, Data Lens panels and their palette commands, plus automatic kernel namespace capture. Added text-output copy icons with successful-copy feedback and output-change reset. Suppressed only final top-level notebook-result unused-expression diagnostics, preserving undefined names, earlier expressions, nested statements and ordinary Python warnings. Existing saved metadata remains loss-preserving.
+- Changed/deleted: added `src/lsp/lifecycle.zig`; modified `src/lsp/root.zig`, `src/editor/run.zig`, `src/editor/highlight.zig`, `src/editor/notebook_canvas.zig`, `src/editor/notebook_kernel.zig`, `src/editor/notebook_kernel.py`, `src/editor/notebook_lsp.zig`, `src/editor/palette.zig`, `AGENTS.md`, `EXTENDING.md`, `GOAL.md`, `PROGRESS.md`; replaced `tools/test-notebook-lens.py` with `tools/test-notebook-output.py`. Left the pre-existing untracked `tasks.md` untouched.
+- Verified: `zig build test -Dsystem-install=false --summary all` — 675/705 pass, 30 existing skips, including delayed teardown, cancelled/stale startup ownership, temporary custom-query lifetime, notebook copy geometry/reset, and selective diagnostic suppression. `python3 tools/test-notebook-output.py --strict` — real Jupyter final-expression values, assignment-only empty output, stdout, clear-output replacement, no injected inspector, correct execution counts and ordinary NumPy repr all pass. `zig build -Doptimize=ReleaseFast -Dsystem-install=false --summary all` — Linux build succeeds. `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast -Dsystem-install=false --prefix /tmp/nitro-switch-latency/windows --summary all` — Windows x64 cross-build succeeds.
+- Verified: paired native Wayland sidebar workloads: `NITRO_SWITCH_FIXTURE=/tmp/nitro-switch-tree python3 /tmp/nitro-switch-latency/run_native.py /tmp/nitro-switch-latency/nitro-before tree-before main.cc "$(cat /tmp/nitro-switch-latency/tree-script.txt)" 9000` and `NITRO_SWITCH_FIXTURE=/tmp/nitro-switch-tree python3 /tmp/nitro-switch-latency/run_native.py /home/user/nitro/zig-out/bin/nitro tree-final main.cc "$(cat /tmp/nitro-switch-latency/tree-script.txt)" 9000` — repeated single-click previews of `hello.ipynb`, `main.py`, `main.cc`: input-process→submit p99 **791.39 → 4.64ms**, 24 input samples each, final frame p99 **0.78ms**. The lifecycle-only intermediate still cost 16.60ms because preview opens compiled fresh syntax queries; moving that preparation to the parse worker removed this residual stall. An earlier same-file-picker lifecycle comparison measured **666.37 → 1.69ms**, 120 input samples each. No other test window ran during the final paired measurements; photon timing remains estimated/unmeasured. No new steady-frame allocations: startup copies occur on file-open actions, and worker handoffs use fixed-capacity rings.
+- Verified: private native Sway/GLES2 display, genuine virtual-pointer input `/tmp/nitro-switch-latency/pointer 1217 454`, private-display `wl-paste --type text/plain` and `grim` captures — copy returns the displayed `0.01`, feedback turns green, editor stays alive. Native two-cell diagnostic capture shows `value` as a valid cell result and a red undefined-name error for `missing_variable`; no unused-result warning. Opening saved notebook output starts no kernel. `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` — atomic user installation succeeds; `/home/user/.local/bin/nitro version` works. Existing user PID 24270 remains running against its old executable inode and was not killed.
+- Notes/deviations: user-requested repairs take priority over the deliberately gated grid-fitting item. Runtime verification is Linux; Windows was cross-compiled only. Initial Sway IPC routing incorrectly treated comma-separated subcommands as unscoped commands and moved four user windows from workspace 3. Restored those four containers (12, 24, 10, 11) to workspace 3 and restored task-terminal focus; subsequent rules were issued separately and scoped to each disposable process. Confirmed all affected windows remain on workspace 3, all test Nitro processes exited, and the private compositor closed. Native clipboard verification needs genuine pointer serials: synthetic unfocused clicks show SDL success but cannot publish the Wayland selection, so those were not used as the clipboard proof. Evidence and temporary helpers are under `/tmp/nitro-switch-latency` and `/tmp/nitro-switch-tree`.
 
 ## 2026-10-07 — Fix the reported bare-launch Python Vim save crash
 - Phase: 6.1 — Goal: Reliable explicit saves from every editor launch path

@@ -4,7 +4,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const spsc = @import("../core/spsc.zig");
 const lsp = @import("../lsp/client.zig");
-const script = @embedFile("notebook_lens.py") ++ "\n" ++ @embedFile("notebook_kernel.py");
+const script = @embedFile("notebook_kernel.py");
 pub const max_request_bytes = 2 * 1024 * 1024;
 pub const max_event_bytes = 24 * 1024 * 1024;
 pub const Tag = struct { buffer_id: u64 = 0, version: u64 = 0, cell_id: u64 = 0 };
