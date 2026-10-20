@@ -84,6 +84,7 @@ readonly -a PKGS_LSP=(
   python-black
   ruff
   shellcheck
+  go
   gopls
   rust
   rust-analyzer
@@ -257,6 +258,9 @@ if ! "$SCRIPT_DIR/tools/lsp/install.sh" "${language_args[@]}"; then
   language_fail=1
 fi
 if ! "$SCRIPT_DIR/tools/languages/install.sh" "${language_args[@]}"; then
+  language_fail=1
+fi
+if ! "$SCRIPT_DIR/tools/go/install.sh" "${language_args[@]}"; then
   language_fail=1
 fi
 

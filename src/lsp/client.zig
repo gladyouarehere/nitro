@@ -817,6 +817,9 @@ pub const Client = struct {
     /// extension runtime's arena). Lets a caller switching files ask whether
     /// the running server is already the right one instead of respawning.
     command: []const []const u8 = &.{},
+    /// Owned optional search path for tools used by the language server itself.
+    /// In particular, a managed gopls must find a bootstrapped Go toolchain.
+    path_prefix: ?[]u8 = null,
     request_timeout_ms: i64 = 5_000,
     next_request_id: i64 = 1,
     /// Latest issued request id per kind; ids start at 1 so 0 means none.
@@ -892,6 +895,12 @@ pub const Client = struct {
                 const value = std.mem.span(entry);
                 if (std.mem.indexOfScalar(u8, value, '=')) |split| try environment.put(value[0..split], value[split + 1 ..]);
             }
+            pass_environment = true;
+        }
+        if (self.path_prefix) |prefix| {
+            const path = try std.fmt.allocPrint(self.gpa, "{s}:{s}", .{ prefix, environment.get("PATH") orelse "" });
+            defer self.gpa.free(path);
+            try environment.put("PATH", path);
             pass_environment = true;
         }
         var child = try std.process.spawn(self.io_threaded.?.io(), .{
@@ -982,6 +991,7 @@ pub const Client = struct {
         self.gpa.free(self.uri);
         self.gpa.free(self.language_id);
         self.gpa.free(self.doc);
+        if (self.path_prefix) |prefix| self.gpa.free(prefix);
         self.* = undefined;
     }
 

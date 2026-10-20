@@ -12,6 +12,7 @@ test {
     _ = @import("editor/root.zig");
     _ = @import("editor/lsp_completion.zig");
     _ = @import("editor/python_modules.zig");
+    _ = @import("editor/go_tools.zig");
     _ = @import("lsp/root.zig");
     _ = @import("ai/root.zig");
     _ = @import("ai/client.zig");

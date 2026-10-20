@@ -1,6 +1,18 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Automatic Linux Go toolbox verified (2026-10-21):** Arch/Fedora setup and
+  the first Go file share an installer for Go/gofmt and 24 tools, including
+  gopls, godoc/pkgsite, goimports/gofumpt, Delve, Staticcheck, testing and
+  generation tools. Missing Go bootstraps from a verified official archive;
+  gopls starts while optional tools finish. Setup runs on a cancellable worker,
+  preserves existing commands, and retries through M-x `lsp restart`.
+  Fresh no-Go-PATH startup, picker opens, switching and cancellation pass.
+  Full suite: 676/707 pass, 31 environment/platform skips; six offline installer
+  checks and Linux/Windows builds pass. Offscreen typing input-process→submit
+  p99: 1.45ms before / 1.52ms after (120 samples each; photons unmeasured).
+  Installed under `~/.local`; restart existing Nitro sessions to load it.
+
 - **Local Go language server repaired (2026-10-20):** Go was installed but
   `gopls` was absent, causing the generic startup-failure message. Installed
   `gopls v0.24.0` under `~/.local/bin`, already on the running editor's PATH.
@@ -1214,6 +1226,18 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-21 — Install the complete Go toolbox during setup or first file open
+- Phase: 6.1 — Goal: Automatic Linux Go toolbox setup
+- Did: added a single pinned installer shared by Arch/Fedora provisioning and an embedded first-open worker. It retains existing Go/tools, bootstraps absent Go 1.27.3 from SHA-256-verified official Linux amd64/arm64 archives, exposes Go/gofmt and 24 additional tools through managed/user bin directories, serializes concurrent processes with flock, stages binary replacements, and keeps check mode read-only. The bundle includes gopls, godoc, pkgsite, goimports, gofumpt, dlv, staticcheck, govulncheck, gotests, gotestsum, gomodifytags, impl, goplay, stringer, callgraph, deadcode, gonew, gotype, goyacc, bundle, fiximports, benchstat, stress and air. Go itself supplies go doc/test/vet/tool, compiler/linker and profiling/coverage tools.
+- Did: first default Go open starts one worker from CLI, picker, tree and buffer navigation paths. Publishes gopls readiness before optional installations finish, then starts the existing generation-tagged LSP lifecycle only for the current Go document. Managed Go is prepended to the server child's PATH so a GUI launcher without Go can still run diagnostics. Status toasts report setup; failures retain working tools, leave a local install log, and retry on explicit LSP restart. Closing cancels and reaps the install subprocess group, including Go build descendants. Custom language-server commands retain extension control.
+- Changed/deleted: added `src/editor/go_tools.zig`, `src/editor/go_tools_install.sh`, `tools/go/install.sh`, `tools/go/test-install.py`; modified `src/editor/run.zig`, `src/lsp/{client,check}.zig`, `src/tests.zig`, `install_arch_packages.sh`, `install_fedora_packages.sh`, `AGENTS.md`, `EXTENDING.md`, `GOAL.md` and `PROGRESS.md`. No files deleted. Installed user tools outside the repository and the final editor/sidecar under `/home/user/.local`.
+- Verified: `python3 tools/go/test-install.py` — six hermetic, offline checks pass: no-write check mode/LSP-only stage, complete/repeated installation and user command exposure, partial-failure recovery, existing-command preservation, concurrent installer locking, and corrupt archive rejection. `zig test src/editor/go_tools.zig -lc -target native-linux-gnu.2.43` — both worker lifecycle tests pass, proving early server publication, cancellation, once-only startup and failure retry. `zig build test -Dsystem-install=false --summary all` — 6/6 steps succeed, 676/707 tests pass (642 editor + 34 sidecar, 31 environment/platform skips). `bash -n install_arch_packages.sh install_fedora_packages.sh src/editor/go_tools_install.sh tools/go/install.sh`, `zig fmt --check src/editor/go_tools.zig src/editor/run.zig src/lsp/client.zig src/lsp/check.zig src/tests.zig`, and `git diff --check` pass.
+- Verified: `./tools/go/install.sh` installs all 24 extra tools successfully against the existing Go compiler; repeat invocation performs no builds, and `./tools/go/install.sh --check` reports all 26 commands available. Actual goimports adds fmt and formats stdin; godoc `-url /pkg/fmt/` renders local documentation; Delve/Staticcheck/govulncheck version probes succeed. `zig build -Doptimize=ReleaseFast -Dsystem-install=false --prefix /tmp/nitro-go-final --summary all` — 6/6 steps succeed. `zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast -Dsystem-install=false --prefix /tmp/nitro-go-windows --summary all` — 7/7 steps succeed; no Windows runtime claim.
+- Verified: `python3 /tmp/nitro-go-verification/native.py` — actual SDL offscreen/Vulkan editor, isolated HOME/XDG directories and a PATH containing neither Go nor gopls: first Go open downloads/verifies the official Go archive, installs Go/gofmt and all 24 extra tools, and presents live diagnostics without restart (156,533 diagnostic frames over 180,000 frames). `python3 /tmp/nitro-go-verification/flows.py` — first Go open via M-q starts diagnostics; switching to other.txt while setup is blocked shows the other document and starts no gopls; returning to Go starts diagnostics automatically. Closing with the install lock still held exits in 0.62s. Inspected `switched-away.png`; test windows use SDL's offscreen backend and do not touch the user's desktop.
+- Verified: `python3 /tmp/nitro-go-verification/perf.py` — sequential 252-character Go typing runs, 1,400 frames each, with no other build/test process running. Before: frame p50/p99 0.50/1.46ms, input-process→submit p99 1.45ms; after: frame 0.52/1.45ms, input-process→submit p99 1.52ms, 120 input samples each (+0.07ms on this proxy). These are offscreen GPU/input-processing measurements; display-side photons remain unmeasured. New steady-frame work reads atomics/immutable readiness only; package/network/disk work stays on the worker. All native smokes report zero device-loss recoveries.
+- Verified: `./tools/install-system.sh /tmp/nitro-go-final/bin/nitro /tmp/nitro-go-final/bin/sidecar /home/user/.local` succeeds; `command -v nitro` now resolves `/home/user/.local/bin/nitro`. Installed `nitro lsp-check tools/lsp/fixtures/go/bad.go diagnostics` passes initialize/open/diagnostics/change/diagnostics-cleared/close. Existing user editor PID 79665 was left open against its previous executable; restart it to load the update.
+- Notes/deviations: user-requested Go provisioning takes priority over deliberately gated grid fitting. The build's binary-copy installer remains a binary deployment step; distro setup eagerly installs the toolbox, and a standalone editor install provisions it automatically on first Go open. Automatic provisioning is Linux-specific; Windows keeps its existing server lookup and still cross-compiles. godoc explicitly uses its last deprecated upstream module, with pkgsite included for current browser documentation. These tool commands are installed without adding debugger/test UI. The first isolated bootstrap fixture omitted gzip from its artificial PATH; adding that standard decompressor allowed the real checksum-verified bootstrap to pass. No system packages or desktop configuration changed.
 
 ## 2026-10-20 — Restore the missing local Go language server
 - Phase: 6.1 — Goal: complete shipped language tooling (Go startup repair)

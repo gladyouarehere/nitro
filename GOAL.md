@@ -332,6 +332,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       dynamic grammar, and evaluator runtime used by the shipped language table;
       managed npm, Babashka, and Chez tools are resolved without PATH edits
       (2026-09-10; Fedora with existing Zig added 2026-10-05)
+- [x] Automatic Linux Go toolbox setup: shared install-time/first-open provisioning
+      of Go/gofmt and documentation, formatting, debugging, testing, analysis and
+      generation tools; start gopls promptly while the remaining tools install (2026-10-21).
 - [x] Workspace chrome reserves document space: the `M-e` tree owns a
       horizontal sidebar with SSH/Docker connect tiles, icon-led rows, a
       count footer, icon-only create controls, expandable directories, and

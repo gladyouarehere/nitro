@@ -31,12 +31,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, path: []const u8, expect_di
     defer allocator.free(server);
     var managed: ?[:0]u8 = null;
     defer if (managed) |binary| allocator.free(binary);
+    var go_server: ?[:0]u8 = null;
+    defer if (go_server) |binary| allocator.free(binary);
+    if (server.len == 1 and std.mem.eql(u8, server[0], "gopls")) {
+        go_server = try @import("../editor/go_tools.zig").findServer(allocator);
+        if (go_server) |binary| server[0] = binary;
+    }
     if (server.len != 0 and runtime.server_bin.len != 0) {
         managed = try std.mem.concatWithSentinel(allocator, u8, &.{ runtime.server_bin, server[0] }, 0);
         if (std.c.access(managed.?, 1) == 0) server[0] = managed.?;
     }
     var client = try client_mod.Client.init(allocator, uri, language.name);
     defer client.deinit();
+    if (go_server) |binary| client.path_prefix = try allocator.dupe(u8, std.fs.path.dirname(binary).?);
     client.server_stderr = true;
     try client.spawn(server);
     try client.initialize();

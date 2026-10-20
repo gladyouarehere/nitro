@@ -134,6 +134,9 @@ nitro examples/experiment_lab.ipynb              # saved experiment comparisons 
 ./zig-out/bin/nitro auth                              # show browser-login status without exposing tokens
 ./tools/lsp/install.sh                           # install pinned npm servers and Zig-compatible ZLS into ~/.local/share/nitro/lsp
 ./tools/languages/install.sh                     # install pinned Babashka + Chez into ~/.local/share/nitro/languages
+./tools/go/install.sh                            # install Go/gofmt + 24 Go tools; also runs on first Go open (Linux)
+./tools/go/install.sh --check                    # report Go toolbox availability; no writes or downloads
+python3 tools/go/test-install.py                 # offline Go installer checks (isolated fixtures)
 ./tools/lsp/test.sh [--download] [--strict]      # every configured server against a fixture; SKIP for ones not installed
 ./tools/lsp/test-python.sh [--download] [--strict] # Python syntax/semantic diagnostics, hover, and save-time formatting
 python3 tools/test-notebook-output.py --strict # real selected-kernel output checks; no downloads, NumPy optional
@@ -270,6 +273,13 @@ the current symbol's definition, and Shift+F12 / `lsp find references` opens all
 local-file references in the fuzzy picker. `./install_arch_packages.sh` and
 `./install_fedora_packages.sh` provide fresh-machine setup for their respective
 distributions, including shipped servers, formatters, grammars, and evaluator runtimes.
+On Linux, opening the first Go file starts a background check/install of Go,
+gofmt and the complete managed Go toolbox. The editor starts gopls as soon as
+it is available, while optional tools finish. Arch/Fedora setup runs the same
+installer. Existing commands are retained; missing tools are exposed through
+`~/.local/bin` and resolved directly for LSP, including a managed Go compiler.
+Failed setup leaves editing available; M-x `lsp restart` retries, with details
+in `${XDG_DATA_HOME:-~/.local/share}/nitro/go/install.log`. See `EXTENDING.md`.
 An installed `ctags` provides an LSP-independent definition index. In M-x,
 `tags generate` runs `ctags -R -n` for the startup project and atomically writes
 its `tags` file; `tags reload` reads an existing numeric-address tags file,
@@ -666,6 +676,7 @@ nitro/
 │   │                  #   graph.zig (3D codebase view), modal.zig (vim), ui_preferences.zig (worker-persisted appearance), fuzzy.zig + picker.zig (M-q / M-x), palette.zig, tags.zig,
 │   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig, terminal.zig + Linux PTY / Windows ConPTY transports,
 │   │                  #   python_env.zig + python_tools.zig + python_modules.zig (worker-cached import candidates),
+│   │                  #   go_tools.zig + go_tools_install.sh (shared setup/first-open Go toolbox),
 │   │                  #   python_indent.zig (literal/logical-statement context), formatter.zig, document.zig + markdown_view.zig
 │   │                  #   notebook.zig + notebook_cli.zig (loss-preserving percent codec/export), notebook_lsp.zig,
 │   │                  #   notebook_session.zig + notebook_kernel.zig/.py + notebook_view.zig + notebook_png.c (kernel and native output cache),

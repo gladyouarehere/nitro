@@ -170,6 +170,7 @@ else
 const project_context_mod = @import("project_context.zig");
 const python_env_mod = @import("python_env.zig");
 const python_tools_mod = @import("python_tools.zig");
+const go_tools_mod = @import("go_tools.zig");
 const python_modules_mod = @import("python_modules.zig");
 const python_indent_mod = @import("python_indent.zig");
 const remote_workspace_mod = @import("remote_workspace.zig");
@@ -3239,6 +3240,7 @@ pub const OpenRequest = struct {
     project_root: []const u8 = ".",
     python_environment: ?*const python_env_mod.Environment = null,
     python_tools: ?*python_tools_mod.Runtime = null,
+    go_tools: ?*go_tools_mod.Runtime = null,
     status_message: ?*[]const u8 = null,
 };
 
@@ -3436,6 +3438,13 @@ pub fn adoptExternalChange(
 /// until its initialize response lands; a reused server is already `ready`.
 pub const LspPhase = enum { initializing, ready, failed };
 
+fn usesGoTools(extensions: *extensions_mod.Runtime, path: []const u8) bool {
+    if (!go_tools_mod.supported) return false;
+    const language = extensions.language(path) orelse return false;
+    return std.mem.eql(u8, language.name, "go") and language.server.len == 1 and
+        std.mem.eql(u8, language.server[0], "gopls");
+}
+
 pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     // Reserve both lifecycle messages before changing any buffer ownership.
     // A burst of opens may defer language tooling, but never blocks input.
@@ -3447,6 +3456,9 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     const cwd = directory[0..directory_len];
     const path = try std.fs.path.resolve(request.allocator, &.{ cwd, request.path });
     defer request.allocator.free(path);
+    if (usesGoTools(request.extensions, path)) {
+        if (request.go_tools) |tools| tools.ensure();
+    }
     if (isPythonPath(path)) {
         if (request.python_tools) |tools| {
             tools.ensure();
@@ -3620,6 +3632,9 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     const python_tools_pending = isPythonPath(path) and
         request.python_tools != null and
         request.python_tools.?.status() != .ready;
+    const go_tools_pending = usesGoTools(request.extensions, path) and
+        request.go_tools != null and request.go_tools.?.serverPath() == null;
+    const tools_pending = python_tools_pending or go_tools_pending;
     reuse: {
         // Re-point a server that already speaks this file's language instead of
         // paying for a fresh index: switching between two C files should not
@@ -3645,12 +3660,12 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         return .opened;
     }
     if (request.lsp.*) |client| try releaseLanguageServer(request, client);
-    request.lsp.* = if (scratch or python_tools_pending)
+    request.lsp.* = if (scratch or tools_pending)
         null
     else
-        startLanguageServer(request.allocator, request.io, request.extensions, path, request.project_root, request.python_environment, request.lsp_lifecycle);
+        startLanguageServer(request.allocator, request.io, request.extensions, path, request.project_root, request.python_environment, request.lsp_lifecycle, request.go_tools);
     request.lsp_language.* = if (language) |lang| lang.name else null;
-    request.lsp_phase.* = if (request.lsp.* == null and !python_tools_pending and
+    request.lsp_phase.* = if (request.lsp.* == null and !tools_pending and
         (request.lsp_lifecycle == null or !request.lsp_lifecycle.?.pending)) .failed else .initializing;
 
     return .opened;
@@ -3856,6 +3871,7 @@ fn startLanguageServer(
     project_root: []const u8,
     python_environment: ?*const python_env_mod.Environment,
     lifecycle: ?*lsp_mod.lifecycle.Lifecycle,
+    go_tools: ?*const go_tools_mod.Runtime,
 ) ?*lsp_mod.client.Client {
     const language = extensions.language(path) orelse return null;
     if (language.server.len == 0) return null;
@@ -3941,6 +3957,15 @@ fn startLanguageServer(
             argv[0] = program;
         }
     }
+    if (usesGoTools(extensions, path)) if (go_tools) |tools| {
+        if (tools.serverPath()) |program| {
+            argv[0] = program;
+            client.path_prefix = allocator.dupe(u8, std.fs.path.dirname(program).?) catch {
+                deinitClient(client, allocator);
+                return null;
+            };
+        }
+    };
     var command_name = argv[0];
     var managed = std.mem.concatWithSentinel(allocator, u8, &.{ extensions.server_bin, command_name }, 0) catch {
         deinitClient(client, allocator);
@@ -5356,6 +5381,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
 
     var python_tooling = python_tools_mod.Runtime.init(allocator, io, options.child_environ);
     defer python_tooling.deinit();
+    var go_tooling = try go_tools_mod.Runtime.init(allocator, io, options.child_environ);
+    defer go_tooling.deinit();
+    var go_tooling_status: go_tools_mod.Status = .idle;
     var python_environment: ?python_env_mod.Environment = null;
     defer if (python_environment) |*environment| environment.deinit();
     {
@@ -5740,6 +5768,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         lsp_language = if (extensions.language(path)) |language| language.name else null;
         if (isPythonPath(path)) {
             python_tooling.ensure();
+        } else if (usesGoTools(&extensions, path)) {
+            go_tooling.ensure();
         } else {
             lsp_client = startLanguageServer(
                 allocator,
@@ -5749,6 +5779,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 project_root,
                 if (python_environment) |*environment| environment else null,
                 lsp_lifecycle,
+                &go_tooling,
             );
             if (lsp_client == null and !lsp_lifecycle.pending) lsp_phase = .failed;
         }
@@ -6449,6 +6480,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .project_root = project_root,
                                         .python_environment = if (python_environment) |*environment| environment else null,
                                         .python_tools = &python_tooling,
+                                        .go_tools = &go_tooling,
                                         .status_message = &status_message,
                                     });
                                     switch (outcome) {
@@ -6527,6 +6559,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .project_root = project_root,
                                         .python_environment = if (python_environment) |*environment| environment else null,
                                         .python_tools = &python_tooling,
+                                        .go_tools = &go_tooling,
                                         .status_message = &status_message,
                                     });
                                     switch (outcome) {
@@ -6606,6 +6639,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .project_root = project_root,
                                         .python_environment = if (python_environment) |*environment| environment else null,
                                         .python_tools = &python_tooling,
+                                        .go_tools = &go_tooling,
                                         .status_message = &status_message,
                                     });
                                     if (outcome == .failed) {
@@ -6688,6 +6722,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .project_root = project_root,
                                         .python_environment = if (python_environment) |*environment| environment else null,
                                         .python_tools = &python_tooling,
+                                        .go_tools = &go_tooling,
                                         .status_message = &status_message,
                                     });
                                     switch (outcome) {
@@ -8228,6 +8263,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .project_root = project_root,
                             .python_environment = if (python_environment) |*environment| environment else null,
                             .python_tools = &python_tooling,
+                            .go_tools = &go_tooling,
                             .status_message = &status_message,
                         }, active_tab_slot, &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
                     }
@@ -8604,6 +8640,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         status_message = "LSP disabled in tags mode";
                         continue;
                     }
+                    if (open_path) |path| if (usesGoTools(&extensions, path)) {
+                        if (go_tooling.status() == .installing or go_tooling.status() == .checking) {
+                            status_message = if (lsp_phase == .ready) "LSP ready — installing Go tools…" else "Setting up Go tools…";
+                            continue;
+                        }
+                    };
                     status_message = if (lsp_client) |client|
                         if (!client.server_alive)
                             "LSP stopped"
@@ -9446,6 +9488,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .project_root = project_root,
                             .python_environment = if (python_environment) |*environment| environment else null,
                             .python_tools = &python_tooling,
+                            .go_tools = &go_tooling,
                             .status_message = &status_message,
                         }, active_tab_slot, &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
                     }
@@ -9826,6 +9869,43 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
 
+        const go_status = go_tooling.status();
+        if (go_status != go_tooling_status) {
+            go_tooling_status = go_status;
+            if (open_path) |path| if (usesGoTools(&extensions, path)) {
+                status_message = switch (go_status) {
+                    .idle => status_message,
+                    .checking => "Checking Go tools…",
+                    .installing => "Installing Go tools…",
+                    .ready => "Go tools ready",
+                    .failed => "Go tools setup failed — see nitro/go/install.log; lsp restart retries",
+                };
+            };
+        }
+        if (open_path) |path| if (navigation_mode == .lsp and usesGoTools(&extensions, path) and
+            lsp_client == null and !lsp_lifecycle.pending and lsp_phase == .initializing)
+        {
+            if (go_tooling.serverPath() != null) {
+                lsp_client = startLanguageServer(
+                    allocator,
+                    io,
+                    &extensions,
+                    path,
+                    project_root,
+                    if (python_environment) |*environment| environment else null,
+                    lsp_lifecycle,
+                    &go_tooling,
+                );
+                if (lsp_client == null and !lsp_lifecycle.pending) {
+                    lsp_phase = .failed;
+                    status_message = "Go tools ready, but gopls could not start";
+                }
+            } else if (go_status == .failed) {
+                lsp_phase = .failed;
+                status_message = "Go setup failed — check network and nitro/go/install.log; lsp restart retries";
+            }
+        };
+
         // Python tooling is provisioned after the file-open event on a worker.
         // Once it is ready, start the same LSP path used by every other
         // language; no package-manager work is allowed on this frame thread.
@@ -9840,6 +9920,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         project_root,
                         if (python_environment) |*environment| environment else null,
                         lsp_lifecycle,
+                        &go_tooling,
                     );
                     if (lsp_client == null and !lsp_lifecycle.pending) {
                         lsp_phase = .failed;
@@ -10148,6 +10229,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .project_root = project_root,
                             .python_environment = if (python_environment) |*environment| environment else null,
                             .python_tools = &python_tooling,
+                            .go_tools = &go_tooling,
                             .status_message = &status_message,
                         });
                         switch (outcome) {
@@ -12136,11 +12218,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 lsp_language = null;
                 lsp_phase = .failed;
             } else {
-                var wait_for_python_tools = false;
+                var wait_for_tools = false;
                 if (open_path) |path| {
                     lsp_language = if (extensions.language(path)) |language| language.name else null;
-                    wait_for_python_tools = isPythonPath(path) and python_tooling.status() != .ready;
-                    lsp_client = if (wait_for_python_tools)
+                    const needs_go = usesGoTools(&extensions, path);
+                    if (needs_go) go_tooling.retry();
+                    wait_for_tools = (isPythonPath(path) and python_tooling.status() != .ready) or
+                        (needs_go and go_tooling.serverPath() == null);
+                    lsp_client = if (wait_for_tools)
                         null
                     else
                         startLanguageServer(
@@ -12151,16 +12236,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             project_root,
                             if (python_environment) |*environment| environment else null,
                             lsp_lifecycle,
+                            &go_tooling,
                         );
-                    if (wait_for_python_tools) lsp_phase = .initializing;
+                    if (wait_for_tools) lsp_phase = .initializing;
                 } else lsp_language = null;
-                if (lsp_client == null and !lsp_lifecycle.pending and !wait_for_python_tools) {
+                if (lsp_client == null and !lsp_lifecycle.pending and !wait_for_tools) {
                     lsp_phase = .failed;
                     status_message = if (lsp_language != null)
                         "LSP restart failed — server unavailable"
                     else
                         "No LSP configured for this file";
-                } else if (wait_for_python_tools) {
+                } else if (wait_for_tools) {
                     lsp_phase = .initializing;
                     if (python_tooling.status() == .installing) {
                         status_message = "installing Python tools…";

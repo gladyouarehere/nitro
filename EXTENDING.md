@@ -219,6 +219,38 @@ Compiler-backed servers come from your distribution: `clang` (C/C++), `zls`,
 `rust-analyzer`, `gopls`, `lua-language-server`, and `shellcheck` for bash
 diagnostics.
 
+On Linux, the first Go file automatically checks and installs the Go toolbox
+on a worker. Arch and Fedora setup run the same installer. Missing Go itself
+is installed from a SHA-256-verified official archive; an existing toolchain
+and existing commands are retained. Go includes `gofmt`, `go doc`, `go test`,
+`go vet`, profiling/coverage and compiler/linker tools. The additional bundle
+contains 24 pinned tools:
+
+- Language/docs: `gopls`, `godoc`, `pkgsite`.
+- Formatting: `goimports`, `gofumpt`.
+- Debugging/analysis: `dlv`, `staticcheck`, `govulncheck`, `callgraph`, `deadcode`, `gotype`.
+- Tests/benchmarks: `gotests`, `gotestsum`, `benchstat`, `stress`.
+- Generation/development: `gomodifytags`, `impl`, `goplay`, `stringer`, `gonew`, `goyacc`, `bundle`, `fiximports`, `air`.
+
+`godoc` uses its last upstream deprecated release; `pkgsite` is included for
+current browser documentation. Installing these commands does not add editor
+debugging/testing UI. Nitro starts gopls as soon as it is ready, while the
+remaining tools continue installing. Switching files never applies a completed
+Go startup to another language, and closing the editor cancels installation.
+Custom Go server commands are left under extension control.
+
+Managed commands live in `${XDG_DATA_HOME:-~/.local/share}/nitro/go/bin` and
+missing user commands are linked into `${XDG_BIN_HOME:-~/.local/bin}`. Nitro
+resolves gopls and its Go compiler directly, so a GUI launcher needs no PATH
+changes. Install failures retain working tools and report details in
+`nitro/go/install.log` under that data directory; M-x `lsp restart` retries.
+For manual installation or an offline availability check:
+
+```sh
+./tools/go/install.sh
+./tools/go/install.sh --check
+```
+
 Babashka and Chez Scheme are installed as hash-verified releases under
 `~/.local/share/nitro/languages`; Nitro resolves that managed directory before
 `PATH`, including for raw REPL terminal tabs. Reinstall only those runtimes with

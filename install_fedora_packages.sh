@@ -141,7 +141,7 @@ language_args=()
 if (( check_only )); then language_args+=(--check); fi
 # Keep this order: npm ci recreates node_modules, so the Fedora helper installs
 # its Lua server launcher afterwards.
-for installer in tools/lsp/install.sh tools/languages/install.sh tools/fedora/install-language-support.sh; do
+for installer in tools/lsp/install.sh tools/languages/install.sh tools/go/install.sh tools/fedora/install-language-support.sh; do
   if ! "$SCRIPT_DIR/$installer" "${language_args[@]}"; then fail=1; fi
 done
 
