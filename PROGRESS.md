@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Local Go language server repaired (2026-10-20):** Go was installed but
+  `gopls` was absent, causing the generic startup-failure message. Installed
+  `gopls v0.24.0` under `~/.local/bin`, already on the running editor's PATH.
+  The installed Nitro passes the real Go initialize/open/diagnostics/change/
+  diagnostics-cleared/close check. Use M-x `lsp restart` in an existing window.
+
 - **Responsive language switches and clean notebook output verified (2026-10-13):**
   language-server startup/teardown and syntax-query preparation run on workers.
   Matching C++ → ipynb → Python sidebar previews improved input-process→submit
@@ -1208,6 +1214,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-20 — Restore the missing local Go language server
+- Phase: 6.1 — Goal: complete shipped language tooling (Go startup repair)
+- Did: traced Go's generic language-server startup failure to its configured `gopls` executable being absent, while the Go compiler was installed. Installed the official Go language server into the existing user tools directory and verified it with the installed editor's own LSP client.
+- Changed/deleted: modified only `PROGRESS.md` in the repository; installed `/home/user/.local/bin/gopls` and downloaded its Go module/build dependencies outside the repository. No source files or user configuration changed.
+- Verified: `command -v nitro go gopls zig` initially found Nitro, Go and Zig but no gopls; `pacman -Q gopls` reported the package absent; `nitro lsp-check tools/lsp/fixtures/go/bad.go diagnostics` initially failed with `error: FileNotFound`. `/proc/79665/environ` confirmed the running editor already includes `/home/user/.local/bin` on PATH. `GOBIN=/home/user/.local/bin go install golang.org/x/tools/gopls@latest` succeeded; `command -v gopls` resolves `/home/user/.local/bin/gopls`; `gopls version` reports `v0.24.0`; the same `nitro lsp-check tools/lsp/fixtures/go/bad.go diagnostics` now reports `PASS go: initialize -> open -> diagnostics -> change -> diagnostics cleared -> close`.
+- Notes/deviations: this was a missing local prerequisite, so no editor rebuild or hot-path change was needed. The Arch provisioner already includes gopls. Noninteractive sudo requires a password on this host; used the official Go installation command with a user-scoped GOBIN instead. Existing Nitro windows can retry with M-x `lsp restart`; the user's running editor was left open.
 
 ## 2026-10-08 — Complete C source/header highlighting and verify editing parity
 - Phase: 6.1 — Goal: C source/header editing parity
