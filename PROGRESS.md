@@ -1,6 +1,15 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **All branch histories integrated into main (2026-10-22):** sidebar layout,
+  Markdown mode selector, notification feedback, save-crash/pinned-buffer,
+  directory sessions, and the previously selectively integrated Windows port.
+  Directory-session metadata preserves current zoom/appearance/preview contracts;
+  scripted runs cannot reopen and overwrite a remembered document. Linux fast
+  build, 687/717 passing tests (30 skips), five launcher tests, Windows x64 fast
+  cross-build, restart/isolation smokes, native sidebar and Markdown captures pass.
+  The merged binaries are built locally; installed binaries are unchanged.
+
 - **Markdown mode selection clarified (2026-10-22):** the top-right control
   always shows `Raw | Preview` and highlights only the current mode. Each
   segment selects its mode explicitly; clicking it again leaves it selected.
@@ -13,8 +22,8 @@
   explicit `run`/`graph` remain foreground; `nitro --foreground [PATH]` opts in.
   Installer checks and five real process/PTY regression tests pass. Installed
   at `~/.local/bin/nitro`, ahead of the system command on PATH; existing shells
-  may need `hash -r` once. Editor/sidecar bytes are unchanged. Publishing remains
-  blocked on the previously requested explicit upstream-push approval.
+  may need `hash -r` once. Installed editor/sidecar bytes are unchanged.
+  Branch publication is included in the user's all-branches integration request.
 
 - **Same-frame Explorer/editor resizing verified (2026-10-22):** directory
   scan results and automatic sidebar width now publish before document/notebook
@@ -32,9 +41,9 @@
   digests. Full suite: 676/707 pass, 31 environment/platform skips. Custom-prefix,
   DESTDIR and automatic installation checks pass; tests retain local binaries.
   Live ZLS diagnostics and headless replay/stream/ghost/morph checks pass.
-  GPU/display verification remains unavailable in this environment.
-  Implementation commit: `161ade10`; upstream publication awaits explicit user
-  approval after automatic review rejected the push.
+  Native Wayland rendering is now verified by the integration entry above.
+  Implementation commit: `161ade10`; publication is included in the user's
+  all-branches integration request.
 
 - **Automatic Linux Go toolbox verified (2026-10-21):** Arch/Fedora setup and
   the first Go file share an installer for Go/gofmt and 24 tools, including
@@ -1261,6 +1270,16 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-22 — Integrate every branch into main
+- Phase: 6.1 — Goal: Integrate completed editor features without regressing current behavior
+- Did: fetched `origin`, merged `fix/file-tree-layout-sync`, `fix/markdown-view-toggle`, `origin/fix/notification-copy-feedback-20261006`, `origin/fix/vim-write-crash-20261006`, `origin/feature/directory-sessions-20261006`, and `origin/windows-dx12` into `main`. `git branch -a --no-merged main` printed no remaining branches. Preserved both sides' append-only work logs. Retained current notification lifecycle and owned-environment/pinned-file implementations instead of reintroducing older versions. The Windows history merge uses the ours strategy because the 2026-09-12 selective integration already included its changes through `5f9c85ba`; this avoids importing obsolete `.tools` payloads or regressing the current Zig 0.17 renderer/platform implementation.
+- Did: integrated directory-keyed layouts, buffer identities/cursors and normal-close metadata with global appearance. Explicit zoom overrides restored typography; `--frames`, `--no-ui-state`, and `--no-session` bypass directory-session load/save. This prevents scripted typing from selecting and auto-saving a remembered user document. A transient active preview saves an empty Scratch identity rather than becoming a pinned file. Migrated added array initializers/tests to Zig 0.17 `@splat` and retained current Python discovery/notebook/LSP paths.
+- Changed/deleted: merge resolutions and adaptations in `AGENTS.md`, `GOAL.md`, `PROGRESS.md`, `src/editor/run.zig`, `src/main.zig`, `src/editor/panes.zig`, `src/editor/root.zig`, added branch-owned `src/editor/session.zig`, and branch changes to `tools/lsp/test-python.sh` / `tools/visual/regress.sh`. No obsolete Windows toolchain files introduced; no existing worktrees or branch refs removed. Temporary smoke script removed after verification; captures, fixtures and logs retained under `/tmp/nitro-main-merge-922xolkt`.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false` passes. `zig build test --summary all` passes 22/22 steps, 687/717 tests pass and 30 skip; all five detached-launcher lifecycle checks pass. `zig build -Dtarget=x86_64-windows-gnu -Doptimize=fast -Dsystem-install=false --prefix /tmp/nitro-merged-windows --summary all` passes 19/19 steps. `zig fmt --check src/editor/run.zig src/editor/session.zig src/editor/panes.zig src/editor/root.zig src/main.zig` and `bash -n tools/visual/regress.sh tools/lsp/test-python.sh` pass.
+- Verified: `python3 /tmp/nitro-merge-smoke.py` passes all real editor scenarios under an isolated config: open two tabs, split a pane, set a cursor and font, close/reopen with identical session JSON; source/session bytes unchanged after a file-less batch typing run; session and UI-state opt-outs; explicit zoom 2 restores all fonts to 40px; unpinned preview excluded with Scratch active. Offscreen and native Wayland Back/Forward width changes report zero idle-state/batch audit mismatches. Inspected actual Raw and Preview captures: selected segment and native Markdown content are correct. Inspected 2560×1600 native capture: 480px sidebar and editor tabs/text align. Scoped native routing to the unique smoke executable; reload removed the rule and configerrors is empty.
+- Verified: merged native sidebar smoke reports frame p99 0.87ms and input-process→submit p99 0.83ms (4 event samples); offscreen sidebar 1.27ms / 0.51ms (4 samples). Session-create interactive run reports input-process→submit p99 0.85ms (38 samples); sparse reopen/opt-out runs include refresh pacing and report 14.81–17.29ms, not a sub-5ms claim. Display-side photon timing and Windows runtime remain unverified. No frame-path allocation added by merge adaptations.
+- Notes/deviations: integration follows the user's expanded all-branches request. Existing separate agent worktrees are preserved. Installed launcher/editor binaries were not replaced; current local binary is `zig-out/bin/nitro`. Prior publication-blocked log entries remain historical; upstream publication is retried for this explicitly requested integration.
 
 ## 2026-10-22 — Show the selected Markdown mode
 - Phase: 6.1 — Goal: Markdown presentation
