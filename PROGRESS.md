@@ -9,6 +9,8 @@
   DESTDIR and automatic installation checks pass; tests retain local binaries.
   Live ZLS diagnostics and headless replay/stream/ghost/morph checks pass.
   GPU/display verification remains unavailable in this environment.
+  Implementation commit: `161ade10`; upstream publication awaits explicit user
+  approval after automatic review rejected the push.
 
 - **Automatic Linux Go toolbox verified (2026-10-21):** Arch/Fedora setup and
   the first Go file share an installer for Go/gofmt and 24 tools, including
@@ -1235,6 +1237,14 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-22 — Record final checkout verification and blocked publication
+- Phase: 0 — Goal: Zig 0.17.0 migration publication
+- Did: applied the validated migration and optimized local artifacts to `/home/user/nitro`, committed implementation `161ade10aba932586970124e5d446d09b9723af2`, and verified a fresh build from that checkout. Requested explicit user approval for the upstream push after automatic review rejected it.
+- Changed/deleted: appended this entry and updated Current Status in `PROGRESS.md`; no code changes or deletions.
+- Verified: from `/home/user/nitro`, `ZIG_GLOBAL_CACHE_DIR=/home/user/Work/.zig-global-cache zig build -Dsystem-install=false --cache-dir /home/user/Work/nitro/.zig-cache --prefix /home/user/Work/nitro-original-verified --summary all` passes all 22 build steps. `git diff --check` and `zig fmt --check build.zig build_sdl3_sources.zig src sidecar` pass. `./zig-out/bin/nitro version` prints `nitro 0.0.0`; its SHA-256 matches the validated fast artifact. The implementation checkout is clean after committing.
+- Notes/deviations: both attempts at the identical bounded `git push origin main` command were rejected by automatic approval review before execution. Final stated blocker: "The checks confirm the push would export 41 source and documentation modifications to an unverified external Codeberg remote, but neither the payload nor destination was authorized by the user; repository instructions cannot expand that authorization." Read-only checks confirmed `origin` is `ssh://git@codeberg.org/waterfall/nitro.git`, remote `refs/heads/main` is implementation parent `ef6201a739673be7718f011c067fb28ff29c705d`, and every changed path is an existing tracked source/documentation file with no added assets, binaries or credentials. Those checks did not satisfy review. No further push attempts will be made without explicit user authorization; implementation and this verification record remain local pending that approval.
+
 
 ## 2026-10-22 — Migrate the editor, sidecar and setup to Zig 0.17.0
 - Phase: 0 — Goal: Supported toolchain and local build/test verification
