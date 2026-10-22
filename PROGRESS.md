@@ -1,6 +1,15 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Same-frame Explorer/editor resizing verified (2026-10-22):** directory
+  scan results and automatic sidebar width now publish before document/notebook
+  geometry and the idle fingerprint. Navigation no longer records a new width
+  with the previous editor layout. Grow/shrink navigation and retained manual
+  width pass offscreen and native Wayland capture checks; the existing idle
+  audit reports zero stale-layout frames, versus three before the fix.
+  Full suite: 677/707 pass, 30 skips. Work isolated in
+  `/home/user/nitro-tree-layout`, branch `fix/file-tree-layout-sync`.
+
 - **Zig 0.17.0 migration verified (2026-10-22):** editor and sidecar build
   in Linux debug/fast and Windows x64 fast modes. Explicit generated C bindings,
   array splats, allocator/reflection APIs, and inclusive WAL read limits replace
@@ -1237,6 +1246,15 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-22 — Resize the editor with Explorer in the same frame
+- Phase: 6.1 — Goal: Modern file sidebar / lazy atomic directory navigation
+- Did: moved tree-worker result publication and automatic width calculation before all post-input document/notebook geometry and idle-state fingerprinting. Previously the frame drew the new sidebar with the old editor origin, then cached that inconsistent frame under the new width; the idle gate could retain it until another visible change.
+- Changed/deleted: `src/editor/run.zig` and `PROGRESS.md`. No new allocations, animation, public APIs, settings, or permanent test scaffolding; automatic 280–480px sizing and manually resized workspace widths are unchanged.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false` succeeds; `zig build test --summary all` succeeds, 677/707 tests pass and 30 skip; `zig fmt --check src/editor/run.zig` passes.
+- Verified: `python3 /tmp/nitro-tree-sync-ywr8h019/verify.py` ran the actual editor with `NITRO_IDLE_AUDIT=1`, generated short/long-name directory fixtures, 500-frame Back/Forward grow/shrink navigation, a 480→400px manual divider drag retained across navigation, identical memory-only 200-character typing, and native Wayland navigation. Old navigation emitted three stale-state/batch audit mismatches; every fixed scenario emitted zero. Native capture is 2560×1600 and visually confirms the 480px sidebar, document tabs and text align; manual-width capture confirms 400px. Temporary smoke input probe did not interpose statically linked SDL and was not used as double-click evidence; Back/Forward exercises the same tree-worker publication path as directory double-clicking.
+- Verified: paired offscreen typing input-process→submit p99 is 0.71ms before / 0.53ms after, 120 samples each; frame p99 0.79ms / 0.73ms. Fixed native directory navigation input-process→submit p99 0.73ms (4 samples), frame p99 1.42ms. Display-side photons remain unmeasured; no frame-path allocation was added.
+- Notes/deviations: created the requested separate worktree `/home/user/nitro-tree-layout` and branch `fix/file-tree-layout-sync` from `613c47cd`; the other agent's working checkout/files were not edited. Scoped the temporary native routing rule to the uniquely named smoke executable and removed it immediately with `hyprctl reload`; `hyprctl configerrors` is empty. Existing completed roadmap entries remain checked; this repairs their layout timing rather than adding a new goal. No installation or main-branch integration, to avoid replacing the other agent's work.
 
 ## 2026-10-22 — Record final checkout verification and blocked publication
 - Phase: 0 — Goal: Zig 0.17.0 migration publication
