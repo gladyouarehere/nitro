@@ -1669,7 +1669,7 @@ pub const font_read_limit: std.Io.Limit = .limited(64 * 1024 * 1024);
 
 fn documentControlRect(width: f32, top: f32, font_px: u32, kind: document_mod.Kind) batcher_mod.Rect {
     const em: f32 = @floatFromInt(font_px);
-    const w = if (kind == .pdf) em * 14 else em * 5.8;
+    const w = if (kind == .pdf) em * 14 else em * 9;
     return .{ .x = width - w - 8, .y = top - lineHeight(font_px), .w = w, .h = lineHeight(font_px) };
 }
 fn pointInRect(x: f32, y: f32, r: anytype) bool {
@@ -7721,7 +7721,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         file_tree.focused = false;
                         mouse_drag_active = false;
                         if (doc_kind == .markdown) {
-                            h.editor().markdown_preview = !h.editor().markdown_preview;
+                            h.editor().markdown_preview = px >= control.x + control.w * 0.4;
                             lsp_completion.clear();
                             _ = ghost.cancel();
                         } else {
@@ -10663,7 +10663,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         if (document_kind != .source) {
             batcher.quad(doc_control, .{ 39, 50, 68, 255 });
             if (document_kind == .markdown) {
-                _ = try drawText(arena, &batcher, &font, if (h.editor().markdown_preview) "Source" else "Preview", doc_control.x + 8, doc_control.y + baselineOffset(chrome_layout_font_px), cursor_color);
+                const raw_width = doc_control.w * 0.4;
+                const preview = h.editor().markdown_preview;
+                batcher.quad(.{
+                    .x = doc_control.x + (if (preview) raw_width else @as(f32, 0)),
+                    .y = doc_control.y,
+                    .w = if (preview) doc_control.w - raw_width else raw_width,
+                    .h = doc_control.h,
+                }, .{ 60, 85, 120, 255 });
+                batcher.quad(.{ .x = doc_control.x + raw_width, .y = doc_control.y + 4, .w = 1, .h = doc_control.h - 8 }, .{ 90, 105, 125, 255 });
+                _ = try drawText(arena, &batcher, &font, "Raw", doc_control.x + 8, doc_control.y + baselineOffset(chrome_layout_font_px), if (preview) .{ 155, 165, 180, 255 } else cursor_color);
+                _ = try drawText(arena, &batcher, &font, "Preview", doc_control.x + raw_width + 8, doc_control.y + baselineOffset(chrome_layout_font_px), if (preview) cursor_color else .{ 155, 165, 180, 255 });
             } else {
                 const cell = doc_control.w / 5;
                 var label_buf: [32]u8 = undefined;

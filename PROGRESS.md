@@ -1,6 +1,11 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Markdown mode selection clarified (2026-10-22):** the top-right control
+  always shows `Raw | Preview` and highlights only the current mode. Each
+  segment selects its mode explicitly; clicking it again leaves it selected.
+  Linux fast build and real Wayland raw/preview/return captures verified.
+
 - **Detached Linux terminal launches installed (2026-10-22):** the installed
   `nitro` command now launches bare/path editor windows in a new session and
   immediately returns. Terminal closure leaves the editor alive; arguments and
@@ -1247,6 +1252,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-22 — Show the selected Markdown mode
+- Phase: 6.1 — Goal: Markdown presentation
+- Did: replaced the misleading highlighted action button with a persistent Raw | Preview segmented selector. Raw is highlighted while editing; Preview is highlighted while rendered. Repeated clicks on either selected segment do not toggle modes.
+- Changed/deleted: `src/editor/run.zig`, `AGENTS.md`, `GOAL.md`, `PROGRESS.md`. Work isolated in `/home/user/nitro-markdown-toggle`, branch `fix/markdown-view-toggle`.
+- Verified: `zig build -Dsystem-install=false -Doptimize=fast` passed. Real Wayland runs: `./zig-out/bin/nitro run --frames 4 --file GOAL.md --capture /tmp/nitro-md-raw.png --window 1280x800 --no-ui-state`; `./zig-out/bin/nitro run --frames 150 --file GOAL.md --script 'wait:20|click:650,60|wait:20|click:650,60' --capture /tmp/nitro-md-preview.png --no-ui-state`; `./zig-out/bin/nitro run --frames 150 --file GOAL.md --script 'wait:20|click:650,60|wait:20|click:605,60|wait:20|click:605,60' --capture /tmp/nitro-md-return.png --no-ui-state`. Inspected captures confirm initial Raw, rendered Preview after repeated Preview clicks, and restored Raw after repeated Raw clicks. Preview/return input-process-to-submit p99: 3.53/3.35ms (4/6 input samples); frame p50: 1.39/1.32ms. No new frame-path allocation.
+- Notes/deviations: compositor chose the actual window size instead of requested size; scripted coordinates account for 2x display scaling. Existing missing Markdown highlight-query warning remains unchanged. Display photons not measured.
 
 ## 2026-10-22 — Detach installed terminal window launches
 - Phase: 1 — Goal: Terminal-independent installed editor launch

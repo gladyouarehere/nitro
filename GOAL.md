@@ -394,7 +394,7 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       terminal history, picker, and completions without changing keyboard focus;
       clipped, spring-driven tree rows remain reachable through resizing/folding,
       with a bounded preorder viewport walk for large projects (2026-09-17)
-- [x] Markdown presentation: a top-right Preview/Source toggle, native rendered
+- [x] Markdown presentation: a top-right Raw | Preview selected-mode control, native rendered
       headings, emphasis, lists/tasks, quotes, code, links, tables, rules, and
       entities; worker-built wrapping and bounded cached drawing preserve the
       editable source, undo history, and buffer presentation state (2026-09-17)
