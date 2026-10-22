@@ -157,6 +157,7 @@ const markdown_view = @import("markdown_view.zig");
 const ai_client_mod = @import("../ai/client.zig");
 const ai_protocol = @import("../ai/protocol.zig");
 const panes_mod = @import("panes.zig");
+const session_mod = @import("session.zig");
 const file_tree_mod = @import("file_tree.zig");
 const tree_style = @import("tree_style.zig");
 const surface_scroll = @import("surface_scroll.zig");
@@ -181,6 +182,7 @@ const WorkspaceChrome = struct {
     terminal_tab: ?usize = null,
     terminal_visible: bool = false,
     terminal_focused: bool = false,
+    chat_visible: bool = false,
     /// One independent text scale per pane kind. A zero slot means the
     /// workspace has not been initialized yet and inherits the session base.
     pane_font_px: [4]f32 = .{ 0, 0, 0, 0 },
@@ -599,6 +601,8 @@ const version = @import("../main.zig").version;
 pub const RunOptions = struct {
     /// Self-terminate after N presented frames (CI smoke).
     max_frames: ?u64 = null,
+    /// Restore/save directory session metadata; opt out for disposable runs.
+    session: bool = true,
     /// Smoke/demo: inject these characters one per frame through the real
     /// input -> state -> render path (exercises input-process->submit).
     type_demo: ?[]const u8 = null,
@@ -4813,6 +4817,27 @@ fn showShellCommandPicker(
     try picker.show(.shell_commands, entries.items);
 }
 
+fn ensureTerminalProcess(terminal: *terminal_mod.Terminal, cwd: []const u8) !void {
+    const tab = terminal.activeTab() orelse return;
+    if (tab.process != null) return;
+    const tab_id = tab.id;
+    const adapter = terminal.adapter orelse return error.AdapterUnavailable;
+    const process = try adapter.spawnFn(adapter.ctx, .{ .title = tab.title(), .cwd = cwd });
+    terminal.attachProcess(tab_id, process) catch {
+        adapter.closeFn(adapter.ctx, process);
+        return error.TerminalAttachFailed;
+    };
+}
+
+fn terminalStartFailureMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.AdapterUnavailable => "terminal adapter unavailable",
+        error.TooManyProcesses => "terminal process limit reached",
+        error.TerminalAttachFailed => "could not attach terminal",
+        else => "could not start terminal",
+    };
+}
+
 fn startShellCommand(terminal: *terminal_mod.Terminal, command: []const u8, cwd: []const u8) !void {
     _ = try terminal.openProcessTab(.{
         .title = "shell command",
@@ -5157,6 +5182,139 @@ fn findJumpAfterQueryEdit(
     }
 }
 
+/// Reopens identities through the ordinary buffer-open path. Source bytes
+/// come from disk/WAL; session metadata never contains document edits.
+fn restoreSessionBuffers(template: OpenRequest, saved: session_mod.Session, explicit_file: bool) !void {
+    var request = template;
+    const allocator = request.allocator;
+    var highest_slot: usize = 0;
+    var scratch_saved = false;
+    var initial_saved: ?session_mod.SavedBuffer = null;
+    for (saved.buffers) |buffer| {
+        if (buffer.path == null) scratch_saved = true;
+        if (buffer.tab_slot != std.math.maxInt(usize)) highest_slot = @max(highest_slot, buffer.tab_slot + 1);
+        if (buffer.path) |path| {
+            if (request.open_path.*) |current| {
+                if (std.mem.eql(u8, path, current)) initial_saved = buffer;
+            }
+        } else if (request.open_path.* == null) initial_saved = buffer;
+    }
+    request.active_slot.* = if (initial_saved) |buffer| buffer.tab_slot else if (request.open_path.* == null) std.math.maxInt(usize) else highest_slot;
+    request.next_slot.* = highest_slot + @intFromBool(initial_saved == null and request.open_path.* != null);
+    const target_slot = if (explicit_file) request.active_slot.* else saved.active_tab_slot;
+    if (initial_saved) |buffer| try request.harness.editor().cursorTo(buffer.cursor);
+    if (scratch_saved and request.open_path.* != null) {
+        try request.buffers.items.ensureUnusedCapacity(allocator, 1);
+        const syntax = try createSyntax(allocator, request.io, request.extensions, "");
+        request.buffers.insertByTabSlot(.{
+            .path = null,
+            .state = state_mod.EditorState.init(allocator),
+            .highlight = syntax,
+            .journal = null,
+            .modified = false,
+            .tab_slot = std.math.maxInt(usize),
+        });
+    }
+    for (saved.buffers) |buffer| {
+        const path = buffer.path orelse continue;
+        const stat = std.Io.Dir.cwd().statFile(request.io, path, .{}) catch {
+            std.debug.print("nitro session: skipping unavailable file: {s}\n", .{path});
+            continue;
+        };
+        if (stat.kind != .file) continue;
+        request.path = path;
+        if (try openFileInSession(request) == .failed) {
+            std.debug.print("nitro session: could not reopen file: {s}\n", .{path});
+            continue;
+        }
+        request.active_slot.* = buffer.tab_slot;
+        try request.harness.editor().cursorTo(buffer.cursor);
+    }
+    if (request.active_slot.* != target_slot) {
+        for (request.buffers.items.items, 0..) |buffer, index| {
+            if (buffer.tab_slot != target_slot) continue;
+            // An indexed scratch buffer ignores the filename after probing.
+            request.path = buffer.path orelse request.open_path.* orelse break;
+            request.buffer_index = index;
+            _ = try openFileInSession(request);
+            break;
+        }
+    }
+    if (!scratch_saved and request.open_path.* != null) {
+        for (request.buffers.items.items, 0..) |buffer, index| {
+            if (buffer.path != null) continue;
+            var extra = request.buffers.items.orderedRemove(index);
+            extra.highlight.destroy();
+            extra.state.deinit();
+            break;
+        }
+    }
+    try request.harness.refreshDisplay();
+}
+
+fn saveDirectorySession(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    directory: []const u8,
+    layouts: *const panes_mod.WorkspaceLayouts,
+    slots: *const [panes_mod.max_workspaces]WorkspaceChrome,
+    buffers: *const buffers_mod.Buffers,
+    active_path: ?[]const u8,
+    active_slot: usize,
+    cursor: usize,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var saved = session_mod.Session{
+        .directory = directory,
+        .active_workspace = layouts.active,
+        .active_tab_slot = active_slot,
+    };
+    for (layouts.slots, slots, 0..) |maybe_tree, slot, index| {
+        const tree = maybe_tree orelse continue;
+        saved.workspaces[index] = .{
+            .layout = try tree.exportLayout(a),
+            .pane_font_px = slot.pane_font_px,
+            .chrome_font_px = slot.chrome_font_px,
+            .tree_visible = slot.tree_visible,
+            .tree_focused = slot.tree_focused,
+            .tree_width_px = slot.tree_width_px,
+            .tree_width_manual = slot.tree_width_manual,
+            .terminal_visible = slot.terminal_visible,
+            .terminal_focused = slot.terminal_focused,
+            .chat_visible = slot.chat_visible,
+        };
+    }
+    const entries = try a.alloc(session_mod.SavedBuffer, buffers.items.items.len + 1);
+    entries[0] = .{
+        .path = active_path,
+        .tab_slot = if (active_path != null) active_slot else std.math.maxInt(usize),
+        .cursor = if (active_path != null) cursor else 0,
+    };
+    saved.active_tab_slot = entries[0].tab_slot;
+    var count: usize = 1;
+    var scratch_saved = active_path == null;
+    for (buffers.items.items) |buffer| {
+        if (buffer.path == null and scratch_saved) continue;
+        if (buffer.path == null) scratch_saved = true;
+        entries[count] = .{
+            .path = buffer.path,
+            .tab_slot = if (buffer.path != null) buffer.tab_slot else std.math.maxInt(usize),
+            .cursor = if (buffer.path != null) buffer.state.cursor else 0,
+        };
+        count += 1;
+    }
+    std.mem.sort(session_mod.SavedBuffer, entries[0..count], {}, struct {
+        fn lessThan(_: void, left: session_mod.SavedBuffer, right: session_mod.SavedBuffer) bool {
+            return left.tab_slot < right.tab_slot;
+        }
+    }.lessThan);
+    saved.buffers = entries[0..count];
+    try session_mod.save(a, io, path, saved);
+}
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptions) !RunStats {
     var extensions = try extensions_mod.Runtime.init(allocator);
     defer extensions.deinit();
@@ -5168,9 +5326,35 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     defer cwd_dir.close(io);
     const cwd_len = try cwd_dir.realPath(io, &cwd_buffer);
     const initial_cwd = cwd_buffer[0..cwd_len];
+    const session_path = if (options.session and options.persist_ui and options.max_frames == null)
+        session_mod.sessionPath(allocator, io, initial_cwd) catch |err| blk: {
+            std.debug.print("nitro session: config path: {s}\n", .{@errorName(err)});
+            break :blk null;
+        }
+    else
+        null;
+    defer if (session_path) |path| allocator.free(path);
+    var saved_session = if (session_path) |path|
+        session_mod.load(allocator, io, path, initial_cwd) catch |err| blk: {
+            std.debug.print("nitro session: ignoring unreadable metadata: {s}\n", .{@errorName(err)});
+            break :blk null;
+        }
+    else
+        null;
+    defer if (saved_session) |*saved| saved.deinit();
     const initial_file_path = if (options.file_path) |path| try std.fs.path.resolve(allocator, &.{ initial_cwd, path }) else null;
     defer if (initial_file_path) |path| allocator.free(path);
     options.file_path = initial_file_path;
+    if (options.file_path == null) if (saved_session) |saved| {
+        for (saved.value.buffers) |buffer| {
+            if (buffer.tab_slot != saved.value.active_tab_slot) continue;
+            if (buffer.path) |path| {
+                const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch break;
+                if (stat.kind == .file) options.file_path = path;
+            }
+            break;
+        }
+    };
     if (extensions.font_size) |size| {
         if (options.font_px == (RunOptions{}).font_px) options.font_px = size;
     }
@@ -5330,6 +5514,50 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         file_tree.setVisible(slot.tree_visible);
         file_tree_width_px = if (slot.tree_width_px > 0) slot.tree_width_px else file_tree_width_px;
     }
+    if (saved_session) |saved| {
+        for (saved.value.workspaces, 0..) |maybe_slot, index| {
+            const slot = maybe_slot orelse continue;
+            const restored = try allocator.create(panes_mod.PaneTree);
+            errdefer allocator.destroy(restored);
+            restored.* = try panes_mod.PaneTree.fromSaved(allocator, slot.layout);
+            if (workspace_layouts.slots[index]) |old| {
+                old.deinit();
+                allocator.destroy(old);
+            }
+            workspace_layouts.slots[index] = restored;
+            workspace_slots[index] = .{
+                .initialized = true,
+                .pane_font_px = if (options.zoom_explicit) @splat(initial_font_px) else slot.pane_font_px,
+                .chrome_font_px = if (options.zoom_explicit) initial_font_px else slot.chrome_font_px,
+                .tree_visible = slot.tree_visible,
+                .tree_focused = slot.tree_focused,
+                .tree_width_px = slot.tree_width_px,
+                .tree_width_manual = slot.tree_width_manual,
+                .terminal_tab = terminal.activeTabId(),
+                .terminal_visible = slot.terminal_visible,
+                .terminal_focused = slot.terminal_focused,
+                .chat_visible = slot.chat_visible,
+            };
+        }
+        active_workspace = saved.value.active_workspace;
+        workspace_layouts.active = active_workspace;
+        pane_tree = workspace_layouts.current();
+        const slot = workspace_slots[active_workspace];
+        file_tree.setVisible(slot.tree_visible);
+        file_tree.focused = slot.tree_focused;
+        file_tree_width_px = slot.tree_width_px;
+        terminal.visible = slot.terminal_visible;
+        terminal.focused = slot.terminal_focused;
+    }
+    if (saved_session != null) {
+        for (workspace_slots) |slot| {
+            if (!slot.terminal_visible) continue;
+            ensureTerminalProcess(&terminal, initial_cwd) catch |err| {
+                std.debug.print("nitro session: terminal: {s}\n", .{terminalStartFailureMessage(err)});
+            };
+            break;
+        }
+    }
     var chrome_layout_font_px = chromeLayoutFontPx(&workspace_slots[active_workspace], initial_font_px);
     var project_context = try project_context_mod.ProjectContext.init(allocator, project_root, .{});
     defer project_context.deinit();
@@ -5484,7 +5712,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // Path of the document actually in the buffer. Starts as the session's
     // --file and follows a picker-opened file, so the status bar never names
     // a file the buffer no longer holds. Owned when it differs from options.
-    var open_path: ?[]const u8 = if (initial_binary_kind == null) (if (document_mod.kind(options.file_path) == .pdf) initial_file_path else options.file_path) else null;
+    var open_path: ?[]const u8 = if (initial_binary_kind == null) options.file_path else null;
     var open_path_owned: ?[]u8 = null;
     defer if (open_path_owned) |owned| allocator.free(owned);
     var active_preview = false;
@@ -5762,6 +5990,33 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     }
     defer lsp_completion.deinit();
     defer if (lsp_client) |client| deinitClient(client, allocator);
+    if (saved_session) |saved| {
+        try restoreSessionBuffers(.{
+            .allocator = allocator,
+            .io = io,
+            .path = "",
+            .harness = &h,
+            .highlight = &highlight,
+            .buffers = &buffers,
+            .active_slot = &active_tab_slot,
+            .next_slot = &next_tab_slot,
+            .extensions = &extensions,
+            .journal = &journal,
+            .unsaved = &unsaved,
+            .lsp = &lsp_client,
+            .lsp_language = &lsp_language,
+            .lsp_phase = &lsp_phase,
+            .navigation_mode = .tags,
+            .read_only = &read_only,
+            .source_stamp = &source_stamp,
+            .open_path = &open_path,
+            .open_path_owned = &open_path_owned,
+        }, saved.value, requested_options.file_path != null);
+        journal_noted_gen = h.editor().history.generation();
+        const restored_history = try BufferHistory.init(allocator, active_tab_slot);
+        buffer_history.deinit();
+        buffer_history = restored_history;
+    }
     if (open_path) |path| {
         lsp_language = if (extensions.language(path)) |language| language.name else null;
         if (isPythonPath(path)) {
@@ -6123,7 +6378,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const terminal_height: f32 = if (terminal.isVisible()) 184 else 0;
                 const top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
                 const doc_left = content_left_px + (if (file_tree.isVisible()) file_tree_width_px else 0);
-                const chat_visible = agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing());
+                const chat_visible = workspace_slots[active_workspace].chat_visible or (agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing()));
                 var viewports = surface_scroll.Viewports{
                     .document = .{ .x = doc_left, .y = top, .w = @max(0, viewport_w_now - doc_left), .h = @max(0, bottom - terminal_height - top) },
                     .tree = if (file_tree.isVisible()) .{ .x = 0, .y = sidebarTopPx(chrome_layout_font_px, metrics_shown), .w = file_tree_width_px, .h = @max(0, bottom - terminal_height - sidebarTopPx(chrome_layout_font_px, metrics_shown)) } else null,
@@ -6409,6 +6664,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         workspace_slots[active_workspace].terminal_visible = terminal.isVisible();
                                         workspace_slots[active_workspace].terminal_focused = terminal.isFocused();
                                         workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+                                        workspace_slots[active_workspace].chat_visible = workspace_slots[active_workspace].chat_visible or
+                                            (agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.request != null or edit_controller.active() or edit_controller.reviewing()));
                                         if (!workspace_slots[target].initialized) {
                                             workspace_slots[target] = workspace_slots[active_workspace];
                                         }
@@ -8141,34 +8398,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     create_prompt.open(if (directory) .directory else .file);
                 },
                 .terminal_toggle => {
-                    const terminal_ready = blk: {
-                        if (terminal.activeTab()) |tab| {
-                            if (tab.process == null) {
-                                const tab_id = tab.id;
-                                const adapter = terminal.adapter orelse {
-                                    status_message = "terminal adapter unavailable";
-                                    break :blk false;
-                                };
-                                const process = adapter.spawnFn(adapter.ctx, .{
-                                    .title = tab.title(),
-                                    .cwd = project_root,
-                                }) catch |err| {
-                                    status_message = if (err == error.TooManyProcesses)
-                                        "terminal process limit reached"
-                                    else
-                                        "could not start terminal";
-                                    break :blk false;
-                                };
-                                terminal.attachProcess(tab_id, process) catch {
-                                    adapter.closeFn(adapter.ctx, process);
-                                    status_message = "could not attach terminal";
-                                    break :blk false;
-                                };
-                            }
-                        }
-                        break :blk true;
+                    ensureTerminalProcess(&terminal, project_root) catch |err| {
+                        status_message = terminalStartFailureMessage(err);
+                        continue;
                     };
-                    if (terminal_ready) terminal.toggleVisibility();
+                    terminal.toggleVisibility();
                 },
                 .terminal_new_tab => {
                     _ = terminal.openProcessTab(.{ .title = "terminal", .cwd = project_root }) catch terminal.openTab("terminal") catch |err| {
@@ -8191,6 +8425,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     workspace_slots[active_workspace].terminal_visible = terminal.isVisible();
                     workspace_slots[active_workspace].terminal_focused = terminal.isFocused();
                     workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+                    workspace_slots[active_workspace].chat_visible = workspace_slots[active_workspace].chat_visible or
+                        (agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.request != null or edit_controller.active() or edit_controller.reviewing()));
                     if (!workspace_slots[target].initialized) {
                         workspace_slots[target] = workspace_slots[active_workspace];
                     }
@@ -11370,13 +11606,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // own state, while the runner owns only these few panel rectangles.
         const viewport_w: f32 = @floatFromInt(px_size[0]);
         const left_panel_w: f32 = if (file_tree.isVisible()) file_tree_width_px else 0;
-        const workspace_visible = (agent_workspace_slot == active_workspace) and (agent_prompt_open or
+        const workspace_visible = workspace_slots[active_workspace].chat_visible or ((agent_workspace_slot == active_workspace) and (agent_prompt_open or
             agent.isChat() or
             agent_prompt_surface == .chat or
             pane_tree.activeKind() == .chat or
             workspace_snapshot.request != null or
             edit_controller.active() or
-            edit_controller.reviewing());
+            edit_controller.reviewing()));
         const right_panel_w: f32 = if (workspace_visible) 320 else 0;
         const panel_top = content_top_px;
         const terminal_h: f32 = if (terminal.isVisible()) 184 else 0;
@@ -12303,6 +12539,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             unsaved_close_discards += 1;
         }
     }
+    if (session_path) |path| {
+        workspace_slots[active_workspace].tree_visible = file_tree.isVisible();
+        workspace_slots[active_workspace].tree_focused = file_tree.focused;
+        workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+        workspace_slots[active_workspace].terminal_visible = terminal.isVisible();
+        workspace_slots[active_workspace].terminal_focused = terminal.isFocused();
+        workspace_slots[active_workspace].chat_visible = workspace_slots[active_workspace].chat_visible or
+            (agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.request != null or edit_controller.active() or edit_controller.reviewing()));
+        saveDirectorySession(allocator, io, path, initial_cwd, &workspace_layouts, &workspace_slots, &buffers, if (active_preview) null else open_path, active_tab_slot, h.editor().cursor) catch |err| {
+            std.debug.print("nitro session: could not save metadata: {s}\n", .{@errorName(err)});
+        };
+    }
 
     const frame_p = ringPercentiles(&frame_ring, &scratch);
     const input_p = ringPercentiles(&input_ring, &scratch);
@@ -12756,6 +13004,93 @@ test "an external write is adopted as one transaction that undo can reverse" {
     try tmp.dir.deleteFile(testing.io, "watched.txt");
     try testing.expectEqual(ReloadOutcome.failed, adoptExternalChange(a, testing.io, &h, syntax, null, path));
     try testing.expectEqual(@as(?persistence_mod.SourceStamp, null), persistence_mod.sourceStamp(testing.io, path));
+}
+
+test "session restore skips missing files, retains tab order and honors explicit file or scratch" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &directory);
+    const first = try std.fs.path.join(a, &.{ directory[0..len], "first.txt" });
+    defer a.free(first);
+    const second = try std.fs.path.join(a, &.{ directory[0..len], "second.txt" });
+    defer a.free(second);
+    const missing = try std.fs.path.join(a, &.{ directory[0..len], "removed.txt" });
+    defer a.free(missing);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.txt", .data = "aéz" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "second.txt", .data = "second" });
+    for ([_]bool{ false, true }) |explicit| {
+        var h = harness_mod.Harness.init(a);
+        defer h.deinit();
+        var buffers = buffers_mod.Buffers.init(a);
+        defer buffers.deinit();
+        var syntax = try highlight_mod.Highlighter.create(a, false);
+        defer syntax.destroy();
+        var journal: ?*persistence_mod.Journal = null;
+        defer if (journal) |j| j.destroy();
+        var runtime = try extensions_mod.Runtime.initWithConfig(a, false);
+        defer runtime.deinit();
+        var path: ?[]const u8 = null;
+        var owned: ?[]u8 = null;
+        defer if (owned) |p| a.free(p);
+        var dirty = false;
+        var lsp: ?*lsp_mod.client.Client = null;
+        var language: ?[]const u8 = null;
+        var phase: LspPhase = .initializing;
+        var read_only = false;
+        var stamp: ?persistence_mod.SourceStamp = null;
+        var active_slot: usize = std.math.maxInt(usize);
+        var next_slot: usize = 0;
+        const request: OpenRequest = .{
+            .allocator = a,
+            .io = testing.io,
+            .path = second,
+            .harness = &h,
+            .highlight = &syntax,
+            .buffers = &buffers,
+            .active_slot = &active_slot,
+            .next_slot = &next_slot,
+            .extensions = &runtime,
+            .journal = &journal,
+            .unsaved = &dirty,
+            .lsp = &lsp,
+            .lsp_language = &language,
+            .lsp_phase = &phase,
+            .navigation_mode = .tags,
+            .read_only = &read_only,
+            .source_stamp = &stamp,
+            .open_path = &path,
+            .open_path_owned = &owned,
+        };
+        if (explicit) _ = try openFileInSession(request);
+        const saved = session_mod.Session{
+            .directory = directory[0..len],
+            .active_tab_slot = std.math.maxInt(usize),
+            .buffers = &.{
+                .{ .path = first, .tab_slot = 0, .cursor = 2 },
+                .{ .path = missing, .tab_slot = 1 },
+                .{ .path = second, .tab_slot = 2, .cursor = 100 },
+                .{ .tab_slot = std.math.maxInt(usize) },
+            },
+        };
+        try restoreSessionBuffers(request, saved, explicit);
+        try testing.expectEqual(@as(usize, 0), buffers.items.items[0].tab_slot);
+        try testing.expectEqual(@as(usize, 3), buffers.items.items[0].state.cursor);
+        try testing.expect(buffers.find(missing) == null);
+        try testing.expect(!dirty);
+        if (explicit) {
+            try testing.expectEqualStrings(second, path.?);
+            try testing.expectEqual(@as(usize, 2), active_slot);
+            try testing.expectEqual(@as(usize, 6), h.editor().cursor);
+            try testing.expect(buffers.items.items[1].path == null);
+        } else {
+            try testing.expect(path == null);
+            try testing.expectEqual(std.math.maxInt(usize), active_slot);
+            try testing.expectEqual(@as(usize, 0), h.editor().buffer.length());
+            try testing.expectEqual(@as(usize, 2), buffers.items.items[1].tab_slot);
+        }
+    }
 }
 
 test "a parked buffer adopts a file rewritten while it was in the background" {

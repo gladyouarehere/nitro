@@ -108,7 +108,7 @@ for scene in "${SCENE_NAMES[@]}"; do
   [ -n "$script" ] && script_args=(--script "$script")
   scene_dir="$FIXTURE"
   case "$scene" in tree_parent|tree_forward) scene_dir="$FIXTURE/sub" ;; esac
-  ( cd "$scene_dir" && exec "$NITRO" run --frames "$FRAMES" --window ${W}x${H} \
+  ( cd "$scene_dir" && exec "$NITRO" run --no-session --frames "$FRAMES" --window ${W}x${H} \
       --file "$FIXTURE/alpha.md" \
       "${script_args[@]}" --capture "$WORK/run/$scene.png" --capture-frame "$CAP" \
       > "$log" 2>&1 ) &

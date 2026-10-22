@@ -16,6 +16,19 @@ pub const PaneKind = enum { editor, terminal, file_tree, chat };
 pub const Orientation = enum { vertical, horizontal };
 pub const Direction = enum { left, down, up, right };
 
+/// Preorder metadata: a leaf has only a kind; a split has only an
+/// orientation and is followed by its first and second children.
+pub const SavedNode = struct {
+    kind: ?PaneKind = null,
+    orientation: ?Orientation = null,
+};
+
+pub const SavedLayout = struct {
+    nodes: []const SavedNode,
+    active_ordinal: usize = 0,
+    fullscreen: bool = false,
+};
+
 /// Pixel-space rectangle. A vertical split places panes side by side; a
 /// horizontal split places panes one above the other.
 pub const Rect = struct { x: u32, y: u32, w: u32, h: u32 };
@@ -116,6 +129,43 @@ pub const PaneTree = struct {
             .active = active,
             .fullscreen = self.fullscreen,
             .next_id = self.next_id,
+            .history = history,
+            .history_cursor = 0,
+        };
+    }
+
+    /// The caller owns the exported node slice. Payload identities are local
+    /// to a live tree; persisted focus uses the leaf's preorder ordinal.
+    pub fn exportLayout(self: *const PaneTree, allocator: std.mem.Allocator) !SavedLayout {
+        const count = self.paneCount();
+        if (count == 0 or count > max_panes) return error.InvalidSavedLayout;
+        const ordinal = activeOrdinal(self.root, self.active, 0) orelse return error.InvalidTree;
+        const nodes = try allocator.alloc(SavedNode, count * 2 - 1);
+        errdefer allocator.free(nodes);
+        var at: usize = 0;
+        exportNode(self.root, nodes, &at);
+        return .{ .nodes = nodes, .active_ordinal = ordinal, .fullscreen = self.fullscreen };
+    }
+
+    /// Restores independently owned nodes with deterministic preorder leaf
+    /// ids and no undo history. Validate the complete bounded stream before
+    /// allocating or descending into it.
+    pub fn fromSaved(allocator: std.mem.Allocator, saved: SavedLayout) !PaneTree {
+        try validateSavedLayout(saved);
+        var at: usize = 0;
+        var next_id: u64 = 1;
+        const root = try importNode(allocator, saved.nodes, &at, &next_id, null);
+        errdefer freeNode(allocator, root);
+        const active = leafAt(root, saved.active_ordinal, 0) orelse return error.InvalidSavedLayout;
+        var history: std.ArrayList(Action) = .empty;
+        errdefer history.deinit(allocator);
+        try history.ensureTotalCapacity(allocator, max_history);
+        return .{
+            .allocator = allocator,
+            .root = root,
+            .active = active,
+            .fullscreen = saved.fullscreen,
+            .next_id = next_id,
             .history = history,
             .history_cursor = 0,
         };
@@ -465,6 +515,66 @@ fn directionForSwapKey(key: u8) ?Direction {
     };
 }
 
+fn validateSavedLayout(saved: SavedLayout) !void {
+    if (saved.nodes.len == 0 or saved.nodes.len > max_panes * 2 - 1)
+        return error.InvalidSavedLayout;
+    var pending: usize = 1;
+    var leaves: usize = 0;
+    for (saved.nodes) |node| {
+        if (pending == 0) return error.InvalidSavedLayout;
+        pending -= 1;
+        if (node.kind != null and node.orientation == null) {
+            leaves += 1;
+            if (leaves > max_panes) return error.InvalidSavedLayout;
+        } else if (node.kind == null and node.orientation != null) {
+            pending += 2;
+        } else {
+            return error.InvalidSavedLayout;
+        }
+    }
+    if (pending != 0 or saved.active_ordinal >= leaves) return error.InvalidSavedLayout;
+}
+
+fn exportNode(node: *const Node, out: []SavedNode, at: *usize) void {
+    const index = at.*;
+    at.* += 1;
+    switch (node.data) {
+        .leaf => |leaf| out[index] = .{ .kind = leaf.kind },
+        .split => |split| {
+            out[index] = .{ .orientation = split.orientation };
+            exportNode(split.first, out, at);
+            exportNode(split.second, out, at);
+        },
+    }
+}
+
+fn importNode(
+    allocator: std.mem.Allocator,
+    nodes: []const SavedNode,
+    at: *usize,
+    next_id: *u64,
+    parent: ?*Node,
+) std.mem.Allocator.Error!*Node {
+    const saved = nodes[at.*];
+    at.* += 1;
+    const result = try allocator.create(Node);
+    errdefer allocator.destroy(result);
+    if (saved.kind) |kind| {
+        result.* = .{ .parent = parent, .data = .{ .leaf = .{ .id = next_id.*, .kind = kind } } };
+        next_id.* += 1;
+    } else {
+        const first = try importNode(allocator, nodes, at, next_id, result);
+        errdefer freeNode(allocator, first);
+        const second = try importNode(allocator, nodes, at, next_id, result);
+        result.* = .{ .parent = parent, .data = .{ .split = .{
+            .orientation = saved.orientation.?,
+            .first = first,
+            .second = second,
+        } } };
+    }
+    return result;
+}
+
 fn freeNode(allocator: std.mem.Allocator, node: *Node) void {
     switch (node.data) {
         .leaf => {},
@@ -758,4 +868,114 @@ test "close undo reopens exact tree and redo closes it again" {
     try panes.redo();
     try std.testing.expectEqual(@as(usize, 1), panes.paneCount());
     try std.testing.expectEqual(PaneKind.editor, panes.activeKind());
+}
+
+test "saved nested layout restores geometry focus and mutable independent nodes" {
+    const allocator = std.testing.allocator;
+    var original = try PaneTree.init(allocator);
+    defer original.deinit();
+    try original.split(.vertical, .terminal);
+    try original.split(.horizontal, .chat);
+    const saved = try original.exportLayout(allocator);
+    defer allocator.free(saved.nodes);
+    var restored = try PaneTree.fromSaved(allocator, saved);
+    defer restored.deinit();
+    try std.testing.expect(!restored.canUndo());
+    try std.testing.expect(!restored.canRedo());
+    try std.testing.expect(restored.root != original.root);
+    const bounds = Rect{ .x = 7, .y = 11, .w = 101, .h = 81 };
+    var before: [3]PaneGeometry = undefined;
+    var after: [3]PaneGeometry = undefined;
+    _ = try original.layout(bounds, &before);
+    _ = try restored.layout(bounds, &after);
+    for (before, after) |expected, actual| {
+        try std.testing.expectEqualDeep(expected, actual);
+    }
+    try std.testing.expectEqualDeep(Rect{ .x = 7, .y = 11, .w = 50, .h = 81 }, after[0].rect);
+    try std.testing.expectEqualDeep(Rect{ .x = 57, .y = 11, .w = 51, .h = 40 }, after[1].rect);
+    try std.testing.expectEqualDeep(Rect{ .x = 57, .y = 51, .w = 51, .h = 41 }, after[2].rect);
+    try std.testing.expect(try restored.focusDirection(.left));
+    try std.testing.expect(try restored.focusDirection(.right));
+    try std.testing.expectEqual(PaneKind.terminal, restored.activeKind());
+    const terminal_id = restored.activeId();
+    try std.testing.expect(try restored.swapDirection(.left));
+    try std.testing.expectEqual(terminal_id, restored.activeId());
+    _ = try restored.layout(bounds, &after);
+    try std.testing.expectEqual(PaneKind.terminal, after[0].kind);
+    try std.testing.expect(after[0].active);
+    try restored.split(.horizontal, .file_tree);
+    try std.testing.expectEqual(@as(u64, 4), restored.activeId());
+    try restored.close();
+    try restored.undo();
+    try std.testing.expectEqual(@as(usize, 4), restored.paneCount());
+    try std.testing.expectEqual(@as(usize, 3), original.paneCount());
+    try std.testing.expectEqual(PaneKind.chat, original.activeKind());
+}
+
+test "saved fullscreen keeps hidden split geometry and focus" {
+    const allocator = std.testing.allocator;
+    var original = try PaneTree.init(allocator);
+    defer original.deinit();
+    try original.split(.vertical, .terminal);
+    try original.split(.horizontal, .chat);
+    _ = try original.focusDirection(.left);
+    _ = try original.focusDirection(.right);
+    try original.toggleFullscreen();
+    const saved = try original.exportLayout(allocator);
+    defer allocator.free(saved.nodes);
+    var restored = try PaneTree.fromSaved(allocator, saved);
+    defer restored.deinit();
+    const bounds = Rect{ .x = 2, .y = 3, .w = 91, .h = 71 };
+    var output: [3]PaneGeometry = undefined;
+    try std.testing.expect(restored.isFullscreen());
+    try std.testing.expectEqual(@as(usize, 1), try restored.layout(bounds, &output));
+    try std.testing.expectEqual(PaneKind.terminal, output[0].kind);
+    try std.testing.expectEqualDeep(bounds, output[0].rect);
+    try std.testing.expect(output[0].active);
+    try restored.toggleFullscreen();
+    try std.testing.expectEqual(@as(usize, 3), try restored.layout(bounds, &output));
+    try std.testing.expect(output[1].active);
+    try std.testing.expectEqual(@as(u32, 35), output[1].rect.h);
+    try std.testing.expectEqual(@as(u32, 36), output[2].rect.h);
+}
+
+test "saved layout rejects malformed bounded streams without leaks" {
+    const allocator = std.testing.allocator;
+    const cases = [_][]const SavedNode{
+        &.{},
+        &.{.{}},
+        &.{.{ .kind = .editor, .orientation = .vertical }},
+        &.{.{ .orientation = .vertical }},
+        &.{ .{ .orientation = .horizontal }, .{ .kind = .editor } },
+        &.{ .{ .kind = .editor }, .{ .kind = .chat } },
+        &.{ .{ .orientation = .vertical }, .{ .kind = .editor }, .{} },
+    };
+    for (cases) |nodes| {
+        try std.testing.expectError(error.InvalidSavedLayout, PaneTree.fromSaved(allocator, .{ .nodes = nodes }));
+    }
+    try std.testing.expectError(error.InvalidSavedLayout, PaneTree.fromSaved(allocator, .{
+        .nodes = &.{.{ .kind = .editor }},
+        .active_ordinal = 1,
+    }));
+    const oversized: [max_panes * 2]SavedNode = @splat(.{ .orientation = .vertical });
+    try std.testing.expectError(error.InvalidSavedLayout, PaneTree.fromSaved(allocator, .{ .nodes = &oversized }));
+    const incomplete: [max_panes * 2 - 1]SavedNode = @splat(.{ .orientation = .horizontal });
+    try std.testing.expectError(error.InvalidSavedLayout, PaneTree.fromSaved(allocator, .{ .nodes = &incomplete }));
+}
+
+fn savedLayoutAllocationFailures(allocator: std.mem.Allocator) !void {
+    var nodes: [max_panes * 2 - 1]SavedNode = undefined;
+    for (0..max_panes - 1) |i| nodes[i] = .{ .orientation = .horizontal };
+    for (max_panes - 1..nodes.len) |i| nodes[i] = .{ .kind = .editor };
+    var tree = try PaneTree.fromSaved(allocator, .{ .nodes = &nodes, .active_ordinal = max_panes - 1 });
+    defer tree.deinit();
+    try std.testing.expectEqual(max_panes, tree.paneCount());
+    try std.testing.expectEqual(@as(u64, max_panes), tree.activeId());
+    const saved = try tree.exportLayout(allocator);
+    defer allocator.free(saved.nodes);
+    try std.testing.expectEqualDeep(@as([]const SavedNode, &nodes), saved.nodes);
+}
+
+test "saved layout releases partial allocations at every failure point" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, savedLayoutAllocationFailures, .{});
 }

@@ -92,7 +92,7 @@ if (( ! formatter_available )); then
 else
   cp tools/lsp/fixtures/python_format.py "$test_dir/format.py"
   format_log="$test_dir/nitro.log"
-  if ./zig-out/bin/nitro run --frames 120 --file "$test_dir/format.py" --save-frame 40 >"$format_log" 2>&1 &&
+  if ./zig-out/bin/nitro run --no-session --frames 120 --file "$test_dir/format.py" --save-frame 40 >"$format_log" 2>&1 &&
     cmp -s "$test_dir/format.py" tools/lsp/fixtures/python_format.expected.py; then
     printf 'PASS %-24s explicit save via Nitro + formatter\n' python_format.py
     passed=$((passed + 1))
