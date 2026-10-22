@@ -313,9 +313,9 @@ picker. The top-right toolbar contains previous/next page, current page/count,
 and zoom controls. Wheel/trackpad scrolling and arrow keys pan the page; `j`/`k`
 also scroll vertically. Poppler's `pdfinfo` and `pdftoppm` run on a cancellable
 worker; the Arch installer includes `poppler`. Markdown (`.md`/`.markdown`,
-case insensitive) starts as source. Its top-right **Preview** button switches to
-native rendered Markdown, and **Source** switches back. Unsaved text, undo,
-cursor, and source scroll stay intact; preview mode/scroll belong to the buffer.
+case insensitive) starts as source. Its top-right **Raw | Preview** control
+highlights the current mode; click **Preview** to render or **Raw** to edit.
+Unsaved text, undo, cursor, and source scroll stay intact; preview mode/scroll belong to the buffer.
 The vendored MD4C parser and native layout run on the worker, with visible
 cached primitives composed by the owned GPU renderer. Headings, bold/italic,
 links, lists/tasks, quotes, fenced/indented code, tables, rules, and entities
