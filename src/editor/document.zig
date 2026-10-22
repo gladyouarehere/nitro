@@ -7,10 +7,7 @@ const spsc = @import("../core/spsc.zig");
 const batcher = @import("../ui/batcher.zig");
 const outline = @import("../text/outline.zig");
 const markdown_view = @import("markdown_view.zig");
-pub const md = @cImport({
-    @cInclude("md4c.h");
-    @cInclude("entity.h");
-});
+pub const md = @import("c_markdown");
 pub const Kind = enum { source, markdown, pdf };
 pub fn kind(path: ?[]const u8) Kind {
     const ext = std.fs.path.extension(path orelse return .source);

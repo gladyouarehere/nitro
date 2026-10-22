@@ -627,10 +627,10 @@ pub const Session = struct {
             if (slot.cancel.load(.seq_cst)) return .{ .cancelled = .{ .usage = null } };
             return failOwned(gpa, .connect_failed, @errorName(err));
         };
-        if (@intFromEnum(response.head.status) / 100 != 2) {
+        if (@backingInt(response.head.status) / 100 != 2) {
             const status = response.head.status;
             const msg = std.fmt.allocPrint(gpa, "provider answered HTTP {d} {s}", .{
-                @intFromEnum(status),
+                @backingInt(status),
                 status.phrase() orelse "",
             }) catch return failOwned(gpa, .internal, "allocation failed");
             return .{ .fail = .{ .code = .http_status, .message = msg } };

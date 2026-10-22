@@ -630,7 +630,7 @@ test "headers carry the credential in the provider's own scheme, nowhere else" {
         try testing.expect(!std.ascii.eqlIgnoreCase(header.name, "authorization"));
         try testing.expect(!std.ascii.eqlIgnoreCase(header.name, "x-api-key"));
     }
-    try testing.expectError(error.KeyTooLong, headers.build(.openai, "x" ** 9000, false, null, "gpt"));
+    try testing.expectError(error.KeyTooLong, headers.build(.openai, &@as([9000]u8, @splat('x')), false, null, "gpt"));
 }
 
 fn expectBody(request: *const Generate, oauth: bool, want: []const u8) !void {

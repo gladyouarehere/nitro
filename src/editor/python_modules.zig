@@ -20,7 +20,7 @@ pub const Runtime = struct {
     environ_map: ?*const std.process.Environ.Map,
     interpreter: []const u8,
     project_root: []const u8,
-    status_value: std.atomic.Value(u8) = .init(@intFromEnum(Status.idle)),
+    status_value: std.atomic.Value(u8) = .init(@backingInt(Status.idle)),
     worker: ?std.Thread = null,
     index: ?Index = null,
 
@@ -49,7 +49,7 @@ pub const Runtime = struct {
     }
 
     pub fn status(self: *const Runtime) Status {
-        return @enumFromInt(self.status_value.load(.acquire));
+        return @fromBackingInt(@intCast(self.status_value.load(.acquire)));
     }
 
     pub fn names(self: *const Runtime) []const []const u8 {
@@ -61,24 +61,24 @@ pub const Runtime = struct {
     /// interpreter. Ordinary server results remain available to the caller.
     pub fn ensure(self: *Runtime) void {
         if (self.status_value.cmpxchgStrong(
-            @intFromEnum(Status.idle),
-            @intFromEnum(Status.checking),
+            @backingInt(Status.idle),
+            @backingInt(Status.checking),
             .acq_rel,
             .acquire,
         ) != null) return;
         self.worker = std.Thread.spawn(.{}, workerMain, .{self}) catch {
-            self.status_value.store(@intFromEnum(Status.failed), .release);
+            self.status_value.store(@backingInt(Status.failed), .release);
             return;
         };
     }
 
     fn workerMain(self: *Runtime) void {
         const index = self.discover() catch {
-            self.status_value.store(@intFromEnum(Status.failed), .release);
+            self.status_value.store(@backingInt(Status.failed), .release);
             return;
         };
         self.index = index;
-        self.status_value.store(@intFromEnum(Status.ready), .release);
+        self.status_value.store(@backingInt(Status.ready), .release);
     }
 
     fn discover(self: *Runtime) !Index {

@@ -4,11 +4,7 @@ const Harness = @import("../core/harness.zig").Harness;
 const InputEvent = @import("../core/harness.zig").InputEvent;
 const commands = @import("commands.zig");
 const palette = @import("palette.zig");
-pub const c = @cImport({
-    @cInclude("lua.h");
-    @cInclude("lauxlib.h");
-    @cInclude("lualib.h");
-});
+pub const c = @import("c_lua");
 extern fn nitro_lua_call(state: *c.lua_State, arguments: c_int, results: c_int) c_int;
 pub const Language = struct {
     tab_width: u8 = 4,
@@ -181,7 +177,7 @@ pub const Runtime = struct {
                 .extensions = try self.strings(-1, "extensions"),
                 .server = try self.strings(-1, "server"),
                 .grammar = if (grammar.len != 0) grammar else null,
-                .symbol = if (symbol.len != 0) try a.dupeZ(u8, symbol) else null,
+                .symbol = if (symbol.len != 0) try a.dupeSentinel(u8, symbol, 0) else null,
                 .query = try self.field(-1, "highlights"),
                 .query_file = if (query_file.len != 0) query_file else null,
             });

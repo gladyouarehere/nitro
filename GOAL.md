@@ -122,7 +122,7 @@ core decision or roadmap item; this section exists so no agent "optimizes away" 
 Work top-down within phases; mark `[x]` + date when verified. DoD = definition of done.
 
 ### Phase 0 — Foundation
-- [x] Repo scaffold: `build.zig`, pinned Zig version recorded here, dir tree above created — Zig 0.16.0 (2026-09-04)
+- [x] Repo scaffold: `build.zig`, pinned Zig version recorded here, dir tree above created — Zig 0.17.0 (2026-10-22; upgraded from 0.16.0 — see PROGRESS.md)
 - [x] CI/verification path: build + `zig build test` green locally; document commands in AGENTS.md (2026-09-04)
 - [x] Dependency plan: SDL3 and Vulkan headers vendored/resolved, loader strategy documented (2026-09-04)
 

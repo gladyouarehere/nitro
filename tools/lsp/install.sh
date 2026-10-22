@@ -4,9 +4,9 @@ set -euo pipefail
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly DESTINATION="${XDG_DATA_HOME:-$HOME/.local/share}/nitro/lsp"
 readonly BIN_DIR="$DESTINATION/node_modules/.bin"
-readonly ZLS_VERSION='0.16.0'
+readonly ZLS_VERSION='0.17.0'
 readonly ZLS_URL="https://github.com/zigtools/zls/releases/download/${ZLS_VERSION}/zls-x86_64-linux.tar.xz"
-readonly ZLS_SHA256='ded6d562a0b86ee878b1ddf70ffab2797ce3cdca3b02d6077548f9d56dff96b6'
+readonly ZLS_SHA256='dfa4514e1868803fdf2ae56832c88b9d400094d70ea6bb136b57bcc91af10258'
 readonly ZLS_BINARY="$DESTINATION/zls-$ZLS_VERSION"
 readonly -a SERVERS=(
   bash-language-server

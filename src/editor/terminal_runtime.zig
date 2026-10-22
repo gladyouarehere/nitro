@@ -7,16 +7,7 @@ const std = @import("std");
 const terminal = @import("terminal.zig");
 
 const builtin = @import("builtin");
-const c = @cImport({
-    @cDefine("_GNU_SOURCE", "1");
-    @cInclude("errno.h");
-    @cInclude("fcntl.h");
-    @cInclude("signal.h");
-    @cInclude("sys/ioctl.h");
-    @cInclude("sys/wait.h");
-    @cInclude("stdlib.h");
-    @cInclude("unistd.h");
-});
+const c = @import("c_terminal");
 
 pub const max_processes: usize = 32;
 pub const max_command_bytes: usize = 4096;
@@ -197,8 +188,8 @@ const Child = struct {
 
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
-    slots: [max_processes]?Child = [_]?Child{null} ** max_processes,
-    generations: [max_processes]u32 = [_]u32{0} ** max_processes,
+    slots: [max_processes]?Child = @splat(null),
+    generations: [max_processes]u32 = @splat(0),
 
     pub fn init(allocator: std.mem.Allocator) Runtime {
         return .{ .allocator = allocator };
@@ -335,7 +326,7 @@ fn spawn(self: *Runtime, request: terminal.SpawnRequest) !terminal.Process {
     if (slave < 0) return Error.SystemCallFailed;
     errdefer _ = c.close(slave);
 
-    var child_argv: [max_argv + 1]?[*:0]u8 = [_]?[*:0]u8{null} ** (max_argv + 1);
+    var child_argv: [max_argv + 1]?[*:0]u8 = @splat(null);
     for (argv.slice(), 0..) |arg, i| child_argv[i] = @ptrCast(@constCast(arg.ptr));
     child_argv[argv.count] = null;
 

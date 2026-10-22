@@ -24,17 +24,6 @@ const lua_core_sources = [_][]const u8{
 };
 
 pub fn build(b: *std.Build) void {
-    // Zig's install manifest can otherwise leave a binary from the previous
-    // optimize mode in place. Delete both platform spellings because -Dtarget
-    // may differ from the build host.
-    const io = b.graph.io;
-    for ([_][]const u8{
-        "zig-out/bin/nitro",
-        "zig-out/bin/sidecar",
-        "zig-out/bin/nitro.exe",
-        "zig-out/bin/sidecar.exe",
-    }) |path| std.Io.Dir.cwd().deleteFile(io, path) catch {};
-
     // Linux pins glibc 2.43 so Zig substitutes its bundled glibc for this
     // host's GCC-16 crt files. Windows uses Zig's bundled MinGW import
     // libraries, so a native build needs neither Visual Studio nor a Windows
@@ -52,9 +41,11 @@ pub fn build(b: *std.Build) void {
     const windows = target.result.os.tag == .windows;
     const native_linux = builtin.os.tag == .linux and target.result.os.tag == .linux and
         target.result.cpu.arch == builtin.cpu.arch;
-    const default_prefix = std.mem.eql(u8, b.install_prefix, b.pathFromRoot("zig-out"));
-    const system_install = b.option(bool, "system-install", "Install native Linux builds systemwide (uses sudo when needed)") orelse
-        (native_linux and default_prefix and b.dest_dir == null and !b.user_input_options.contains("target"));
+    // Zig 0.17 resolves --prefix and DESTDIR in the maker process. Defer the
+    // automatic-install prefix check to the installer, using lazy path args.
+    const system_install_option = b.option(bool, "system-install", "Install native Linux builds systemwide (uses sudo when needed)");
+    const system_install = system_install_option orelse
+        (native_linux and !b.user_input_options.contains("target"));
     const system_prefix = b.option([]const u8, "system-prefix", "System installation prefix") orelse "/usr/local";
     if (system_install and !native_linux) @panic("system-install requires a native Linux target");
 
@@ -88,7 +79,13 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&install_sidecar.step);
 
     if (system_install) {
-        const install_system = b.addSystemCommand(&.{ "bash", b.pathFromRoot("tools/install-system.sh") });
+        const install_system = b.addSystemCommand(&.{"bash"});
+        install_system.addFileArg(b.path("tools/install-system.sh"));
+        if (system_install_option == null) {
+            install_system.addArg("--if-default-prefix");
+            install_system.addDirectoryArg(.{ .relative = .{ .base = .install_prefix } });
+            install_system.addDirectoryArg(b.path("zig-out"));
+        }
         install_system.addArtifactArg(nitro);
         install_system.addArtifactArg(sidecar);
         install_system.addArg(system_prefix);
@@ -107,7 +104,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_src_tests.step);
 
     if (builtin.os.tag == .linux) {
-        const test_install = b.addSystemCommand(&.{ "bash", b.pathFromRoot("tools/test-install-system.sh") });
+        const test_install = b.addSystemCommand(&.{"bash"});
+        test_install.addFileArg(b.path("tools/test-install-system.sh"));
         test_install.stdio = .inherit;
         test_install.has_side_effects = true;
         b.step("test-install", "Verify the system installer in a temporary prefix").dependOn(&test_install.step);
@@ -134,7 +132,7 @@ fn coreModule(
     b: *std.Build,
     root: []const u8,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Module {
     const windows = target.result.os.tag == .windows;
     const mod = b.createModule(.{
@@ -211,5 +209,36 @@ fn coreModule(
             .flags = &.{ "-std=c11", "-fno-strict-aliasing", "-fvisibility=hidden", "-DUSING_GENERATED_CONFIG_H" },
         });
     }
+    // Zig 0.17 removed @cImport. Translate headers as explicit build inputs
+    // and share each generated module across all of its Zig consumers.
+    addCBindings(b, mod, "c_sdl", if (windows)
+        "#define SIZE_MAX ((size_t)-1)\n#include <SDL3/SDL.h>\n"
+    else
+        "#define SIZE_MAX ((size_t)-1)\n#include <SDL3/SDL.h>\n#include <SDL3/SDL_vulkan.h>\n");
+    addCBindings(b, mod, "c_markdown", "#include <md4c.h>\n#include <entity.h>\n");
+    addCBindings(b, mod, "c_lua", "#include <lua.h>\n#include <lauxlib.h>\n#include <lualib.h>\n");
+    addCBindings(b, mod, "c_tree_sitter", "#include <tree_sitter/api.h>\n");
+    addCBindings(b, mod, "c_stb", "#include <stb_truetype.h>\n");
+    addCBindings(b, mod, "c_time", "#include <time.h>\n");
+    if (!windows) {
+        addCBindings(b, mod, "c_vulkan", "#include <time.h>\n#include <vulkan/vulkan.h>\n");
+        addCBindings(b, mod, "c_terminal", "#define _GNU_SOURCE 1\n#include <errno.h>\n#include <fcntl.h>\n" ++
+            "#include <signal.h>\n#include <sys/ioctl.h>\n#include <sys/wait.h>\n" ++
+            "#include <stdlib.h>\n#include <unistd.h>\n");
+    }
     return mod;
+}
+
+fn addCBindings(b: *std.Build, mod: *std.Build.Module, name: []const u8, header: []const u8) void {
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.addWriteFiles().add(b.fmt("{s}.h", .{name}), header),
+        .target = mod.resolved_target.?,
+        .optimize = mod.optimize.?,
+    });
+    for (mod.include_dirs.items) |include| switch (include) {
+        .path => |path| translate.addIncludePath(path),
+        .path_system => |path| translate.addSystemIncludePath(path),
+        else => unreachable,
+    };
+    mod.addImport(name, translate.createModule());
 }

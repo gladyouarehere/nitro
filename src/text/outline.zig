@@ -6,7 +6,7 @@
 //! buffers; the frame path performs zero allocations and zero runtime rasterization.
 
 const std = @import("std");
-const stb = @cImport(@cInclude("stb_truetype.h"));
+const stb = @import("c_stb");
 
 /// 48-byte GPU curve buffer primitive.
 /// Coordinates are in normalized glyph bounding box [0, 1] with y-down.

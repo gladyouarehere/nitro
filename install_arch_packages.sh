@@ -34,7 +34,7 @@
 # Usage:
 #   ./install_arch_packages.sh              # editor + all language tooling
 #   ./install_arch_packages.sh --check      # report only, install nothing
-#   ./install_arch_packages.sh --with-zig   # also install pinned zig 0.16.0
+#   ./install_arch_packages.sh --with-zig   # also install pinned zig 0.17.0
 #   ./install_arch_packages.sh --with-ime   # also install fcitx5 (CJK/IME work)
 #   ./install_arch_packages.sh --with-lsp   # compatibility no-op; now the default
 #   ./install_arch_packages.sh --with-languages # compatibility no-op; now the default
@@ -43,11 +43,11 @@
 
 set -euo pipefail
 
-readonly ZIG_VERSION='0.16.0'
+readonly ZIG_VERSION='0.17.0'
 readonly ZIG_ARCHIVE="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
 readonly ZIG_URL="https://ziglang.org/download/${ZIG_VERSION}/${ZIG_ARCHIVE}"
-# Verified 2026-09-04 by downloading the tarball and extracting it.
-readonly ZIG_SHA256='70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00'
+# Official Zig 0.17.0 archive digest from https://ziglang.org/download/index.json.
+readonly ZIG_SHA256='1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026'
 readonly ZIG_PREFIX="${ZIG_PREFIX:-$HOME/langs}"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 

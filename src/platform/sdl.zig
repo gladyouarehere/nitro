@@ -7,14 +7,7 @@
 const std = @import("std");
 const harness = @import("../core/harness.zig");
 
-pub const c = @cImport({
-    // Zig 0.16's translate-c for the msvc target expands SIZE_MAX through an
-    // MSVC-specific macro chain that ends in a `ui64` integer suffix clang
-    // rejects (SDL_SIZE_MAX hits it inside SDL_stdinc.h inline helpers).
-    // Predefining the standard macro keeps every downstream expansion plain.
-    @cDefine("SIZE_MAX", "((size_t)-1)");
-    @cInclude("SDL3/SDL.h");
-});
+pub const c = @import("c_sdl");
 
 /// Live IME composition state: an owned copy of the last
 /// SDL_EVENT_TEXT_EDITING text. Empty `text` means no composition is active;
@@ -586,7 +579,7 @@ pub const Platform = struct {
     /// Copies a status/diagnostic message through SDL's platform clipboard.
     /// This is called only from pointer input, never from the frame hot path.
     pub fn setClipboardText(self: *Platform, text: []const u8) bool {
-        const owned = self.allocator.dupeZ(u8, text) catch return false;
+        const owned = self.allocator.dupeSentinel(u8, text, 0) catch return false;
         defer self.allocator.free(owned);
         return c.SDL_SetClipboardText(owned.ptr);
     }

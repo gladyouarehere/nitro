@@ -1,6 +1,15 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Zig 0.17.0 migration verified (2026-10-22):** editor and sidecar build
+  in Linux debug/fast and Windows x64 fast modes. Explicit generated C bindings,
+  array splats, allocator/reflection APIs, and inclusive WAL read limits replace
+  the broken 0.16 interfaces. Setup pins Zig/ZLS 0.17.0 with verified upstream
+  digests. Full suite: 676/707 pass, 31 environment/platform skips. Custom-prefix,
+  DESTDIR and automatic installation checks pass; tests retain local binaries.
+  Live ZLS diagnostics and headless replay/stream/ghost/morph checks pass.
+  GPU/display verification remains unavailable in this environment.
+
 - **Automatic Linux Go toolbox verified (2026-10-21):** Arch/Fedora setup and
   the first Go file share an installer for Go/gofmt and 24 tools, including
   gopls, godoc/pkgsite, goimports/gofumpt, Delve, Staticcheck, testing and
@@ -1226,6 +1235,18 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-22 — Migrate the editor, sidecar and setup to Zig 0.17.0
+- Phase: 0 — Goal: Supported toolchain and local build/test verification
+- Did: migrated C interop from removed `@cImport` builtins to explicit, target-aware build translations shared by their consumers; replaced removed array repetition and allocator helpers, migrated enum builtins and reflection to field-name/type arrays, and retained the 16 MiB WAL payload boundary with Zig 0.17's inclusive `Reader.allocRemaining` limit.
+- Did: moved automatic system-install prefix checks into the maker-time installer using lazy build paths. Custom `--prefix`, `DESTDIR`, explicit targets and `-Dsystem-install=false` preserve their existing behavior. Removed configure-time binary deletion; cached fast → debug → fast builds restore the correct binaries and tests leave them in place. Pinned Zig and ZLS 0.17.0 in provisioning/Windows bootstrap with official archive digests and updated active documentation.
+- Changed/deleted: `AGENTS.md`, `DEPENDENCIES.md`, `GOAL.md`, `HANDOFF.md`, `PROGRESS.md`, `build.zig`, `build.zig.zon`, `build_windows.ps1`, `install_arch_packages.sh`, `install_fedora_packages.sh`, `sidecar/src/auth.zig`, `sidecar/src/provider.zig`, `sidecar/src/session.zig`, `sidecar/src/sse.zig`, `src/buffer/rope.zig`, `src/clojure/client.zig`, `src/editor/agent_chat.zig`, `src/editor/document.zig`, `src/editor/extensions.zig`, `src/editor/highlight.zig`, `src/editor/lsp_completion.zig`, `src/editor/markdown_view.zig`, `src/editor/palette.zig`, `src/editor/persistence.zig`, `src/editor/python_modules.zig`, `src/editor/python_tools.zig`, `src/editor/run.zig`, `src/editor/stream.zig`, `src/editor/streaming.zig`, `src/editor/terminal_runtime.zig`, `src/editor/terminal_runtime_windows.zig`, `src/gpu/dx12.zig`, `src/gpu/vulkan.zig`, `src/gpu/vulkan_c.zig`, `src/lsp/client.zig`, `src/platform/sdl.zig`, `src/text/outline.zig`, `src/ui/batcher.zig`, `tools/install-system.sh`, `tools/lsp/install.sh`, `tools/test-install-system.sh`. No files deleted. Development/build fixtures live under `/home/user/Work`; no system packages, desktop configuration or user language-tool installations changed.
+- Verified: with `ZIG_GLOBAL_CACHE_DIR=/home/user/Work/.zig-global-cache`, `zig build test -Dsystem-install=false --summary all` passes: 676/707 tests, 31 environment/platform skips; all 34 sidecar tests pass with local networking enabled. After the repeated-string fixture cleanup, the editor's 642/673 checks pass again and sidecar checks are cached. `zig build -Dsystem-install=false`, `zig build -Doptimize=fast -Dsystem-install=false`, and `zig build -Dtarget=x86_64-windows-gnu -Doptimize=fast -Dsystem-install=false --prefix zig-out-windows` pass. `zig fmt --check build.zig build_sdl3_sources.zig src sidecar`, shell syntax checks and `git diff --check` pass. The six offline Go installer checks pass.
+- Verified: `bash tools/test-install-system.sh` passes including new custom-prefix/DESTDIR/default-prefix cases. Actual `zig build` runs against custom, DESTDIR-staged and automatic disposable prefixes pass without writing the forbidden test destination. Switching cached optimization modes restores the expected binary SHA-256; the final fast editor is `daff46010519d73a69cbc8754bf628d251d7371194d68cd147fe2304f6dd269a`.
+- Verified: downloaded the official ZLS 0.17.0 Linux x86_64 archive, checked SHA-256 `dfa4514e1868803fdf2ae56832c88b9d400094d70ea6bb136b57bcc91af10258`, and confirmed `zls --version`. `PATH=/home/user/Work/zls-0.17.0:$PATH ./zig-out/bin/nitro lsp-check tools/lsp/fixtures/bad.zig diagnostics` passes initialize/open/diagnostics/change/cleared/close (ZLS additionally prints `ParseError` on teardown, without failing the check). Headless `replay 12345 100000` finishes with 100713 bytes, generation 67586, content hash 13233919892187831354; `stream`, `ghost`, and `morph` preserve all reported invariants and zero arena growth.
+- Verified: a temporary optimized CPU-only fingerprint probe of `src/ui/batcher.zig` hashes 10,000 quads 1,000 times at 0.077 ms/hash, detects a visible scissor change, and ignores a fully excluded frame. The 100,000-event headless replay takes 13.527 s during concurrent release compilation; this is not a latency or before/after claim. No GPU/display devices are exposed, so rendered input-to-photon and native graphics runtime behavior cannot be measured here; Windows verification is cross-compilation only.
+- Notes/deviations: the original working directory `/home/user/Work` had no project. The only nearby Zig repository was `/home/user/nitro`, initially clean on `main` at `ef6201a739673be7718f011c067fb28ff29c705d`. Validated a staged copy within the writable workspace before applying source changes to that checkout. The initial sandbox run rejected local listening sockets; the approved networking run passes. Official Zig digests come from `https://ziglang.org/download/index.json`; ZLS digest was also verified against the downloaded archive. Upstream `origin/main` was verified at the original HEAD before publication.
+
 
 ## 2026-10-21 — Install the complete Go toolbox during setup or first file open
 - Phase: 6.1 — Goal: Automatic Linux Go toolbox setup

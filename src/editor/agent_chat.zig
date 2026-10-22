@@ -587,7 +587,7 @@ test "chat history remains bounded by bytes and keeps newest turns" {
     try model.appendTurn(.user, "old");
     try model.appendTurn(.assistant, "reply");
     // Force byte eviction without depending on a particular turn count.
-    const large = [_]u8{'z'} ** (max_chat_history_bytes - 2);
+    const large: [max_chat_history_bytes - 2]u8 = @splat('z');
     try model.appendTurn(.user, &large);
     try std.testing.expect(model.historyBytes() <= max_chat_history_bytes);
     try std.testing.expect(model.historyCount() <= max_chat_turns);

@@ -3,6 +3,16 @@
 set -euo pipefail
 umask 022
 
+# The build configurer cannot observe these maker-time paths in Zig 0.17.
+# Custom prefixes and DESTDIR staging must never trigger an automatic install.
+if [[ ${1:-} == --if-default-prefix ]]; then
+  [[ $# -ge 5 ]] || { echo 'missing automatic-install arguments' >&2; exit 2; }
+  if [[ -n ${DESTDIR:-} || $(realpath -m -- "$2") != "$(realpath -m -- "$3")" ]]; then
+    exit 0
+  fi
+  shift 3
+fi
+
 if [[ $# -lt 2 || $# -gt 3 ]]; then
   echo 'usage: install-system.sh NITRO SIDECAR [PREFIX]' >&2
   exit 2

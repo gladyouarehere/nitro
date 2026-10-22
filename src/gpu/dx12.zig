@@ -2746,11 +2746,7 @@ const D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: c.D3D12_RESOURCE_STATES = 
 const D3D12_RESOURCE_STATE_RENDER_TARGET: c.D3D12_RESOURCE_STATES = 0x4;
 const D3D12_RESOURCE_STATE_COPY_SOURCE: c.D3D12_RESOURCE_STATES = 0x800;
 
-const sdl = @cImport({
-    // See src/platform/sdl.zig: translate-c + SIZE_MAX ui64 suffix issue.
-    @cDefine("SIZE_MAX", "((size_t)-1)");
-    @cInclude("SDL3/SDL.h");
-});
+const sdl = @import("c_sdl");
 
 /// Free functions exported from d3d12.dll / dxgi.dll (both import libraries
 /// are linked by build.zig).
@@ -2765,7 +2761,7 @@ extern "dxgi" fn CreateDXGIFactory1(riid: *const c.GUID, factory: ?*anyopaque) c
 
 /// dxgi.h macro (not translated by aro): render-target-output usage bit.
 const DXGI_USAGE_RENDER_TARGET_OUTPUT: c.UINT = 0x20;
-const debug_build = builtin.mode == .Debug;
+const debug_build = builtin.mode == .debug;
 
 // ---------------------------------------------------------------------------
 // COM plumbing.
@@ -2975,7 +2971,7 @@ pub fn pushConstantsFor(
     luminance_scale: f32,
     text_sharpen: f32,
 ) [14]f32 {
-    var out: [14]f32 = .{0} ** 14;
+    var out: [14]f32 = @splat(0);
     out[0..4].* = screenPushConstant(width, height);
     out[4] = luminance_scale;
     out[5] = clampSharpen(text_sharpen);
@@ -5914,9 +5910,9 @@ test "embedded RTS0 blobs deserialize with the documented parameter counts" {
 
 test "RTS0 extraction rejects malformed containers" {
     try testing.expectError(error.RootSignatureMissing, extractRootSignature(&.{}));
-    var zeros: [64]u8 = .{0} ** 64;
+    var zeros: [64]u8 = @splat(0);
     try testing.expectError(error.RootSignatureMissing, extractRootSignature(&zeros));
-    var not_dxbc: [64]u8 = .{0} ** 64;
+    var not_dxbc: [64]u8 = @splat(0);
     @memcpy(not_dxbc[0..4], "XXXX");
     try testing.expectError(error.RootSignatureMissing, extractRootSignature(&not_dxbc));
 }

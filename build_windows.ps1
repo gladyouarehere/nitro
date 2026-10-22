@@ -1,8 +1,8 @@
 $ErrorActionPreference = "Stop"
 
-$ZigVersion = "0.16.0"
+$ZigVersion = "0.17.0"
 $ZigArchive = "zig-x86_64-windows-$ZigVersion.zip"
-$ZigSha256 = "68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e"
+$ZigSha256 = "b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DownloadDir = Join-Path $Root ".downloads"
 $ToolsDir = Join-Path $Root ".tools"

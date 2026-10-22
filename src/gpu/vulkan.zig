@@ -58,21 +58,15 @@ const mesh_mod = @import("../ui/mesh.zig");
 const math = @import("../core/math.zig");
 const outline = @import("../text/outline.zig");
 
-// Shared cImport (see vulkan_c.zig): vulkan_load.zig must observe the same
-// imported types, and independent @cImports produce incompatible Zig types.
+// Share the generated bindings with vulkan_load.zig (see vulkan_c.zig).
 const c = @import("vulkan_c.zig").c;
 const vk = @import("vulkan_load.zig");
-const sdl = @cImport({
-    // See src/platform/sdl.zig: translate-c + SIZE_MAX ui64 suffix issue.
-    @cDefine("SIZE_MAX", "((size_t)-1)");
-    @cInclude("SDL3/SDL.h");
-    @cInclude("SDL3/SDL_vulkan.h");
-});
+const sdl = @import("c_sdl");
 
 /// VK_MAKE_API_VERSION(0, 1, 3, 0) — function-like macros do not translate.
 const vk_api_version_1_3: u32 = (1 << 22) | (3 << 12);
 
-const debug_build = builtin.mode == .Debug;
+const debug_build = builtin.mode == .debug;
 
 const validation_layer = "VK_LAYER_KHRONOS_validation";
 const debug_utils_ext = "VK_EXT_debug_utils";
@@ -1126,14 +1120,14 @@ pub const Renderer = struct {
     pub fn bindlessStats(self: *const Renderer) BindlessStats {
         const table = self.resourcesFor(&self.dev.frames[0]);
         var resolved: u32 = 0;
-        inline for (std.meta.fields(Resources)) |field| {
-            if (@field(table, field.name) != 0) resolved += 1;
+        inline for (@typeInfo(Resources).@"struct".field_names) |name| {
+            if (@field(table, name) != 0) resolved += 1;
         }
         return .{
             .descriptor_sets = pipeline_set_count,
             .push_constant_bytes = @sizeOf(PushConstants),
             .resources_resolved = resolved,
-            .resources_total = std.meta.fields(Resources).len,
+            .resources_total = @typeInfo(Resources).@"struct".field_names.len,
         };
     }
 
@@ -2490,7 +2484,7 @@ pub const Renderer = struct {
             .pColorAttachmentFormats = &format,
             .depthAttachmentFormat = dev.depth_format,
         };
-        const encode_value: u32 = @intFromEnum(encoding);
+        const encode_value: u32 = @backingInt(encoding);
         const spec_entries = [_]c.VkSpecializationMapEntry{.{
             .constantID = 0,
             .offset = 0,
@@ -2654,7 +2648,7 @@ pub const Renderer = struct {
         // constant_id 0 in both fragment shaders: 0 = passthrough (the
         // attachment encodes), 1 = apply the sRGB OETF here. Specializing
         // rather than branching keeps the encode out of the inner loop.
-        const encode_value: u32 = @intFromEnum(encoding);
+        const encode_value: u32 = @backingInt(encoding);
         const spec_entries = [_]c.VkSpecializationMapEntry{.{
             .constantID = 0,
             .offset = 0,
@@ -3242,7 +3236,7 @@ test "the bindless address table is four 8-byte pointers at 32/40/48/56" {
 /// member order. Small fixed capacity: the block is a handful of members and
 /// a shader that outgrows it should fail this test loudly.
 const SpvPush = struct {
-    offsets: [8]u32 = .{0} ** 8,
+    offsets: [8]u32 = @splat(0),
     len: usize = 0,
 
     fn slice(self: *const SpvPush) []const u32 {
@@ -3272,7 +3266,7 @@ fn spvPushConstantOffsets(spv: []const u8) SpvPush {
     if (bound == 0 or bound > 1024) return found;
 
     // Pass 1: the PushConstant variable's pointee struct id.
-    var pointee = [_]u32{0} ** 1024;
+    var pointee: [1024]u32 = @splat(0);
     var block_id: u32 = 0;
     var i: usize = 5;
     while (i < words) {

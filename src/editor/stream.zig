@@ -1170,8 +1170,10 @@ test "the span pool never overflows a long stream" {
     var font = try outline.Font.init(testing.allocator, font_bytes, 20);
     defer font.deinit();
 
+    const phrase = "streamed tokens arriving one after another; ";
+    const text: [8][phrase.len]u8 = @splat(phrase.*);
     const stats = try runScripted(testing.allocator, &font, .{
-        .text = "streamed tokens arriving one after another; " ** 8,
+        .text = std.mem.asBytes(&text),
         .chars_per_second = 900.0,
     });
     try testing.expect(stats.committed);

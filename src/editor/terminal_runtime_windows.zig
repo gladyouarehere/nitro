@@ -385,8 +385,8 @@ const Child = struct {
 
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
-    slots: [max_processes]?*Child = [_]?*Child{null} ** max_processes,
-    generations: [max_processes]u32 = [_]u32{0} ** max_processes,
+    slots: [max_processes]?*Child = @splat(null),
+    generations: [max_processes]u32 = @splat(0),
 
     pub fn init(allocator: std.mem.Allocator) Runtime {
         return .{ .allocator = allocator };

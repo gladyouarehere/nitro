@@ -429,8 +429,8 @@ test "completion corrections reject short unrelated nonidentifier and Unicode ed
         .{ .query = "pytorch", .candidate = "törch" },
         .{ .query = "pré", .candidate = "pre" },
         .{ .query = "log-ni", .candidate = "logging" },
-        .{ .query = "pytorch", .candidate = "torch" ++ "_" ** 60 },
-        .{ .query = "x" ++ "a" ** 64, .candidate = "a" ** 64 },
+        .{ .query = "pytorch", .candidate = "torch" ++ &@as([60]u8, @splat('_')) },
+        .{ .query = "x" ++ &@as([64]u8, @splat('a')), .candidate = &@as([64]u8, @splat('a')) },
     };
     for (cases) |case| {
         var menu = Menu.init(std.testing.allocator);

@@ -68,7 +68,7 @@ pub const Client = struct {
     pub fn spawn(allocator: Allocator, child_environ: ?*const std.process.Environ.Map) !*Client {
         const interpreter = try findInterpreter(allocator);
         errdefer allocator.free(interpreter);
-        const script = try allocator.dupeZ(u8, evaluator_script);
+        const script = try allocator.dupeSentinel(u8, evaluator_script, 0);
         errdefer allocator.free(script);
 
         const client = try allocator.create(Client);

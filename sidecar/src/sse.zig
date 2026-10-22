@@ -264,7 +264,7 @@ test "over-long line fails cleanly instead of growing the buffer" {
     parser.max_line_bytes = 32;
     try parser.feed("data: ");
     try testing.expectEqual(@as(?Event, null), try parser.next());
-    try parser.feed("x" ** 64);
+    try parser.feed(&@as([64]u8, @splat('x')));
     try testing.expectError(error.LineTooLong, parser.next());
 }
 

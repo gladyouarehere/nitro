@@ -3,9 +3,9 @@
 ## Windows x64 — self-contained build
 
 Run `powershell -ExecutionPolicy Bypass -File .\build_windows.ps1` from the
-repository root. On first use it downloads the official Zig 0.16.0 Windows
+repository root. On first use it downloads the official Zig 0.17.0 Windows
 archive into ignored `.downloads/`, verifies SHA-256
-`68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e`,
+`b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428`,
 and extracts it under ignored `.tools/`; subsequent builds are offline. The
 Windows target defaults to `x86_64-windows-gnu`, using Zig's bundled MinGW
 CRT and system import definitions, so Visual Studio and the Windows SDK are
@@ -57,16 +57,20 @@ test steps do not update the system installation.
 
 ## Zig toolchain
 
-Installed and on PATH: **zig 0.16.0** (`zig version`). Not from the Arch `zig`
-package (`pacman -Q zig` → not found), so it is either an upstream tarball or an
-AUR/toolchain-manager install. Pin strategy: record the exact version `0.16.0`
-in the GOAL.md Phase 0 checklist once verified. Portable fallback, now pinned
-(risk #10): `https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz`,
-SHA-256 `70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00`
-(downloaded, hashed and extracted 2026-09-04; extracts to
-`zig-x86_64-linux-0.16.0/`, reports `0.16.0`). `install_arch_packages.sh
---with-zig` installs exactly that tarball and refuses to proceed on a hash
-mismatch. Installed here at `~/langs/zig-x86_64-linux-0.16.0/zig`.
+The supported toolchain is **Zig 0.17.0** (`zig version`), installed on this
+host at `~/langs/zig-x86_64-linux-0.17.0/zig`. The package manifest and both
+Linux provisioners require this version; the Windows bootstrap pins it too.
+The official Linux x86_64 archive is
+`https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz`, with
+SHA-256 `1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026`
+(from the official [download index](https://ziglang.org/download/index.json)).
+`install_arch_packages.sh --with-zig` verifies that digest before extraction.
+
+Zig 0.17 translates C headers through explicit `build.zig` steps, importing the
+generated modules instead of `@cImport`. Installation uses maker-resolved lazy
+paths; custom prefixes and `DESTDIR` are checked in the installer. Configuration
+has no binary-deletion side effects, and `zig build test` retains local binaries.
+Use `-Doptimize=fast` for optimized builds.
 
 **Measured linker caveat (zig 0.16.0 + GCC 16 host):** linking any C library
 (`-lc -lSDL3 -lvulkan`, even hello-world) fails: Zig's self-hosted ELF linker
@@ -134,7 +138,7 @@ is installed with the complete language tool set but is not consumed by Python.
 
 ## Shipped language tooling
 
-Fedora x86_64 uses `./install_fedora_packages.sh` with the existing Zig 0.16.0
+Fedora x86_64 uses `./install_fedora_packages.sh` with the existing Zig 0.17.0
 on PATH. It installs development headers for X11, Wayland, XKB, and D-Bus;
 udev, io_uring, and EGL/GLES headers required by the vendored SDL build;
 the Vulkan loader, Mesa drivers, validation layers and tools; DejaVu fonts;
@@ -166,9 +170,9 @@ contract, rather than behind opt-in flags. Distro packages provide `clangd` and
 packages used by the shipped language table. The pinned npm lock installs
 Pyright, TypeScript/JavaScript, JSON, HTML, CSS, YAML, and Bash servers under
 `~/.local/share/nitro/lsp`.
-ZLS 0.16.0 is installed there from the official Linux x86_64 release archive
-(SHA-256 `ded6d562a0b86ee878b1ddf70ffab2797ce3cdca3b02d6077548f9d56dff96b6`)
-to match the pinned Zig 0.16.0 toolchain.
+ZLS 0.17.0 is installed there from the official Linux x86_64 release archive
+(SHA-256 `dfa4514e1868803fdf2ae56832c88b9d400094d70ea6bb136b57bcc91af10258`)
+to match the pinned Zig 0.17.0 toolchain.
 
 Babashka 1.13.220 is installed from its official static release archive
 (SHA-256 `eb3edd128276f0b6fbdefcb18dc7d42652a95ea409a81b34f08e36b8ac3cbc3c`).
@@ -243,7 +247,7 @@ display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
 ```sh
 ./install_arch_packages.sh              # editor + all shipped language tooling + GPU ICD
 ./install_arch_packages.sh --check      # report only
-./install_arch_packages.sh --with-zig   # + pinned, sha256-verified zig 0.16.0
+./install_arch_packages.sh --with-zig   # + pinned, sha256-verified zig 0.17.0
 ./install_arch_packages.sh --with-ime   # + fcitx5 (risk #9 IME verification)
 ./install_fedora_packages.sh           # Fedora packages + all language tools; existing Zig
 ./install_fedora_packages.sh --check   # report only; no installs or downloads
@@ -253,7 +257,7 @@ display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
 
 Package set and the reason each one is needed:
 
-Editor build requirements: **zig 0.16.0** and the X11
+Editor build requirements: **zig 0.17.0** and the X11
 header packages (`libx11`, `libxext`, `libxcursor`, `libxi`, `libxfixes`,
 `libxrandr`, `libxss`). SDL3, Lua, tree-sitter and stb sources are vendored and
 compiled from `vendor/`. The full provisioner also installs Clang and Make to
@@ -293,7 +297,7 @@ RESOLVED (2026-09-04): build.zig pins the default target to glibc 2.43
 host crt files; `-Dtarget` override still wins. The editor links SDL3 +
 Vulkan + stb and runs (see PROGRESS.md 2026-09-04 platform entry).
 
-**Current host ABI note (2026-09-09):** this machine has glibc 2.44 while
+**Historical host ABI note (2026-09-09, Zig 0.16.0):** this machine has glibc 2.44 while
 Zig 0.16.0's bundled target stubs stop at glibc 2.43. `build.zig` therefore
 enables `linker_allow_shlib_undefined` on the compile steps; the host dynamic
 loader resolves platform references at runtime. SDL3 and Lua 5.4 are vendored,

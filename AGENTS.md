@@ -56,12 +56,12 @@ Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without in
 ```sh
 ./install_arch_packages.sh              # editor, every shipped language tool, and auto-detected GPU ICD
 ./install_arch_packages.sh --check      # report prerequisite state only
-./install_arch_packages.sh --with-zig   # also install pinned zig 0.16.0 (sha256-verified tarball)
+./install_arch_packages.sh --with-zig   # also install pinned zig 0.17.0 (sha256-verified tarball)
 ./install_arch_packages.sh --with-ime   # also install fcitx5, for IME/CJK verification (risk #9)
 # --with-lsp and --with-languages remain accepted as compatibility no-ops
 ```
 
-Provision Fedora x86_64 using the existing Zig 0.16.0 on PATH:
+Provision Fedora x86_64 using the existing Zig 0.17.0 on PATH:
 
 ```sh
 ./install_fedora_packages.sh           # DNF packages + all managed language tooling; never installs Zig
@@ -80,13 +80,12 @@ XDG data directory alongside a checksum-verified Lua server and Markdown grammar
 
 ```sh
 zig build                        # local editor + sidecar; native Linux also installs to /usr/local (sudo if needed)
-zig build -Doptimize=ReleaseFast # release; same native Linux system installation
+zig build -Doptimize=fast # release; same native Linux system installation
 zig build -Dsystem-install=false # local artifacts only
 ./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar ~/.local # install latest build for this user without sudo
 zig build --prefix /tmp/nitro-stage # custom prefixes disable automatic system installation
 zig build test-install           # installer integration checks in a disposable prefix; no sudo
-zig build test                   # unit tests (use --summary all — silent on success); NOTE: leaves zig-out/bin empty
-                                 #   (build.zig clears local install destinations at configure time; system installation is untouched)
+zig build test                   # unit tests (use --summary all — silent on success); retains zig-out/bin
 nitro                                           # launch the system-installed editor from any directory
 nitro .                                         # open the caller's current directory
 nitro myproject/src                             # open that directory as the startup workspace
@@ -205,7 +204,7 @@ then builds `nitro.exe`, `sidecar.exe`, and copies the vendored `SDL3.dll` besid
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_windows.ps1
-powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -Doptimize=ReleaseFast
+powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -Doptimize=fast
 .\zig-out\bin\nitro.exe
 ```
 

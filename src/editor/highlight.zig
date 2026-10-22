@@ -41,9 +41,7 @@
 const std = @import("std");
 const state_mod = @import("state.zig");
 
-const ts = @cImport({
-    @cInclude("tree_sitter/api.h");
-});
+const ts = @import("c_tree_sitter");
 
 /// Exported by the vendored grammars' parser.c (vendor/tree-sitter-c,
 /// vendor/tree-sitter-scheme, vendor/tree-sitter-clojure, see vendor/VENDOR.md);
@@ -326,7 +324,7 @@ pub const Highlighter = struct {
         errdefer allocator.free(query);
         const library = if (grammar.library) |path| try allocator.dupe(u8, path) else null;
         errdefer if (library) |path| allocator.free(path);
-        const symbol = if (grammar.symbol) |name| try allocator.dupeZ(u8, name) else null;
+        const symbol = if (grammar.symbol) |name| try allocator.dupeSentinel(u8, name, 0) else null;
         return .{ .query = query, .library = library, .symbol = symbol, .builtin = grammar.builtin };
     }
 
@@ -775,7 +773,7 @@ fn queryErrorName(code: c_uint) []const u8 {
 fn tokenLessThan(_: void, a: TokenSpan, b: TokenSpan) bool {
     if (a.start != b.start) return a.start < b.start;
     if (a.end != b.end) return a.end > b.end;
-    return @intFromEnum(a.kind) > @intFromEnum(b.kind);
+    return @backingInt(a.kind) > @backingInt(b.kind);
 }
 
 /// TSPoint for a byte offset: row counts newlines, column counts bytes since

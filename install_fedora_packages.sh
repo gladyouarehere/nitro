@@ -6,7 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 readonly SCRIPT_DIR
-readonly ZIG_VERSION='0.16.0'
+readonly ZIG_VERSION='0.17.0'
 readonly -a PKGS_CORE=(
   glibc-devel pkgconf-pkg-config
   libX11-devel libXext-devel libXcursor-devel libXi-devel
@@ -44,7 +44,7 @@ Usage: ./install_fedora_packages.sh [OPTIONS]
   --with-languages  Compatibility flag; language tooling is always included
   --help, -h        Show this help
 
-Run as your normal user; only DNF uses sudo. Requires Zig 0.16.0 on PATH.
+Run as your normal user; only DNF uses sudo. Requires Zig 0.17.0 on PATH.
 Managed servers, grammars, Babashka, and Chez use $XDG_DATA_HOME/nitro
 (default ~/.local/share/nitro). Zig is never installed or replaced.
 EOF

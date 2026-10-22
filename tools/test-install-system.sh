@@ -43,6 +43,18 @@ if bash "$installer" "$fixture/missing" "$fixture/source files/sidecar" "$fixtur
 fi
 [[ ! -e "$fixture/invalid prefix" ]]
 
+# Zig 0.17 resolves installation prefixes in the maker. Exercise the automatic
+# install guard before input validation so staged builds need no system access.
+bash "$installer" --if-default-prefix "$fixture/custom prefix" "$fixture/zig-out" \
+  "$fixture/missing" "$fixture/missing" "$fixture/skipped custom"
+[[ ! -e "$fixture/skipped custom" ]]
+DESTDIR="$fixture/staging" bash "$installer" --if-default-prefix "$fixture/zig-out" "$fixture/zig-out" \
+  "$fixture/missing" "$fixture/missing" "$fixture/skipped destdir"
+[[ ! -e "$fixture/skipped destdir" ]]
+bash "$installer" --if-default-prefix "$fixture/zig-out" "$fixture/./zig-out" \
+  "$fixture/source files/nitro" "$fixture/source files/sidecar" "$fixture/automatic install"
+[[ -x "$fixture/automatic install/bin/nitro" ]]
+
 if [[ $EUID -ne 0 ]]; then
   # Verify the privilege handoff without granting privileges. Cached installs
   # in read-only directories must not invoke sudo at all.
@@ -68,4 +80,4 @@ SH
   [[ ${sudo_args[3]} == "$fixture/source files/nitro" && ${sudo_args[4]} == "$fixture/source files/sidecar" && ${sudo_args[5]} == "$prefix" ]]
   "$prefix/bin/nitro"
 fi
-echo 'System installer checks passed (paths with spaces, modes, repeat builds, running upgrades, invalid inputs, privilege handoff).'
+echo 'System installer checks passed (paths with spaces, modes, repeat builds, running upgrades, invalid inputs, custom prefixes, DESTDIR, privilege handoff).'

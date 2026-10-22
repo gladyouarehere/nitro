@@ -981,7 +981,7 @@ test "append at end of a multi-leaf rope lands at length (regression)" {
     const testing = std.testing;
     var r = Rope.init(testing.allocator);
     defer r.deinit();
-    const seed = "a" ** 500 ++ "bcdef"; // 505 bytes -> leaves 500 + 5
+    const seed = &@as([500]u8, @splat('a')) ++ "bcdef"; // 505 bytes -> leaves 500 + 5
     try r.insert(0, seed);
     try testing.expectEqual(@as(usize, 505), r.length());
     try r.insert(r.length(), "X");
@@ -992,5 +992,5 @@ test "append at end of a multi-leaf rope lands at length (regression)" {
     try r.insert(500, "Y");
     const bytes2 = try r.bytes(testing.allocator);
     defer testing.allocator.free(bytes2);
-    try testing.expectEqualStrings("a" ** 500 ++ "YbcdefX", bytes2);
+    try testing.expectEqualStrings(&@as([500]u8, @splat('a')) ++ "YbcdefX", bytes2);
 }

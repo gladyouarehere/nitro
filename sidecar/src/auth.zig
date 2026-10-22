@@ -728,7 +728,7 @@ fn exchange(gpa: Allocator, io: std.Io, config: OAuthConfig, content_type: []con
     try request.sendBodyComplete(body);
     var redirect_buf: [1024]u8 = undefined;
     var response = try request.receiveHead(&redirect_buf);
-    if (@intFromEnum(response.head.status) / 100 != 2) return error.TokenExchangeRejected;
+    if (@backingInt(response.head.status) / 100 != 2) return error.TokenExchangeRejected;
     var transfer_buf: [16 * 1024]u8 = undefined;
     const response_reader = response.reader(&transfer_buf);
     const response_body = try response_reader.allocRemaining(gpa, .limited(max_token_response_bytes));

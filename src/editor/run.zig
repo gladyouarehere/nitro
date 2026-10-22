@@ -121,9 +121,7 @@
 const std = @import("std");
 const zig_builtin = @import("builtin");
 const platform_mod = @import("../platform/sdl.zig");
-const time_c = @cImport({
-    @cInclude("time.h");
-});
+const time_c = @import("c_time");
 const renderer_mod = @import("../gpu/root.zig");
 const batcher_mod = @import("../ui/batcher.zig");
 const capture_mod = @import("../gpu/capture.zig");
@@ -1664,7 +1662,7 @@ pub const token_colors = [8][4]u8{
 
 /// Capture-class color for a token kind.
 pub fn tokenColor(kind: highlight_mod.TokenKind) [4]u8 {
-    return token_colors[@intFromEnum(kind)];
+    return token_colors[@backingInt(kind)];
 }
 
 pub const font_read_limit: std.Io.Limit = .limited(64 * 1024 * 1024);
@@ -2491,7 +2489,7 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateRange(&h, s.selection);
     hashStateField(&h, s.line_count);
     hashStateField(&h, s.modal_enabled);
-    hashStateField(&h, @intFromEnum(s.modal_mode));
+    hashStateField(&h, @backingInt(s.modal_mode));
     hashStateField(&h, s.modal_count);
     hashStateField(&h, s.modal_search_direction);
     hashStateBytes(&h, s.command_text);
@@ -2519,13 +2517,13 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.animator_spans.len);
     for (s.animator_spans) |span| {
         hashStateField(&h, span.id);
-        hashStateField(&h, @intFromEnum(span.kind));
+        hashStateField(&h, @backingInt(span.kind));
         hashStateField(&h, span.line);
         hashStateField(&h, span.first);
         hashStateField(&h, span.count);
         hashStateField(&h, @as(u32, @bitCast(span.scale.value)));
     }
-    hashStateField(&h, @intFromEnum(s.ghost_phase));
+    hashStateField(&h, @backingInt(s.ghost_phase));
     hashStateField(&h, s.ghost_request_id);
     hashStateField(&h, s.ghost_base_generation);
     hashStateField(&h, s.ghost_at);
@@ -2541,7 +2539,7 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
         hashStateField(&h, hunk.line);
         hashStateField(&h, hunk.composite_start);
         hashStateField(&h, hunk.composite_end);
-        hashStateField(&h, @intFromEnum(hunk.decision));
+        hashStateField(&h, @backingInt(hunk.decision));
     }
     hashStateField(&h, s.staged_present);
     hashStateField(&h, s.stream_revealed);
@@ -2559,7 +2557,7 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.lsp_snapshot_revision);
     hashStateField(&h, s.lsp_completion_revision);
     hashStateField(&h, s.picker_open);
-    hashStateField(&h, @intFromEnum(s.picker_kind));
+    hashStateField(&h, @backingInt(s.picker_kind));
     hashStateField(&h, s.picker_selected);
     hashStateField(&h, s.picker_hovered);
     hashStateField(&h, s.picker_scroll);
@@ -2578,13 +2576,13 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     }
     if (s.remote_prompt_kind) |kind| {
         hashStateField(&h, @as(u64, 1));
-        hashStateField(&h, @intFromEnum(kind));
+        hashStateField(&h, @backingInt(kind));
     } else hashStateField(&h, @as(u64, 0));
     hashStateBytes(&h, s.remote_prompt_text);
     hashStateField(&h, s.remote_prompt_failed);
     if (s.create_prompt_kind) |kind| {
         hashStateField(&h, @as(u64, 1));
-        hashStateField(&h, @intFromEnum(kind));
+        hashStateField(&h, @backingInt(kind));
     } else hashStateField(&h, @as(u64, 0));
     hashStateBytes(&h, s.create_prompt_text);
     hashStateField(&h, s.create_prompt_cursor);
@@ -2594,11 +2592,11 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.find_current);
     hashStateField(&h, s.find_total);
     hashStateField(&h, s.close_prompt_open);
-    hashStateField(&h, @intFromEnum(s.close_prompt_choice));
-    hashStateField(&h, @intFromEnum(s.close_prompt_kind));
+    hashStateField(&h, @backingInt(s.close_prompt_choice));
+    hashStateField(&h, @backingInt(s.close_prompt_kind));
     hashStateField(&h, s.pane_count);
     hashStateField(&h, s.pane_active_id);
-    hashStateField(&h, @intFromEnum(s.pane_active_kind));
+    hashStateField(&h, @backingInt(s.pane_active_kind));
     hashStateField(&h, s.pane_fullscreen);
     hashStateField(&h, s.tree_visible);
     hashStateField(&h, s.tree_focused);
@@ -2619,20 +2617,20 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.terminal_tab_count);
     hashStateField(&h, s.terminal_scrollback_generation);
     hashStateField(&h, s.active_workspace);
-    hashStateField(&h, @intFromEnum(s.navigation_mode));
-    hashStateField(&h, @intFromEnum(s.agent_phase));
+    hashStateField(&h, @backingInt(s.navigation_mode));
+    hashStateField(&h, @backingInt(s.agent_phase));
     if (s.agent_surface) |surface| {
         hashStateField(&h, @as(u64, 1));
-        hashStateField(&h, @intFromEnum(surface));
+        hashStateField(&h, @backingInt(surface));
     } else hashStateField(&h, @as(u64, 0));
     hashStateField(&h, s.agent_request_id);
     hashStateField(&h, s.agent_stream_len);
     hashStateField(&h, s.agent_history_count);
     hashStateField(&h, s.agent_history_bytes);
-    hashStateField(&h, @intFromEnum(s.workspace_phase));
+    hashStateField(&h, @backingInt(s.workspace_phase));
     if (s.workspace_surface) |surface| {
         hashStateField(&h, @as(u64, 1));
-        hashStateField(&h, @intFromEnum(surface));
+        hashStateField(&h, @backingInt(surface));
     } else hashStateField(&h, @as(u64, 0));
     hashStateField(&h, s.workspace_request_id);
     hashStateField(&h, s.workspace_timeline_count);
@@ -5076,7 +5074,7 @@ pub fn resolveBindings(
             } else if (std.ascii.eqlIgnoreCase(name, "shift")) {
                 modifiers |= platform_mod.c.SDL_KMOD_SHIFT;
             } else {
-                const owned = try allocator.dupeZ(u8, name);
+                const owned = try allocator.dupeSentinel(u8, name, 0);
                 defer allocator.free(owned);
                 key = platform_mod.c.SDL_GetKeyFromName(owned);
             }
@@ -6767,7 +6765,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         }
                                         continue;
                                     }
-                                    const action: palette_mod.Action = @enumFromInt(entry.id);
+                                    const action: palette_mod.Action = @fromBackingInt(@intCast(entry.id));
                                     try events.append(allocator, palette_mod.inputEvent(action));
                                 },
                             }
@@ -7989,7 +7987,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         entries[i] = .{
                             .text = command.name,
                             .detail = command.binding,
-                            .id = @intFromEnum(command.action),
+                            .id = @backingInt(command.action),
                         };
                     }
                     for (extensions.names.items, palette_mod.commands.len..) |name, i| entries[i] = .{ .text = name, .detail = "extension", .id = @intCast(i) };

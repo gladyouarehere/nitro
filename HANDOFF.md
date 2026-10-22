@@ -1,5 +1,10 @@
 # HANDOFF — restart note (2026-09-04)
 
+Current toolchain: **Zig 0.17.0** (upgraded 2026-10-22). Use
+`zig build -Dsystem-install=false`, `zig build -Doptimize=fast -Dsystem-install=false`,
+and `zig build test --summary all`. The 0.16 references below describe earlier
+verification; see `PROGRESS.md` for the migration and current results.
+
 Context for a fresh agent/director session. Durable sources of truth: AGENTS.md (rules + commands +
 repo layout), GOAL.md (spec + roadmap), PROGRESS.md (status + log), DEPENDENCIES.md (host deps +
 linker recipe), vendor/VENDOR.md (pinned third-party code). This file is restart glue and may be

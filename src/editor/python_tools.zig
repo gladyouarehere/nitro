@@ -22,7 +22,7 @@ pub const Runtime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     environ_map: ?*const std.process.Environ.Map,
-    status_value: std.atomic.Value(u8) = .init(@intFromEnum(Status.idle)),
+    status_value: std.atomic.Value(u8) = .init(@backingInt(Status.idle)),
     worker: ?std.Thread = null,
 
     pub fn init(
@@ -46,7 +46,7 @@ pub const Runtime = struct {
     }
 
     pub fn status(self: *const Runtime) Status {
-        return @enumFromInt(self.status_value.load(.acquire));
+        return @fromBackingInt(@intCast(self.status_value.load(.acquire)));
     }
 
     /// Starts provisioning once. Repeated Python opens while checking or
@@ -56,13 +56,13 @@ pub const Runtime = struct {
     /// manager command is actually about to run.
     pub fn ensure(self: *Runtime) void {
         if (self.status_value.cmpxchgStrong(
-            @intFromEnum(Status.idle),
-            @intFromEnum(Status.checking),
+            @backingInt(Status.idle),
+            @backingInt(Status.checking),
             .acq_rel,
             .acquire,
         ) != null) return;
         const worker = std.Thread.spawn(.{}, workerMain, .{self}) catch {
-            self.status_value.store(@intFromEnum(Status.failed), .release);
+            self.status_value.store(@backingInt(Status.failed), .release);
             return;
         };
         self.worker = worker;
@@ -71,7 +71,7 @@ pub const Runtime = struct {
     fn workerMain(self: *Runtime) void {
         const ok = self.install() catch false;
         self.status_value.store(
-            @intFromEnum(if (ok) Status.ready else Status.failed),
+            @backingInt(if (ok) Status.ready else Status.failed),
             .release,
         );
     }
@@ -116,7 +116,7 @@ pub const Runtime = struct {
     }
 
     fn markInstalling(self: *Runtime) void {
-        self.status_value.store(@intFromEnum(Status.installing), .release);
+        self.status_value.store(@backingInt(Status.installing), .release);
     }
 
     fn runCommand(self: *Runtime, argv: []const []const u8) bool {

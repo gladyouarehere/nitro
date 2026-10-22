@@ -1265,7 +1265,7 @@ pub const Client = struct {
             .line = pos.line,
             .character = pos.character,
         } });
-        self.latest_request[@intFromEnum(kind)] = id;
+        self.latest_request[@backingInt(kind)] = id;
         return id;
     }
 
@@ -1291,7 +1291,7 @@ pub const Client = struct {
         const root_uri = try self.gpa.dupe(u8, self.uri[0..slash]);
         errdefer self.gpa.free(root_uri);
         try self.pushSend(.{ .initialize = .{ .id = id, .doc_version = self.doc_version, .root_uri = root_uri } });
-        self.latest_request[@intFromEnum(Kind.initialize)] = id;
+        self.latest_request[@backingInt(Kind.initialize)] = id;
     }
 
     fn pushSend(self: *Client, entry: Outbound) error{Full}!void {
@@ -1327,7 +1327,7 @@ pub const Client = struct {
                 },
                 .response => |r| {
                     var resp = r;
-                    if (resp.id != self.latest_request[@intFromEnum(resp.kind)] or
+                    if (resp.id != self.latest_request[@backingInt(resp.kind)] or
                         (resp.kind != .initialize and resp.doc_version != self.doc_version))
                     {
                         resp.deinit(self.gpa);
@@ -1348,7 +1348,7 @@ pub const Client = struct {
                 },
                 .request_failed => |f| {
                     var failure = f;
-                    if (failure.id != self.latest_request[@intFromEnum(failure.kind)] or
+                    if (failure.id != self.latest_request[@backingInt(failure.kind)] or
                         (failure.kind != .initialize and failure.doc_version != self.doc_version))
                     {
                         failure.deinit(self.gpa);

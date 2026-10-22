@@ -82,7 +82,7 @@ fn projectOwnedSource(allocator: std.mem.Allocator, path: []const u8, raw: []u8)
 
 fn payloadByteLimit(limit: std.Io.Limit) usize {
     if (limit == .unlimited) return max_payload_bytes;
-    return @min(@intFromEnum(limit), max_payload_bytes);
+    return @min(@backingInt(limit), max_payload_bytes);
 }
 
 fn sourceReadLimit(limit: std.Io.Limit) std.Io.Limit {
@@ -94,7 +94,8 @@ fn walPayloadReadLimit(limit: std.Io.Limit) std.Io.Limit {
 }
 
 fn journalReadLimit(limit: std.Io.Limit) std.Io.Limit {
-    return .limited(@intFromEnum(walPayloadReadLimit(limit)) + header_len);
+    // Reader.allocRemaining accepts an inclusive maximum in Zig 0.17.
+    return .limited(payloadByteLimit(limit) + header_len);
 }
 
 fn parseRecord(bytes: []const u8, payload_limit: std.Io.Limit) !ParsedRecord {
@@ -106,7 +107,7 @@ fn parseRecord(bytes: []const u8, payload_limit: std.Io.Limit) !ParsedRecord {
     const payload_len_u64 = std.mem.readInt(u64, bytes[52..][0..8], .little);
     if (payload_len_u64 > std.math.maxInt(usize)) return error.JournalTooLarge;
     const payload_len: usize = @intCast(payload_len_u64);
-    if (payload_limit != .unlimited and payload_len >= @intFromEnum(payload_limit))
+    if (payload_limit != .unlimited and payload_len >= @backingInt(payload_limit))
         return error.JournalTooLarge;
     if (payload_len != bytes.len - header_len) return error.InvalidJournal;
 
@@ -2028,7 +2029,7 @@ test "persistence retake refuses a WAL whose base no longer matches the source" 
     const wal_path = try makePath(allocator, path, ".nitro-wal");
     defer allocator.free(wal_path);
     try testWrite(path, "external edit");
-    try testWriteRecord(wal_path, contentHash("older base"), 1, [_]u8{0} ** 16, "moved");
+    try testWriteRecord(wal_path, contentHash("older base"), 1, @as([16]u8, @splat(0)), "moved");
 
     try std.testing.expectError(
         error.SourceConflict,
@@ -2186,7 +2187,7 @@ test "notebook stale WAL is projected before removal" {
     const wal_path = try makePath(a, path, ".nitro-wal");
     defer a.free(wal_path);
     try testWrite(path, test_notebook);
-    try testWriteRecord(wal_path, contentHash(empty_notebook), 4, [_]u8{0} ** 16, test_notebook);
+    try testWriteRecord(wal_path, contentHash(empty_notebook), 4, @as([16]u8, @splat(0)), test_notebook);
     const loaded = try load(a, std.testing.io, path, .unlimited);
     defer a.free(loaded.bytes);
     const expected = try notebook.toPython(a, test_notebook);
@@ -2283,7 +2284,7 @@ test "notebook corrupt unsupported source and stale WAL are never overwritten or
 
         // Its checksum may be valid, but a notebook payload must decode before
         // a stale record can be removed.
-        try testWriteRecord(wal_path, contentHash(test_notebook), 1, [_]u8{0} ** 16, invalid);
+        try testWriteRecord(wal_path, contentHash(test_notebook), 1, @as([16]u8, @splat(0)), invalid);
         const wal_before = try testRead(a, wal_path);
         defer a.free(wal_before);
         try std.testing.expectError(expected_error, load(a, std.testing.io, path, .unlimited));
@@ -2315,7 +2316,7 @@ test "notebook corrupt unsupported recovery payload cannot be adopted or replace
     for (invalid_payloads) |case| {
         const invalid = case.raw;
         const expected_error = case.err;
-        try testWriteRecord(wal_path, contentHash(test_notebook), 1, [_]u8{0} ** 16, invalid);
+        try testWriteRecord(wal_path, contentHash(test_notebook), 1, @as([16]u8, @splat(0)), invalid);
         const wal_before = try testRead(a, wal_path);
         defer a.free(wal_before);
         try std.testing.expectError(expected_error, load(a, std.testing.io, path, .unlimited));

@@ -253,14 +253,14 @@ test "command names are unique and non-empty" {
 }
 
 test "every action is reachable by name" {
-    inline for (@typeInfo(Action).@"enum".fields) |field| {
-        const action: Action = @enumFromInt(field.value);
+    inline for (@typeInfo(Action).@"enum".field_names) |name| {
+        const action: Action = @field(Action, name);
         var found = false;
         for (commands) |command| {
             if (command.action == action) found = true;
         }
         if (!found) {
-            std.debug.print("action '{s}' has no command\n", .{field.name});
+            std.debug.print("action '{s}' has no command\n", .{name});
             return error.UnreachableAction;
         }
     }

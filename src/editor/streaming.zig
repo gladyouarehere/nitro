@@ -1147,7 +1147,7 @@ test "table capacity evicts oldest inserts and stays bounded over a >128-span st
     // A pure insertion of 300 codepoints: far more per-codepoint insert spans
     // than the fixed table can hold, so reconcile must evict (oldest insert
     // first) while keeping every render invariant.
-    const long = "y" ** 300;
+    const long = &@as([300]u8, @splat('y'));
     _ = try controller.revise(1, long);
     _ = try controller.step(1.0 / 60.0); // cps = 0: reveals everything
     _ = try controller.preview(arena.allocator());

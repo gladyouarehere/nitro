@@ -258,9 +258,9 @@ pub const Batcher = struct {
             .@"struct" => |info| blk: {
                 if (info.layout == .auto) break :blk false;
                 var total: usize = 0;
-                for (info.fields) |field| {
-                    if (!isTightlyPacked(field.type)) break :blk false;
-                    total += @sizeOf(field.type);
+                for (info.field_types) |Field| {
+                    if (!isTightlyPacked(Field)) break :blk false;
+                    total += @sizeOf(Field);
                 }
                 break :blk total == @sizeOf(T);
             },
@@ -272,12 +272,12 @@ pub const Batcher = struct {
 
     fn hashValue(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
         switch (@typeInfo(T)) {
-            .@"struct" => |info| inline for (info.fields) |field| {
-                hashValue(hasher, field.type, @field(value, field.name));
+            .@"struct" => |info| inline for (info.field_names, info.field_types) |name, Field| {
+                hashValue(hasher, Field, @field(value, name));
             },
             .array => |info| for (value) |element| hashValue(hasher, info.child, element),
             .@"enum" => {
-                const tag = @intFromEnum(value);
+                const tag = @backingInt(value);
                 hasher.update(std.mem.asBytes(&tag));
             },
             else => hasher.update(std.mem.asBytes(&value)),
