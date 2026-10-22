@@ -8911,6 +8911,38 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 notebook_session.revision +%= 1;
             } else result.deinit(allocator);
         }
+        // Publish the tree and its automatic width before deriving any document
+        // geometry or idle fingerprint, so both sides resize in the same frame.
+        // This worker follows the tree root, independently of the picker scan.
+        if (file_tree.revision != tree_scan.requested_revision) {
+            try restartTreeRefresh(&file_tree, tree_scan, &tree_history, &tree_refresh_active);
+        }
+        const tree_root_changed = if (file_tree.rootPath()) |root| !std.mem.eql(u8, root, tree_history.current()) else false;
+        if (tree_scan.poll(&file_tree)) |success| {
+            tree_refresh_active = false;
+            if (success) {
+                if (tree_root_changed) {
+                    for (&workspace_slots) |*slot| slot.tree_scroll.spring.snap(0);
+                    file_tree.hovered_row = null;
+                }
+                if (std.mem.eql(u8, status_message, "loading directory…")) status_message = "";
+                if (!workspace_slots[active_workspace].tree_width_manual) {
+                    file_tree_width_px = autoFileTreeWidth(&file_tree, paneFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
+                    workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
+                }
+            } else {
+                status_message = "could not read directory; previous tree retained";
+                if (file_tree.rootPath()) |root| {
+                    for (tree_history.paths.items, 0..) |path, i| {
+                        if (std.mem.eql(u8, root, path)) {
+                            tree_history.index = i;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         const notebook_size = platform.pixelSize();
         const notebook_chat_visible = agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing());
         const notebook_available: f32 = @as(f32, @floatFromInt(notebook_size[0])) - content_left_px - (if (file_tree.isVisible()) file_tree_width_px else 0) - (if (notebook_chat_visible) @as(f32, 320) else 0);
@@ -9707,38 +9739,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     };
                 }
                 try picker.appendEntries(entries);
-            }
-        }
-
-        // The tree has its own root and worker generation. A picker scan is
-        // deliberately not reused here: the picker walks the project root,
-        // while this stream follows the directory shown in the tree.
-        if (file_tree.revision != tree_scan.requested_revision) {
-            try restartTreeRefresh(&file_tree, tree_scan, &tree_history, &tree_refresh_active);
-        }
-        const tree_root_changed = if (file_tree.rootPath()) |root| !std.mem.eql(u8, root, tree_history.current()) else false;
-        if (tree_scan.poll(&file_tree)) |success| {
-            tree_refresh_active = false;
-            if (success) {
-                if (tree_root_changed) {
-                    for (&workspace_slots) |*slot| slot.tree_scroll.spring.snap(0);
-                    file_tree.hovered_row = null;
-                }
-                if (std.mem.eql(u8, status_message, "loading directory…")) status_message = "";
-                if (!workspace_slots[active_workspace].tree_width_manual) {
-                    file_tree_width_px = autoFileTreeWidth(&file_tree, paneFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
-                    workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
-                }
-            } else {
-                status_message = "could not read directory; previous tree retained";
-                if (file_tree.rootPath()) |root| {
-                    for (tree_history.paths.items, 0..) |path, i| {
-                        if (std.mem.eql(u8, root, path)) {
-                            tree_history.index = i;
-                            break;
-                        }
-                    }
-                }
             }
         }
 
