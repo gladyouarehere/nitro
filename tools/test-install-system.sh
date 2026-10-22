@@ -9,8 +9,13 @@ mkdir -p "$fixture/source files"
 cp -- "$(command -v sleep)" "$fixture/source files/nitro"
 cp -- "$(type -P true)" "$fixture/source files/sidecar"
 prefix="$fixture/installed files"
+# Upgrade the launcher from the legacy direct-to-editor symlink.
+mkdir -p "$prefix/bin" "$prefix/lib/nitro"
+ln -s "$prefix/lib/nitro/nitro" "$prefix/bin/nitro"
 bash "$installer" "$fixture/source files/nitro" "$fixture/source files/sidecar" "$prefix"
-[[ $(readlink -- "$prefix/bin/nitro") == "$prefix/lib/nitro/nitro" ]]
+[[ -x "$prefix/bin/nitro" && ! -L "$prefix/bin/nitro" ]]
+cmp -- "$(dirname -- "$installer")/nitro-launcher.sh" "$prefix/bin/nitro"
+[[ $(stat -c %a -- "$prefix/bin/nitro") == 755 ]]
 [[ $(stat -c %a -- "$prefix/lib/nitro/nitro") == 755 ]]
 [[ $(stat -c %a -- "$prefix/lib/nitro/sidecar") == 755 ]]
 [[ $(stat -c %a -- "$prefix/lib/nitro/JetBrainsMonoNerdFont-OFL.txt") == 644 ]]
@@ -19,11 +24,13 @@ cmp -- "$(dirname -- "$installer")/../vendor/fonts/jetbrains-mono-nerd/OFL.txt" 
 
 # An unchanged installation leaves executable inodes untouched.
 initial_inode=$(stat -c %i -- "$prefix/lib/nitro/nitro")
+launcher_inode=$(stat -c %i -- "$prefix/bin/nitro")
 bash "$installer" "$fixture/source files/nitro" "$fixture/source files/sidecar" "$prefix"
 [[ $(stat -c %i -- "$prefix/lib/nitro/nitro") == "$initial_inode" ]]
+[[ $(stat -c %i -- "$prefix/bin/nitro") == "$launcher_inode" ]]
 
 # Update an executing binary and verify both the old process and new launch.
-"$prefix/bin/nitro" 30 &
+"$prefix/bin/nitro" --foreground 30 &
 running_pid=$!
 for i in {1..100}; do
   [[ $(readlink -- "/proc/$running_pid/exe" 2>/dev/null || true) == "$prefix/lib/nitro/nitro" ]] && break
@@ -34,7 +41,7 @@ cp -- "$(type -P true)" "$fixture/source files/nitro"
 bash "$installer" "$fixture/source files/nitro" "$fixture/source files/sidecar" "$prefix"
 kill -0 "$running_pid"
 [[ $(stat -c %i -- "$prefix/lib/nitro/nitro") != "$initial_inode" ]]
-"$prefix/bin/nitro"
+"$prefix/bin/nitro" --foreground
 
 # Invalid build inputs must fail before creating an installation prefix.
 if bash "$installer" "$fixture/missing" "$fixture/source files/sidecar" "$fixture/invalid prefix" 2>/dev/null; then
@@ -78,6 +85,7 @@ SH
   mapfile -t sudo_args < "$NITRO_INSTALL_SUDO_LOG"
   [[ ${sudo_args[0]} == -- && ${sudo_args[1]} == bash && ${sudo_args[2]} == "$installer" ]]
   [[ ${sudo_args[3]} == "$fixture/source files/nitro" && ${sudo_args[4]} == "$fixture/source files/sidecar" && ${sudo_args[5]} == "$prefix" ]]
-  "$prefix/bin/nitro"
+  "$prefix/bin/nitro" --foreground
 fi
-echo 'System installer checks passed (paths with spaces, modes, repeat builds, running upgrades, invalid inputs, custom prefixes, DESTDIR, privilege handoff).'
+python3 "$(dirname -- "$installer")/test-launcher.py"
+echo 'System installer checks passed (paths with spaces, modes, repeat builds, running upgrades, legacy launchers, detached launches, invalid inputs, custom prefixes, DESTDIR, privilege handoff).'

@@ -1,6 +1,16 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Detached Linux terminal launches installed (2026-10-22):** the installed
+  `nitro` command now launches bare/path editor windows in a new session and
+  immediately returns. Terminal closure leaves the editor alive; arguments and
+  cwd are preserved, with diagnostics in the XDG state directory. CLI tools and
+  explicit `run`/`graph` remain foreground; `nitro --foreground [PATH]` opts in.
+  Installer checks and five real process/PTY regression tests pass. Installed
+  at `~/.local/bin/nitro`, ahead of the system command on PATH; existing shells
+  may need `hash -r` once. Editor/sidecar bytes are unchanged. Publishing remains
+  blocked on the previously requested explicit upstream-push approval.
+
 - **Zig 0.17.0 migration verified (2026-10-22):** editor and sidecar build
   in Linux debug/fast and Windows x64 fast modes. Explicit generated C bindings,
   array splats, allocator/reflection APIs, and inclusive WAL read limits replace
@@ -1237,6 +1247,16 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-22 — Detach installed terminal window launches
+- Phase: 1 — Goal: Terminal-independent installed editor launch
+- Did: replaced the installed direct-binary symlink with a relocatable Bash launcher. Bare `nitro`, positional file/folder paths, and `--` filename launches use `setsid --fork` with ignored SIGHUP, `/dev/null` input and private append-only launch diagnostics at `${XDG_STATE_HOME:-$HOME/.local/state}/nitro/launcher.log`. The editor retains the caller's cwd, environment, arguments and file-creation mask. Explicit CLI subcommands and `run`/`graph` execute in the foreground with their original standard streams and exit status. `--foreground` strips that launcher-only flag and executes the editor directly; help mentions it. Direct development binaries retain their behavior.
+- Did: the installer atomically upgrades legacy symlinks to executable launchers and includes launcher content in its unchanged-install check. Repeated installs retain launcher/executable inodes. Added offline process tests for immediate return, surviving real PTY closure for both bare and dot launches, cwd/argument preservation, new session/process group, redirected logs, private log permissions, unchanged umask, end-of-options filenames, foreground stdin/stdout/stderr/status, and synchronous failure for a missing editor.
+- Changed/deleted: added `tools/nitro-launcher.sh` and `tools/test-launcher.py`; modified `tools/install-system.sh`, `tools/test-install-system.sh`, `AGENTS.md`, `DEPENDENCIES.md`, `GOAL.md` and `PROGRESS.md`. No files deleted; no editor/sidecar code, frame paths, desktop settings or shell configuration changed.
+- Verified: `bash -n tools/nitro-launcher.sh tools/install-system.sh tools/test-install-system.sh` and `bash tools/test-install-system.sh` pass. From `/home/user/nitro`, `ZIG_GLOBAL_CACHE_DIR=/home/user/Work/.zig-global-cache /home/user/langs/zig-x86_64-linux-0.17.0/zig build test-install -Dsystem-install=false --cache-dir /home/user/Work/nitro/.zig-cache --summary all` succeeds (2/2 build steps; all five lifecycle tests pass in 0.495 s). Both PTY tests confirm the terminal session leader actually exits from SIGHUP, while the detached probe stays alive. Existing installer modes, running-binary upgrades, repeat installs, staging guards and mocked privilege handoff still pass. Full Zig compilation/unit tests were not repeated for this shell/Python-only implementation; no Zig sources or build graph changed.
+- Verified: `bash /home/user/nitro/tools/install-system.sh /usr/local/lib/nitro/nitro /usr/local/lib/nitro/sidecar /home/user/.local` installs the completed launcher and copies the current binaries. `type -a nitro` selects `/home/user/.local/bin/nitro` before `/usr/local/bin/nitro`; `nitro version` and `nitro --foreground version` print `nitro 0.0.0` immediately. The installed launcher matches the source. Original and user-installed editor SHA-256 both equal `2a3d31edc15450033ab9cecf1a32fe8654200042044f7305e90351ea246bfcee`; sidecar SHA-256 both equal `7da36b2030316bb25297bb642f0995c72a8f2a46a36f75b578dacf63f1660596`. `git diff --check` passes. No GUI windows were opened during verification.
+- Notes/deviations: updating the existing `/usr/local` installation with `sudo -n` returned `sudo: a password is required`; installed under the already-preferred user prefix instead. No password, PATH edit or persistent shell customization is needed; a shell that cached the former command needs `hash -r` once. Subsequent user-prefix upgrades use the documented `tools/install-system.sh ... ~/.local` command. The prior automatic-review rejection of publishing source to Codeberg without explicit user approval remains in force; the user's new launcher request did not authorize that push, so this session does not retry it. Commit the completed change locally and report publication as still awaiting approval.
+
 
 ## 2026-10-22 — Record final checkout verification and blocked publication
 - Phase: 0 — Goal: Zig 0.17.0 migration publication

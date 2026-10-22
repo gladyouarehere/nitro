@@ -134,6 +134,8 @@ Work top-down within phases; mark `[x]` + date when verified. DoD = definition o
       risk #9) (2026-09-04; X11 window/input/clipboard + Vulkan surface added and forced through
       XWayland 2026-09-11; live fcitx5 composition check deferred — no IME daemon on this host,
       plumbing + event classes verified, see PROGRESS)
+- [x] Installed Linux terminal launcher detaches bare/path launches, survives terminal
+      closure, and preserves foreground tools plus an explicit attached mode (2026-10-22)
 - [x] Prefer native Wayland with X11 fallback on Linux, preserving backend overrides
       and full-resolution HiDPI rendering on Sway without `fifo-v1` (2026-10-06)
 - [x] Vulkan 2D backend: instance/device/swapchain/queues, hand-rolled allocator, 2 pipelines

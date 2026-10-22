@@ -21,6 +21,7 @@ nitro_source=$(realpath -e -- "$1")
 sidecar_source=$(realpath -e -- "$2")
 script_path=$(realpath -e -- "${BASH_SOURCE[0]}")
 desktop_source="$(dirname -- "$script_path")/nitro.desktop"
+launcher_source="$(dirname -- "$script_path")/nitro-launcher.sh"
 font_license_source="$(dirname -- "$script_path")/../vendor/fonts/jetbrains-mono-nerd/OFL.txt"
 prefix=$(realpath -m -- "${3:-/usr/local}")
 lib_dir="$prefix/lib/nitro"
@@ -30,11 +31,13 @@ for source in "$nitro_source" "$sidecar_source"; do
   [[ -f "$source" && -x "$source" ]] || { echo "not an executable: $source" >&2; exit 1; }
 done
 [[ -f "$desktop_source" ]] || { echo "missing desktop entry: $desktop_source" >&2; exit 1; }
+[[ -f "$launcher_source" ]] || { echo "missing terminal launcher: $launcher_source" >&2; exit 1; }
 [[ -f "$font_license_source" ]] || { echo "missing bundled font license: $font_license_source" >&2; exit 1; }
 
 # Repeating an unchanged build needs neither writes nor another sudo prompt.
 if [[ -x "$lib_dir/nitro" && -x "$lib_dir/sidecar" ]] &&
-   [[ $(readlink -- "$bin_dir/nitro" 2>/dev/null || true) == "$lib_dir/nitro" ]] &&
+   [[ -f "$bin_dir/nitro" && ! -L "$bin_dir/nitro" ]] &&
+   cmp -s -- "$launcher_source" "$bin_dir/nitro" &&
    cmp -s -- "$nitro_source" "$lib_dir/nitro" &&
    cmp -s -- "$sidecar_source" "$lib_dir/sidecar" &&
    cmp -s -- "$desktop_source" "$desktop_dir/nitro.desktop" &&
@@ -72,9 +75,5 @@ install_atomic "$sidecar_source" "$lib_dir/sidecar" 0755
 install_atomic "$nitro_source" "$lib_dir/nitro" 0755
 install_atomic "$font_license_source" "$lib_dir/JetBrainsMonoNerdFont-OFL.txt" 0644
 install_atomic "$desktop_source" "$desktop_dir/nitro.desktop" 0644
-launcher=$(mktemp "$bin_dir/.nitro-launcher.XXXXXX")
-temporary_files+=("$launcher")
-rm -f -- "$launcher"
-ln -s -- "$lib_dir/nitro" "$launcher"
-mv -fT -- "$launcher" "$bin_dir/nitro"
+install_atomic "$launcher_source" "$bin_dir/nitro" 0755
 echo "Installed Nitro: $bin_dir/nitro (desktop entry: $desktop_dir/nitro.desktop)"

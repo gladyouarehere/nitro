@@ -84,16 +84,17 @@ zig build -Doptimize=fast # release; same native Linux system installation
 zig build -Dsystem-install=false # local artifacts only
 ./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar ~/.local # install latest build for this user without sudo
 zig build --prefix /tmp/nitro-stage # custom prefixes disable automatic system installation
-zig build test-install           # installer integration checks in a disposable prefix; no sudo
+zig build test-install           # installer + terminal lifecycle checks (Python 3, disposable prefixes; no sudo)
 zig build test                   # unit tests (use --summary all — silent on success); retains zig-out/bin
-nitro                                           # launch the system-installed editor from any directory
-nitro .                                         # open the caller's current directory
+nitro                                           # detached editor; returns immediately
+nitro .                                         # detached editor in the caller's current directory
 nitro myproject/src                             # open that directory as the startup workspace
 nitro myproject/src/main.c                       # open main.c; Explorer starts in src; Back opens myproject
 nitro /absolute/path/main.c                      # absolute file/directory paths also work
 nitro README.md                                  # editable Markdown with a top-right Preview/Source toggle
 nitro manual.pdf                                 # read-only PDF pages, page/zoom controls, scrolling
 nitro -- -filename                              # -- ends option parsing for filenames beginning with -
+nitro --foreground .                            # attached editor for debugging; returns when it exits
 ./zig-out/bin/nitro                              # launch the editor (window)
 ./zig-out/bin/nitro run --frames 300 --type "…"  # self-terminating smoke w/ injected typing
 SDL_VIDEO_DRIVER=wayland ./zig-out/bin/nitro run --frames 300 --capture native.png # force native Wayland
@@ -143,7 +144,7 @@ python3 tools/test-notebook-output.py --strict # real selected-kernel output che
 ```
 
 Native Linux builds copy `nitro` and `sidecar` into `/usr/local/lib/nitro/`,
-link `/usr/local/bin/nitro` to the editor, and install the application-menu entry
+install the terminal launcher at `/usr/local/bin/nitro`, and install the application-menu entry
 at `/usr/local/share/applications/nitro.desktop`. The bundled font's OFL notice
 is installed beside the editor as `JetBrainsMonoNerdFont-OFL.txt`, including
 local and Windows build artifacts. Compilation stays unprivileged;
@@ -151,7 +152,14 @@ only the completed installation step uses sudo, and unchanged builds skip that
 step's writes and password prompt. `-Dsystem-prefix=PATH` changes this destination.
 Explicit `-Dtarget`, custom `--prefix`, and `DESTDIR` disable automatic system
 installation unless `-Dsystem-install=true` is passed; system installation is
-supported only for native Linux targets. Both authentication commands and AI
+supported only for native Linux targets. The installed `nitro` launcher detaches bare and positional file/directory
+launches into a new session, disconnects terminal input/output, and appends
+diagnostics to `${XDG_STATE_HOME:-~/.local/state}/nitro/launcher.log`.
+Closing the calling terminal leaves the editor running. `nitro --foreground`
+(or `nitro --foreground PATH`) stays attached; explicit subcommands, including
+`run`, `graph`, `version`, authentication and notebook conversion, retain their
+foreground behavior and exit status. Direct `zig-out/bin/nitro` launches remain
+foreground. Both authentication commands and AI
 requests resolve the sidecar beside the actual executable, including symlink
 launches. `--sidecar PATH` remains an explicit override for AI requests.
 
@@ -661,7 +669,7 @@ nitro/
 ├── install_arch_packages.sh  # provision an Arch host (pacman deps + pinned zig)
 ├── install_fedora_packages.sh # provision Fedora (DNF deps + managed tools; existing Zig)
 ├── build_windows.ps1  # checksum-verified Zig bootstrap + dependency-free Windows build
-├── tools/             # install-system.sh, test-install-system.sh, nitro.desktop; visual/language verification tools
+├── tools/             # install-system.sh, nitro-launcher.sh, installer/lifecycle tests, nitro.desktop; visual/language verification tools
 ├── examples/          # experiment_lab.ipynb: native data inspection and persistent experimental comparisons
 ├── vendor/            # hash-pinned: Vulkan-Headers, SDL3 Windows devel/runtime, stb, Lua, tree-sitter + grammars
 ├── src/

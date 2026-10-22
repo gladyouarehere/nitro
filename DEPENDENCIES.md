@@ -38,10 +38,19 @@ Windows application but cannot replace on-device D3D12 runtime verification.
 
 `zig build` keeps the editor and sidecar under `zig-out/bin/` and, for a native
 Linux build, also installs them under `/usr/local/lib/nitro/`. The command
-`/usr/local/bin/nitro` links to that installed editor, and
+`/usr/local/bin/nitro` runs the installed terminal launcher, and
 `/usr/local/share/applications/nitro.desktop` adds an application-menu entry.
 The installation copies complete binaries and replaces them by rename, so an
 already-running editor can continue using its original executable.
+
+Bare `nitro` and `nitro PATH` launches return immediately and run the editor
+in a new session, independent of the calling terminal. The launcher uses
+`setsid` from util-linux, preserves arguments and the caller's working directory,
+and logs output to `${XDG_STATE_HOME:-~/.local/state}/nitro/launcher.log`.
+`nitro --foreground [PATH]` opts into an attached editor. Explicit subcommands
+(`run`, `graph`, `version`, login/logout, conversion and headless tools) retain
+terminal input/output and their exit status. The direct `zig-out/bin/nitro`
+executable stays attached for development and scripted checks.
 
 Compilation runs as the current user; the final installer requests sudo only
 when destination directories require administrator access. Repeated builds
@@ -52,7 +61,9 @@ Use `zig build -Dsystem-install=false` for local development, or
 copy. Windows builds keep their existing local executable/DLL installation.
 
 `zig build test-install` tests the installer under a temporary prefix without
-administrator access. These integration checks also run under `zig build test`;
+administrator access. Python 3 checks both detached launches against real
+pseudo-terminal closure, argument forwarding, logs and foreground exit status.
+These integration checks also run under `zig build test`;
 test steps do not update the system installation.
 
 ## Zig toolchain
