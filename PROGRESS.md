@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Editor-first startup focus (2026-10-22):** startup now overrides preference
+  and directory-session keyboard ownership once, preferring editor, open AI,
+  terminal, then Explorer. Fullscreen follows the selected pane. Linux fast build,
+  655/685 tests (30 skips), and real offscreen launch/save checks pass. Installed
+  under `~/.local`; existing editor processes retain their previous executable.
+
 - **All branch histories integrated into main (2026-10-22):** sidebar layout,
   Markdown mode selector, notification feedback, save-crash/pinned-buffer,
   directory sessions, and the previously selectively integrated Windows port.
@@ -467,6 +473,13 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-10-22 — Editor-first startup keyboard ownership
+- Phase: 6.1 — Goal: Editor-first startup keyboard focus across launch paths
+- Did: normalize startup focus after all layout, appearance and buffer restoration. Clear competing terminal/Explorer ownership; choose editor before open AI, terminal, Explorer and remaining pane. AI fallback opens its actual prompt. Select existing split leaves without allocation or layout-history entries; fullscreen follows the selected leaf. Ordinary workspace restoration remains unchanged.
+- Changed/deleted: `src/editor/run.zig`, `src/editor/panes.zig`, `AGENTS.md`, `GOAL.md`, `PROGRESS.md`.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false && zig build test --summary all` — build succeeds, 655/685 tests pass, 30 skipped; installer checks and five launcher tests pass. Python Eval subprocess smokes with isolated XDG configuration and directory metadata: positional `.env`, directory, `run` without filename, fullscreen terminal restoration, workspace nine, fresh file and `--no-session` all type `FOCUS_PROBE` into the document and explicitly save exact bytes. No-editor AI/terminal/Explorer fallback processes exit normally with document unchanged; terminal capture shows input in the shell and Explorer metadata retains focus. Inspected real offscreen editor and terminal captures. `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds.
+- Notes/deviations: reproduction with restored terminal focus left the source unchanged before the fix. Smoke evidence is under `/tmp/nitro-startup-focus-rok9e7k7`; rendering used SDL offscreen Vulkan, not physical keyboard/native compositor verification. No frame-loop path changed and no new latency claim. Bare invocation shares the normalized runner but was not directly keyboard-injected: bare startup accepts no trailing script options. Initial smoke F10 was unsupported by script parsing; used an isolated Ctrl+Alt+Q quit binding. Terminal quit intentionally releases focus, so its capture rather than exit focus bit proves routing. User-requested repair takes priority over gated grid-fitting.
 
 ## 2026-10-13 — Responsive language switching and straightforward notebook outputs
 - Phase: 6.1 — Goal: responsive cross-language file switching and straightforward notebook outputs

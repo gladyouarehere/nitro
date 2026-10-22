@@ -4566,6 +4566,30 @@ fn currentPaneKind(
     return pane_tree.activeKind();
 }
 
+/// Startup is a new keyboard-focus decision, not a continuation of whichever
+/// surface owned input when the directory last closed. Panels can be visible
+/// independently of pane-tree leaves, so choose their actual input owner here.
+fn focusStartup(pane_tree: *panes_mod.PaneTree, terminal: *terminal_mod.Terminal, file_tree: *file_tree_mod.FileTree, chat_visible: bool) panes_mod.PaneKind {
+    terminal.focused = false;
+    file_tree.focused = false;
+    if (pane_tree.focusInitialKind(.editor)) return .editor;
+    if (chat_visible) {
+        _ = pane_tree.focusInitialKind(.chat);
+        return .chat;
+    }
+    if (terminal.isVisible()) {
+        _ = pane_tree.focusInitialKind(.terminal);
+        terminal.focused = true;
+        return .terminal;
+    }
+    if (file_tree.isVisible()) {
+        _ = pane_tree.focusInitialKind(.file_tree);
+        file_tree.focused = true;
+        return .file_tree;
+    }
+    return pane_tree.activeKind();
+}
+
 fn treeListRect(size: [2]u32, chrome_px: u32, metrics: bool, terminal_visible: bool, width: f32, tree_px: u32) surface_scroll.Rect {
     const row_h = tree_style.rowHeight(tree_px);
     const top = sidebarTopPx(chrome_px, metrics) + tree_style.header_rows * row_h;
@@ -6180,6 +6204,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // runs (--frames) draw it, interactive sessions give the rows back to
     // the document. The same numbers are printed to stderr at exit either way.
     const metrics_shown = options.max_frames != null;
+
+    const startup_focus = focusStartup(pane_tree, &terminal, &file_tree, workspace_slots[active_workspace].chat_visible);
+    workspace_slots[active_workspace].tree_focused = file_tree.focused;
+    workspace_slots[active_workspace].terminal_focused = terminal.focused;
+    if (startup_focus == .chat) {
+        agent_workspace_slot = active_workspace;
+        agent_prompt_surface = .chat;
+        agent_prompt_open = true;
+        agent.clearPrompt();
+    }
 
     while (true) {
         if (options.max_frames) |cap| {
@@ -15030,6 +15064,73 @@ test "create prompt supports readline editing and UTF-8 boundaries" {
     try testing.expectEqualStrings("new_cfé.p", prompt.text());
     prompt.close();
     try testing.expect(prompt.kind == null);
+}
+
+test "startup editor overrides restored fullscreen and competing keyboard owners" {
+    const nodes = [_]panes_mod.SavedNode{
+        .{ .orientation = .vertical },
+        .{ .kind = .editor },
+        .{ .orientation = .horizontal },
+        .{ .kind = .chat },
+        .{ .orientation = .vertical },
+        .{ .kind = .terminal },
+        .{ .kind = .file_tree },
+    };
+    for (1..4) |ordinal| {
+        var panes = try panes_mod.PaneTree.fromSaved(testing.allocator, .{
+            .nodes = &nodes,
+            .active_ordinal = ordinal,
+            .fullscreen = true,
+        });
+        defer panes.deinit();
+        var terminal = try terminal_mod.Terminal.init(testing.allocator, .{});
+        defer terminal.deinit();
+        terminal.visible = true;
+        terminal.focused = true;
+        var tree = file_tree_mod.FileTree.init(testing.allocator);
+        defer tree.deinit();
+        tree.setVisible(true);
+
+        try testing.expectEqual(panes_mod.PaneKind.editor, focusStartup(&panes, &terminal, &tree, true));
+        try testing.expect(documentFocused(.{
+            .pane_kind = panes.activeKind(),
+            .terminal = terminal.focused,
+            .tree_visible = tree.isVisible(),
+            .tree = tree.focused,
+        }));
+        try testing.expect(terminal.isVisible() and tree.isVisible());
+        var geometry: [panes_mod.max_panes]panes_mod.PaneGeometry = undefined;
+        const count = try panes.layout(.{ .x = 0, .y = 0, .w = 800, .h = 600 }, &geometry);
+        try testing.expectEqual(@as(usize, 1), count);
+        try testing.expectEqual(panes_mod.PaneKind.editor, geometry[0].kind);
+        try testing.expect(!panes.canUndo());
+    }
+}
+
+test "startup without editor chooses visible chat terminal tree then remaining pane" {
+    var panes = try panes_mod.PaneTree.fromSaved(testing.allocator, .{
+        .nodes = &.{.{ .kind = .chat }},
+    });
+    defer panes.deinit();
+    var terminal = try terminal_mod.Terminal.init(testing.allocator, .{});
+    defer terminal.deinit();
+    terminal.visible = true;
+    terminal.focused = true;
+    var tree = file_tree_mod.FileTree.init(testing.allocator);
+    defer tree.deinit();
+    tree.setVisible(true);
+
+    try testing.expectEqual(panes_mod.PaneKind.chat, focusStartup(&panes, &terminal, &tree, true));
+    try testing.expect(!terminal.focused and !tree.focused);
+    // Chrome panels remain eligible even without a corresponding split leaf.
+    try testing.expectEqual(panes_mod.PaneKind.terminal, focusStartup(&panes, &terminal, &tree, false));
+    try testing.expect(terminal.focused and !tree.focused);
+    terminal.visible = false;
+    try testing.expectEqual(panes_mod.PaneKind.file_tree, focusStartup(&panes, &terminal, &tree, false));
+    try testing.expect(!terminal.focused and tree.focused);
+    tree.setVisible(false);
+    try testing.expectEqual(panes_mod.PaneKind.chat, focusStartup(&panes, &terminal, &tree, false));
+    try testing.expect(!terminal.focused and !tree.focused);
 }
 
 test "keyboard owner hides the document caret behind focused surfaces" {

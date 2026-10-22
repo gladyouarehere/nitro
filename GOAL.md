@@ -396,6 +396,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       input to the document, only the keyboard-owning surface draws a caret or
       focus frame, and the file tree rises alongside the buffer tabs instead of
       reserving a decorative cap (2026-09-14)
+- [x] Editor-first startup keyboard focus across launch paths, overriding restored
+      focus with AI/terminal/Explorer fallback while preserving interactive workspace
+      focus restoration (2026-10-22).
 - [x] Hover scrolling across the file tree, document/preview, AI pane,
       terminal history, picker, and completions without changing keyboard focus;
       clipped, spring-driven tree rows remain reachable through resizing/folding,

@@ -189,6 +189,14 @@ pub const PaneTree = struct {
         return self.active.data.leaf.kind;
     }
 
+    /// Selects an existing pane for startup without allocating or recording an
+    /// interactive layout action. Fullscreen follows the selected pane.
+    pub fn focusInitialKind(self: *PaneTree, kind: PaneKind) bool {
+        if (self.activeKind() == kind) return true;
+        self.active = firstLeafOfKind(self.root, kind) orelse return false;
+        return true;
+    }
+
     pub fn isFullscreen(self: *const PaneTree) bool {
         return self.fullscreen;
     }
@@ -607,6 +615,13 @@ fn cloneNode(allocator: std.mem.Allocator, source: *const Node, parent: ?*Node) 
         },
     }
     return result;
+}
+
+fn firstLeafOfKind(node: *Node, kind: PaneKind) ?*Node {
+    return switch (node.data) {
+        .leaf => |leaf| if (leaf.kind == kind) node else null,
+        .split => |split| firstLeafOfKind(split.first, kind) orelse firstLeafOfKind(split.second, kind),
+    };
 }
 
 fn countLeaves(node: *const Node) usize {

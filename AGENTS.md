@@ -167,6 +167,12 @@ skipped without recreation; invalid metadata is reported and startup uses the
 default layout. Concurrent instances publish complete snapshots, with the last
 normal close winning. POSIX session files use mode 0600.
 
+Every editor startup chooses keyboard focus anew: editor first, then an open AI
+pane, visible terminal, visible Explorer, and finally the remaining pane. This
+overrides restored focus only at launch, including launches without a filename;
+interactive workspace switching still restores its own focus. Fullscreen follows
+the selected startup pane without changing the saved split layout.
+
 This is presentation metadata, not an autosave: file contents are reloaded from
 disk/WAL, Scratch reopens empty, and undo/layout history, selections, scroll,
 Explorer expansion/navigation, AI conversations, terminal history and running
