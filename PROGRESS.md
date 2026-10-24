@@ -1,6 +1,14 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Mouse-resizable terminal and AI panes (2026-10-24):** drag the terminal's
+  top edge or the AI pane's left edge using the Explorer resize interaction.
+  Sizes stay independent per workspace and survive UI/directory-session
+  restoration; window-size clamps preserve document space. Linux fast build,
+  690/720 tests (30 skips), offscreen Vulkan drag/capture and persistence checks
+  pass. Work isolated in `/home/user/nitro-pane-resizing`,
+  branch `fix/pane-mouse-resizing`; no installed binaries were changed.
+
 - **Editor-first startup focus (2026-10-22):** startup now overrides preference
   and directory-session keyboard ownership once, preferring editor, open AI,
   terminal, then Explorer. Fullscreen follows the selected pane. Linux fast build,
@@ -473,6 +481,16 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-10-24 — Mouse-resizable terminal and AI panes
+- Phase: 6.1 — Goal: Mouse-resizable terminal and AI panes
+- Did: replace fixed terminal/chat dimensions with workspace-owned requested sizes and bounded displayed geometry. Share Explorer's offset-preserving pointer drag across the terminal top and AI left dividers, before terminal/AI prompt routing. Preserve keyboard focus and selection; release, overlays and keyboard actions cancel capture. Apply dimensions to document/notebook geometry, hit regions, wheel viewports, terminal scroll limits, chat wrapping, rendering and idle fingerprints. Persist sizes through the existing UI worker and directory metadata; old files retain prior defaults.
+- Changed/deleted: `src/editor/run.zig`, `src/editor/session.zig`, `src/editor/ui_preferences.zig`, `EXTENDING.md`, `AGENTS.md`, `GOAL.md`, `PROGRESS.md`. No new runtime dependencies or frame-path allocations.
+- Verified: `zig fmt src/editor/run.zig src/editor/session.zig src/editor/ui_preferences.zig`; `zig build -Doptimize=fast -Dsystem-install=false`; `zig build test -Dsystem-install=false --summary all` — build succeeds; 690/720 tests pass, 30 skipped, installer checks and five launcher tests pass. Regression coverage exercises bounded document reservation, size restoration after window growth, invalid saved dimensions, worker flush/merge and directory metadata roundtrips.
+- Verified: Python Eval launches with `SDL_VIDEO_DRIVER=offscreen`, isolated `XDG_CONFIG_HOME`, `run --no-session --no-ui-state --window 1000x800 --frames 220 --script SCRIPT --capture PATH`. Terminal script `M-m|wait:40|down:600,582|move:600,450|up:600,450|move:600,300|wait:30` moves the captured top border from y=582 to y=450; AI script `C-l|wait:40|down:680,400|move:580,400|up:580,400|move:480,400|wait:30` moves the captured left border from x=680 to x=580. Opposite-direction drags, limits, retained Explorer resizing, both panes with an open AI prompt, pointer motion after release, and a 700x400 shrink/1000x800 regrow pass. Inspected actual terminal/AI/composed captures. Before-fix captures retain y=582/x=680.
+- Verified: disposable `--ui-state` profile records workspace-one terminal/chat sizes 316/420px and workspace-two 146/250px; switching back and reopening restores the measured borders. Ordinary unframed launches with a disposable `editor.bind("Ctrl+Alt+Q", "quit")`, `--script` and normal close save 316/420px to directory metadata; a fresh launch's `--capture-frame 0` restores both borders exactly.
+- Verified: three alternating 500-frame before/after typing runs (`--script "type:i|type:<160 x characters>|wait:100"`, 120 measured inputs each) report input-process→submit p99 before 1.37/0.78/0.86ms and after 0.70/0.91/0.64ms (medians 0.86/0.70ms). A 180-motion terminal drag reports p99 input-process→submit 0.76ms and frame p99 0.88ms. Display-side photons are unmeasured; these are offscreen Vulkan observations, not physical-mouse/native-compositor proof.
+- Notes/deviations: isolated worktree requested before any source edits; original worktree changes are untouched. Evidence: `/tmp/nitro-pane-resize-buf3au_m`. Initial compile exposed a remaining tree-footer reference after moving divider handling; use its existing `tree_list_bottom`. Harness corrections: script insert entry is `type:i`, disposable bindings use `Ctrl+Alt+Q` rather than script chord spelling, profiles must not combine `--no-ui-state` with `--ui-state`, and click the document before Ctrl+L when a terminal owns shell control keys. No installation or merge into the user's current worktree.
 
 ## 2026-10-22 — Editor-first startup keyboard ownership
 - Phase: 6.1 — Goal: Editor-first startup keyboard focus across launch paths

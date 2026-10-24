@@ -160,8 +160,8 @@ Normal shutdown atomically replaces the metadata; startup and teardown perform
 the IO, never the frame loop. Restored state includes initialized workspace
 slots and their active slot, binary split layouts, focused pane/fullscreen,
 editor/terminal/Explorer/chat font scales, shared chrome scale, sidebar width
-and manual-sizing state, surface visibility/focus, ordered file buffers,
-active buffer, and byte cursors. An explicit filename wins active-buffer
+and manual-sizing state, terminal height, AI pane width, surface visibility/focus,
+ordered file buffers, active buffer, and byte cursors. An explicit filename wins active-buffer
 selection without discarding remembered buffers. Missing/unreadable files are
 skipped without recreation; invalid metadata is reported and startup uses the
 default layout. Concurrent instances publish complete snapshots, with the last
@@ -172,6 +172,11 @@ pane, visible terminal, visible Explorer, and finally the remaining pane. This
 overrides restored focus only at launch, including launches without a filename;
 interactive workspace switching still restores its own focus. Fullscreen follows
 the selected startup pane without changing the saved split layout.
+
+Drag Explorer's right border, the terminal's top border, or the AI pane's left
+border to resize it without changing keyboard focus. Terminal height and AI
+width are workspace-owned, persist with UI preferences and directory sessions,
+and clamp to leave usable document space when the window gets smaller.
 
 This is presentation metadata, not an autosave: file contents are reloaded from
 disk/WAL, Scratch reopens empty, and undo/layout history, selections, scroll,

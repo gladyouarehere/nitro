@@ -30,9 +30,15 @@ editor.settings.tab_width = 4       -- 1..16 display columns; indentation uses l
 editor.settings.text_sharpen = 0.4  -- 0..1; --text-sharpen on the command line wins
 ```
 
+Drag Explorer's right edge, the terminal's top edge, or the AI pane's left edge
+to resize that surface. Dragging preserves keyboard focus and text selection;
+terminal and AI sizes are bounded to leave document space. The AI divider also
+works while its prompt is open. Smaller windows temporarily clamp the displayed
+size; growing the window restores the requested size.
+
 Interactive sessions automatically remember each workspace's pane font zoom,
-shared chrome zoom, Explorer width/visibility, selected workspace and modal-mode
-toggle in `~/.config/nitro/ui.json` (`$XDG_CONFIG_HOME/nitro/ui.json`, or
+shared chrome zoom, Explorer width/visibility, terminal height, AI pane width,
+selected workspace and modal-mode toggle in `~/.config/nitro/ui.json` (`$XDG_CONFIG_HOME/nitro/ui.json`, or
 `%APPDATA%/nitro/ui.json` on Windows). Saves are atomic and happen on a worker;
 pending changes flush on normal exit. Nitro never rewrites `init.lua`.
 Remembered zoom is relative to `font_size`, so changing that base retains your
