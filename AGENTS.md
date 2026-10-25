@@ -106,6 +106,7 @@ nitro --no-ui-state                             # ignore saved UI choices and di
 ./zig-out/bin/nitro run --frames N --script "C-p|type:ve.c|enter|wait:20"  # scripted keys, one action per presented frame
 ./zig-out/bin/nitro run --frames N --script "click:80,190|down:470,240|move:390,240|up:390,240" # pointer gestures in logical window coordinates
 ./zig-out/bin/nitro run --frames N --script "wheel:80,250,0,-3|wait:120" # pointer x,y + wheel x,y; hover scrolls without changing focus
+./zig-out/bin/nitro run --frames N --script "wait:30|rightclick:80,270|down|enter" # Explorer context menu; coordinates are logical window pixels
 ./zig-out/bin/nitro run --frames N --capture out.png [--capture-frame M]   # write a presented frame as a PNG, read back from the swapchain
 ./zig-out/bin/nitro run --frames N --window WxH …        # pin the logical window size (goldens; pair with the floating routing rule)
 ./zig-out/bin/nitro . --no-session                    # start fresh; neither read nor update directory session metadata
@@ -385,6 +386,14 @@ The Meta-e file tree reserves its sidebar width from the document viewport, so t
 Files created through the sidebar, M-x `create file`, or a nonmatching M-q query
 open as pinned buffers immediately. Switching to Scratch or another file retains
 the new buffer before its first edit; directory creation only refreshes Explorer.
+Right-click a folder in Explorer for **Open in File Explorer**, **Open in Terminal**,
+**Copy Relative Path**, and **Copy Absolute Path**. Files offer both copy actions;
+the project heading and empty list space target the displayed root folder.
+Relative paths start at the startup workspace directory, including after Explorer
+navigation; copying that directory yields `.`. The menu supports hover, Up/Down,
+Enter/Tab, Escape, and outside-click dismissal. Desktop launches run on a worker:
+Linux uses the default file manager and `xdg-terminal-exec` when available, with
+installed terminal fallbacks; Windows uses Explorer and Windows Terminal.
 The selected SSH/Docker tile stays highlighted while its target input replaces the action row below. The input has a blue focus outline and a blinking text caret at the end of the visible target; long targets scroll horizontally to keep the caret visible. Clicking another tile switches the selected target. Clicking outside the input row closes it and routes that click to the file tree, editor, or terminal; the focus outline or caret follows the clicked surface.
 The file tree begins alongside the buffer-tab row, filling the sidebar from the top chrome edge while document tabs and content retain their own geometry.
 Interactive sessions hide the top performance strip to keep editor space clear. Scripted `run --frames N` sessions retain it for deterministic captures and diagnostics; exit-time `RunStats` remain available for automated checks. The bottom bar contains only spaced workspace chips on the left, local time on the right, and the current basename centered when those edge groups leave room. Top buffer tabs have padded labels, explicit boundaries, an active underline, and ellipses for clipped names or overflow.
@@ -722,7 +731,7 @@ nitro/
 │   ├── ui/            # solid + analytic-glyph + document-image batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
 │   │                  #   graph.zig (3D codebase view), modal.zig (vim), ui_preferences.zig (worker-persisted appearance), fuzzy.zig + picker.zig (M-q / M-x), palette.zig, tags.zig,
-│   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig, terminal.zig + Linux PTY / Windows ConPTY transports,
+│   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig + tree_context.zig (menu/desktop launches), terminal.zig + Linux PTY / Windows ConPTY transports,
 │   │                  #   python_env.zig + python_tools.zig + python_modules.zig (worker-cached import candidates),
 │   │                  #   go_tools.zig + go_tools_install.sh (shared setup/first-open Go toolbox),
 │   │                  #   python_indent.zig (literal/logical-statement context), formatter.zig, document.zig + markdown_view.zig

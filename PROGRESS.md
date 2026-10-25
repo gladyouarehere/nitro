@@ -1,6 +1,14 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Explorer context menu installed (2026-10-25):** right-click folders for
+  Open in File Explorer, Open in Terminal, Copy Relative Path, and Copy Absolute
+  Path; file rows offer both copy actions. Relative paths use the startup
+  workspace directory. Menus retain their clicked target across tree refreshes;
+  application launches run on a worker. Linux debug/fast and Windows x64 fast
+  builds, 691/721 tests (30 skips), and eleven native Wayland scenarios pass.
+  Installed under `~/.local`; restart existing Nitro windows to load it.
+
 - **Editor-first startup focus (2026-10-22):** startup now overrides preference
   and directory-session keyboard ownership once, preferring editor, open AI,
   terminal, then Explorer. Fullscreen follows the selected pane. Linux fast build,
@@ -1283,6 +1291,17 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-25 — Explorer folder actions and path copying
+- Phase: 6.1 — Goal: Explorer right-click menu
+- Did: added a native context menu with Open in File Explorer and Open in Terminal for folders, plus Copy Relative Path and Copy Absolute Path for both files and folders. The project heading and empty list space target the displayed root. Relative paths use the canonical startup workspace directory, including after navigation; the root copies as `.`. A bounded path copy keeps the target valid across scanner publication and retirement. Menus support pointer hover, Up/Down wrapping, Enter/Tab, Escape, outside-click dismissal, and window-clamped geometry at the active chrome scale.
+- Did: added bounded SPSC desktop-launch requests/results and a sleeping worker. Linux launches the default file manager with `xdg-open`, prefers `xdg-terminal-exec`, and falls back to installed terminals; `setsid` detaches application lifetime and the worker reaps the short launcher. Paths remain positional argv and cwd data, including spaces, quotes, Unicode and shell punctuation. Windows uses native Explorer/Windows Terminal argv and releases process handles. Clipboard failures, missing launchers and queue failures use existing status notifications. Native right clicks and menu-only hover cannot start document capture; scripted `rightclick:x,y` uses the same runner events.
+- Changed/deleted: created `src/editor/tree_context.zig`; modified `src/editor/run.zig`, `src/platform/sdl.zig`, `AGENTS.md`, `GOAL.md`, and `PROGRESS.md`. No files deleted; pre-existing untracked `BUGS/` left untouched.
+- Verified: `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Doptimize=fast -Dsystem-install=false --summary all` — 22/22 steps; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Dsystem-install=false --prefix /tmp/nitro-tree-context-debug --summary all` — 22/22 steps; `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build -Dtarget=x86_64-windows -Doptimize=fast -Dsystem-install=false --prefix /tmp/nitro-tree-context-windows --summary all` — 19/19 steps. `ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-cache zig build test -Dsystem-install=false --summary all` with loopback access — 691/721 tests pass, 30 existing skips; installer checks and five launcher lifecycle tests pass. Four new tests cover clicked-path ownership, geometry/navigation, relative paths, right-button/hover capture isolation, and scripted button identity. `zig fmt --check src/editor/tree_context.zig src/editor/run.zig src/platform/sdl.zig` and `git diff --check` pass.
+- Verified: `python3 /tmp/nitro-tree-context-smoke.py` — eleven native Wayland cases pass at 2x drawable scale: calibration, folder menu, pointer relative-copy, keyboard absolute-copy, both file-copy actions, root-relative copy, both application launches, Escape, and outside click. Real compositor clipboard bytes match the requested paths; worker-launched test executables receive exact argv and cwd for `a folder;$(literal)'字`. Original fixture bytes remain unchanged. Captures/logs: `/tmp/nitro-tree-context-n2lqbjg7`. A separate embedded-shell probe passes default terminal, fallback terminal, file manager, and missing-terminal cases (`/tmp/nitro-folder-launch-_2taqzdt`). Inspected actual menu and successful-copy captures.
+- Verified: `python3 /tmp/nitro-tree-context-smoke.py --perf-only` — alternating before/after and after/before native runs, six pairs, 800 frames and 120 input samples each. Input-process-to-submit p99 before: 4.23/5.03/7.95/6.27/5.55/3.80ms; after: 4.68/4.25/6.20/5.30/5.09/2.54ms (medians 5.29/4.89ms). An initial three pairs measured 3.64/2.54/3.97ms before and 4.00/3.62/4.10ms after, prompting the balanced-order comparison. Evidence: `/tmp/nitro-tree-context-24lmsjis` and `/tmp/nitro-tree-context-as1eqsng`. Results show substantial compositor/run variation and no consistent regression; they do not establish every-run sub-5ms latency or display-side photon timing. Menu state, idle hashing, and drawing add no steady-state heap allocations; desktop process IO remains off the frame thread.
+- Verified: `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` — installed successfully. Existing processes retain their old executable until restarted.
+- Notes/deviations: this user-requested Explorer improvement takes priority over deliberately deferred grid fitting. The initial sandbox test run could not open existing sidecar loopback sockets; rerunning with access passed. This host's SDL offscreen Vulkan initialization was unavailable, so GUI verification used native Wayland. Scripted copying alone cannot acquire a new Wayland clipboard serial: the successful checks wait for native keyboard focus and send a harmless Shift event before scripting the menu. Windows cross-compiles; actual Explorer/Windows Terminal runtime remains unverified. Linux helper success reports dispatch to the detached application, rather than proving that application's eventual window state.
 
 ## 2026-10-22 — Integrate every branch into main
 - Phase: 6.1 — Goal: Integrate completed editor features without regressing current behavior

@@ -508,6 +508,8 @@ pub const Platform = struct {
     window_ptr: *c.SDL_Window,
     composition: Composition = .{},
     mouse_left_down: bool = false,
+    /// Context menus need hover updates even while no button is held.
+    pointer_hover: bool = false,
 
     pub const PumpResult = struct { quit: bool, resized: bool, display_changed: bool = false };
 
@@ -650,6 +652,11 @@ pub const Platform = struct {
                 }
             },
             c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => {
+                if (ev.button.button == c.SDL_BUTTON_RIGHT) {
+                    const mouse: harness.MouseButton = .{ .x = ev.button.x, .y = ev.button.y, .button = ev.button.button, .clicks = ev.button.clicks };
+                    events.append(self.allocator, if (ev.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN) .{ .mouse_button_down = mouse } else .{ .mouse_button_up = mouse }) catch {};
+                    return;
+                }
                 if (ev.button.button == c.SDL_BUTTON_LEFT) {
                     const mouse = harness.MouseButton{
                         .x = ev.button.x,
@@ -671,7 +678,7 @@ pub const Platform = struct {
                 // Hover is not editor input. Keeping only button-held
                 // motion makes a drag cheap and avoids a queue entry for
                 // every idle pointer move.
-                if (self.mouse_left_down and (ev.motion.state & c.SDL_BUTTON_LMASK) != 0) {
+                if (self.pointer_hover or (self.mouse_left_down and (ev.motion.state & c.SDL_BUTTON_LMASK) != 0)) {
                     events.append(self.allocator, .{ .mouse_motion = .{
                         .x = ev.motion.x,
                         .y = ev.motion.y,
@@ -1086,6 +1093,37 @@ test "insertTextEvent copies text bytes exactly" {
     try testing.expectEqualStrings("é", buf.items[0..e1.insert_text.len]);
     try testing.expectEqual(e1.insert_text.len + e2.insert_text.len, buf.items.len);
     try testing.expect(e1.insert_text.ptr != e2.insert_text.ptr);
+}
+
+test "context menu right clicks and hover never start document capture" {
+    var platform = Platform{ .allocator = testing.allocator, .window_ptr = undefined, .pointer_hover = true };
+    var events: std.ArrayList(harness.InputEvent) = .empty;
+    defer events.deinit(testing.allocator);
+    var text_buf: std.ArrayList(u8) = .empty;
+    defer text_buf.deinit(testing.allocator);
+    var result = Platform.PumpResult{ .quit = false, .resized = false };
+    var ev: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+    ev.button.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
+    ev.button.button = c.SDL_BUTTON_RIGHT;
+    ev.button.x = 100.5;
+    ev.button.y = 210.25;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    ev.button.type = c.SDL_EVENT_MOUSE_BUTTON_UP;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    ev.motion.type = c.SDL_EVENT_MOUSE_MOTION;
+    ev.motion.state = 0;
+    ev.motion.x = 115;
+    ev.motion.y = 245;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 3), events.items.len);
+    try testing.expectEqual(@as(u8, c.SDL_BUTTON_RIGHT), events.items[0].mouse_button_down.button);
+    try testing.expectEqual(@as(f32, 100.5), events.items[0].mouse_button_down.x);
+    try testing.expect(events.items[1] == .mouse_button_up);
+    try testing.expect(events.items[2] == .mouse_motion);
+    try testing.expect(!platform.mouse_left_down);
+    platform.pointer_hover = false;
+    platform.handleEvent(ev, &events, &text_buf, &result);
+    try testing.expectEqual(@as(usize, 3), events.items.len);
 }
 
 test "mouse release delivers its final drag position before ending the drag" {

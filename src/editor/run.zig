@@ -159,6 +159,7 @@ const ai_protocol = @import("../ai/protocol.zig");
 const panes_mod = @import("panes.zig");
 const session_mod = @import("session.zig");
 const file_tree_mod = @import("file_tree.zig");
+const tree_context_mod = @import("tree_context.zig");
 const tree_style = @import("tree_style.zig");
 const surface_scroll = @import("surface_scroll.zig");
 const terminal_mod = @import("terminal.zig");
@@ -2398,6 +2399,7 @@ pub const FrameStateSummary = struct {
     tree_selected: usize = 0,
     tree_hovered: usize = 0,
     tree_control_hovered: u8 = 0,
+    tree_context_revision: u64 = 0,
     tree_generation: u64 = 0,
     tree_loading: bool = false,
     tree_view_path: []const u8 = "",
@@ -2607,6 +2609,7 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.tree_selected);
     hashStateField(&h, s.tree_hovered);
     hashStateField(&h, s.tree_control_hovered);
+    hashStateField(&h, s.tree_context_revision);
     hashStateField(&h, s.tree_generation);
     hashStateField(&h, s.tree_loading);
     hashStateBytes(&h, s.tree_view_path);
@@ -2898,7 +2901,7 @@ pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8, bindings: []c
             try actions.append(allocator, .{ .key = .{ .mouse_wheel = .{ .mouse_x = values[0], .mouse_y = values[1], .x = values[2], .y = values[3] } } });
             continue;
         }
-        if (std.mem.startsWith(u8, token, "click:") or std.mem.startsWith(u8, token, "down:") or
+        if (std.mem.startsWith(u8, token, "click:") or std.mem.startsWith(u8, token, "rightclick:") or std.mem.startsWith(u8, token, "down:") or
             std.mem.startsWith(u8, token, "up:") or std.mem.startsWith(u8, token, "move:"))
         {
             const colon = std.mem.indexOfScalar(u8, token, ':').?;
@@ -2906,7 +2909,7 @@ pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8, bindings: []c
             const x = std.fmt.parseFloat(f32, coords.next() orelse return error.InvalidScript) catch return error.InvalidScript;
             const y = std.fmt.parseFloat(f32, coords.next() orelse return error.InvalidScript) catch return error.InvalidScript;
             if (coords.next() != null or !std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidScript;
-            const mouse: harness_mod.MouseButton = .{ .x = x, .y = y, .button = platform_mod.c.SDL_BUTTON_LEFT };
+            const mouse: harness_mod.MouseButton = .{ .x = x, .y = y, .button = if (std.mem.startsWith(u8, token, "rightclick:")) platform_mod.c.SDL_BUTTON_RIGHT else platform_mod.c.SDL_BUTTON_LEFT };
             if (std.mem.startsWith(u8, token, "move:")) {
                 try actions.append(allocator, .{ .key = .{ .mouse_motion = .{ .x = x, .y = y } } });
             } else {
@@ -5501,6 +5504,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     }
     var file_tree = file_tree_mod.FileTree.init(allocator);
     defer file_tree.deinit();
+    var tree_context = tree_context_mod.Menu{};
+    const desktop_launcher = try tree_context_mod.Launcher.create(allocator, io, options.child_environ);
+    defer desktop_launcher.destroy();
     var tree_history = try TreeHistory.init(allocator, initial_cwd);
     defer tree_history.deinit();
     var tree_refresh_active = false;
@@ -6298,7 +6304,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 demo_frames += len;
             }
         }
-        platform.bindings_enabled = !picker.open and !find.isOpen() and remote_connect_prompt.kind == null and create_prompt.kind == null;
+        platform.bindings_enabled = !tree_context.opened and !picker.open and !find.isOpen() and remote_connect_prompt.kind == null and create_prompt.kind == null;
+        platform.pointer_hover = tree_context.opened;
         platform.binding_mode = if (modal.enabled) @tagName(modal.mode) else "insert";
         platform.binding_language = if (active_language) |language| language.name else "plain_text";
         const pumped = platform.pump(&events, &text_buf);
@@ -6400,6 +6407,94 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 mouse_drag_moved = false;
                 tree_resize_drag = false;
                 status_select_drag = false;
+            }
+            var context_action: ?tree_context_mod.Action = null;
+            if (tree_context.opened) {
+                switch (event) {
+                    .mouse_motion => |mouse| {
+                        const scale = windowScale(&platform);
+                        tree_context.select(tree_context.rowAt(platform.pixelSize(), chrome_layout_font_px, mouse.x * scale, mouse.y * scale));
+                        continue;
+                    },
+                    .mouse_button_up => continue,
+                    .mouse_button_down => |mouse| {
+                        if (mouse.button == platform_mod.c.SDL_BUTTON_LEFT) {
+                            const scale = windowScale(&platform);
+                            const px = mouse.x * scale;
+                            const py = mouse.y * scale;
+                            const rect = tree_context.rect(platform.pixelSize(), chrome_layout_font_px);
+                            if (pointInRect(px, py, rect)) {
+                                if (tree_context.rowAt(platform.pixelSize(), chrome_layout_font_px, px, py)) |row| context_action = tree_context.actions()[row];
+                                if (context_action == null) continue;
+                            }
+                        }
+                        tree_context.close();
+                    },
+                    .cursor_up, .cursor_down => {
+                        tree_context.move(event == .cursor_down);
+                        continue;
+                    },
+                    .newline, .completion_accept => {
+                        if (tree_context.selected) |row| context_action = tree_context.actions()[row];
+                        tree_context.close();
+                        if (context_action == null) continue;
+                    },
+                    .completion_dismiss => {
+                        tree_context.close();
+                        continue;
+                    },
+                    else => tree_context.close(),
+                }
+            }
+            if (context_action) |action| {
+                switch (action) {
+                    .copy_absolute => status_message = if (platform.setClipboardText(tree_context.path())) "Absolute path copied" else "Could not copy path",
+                    .copy_relative => {
+                        const relative = tree_context_mod.relativePath(allocator, initial_cwd, tree_context.path()) catch {
+                            status_message = "Could not copy relative path";
+                            continue;
+                        };
+                        defer allocator.free(relative);
+                        status_message = if (platform.setClipboardText(relative)) "Relative path copied" else "Could not copy path";
+                    },
+                    .file_explorer, .terminal => {
+                        status_message = if (desktop_launcher.request(action, tree_context.path())) "Opening folder…" else "Could not queue folder launch";
+                    },
+                }
+                continue;
+            }
+            if (event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_RIGHT) {
+                tree_context.close();
+                if (file_tree.isVisible() and !picker.open and !close_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null and !agent_prompt_open) {
+                    const scale = windowScale(&platform);
+                    const px = event.mouse_button_down.x * scale;
+                    const py = event.mouse_button_down.y * scale;
+                    const size = platform.pixelSize();
+                    const tree_font = paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
+                    const row_h = tree_style.rowHeight(tree_font);
+                    const list = treeListRect(size, chrome_layout_font_px, metrics_shown, terminal.isVisible(), file_tree_width_px, tree_font);
+                    if (pointInRect(px, py, list)) {
+                        const row: usize = @intFromFloat(@max(0, @floor((py - list.y + workspace_slots[active_workspace].tree_scroll.spring.value) / row_h)));
+                        if (file_tree.visibleChildAt(row)) |id| {
+                            if (file_tree.node(id)) |node| {
+                                file_tree.selected = id;
+                                tree_context.open(node.path, node.kind == .directory, px, py);
+                            }
+                        } else if (file_tree.rootPath()) |root| tree_context.open(root, true, px, py);
+                    } else if (px >= 0 and px < file_tree_width_px and py >= list.y - row_h and py < list.y) {
+                        if (file_tree.rootPath()) |root| tree_context.open(root, true, px, py);
+                    }
+                    if (tree_context.opened) {
+                        mouse_drag_active = false;
+                        tree_resize_drag = false;
+                        status_select_drag = false;
+                        terminal.focused = false;
+                        file_tree.focused = true;
+                        last_tree_click_len = 0;
+                        lsp_completion.clear();
+                    }
+                }
+                continue;
             }
             if (event == .mouse_wheel) {
                 const wheel = event.mouse_wheel;
@@ -10663,6 +10758,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             visual_blocks = &.{};
             visual_block_anchor = null;
         }
+        while (desktop_launcher.poll()) |ok| {
+            status_message = if (ok) "Folder opened" else "Could not open folder — check your file manager or terminal installation";
+        }
+        if (!file_tree.isVisible() or picker.open or close_prompt_open or create_prompt.kind != null or remote_connect_prompt.kind != null) tree_context.close();
         const workspace_snapshot = agent_workspace.snapshot();
         const workspace_selected_sequence = if (workspace_snapshot.selected_entry) |entry| entry.sequence else 0;
         var state_scan_status_buf: [64]u8 = undefined;
@@ -10757,6 +10856,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .tree_focused = file_tree.focused,
             .tree_hovered = if (file_tree.hovered_row) |hovered| hovered + 1 else 0,
             .tree_control_hovered = tree_control_hovered,
+            .tree_context_revision = tree_context.revision,
             .tree_generation = file_tree.revision,
             .tree_loading = tree_refresh_active,
             .tree_visible = file_tree.isVisible(),
@@ -12025,6 +12125,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // Terminal rendering temporarily uses its own text metrics. Restore
         // the fixed chrome face before global toasts and overlays are shaped.
         font.setPixelHeight(@floatFromInt(chrome_layout_font_px));
+        if (tree_context.opened) {
+            const rect = tree_context.rect(px_size, chrome_layout_font_px);
+            tree_style.rounded(&batcher, .{ .x = rect.x + 3, .y = rect.y + 4, .w = rect.w, .h = rect.h }, .{ 0, 0, 0, 110 });
+            tree_style.rounded(&batcher, rect, picker_panel_color);
+            tree_style.outline(&batcher, rect, 1, picker_border_color);
+            batcher.pushScissor(rect);
+            const row_h = tree_context.rowHeight(chrome_layout_font_px);
+            for (tree_context.actions(), 0..) |action, row| {
+                const y = rect.y + 4 + @as(f32, @floatFromInt(row)) * row_h;
+                if (tree_context.selected == row) tree_style.rounded(&batcher, .{ .x = rect.x + 4, .y = y, .w = rect.w - 8, .h = row_h }, picker_selected_color);
+                try drawTreeLabel(arena, &batcher, &font, action.label(), rect.x + 12, y, rect.x + rect.w - 12, row_h, baselineOffset(chrome_layout_font_px), cursor_color);
+            }
+            batcher.popScissor();
+        }
         if (status_message.len != 0 and !picker.open and !close_prompt_open) {
             const toast_cps = try shape.decode(arena, status_message);
             const toast_text_width = try shape.runWidth(&font, toast_cps, &.{});
@@ -14049,6 +14163,16 @@ test "scripted wheels preserve pointer location and fractional deltas" {
     try testing.expectEqual(@as(f32, -0.125), actions[0].key.mouse_wheel.y);
     try testing.expectEqual(@as(f32, 0.25), actions[0].key.mouse_wheel.x);
     for ([_][]const u8{ "wheel:1,2,0", "wheel:1,2,0,1,2", "wheel:nan,2,0,1" }) |invalid| try testing.expectError(error.InvalidScript, parseScript(testing.allocator, invalid, &.{}));
+}
+
+test "scripted right clicks preserve position and button without changing left clicks" {
+    const actions = try parseScript(testing.allocator, "rightclick:90.5,240.25|click:10,20", &.{});
+    defer testing.allocator.free(actions);
+    try testing.expectEqual(@as(usize, 4), actions.len);
+    try testing.expectEqual(@as(u8, platform_mod.c.SDL_BUTTON_RIGHT), actions[0].key.mouse_button_down.button);
+    try testing.expectEqual(@as(f32, 90.5), actions[0].key.mouse_button_down.x);
+    try testing.expectEqual(@as(f32, 240.25), actions[1].key.mouse_button_up.y);
+    try testing.expectEqual(@as(u8, platform_mod.c.SDL_BUTTON_LEFT), actions[2].key.mouse_button_down.button);
 }
 
 test "tree keyboard navigation reveals hidden selection without changing focus" {

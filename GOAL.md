@@ -297,6 +297,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       reliable idle redraw on folding, and verified zoom/resize behavior (2026-09-11)
 - [x] Compact empty-folder sidebar indicator: muted outline and centered `Empty`
       caption fit the clipped list region; loading remains distinct (2026-10-06)
+- [x] Explorer right-click menu: open folders in the desktop file manager or
+      terminal, and copy workspace-relative or absolute paths for files/folders
+      (2026-10-25).
 - [x] Bottom terminal surface (`M-m`) with real Linux PTY sessions and a
       Windows ConPTY transport, bounded
       sanitized scrollback, terminal tabs (`Ctrl-T`; clickable tab strip),
