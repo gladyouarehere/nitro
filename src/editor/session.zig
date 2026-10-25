@@ -15,6 +15,8 @@ pub const SavedWorkspace = struct {
     terminal_visible: bool = false,
     terminal_focused: bool = false,
     chat_visible: bool = false,
+    terminal_height_px: f32 = 184,
+    chat_width_px: f32 = 320,
 };
 
 pub const SavedBuffer = struct {
@@ -144,6 +146,7 @@ fn validate(session: Session, directory: []const u8) !void {
         try validateLayout(workspace.layout);
         for (workspace.pane_font_px) |font| if (!validFont(font)) return error.InvalidSessionMetadata;
         if (!validFont(workspace.chrome_font_px) or !std.math.isFinite(workspace.tree_width_px) or workspace.tree_width_px < 0 or workspace.tree_width_px > 65536) return error.InvalidSessionMetadata;
+        if (!validFont(workspace.terminal_height_px) or !validFont(workspace.chat_width_px)) return error.InvalidSessionMetadata;
         if ((workspace.tree_focused and !workspace.tree_visible) or (workspace.terminal_focused and !workspace.terminal_visible) or (workspace.tree_focused and workspace.terminal_focused)) return error.InvalidSessionMetadata;
     }
     var active_found = false;
@@ -242,6 +245,8 @@ fn testWorkspace() SavedWorkspace {
         .terminal_visible = true,
         .terminal_focused = true,
         .chat_visible = true,
+        .terminal_height_px = 376,
+        .chat_width_px = 484,
     };
 }
 
@@ -389,6 +394,12 @@ test "invalid indices fonts buffer identities and preorder streams cannot load" 
     try testing.expectError(error.InvalidSessionMetadata, save(testing.allocator, testing.io, path, session));
     session.workspaces[0] = testWorkspace();
     session.workspaces[0].?.chrome_font_px = std.math.nan(f32);
+    try testing.expectError(error.InvalidSessionMetadata, save(testing.allocator, testing.io, path, session));
+    session.workspaces[0] = testWorkspace();
+    session.workspaces[0].?.terminal_height_px = -1;
+    try testing.expectError(error.InvalidSessionMetadata, save(testing.allocator, testing.io, path, session));
+    session.workspaces[0] = testWorkspace();
+    session.workspaces[0].?.chat_width_px = std.math.inf(f32);
     try testing.expectError(error.InvalidSessionMetadata, save(testing.allocator, testing.io, path, session));
     session.workspaces[0] = testWorkspace();
     session.workspaces[0].?.layout.active_ordinal = 2;

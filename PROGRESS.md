@@ -1,6 +1,14 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Parallel agent work integrated (2026-10-25):** merged the remaining
+  `fix/pane-mouse-resizing` commit into main; every other fetched branch was
+  already included. Explorer context menus and terminal/AI resizing coexist.
+  Linux fast build, 658/688 tests (30 skips), five launcher checks, Windows x64
+  fast cross-build, and real offscreen Vulkan resize/menu smokes pass.
+  Worktrees, branch refs, and untracked `BUGS/` are preserved. Local artifacts
+  are rebuilt; installed binaries are unchanged.
+
 - **Explorer context menu installed (2026-10-25):** right-click folders for
   Open in File Explorer, Open in Terminal, Copy Relative Path, and Copy Absolute
   Path; file rows offer both copy actions. Relative paths use the startup
@@ -8,6 +16,14 @@
   application launches run on a worker. Linux debug/fast and Windows x64 fast
   builds, 691/721 tests (30 skips), and eleven native Wayland scenarios pass.
   Installed under `~/.local`; restart existing Nitro windows to load it.
+
+- **Mouse-resizable terminal and AI panes (2026-10-24):** drag the terminal's
+  top edge or the AI pane's left edge using the Explorer resize interaction.
+  Sizes stay independent per workspace and survive UI/directory-session
+  restoration; window-size clamps preserve document space. Linux fast build,
+  690/720 tests (30 skips), offscreen Vulkan drag/capture and persistence checks
+  pass. Integrated into main on 2026-10-25; the original worktree and branch
+  `fix/pane-mouse-resizing` remain available. Installed binaries are unchanged.
 
 - **Editor-first startup focus (2026-10-22):** startup now overrides preference
   and directory-session keyboard ownership once, preferring editor, open AI,
@@ -481,6 +497,16 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-10-24 — Mouse-resizable terminal and AI panes
+- Phase: 6.1 — Goal: Mouse-resizable terminal and AI panes
+- Did: replace fixed terminal/chat dimensions with workspace-owned requested sizes and bounded displayed geometry. Share Explorer's offset-preserving pointer drag across the terminal top and AI left dividers, before terminal/AI prompt routing. Preserve keyboard focus and selection; release, overlays and keyboard actions cancel capture. Apply dimensions to document/notebook geometry, hit regions, wheel viewports, terminal scroll limits, chat wrapping, rendering and idle fingerprints. Persist sizes through the existing UI worker and directory metadata; old files retain prior defaults.
+- Changed/deleted: `src/editor/run.zig`, `src/editor/session.zig`, `src/editor/ui_preferences.zig`, `EXTENDING.md`, `AGENTS.md`, `GOAL.md`, `PROGRESS.md`. No new runtime dependencies or frame-path allocations.
+- Verified: `zig fmt src/editor/run.zig src/editor/session.zig src/editor/ui_preferences.zig`; `zig build -Doptimize=fast -Dsystem-install=false`; `zig build test -Dsystem-install=false --summary all` — build succeeds; 690/720 tests pass, 30 skipped, installer checks and five launcher tests pass. Regression coverage exercises bounded document reservation, size restoration after window growth, invalid saved dimensions, worker flush/merge and directory metadata roundtrips.
+- Verified: Python Eval launches with `SDL_VIDEO_DRIVER=offscreen`, isolated `XDG_CONFIG_HOME`, `run --no-session --no-ui-state --window 1000x800 --frames 220 --script SCRIPT --capture PATH`. Terminal script `M-m|wait:40|down:600,582|move:600,450|up:600,450|move:600,300|wait:30` moves the captured top border from y=582 to y=450; AI script `C-l|wait:40|down:680,400|move:580,400|up:580,400|move:480,400|wait:30` moves the captured left border from x=680 to x=580. Opposite-direction drags, limits, retained Explorer resizing, both panes with an open AI prompt, pointer motion after release, and a 700x400 shrink/1000x800 regrow pass. Inspected actual terminal/AI/composed captures. Before-fix captures retain y=582/x=680.
+- Verified: disposable `--ui-state` profile records workspace-one terminal/chat sizes 316/420px and workspace-two 146/250px; switching back and reopening restores the measured borders. Ordinary unframed launches with a disposable `editor.bind("Ctrl+Alt+Q", "quit")`, `--script` and normal close save 316/420px to directory metadata; a fresh launch's `--capture-frame 0` restores both borders exactly.
+- Verified: three alternating 500-frame before/after typing runs (`--script "type:i|type:<160 x characters>|wait:100"`, 120 measured inputs each) report input-process→submit p99 before 1.37/0.78/0.86ms and after 0.70/0.91/0.64ms (medians 0.86/0.70ms). A 180-motion terminal drag reports p99 input-process→submit 0.76ms and frame p99 0.88ms. Display-side photons are unmeasured; these are offscreen Vulkan observations, not physical-mouse/native-compositor proof.
+- Notes/deviations: isolated worktree requested before any source edits; original worktree changes are untouched. Evidence: `/tmp/nitro-pane-resize-buf3au_m`. Initial compile exposed a remaining tree-footer reference after moving divider handling; use its existing `tree_list_bottom`. Harness corrections: script insert entry is `type:i`, disposable bindings use `Ctrl+Alt+Q` rather than script chord spelling, profiles must not combine `--no-ui-state` with `--ui-state`, and click the document before Ctrl+L when a terminal owns shell control keys. No installation or merge into the user's current worktree.
 
 ## 2026-10-22 — Editor-first startup keyboard ownership
 - Phase: 6.1 — Goal: Editor-first startup keyboard focus across launch paths
@@ -1291,6 +1317,15 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-25 — Merge remaining parallel agent work into main
+- Phase: 6.1 — Goal: Integrate all worktree and branch histories into main
+- Did: fetched every origin branch and inspected all four worktrees. Only `fix/pane-mouse-resizing` (`3e33fd19`) was not already in main; all tracked worktree files were clean. Merged its complete history, retaining Explorer context-menu routing before divider gestures. Adapted the context-menu viewport to the requested terminal height and replaced the obsolete tree-only capture reset with the unified pane capture reset. Preserved both status entries and all historical logs.
+- Changed/deleted: merged `AGENTS.md`, `EXTENDING.md`, `GOAL.md`, `PROGRESS.md`, `src/editor/run.zig`, `src/editor/session.zig`, and `src/editor/ui_preferences.zig`; integration resolutions in `run.zig` and `PROGRESS.md`. No files, branches, or worktrees deleted; untracked `BUGS/` left untouched.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false --summary all` — 22/22 steps succeed. `zig build test -Dsystem-install=false --summary all` — 22/22 steps succeed, 658/688 tests pass, 30 skip; installer checks and five launcher lifecycle tests pass. `zig build -Dtarget=x86_64-windows -Doptimize=fast -Dsystem-install=false --prefix /tmp/nitro-agent-merge-windows --summary all` — 19/19 steps succeed. `zig fmt --check src/editor/run.zig src/editor/session.zig src/editor/ui_preferences.zig` passes.
+- Verified: Python Eval subprocess launches of the actual merged editor with `SDL_VIDEO_DRIVER=offscreen`, isolated XDG config, `run --no-session --window 1000x800 --frames 260`, scripted pointer input and PNG capture. Terminal drag moves the top from y=582 to y=450 and persists height 316; AI drag moves its left edge from x=680 to x=580 and persists width 420. Pointer movement after release leaves sizes unchanged. Explorer's folder menu renders correctly above the resized terminal; Escape followed by a terminal drag still persists height 316. Inspected composed menu/terminal and AI prompt captures.
+- Verified: 500-frame scripted typing and continuous 180-motion terminal drag each retain 120 input samples. Typing input-process-to-submit p99 2.18ms, frame p99 2.02ms; drag input-process-to-submit p99 1.99ms, frame p99 2.10ms. Sparse startup/menu runs report 29.51–58.11ms over 5–8 inputs, not steady-state latency evidence. Display-side photons and Windows runtime remain unmeasured.
+- Notes/deviations: smoke evidence retained under `/tmp/nitro-agent-merge-var5hmik`; no throwaway source files were added to the repository. First menu probe clicked the header instead of a folder; corrected to y=270 and inspected the rendered menu. Optional PIL image loading was unavailable; used the image reader directly. No system/user installation or compositor settings changed. Existing worktree branches remain at their original commits; main carries the integration.
 
 ## 2026-10-25 — Explorer folder actions and path copying
 - Phase: 6.1 — Goal: Explorer right-click menu

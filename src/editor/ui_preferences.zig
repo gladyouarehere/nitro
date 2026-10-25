@@ -8,6 +8,8 @@ pub const Workspace = struct {
     chrome_scale: f32 = 1,
     tree_visible: bool = true,
     tree_width: ?f32 = null,
+    terminal_height: f32 = 184,
+    chat_width: f32 = 320,
 };
 pub const Preferences = struct {
     version: u32 = 1,
@@ -28,6 +30,8 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Preferences {
         for (w.font_scale) |scale| if (!validScale(scale)) return error.InvalidPreferences;
         if (!validScale(w.chrome_scale)) return error.InvalidPreferences;
         if (w.tree_width) |width| if (!std.math.isFinite(width) or width < 280 or width > 480) return error.InvalidPreferences;
+        if (!std.math.isFinite(w.terminal_height) or w.terminal_height < 0 or w.terminal_height > 65536 or
+            !std.math.isFinite(w.chat_width) or w.chat_width < 0 or w.chat_width > 65536) return error.InvalidPreferences;
     }
     return p;
 }
@@ -176,6 +180,10 @@ test "preferences reject invalid sizes and future formats" {
     const a = std.testing.allocator;
     try std.testing.expectError(error.UnsupportedPreferencesVersion, decode(a, "{\"version\":2}"));
     try std.testing.expectError(error.InvalidPreferences, decode(a, "{\"active_workspace\":9}"));
+    for ([_][]const u8{
+        "{\"workspaces\":[{\"terminal_height\":-1},{},{},{},{},{},{},{},{}]}",
+        "{\"workspaces\":[{\"chat_width\":65537},{},{},{},{},{},{},{},{}]}",
+    }) |invalid| try std.testing.expectError(error.InvalidPreferences, decode(a, invalid));
     var p: Preferences = .{};
     p.workspaces[3].font_scale[0] = -1;
     const bytes = try std.json.Stringify.valueAlloc(a, p, .{});
@@ -197,6 +205,8 @@ test "worker flushes latest zoom on exit and merges independent session changes"
     for (0..32) |i| {
         p.workspaces[0].configured = true;
         p.workspaces[0].font_scale[0] = 1 + @as(f32, @floatFromInt(i)) / 32;
+        p.workspaces[0].terminal_height = 200 + @as(f32, @floatFromInt(i));
+        p.workspaces[0].chat_width = 350 + @as(f32, @floatFromInt(i));
         first.submit(p);
     }
     first.destroy();
@@ -208,6 +218,8 @@ test "worker flushes latest zoom on exit and merges independent session changes"
     second.destroy();
     const restored = try load(a, io, path);
     try std.testing.expectEqual(@as(f32, 1.96875), restored.workspaces[0].font_scale[0]);
+    try std.testing.expectEqual(@as(f32, 231), restored.workspaces[0].terminal_height);
+    try std.testing.expectEqual(@as(f32, 381), restored.workspaces[0].chat_width);
     try std.testing.expectEqual(@as(f32, 1.5), restored.workspaces[4].chrome_scale);
     try std.testing.expectEqual(@as(usize, 4), restored.active_workspace);
 }
