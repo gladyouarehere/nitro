@@ -310,7 +310,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       immediate redraw on PTY output, detected-shell startup, visible terminal
       focus/caret handoff, shell line-editing chords, global editor shortcuts, and
       lifecycle teardown outside the frame path (2026-09-10; key routing revised —
-      see PROGRESS.md; Windows transport added 2026-09-13)
+      see PROGRESS.md; Windows transport added 2026-09-13;
+      top-right `M-m toggle` hint added 2026-10-26)
 - [x] Contextual AI surfaces: current-line inline requests (`Ctrl-K`), right chat
       pane (`Ctrl-L`), bounded generation-tagged project context, streamed chunks,
       stale-request rejection, and transaction-only inline application (2026-09-09)

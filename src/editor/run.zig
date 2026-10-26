@@ -10825,7 +10825,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         workspace_slots[active_workspace].chat_scroll.step(scroll_animation_dt);
         if (terminal.isVisible()) if (terminal.activeTab()) |tab| {
             const row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px));
-            tab.scroll.clamp(@as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, @max(0, terminal_height_px - 8));
+            tab.scroll.clamp(@as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, @max(0, terminal_height_px - row_h - 12));
             tab.scroll.step(scroll_animation_dt);
         };
         document_x_spring.retarget(h.editor().document_scroll_x);
@@ -12192,8 +12192,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }, picker_panel_color);
             batcher.quad(.{ .x = 0, .y = y, .w = viewport_w, .h = 1 }, picker_border_color);
             const terminal_line_h = lineHeight(terminal_layout_font_px);
-            const terminal_output_y = y + 8;
-            const terminal_output_h = @max(@as(f32, 0), terminal_h - 8);
+            const hint = "M-m toggle";
+            const hint_width = try shape.runWidth(&font, try shape.decode(arena, hint), &.{});
+            _ = try drawText(arena, &batcher, &font, hint, @max(@as(f32, 8), viewport_w - hint_width - 12), y + 6 + baselineOffset(terminal_layout_font_px), tree_style.muted);
+            const terminal_output_y = y + terminal_line_h + 12;
+            const terminal_output_h = @max(@as(f32, 0), terminal_h - terminal_line_h - 12);
             const terminal_rows = if (terminal_line_h > 0)
                 @as(usize, @intFromFloat(@floor(terminal_output_h / terminal_line_h)))
             else

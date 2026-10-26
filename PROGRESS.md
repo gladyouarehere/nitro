@@ -1,6 +1,11 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Terminal toggle hint installed (2026-10-26):** the terminal's top-right
+  corner shows `M-m toggle`, with shell output reserved below the hint row.
+  Linux fast build and an actual offscreen Vulkan capture verified; installed
+  under `~/.local`. Restart existing Nitro windows.
+
 - **Shared system clipboard installed (2026-10-26):** Ctrl+V/Ctrl+Shift+V paste
   literal clipboard text; Ctrl+C/Ctrl+Shift+C copy document selections. Vim
   yanks/deletes/changes publish to the clipboard and p/P read it, retaining
@@ -1325,6 +1330,16 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-26 — Show the terminal toggle shortcut
+- Phase: 6.1 — Goal: Bottom terminal surface shortcut discoverability
+- Did: show muted `M-m toggle` at the terminal's top-right, aligned using existing text shaping and terminal font metrics. Reserve a header row so shell output/caret cannot overlap it; adjust the terminal scroll clamp to the same reduced output height.
+- Changed/deleted: modified `src/editor/run.zig`, `EXTENDING.md`, `GOAL.md`, `PROGRESS.md`. No input bindings, settings, dependencies, permanent tests or files added.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false` succeeds. `SDL_VIDEO_DRIVER=offscreen ./zig-out/bin/nitro run --no-session --no-ui-state --window 1000x800 --frames 300 --script 'M-m|wait:40|type:printf terminal_hint_smoke|enter|wait:40' --capture /tmp/nitro-terminal-toggle.png` exits successfully; inspected the actual Vulkan capture showing the top-right hint, shell output and terminal caret below it.
+- Verified: the 300-frame smoke reports frame p50/p99 0.51/2.21ms and input-process→submit p99 16.70ms (28 samples); the identical command against retained `/tmp/nitro-clipboard-before` reports 0.59/1.80ms and 16.17ms respectively. This terminal-start workload already exceeds the input latency target in the baseline; no latency improvement or photon measurement is claimed. Uses the existing frame arena and drawText shaping path, with no persistent heap allocation added.
+- Verified: `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds.
+- Notes/deviations: UI-only hint, not a new button. No full-suite rerun or Windows/native-compositor rendering check; actual offscreen surface verified. Untracked `BUGS/` and running user editors remain untouched.
+
 
 ## 2026-10-26 — Share the system clipboard across shortcuts and Vim
 - Phase: 6.1 — Goal: Shared system clipboard for copy/paste shortcuts and Vim operators
