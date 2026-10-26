@@ -107,6 +107,14 @@ names for opening those two surfaces.
 
 ## Keys
 
+Ctrl+C / Ctrl+Shift+C copy the document selection; Ctrl+V / Ctrl+Shift+V paste literal
+system clipboard text in both modal and non-modal editing. Vim y/yy/Y and yank motions,
+including visual/block yanks, share this clipboard; deletes/changes also publish their
+unnamed-register text. Vim p/P read the current clipboard rather than a stale internal
+register. Local linewise yanks keep their type; external text ending in a newline pastes
+linewise. Empty clipboard text is a no-op. Ctrl+Alt+V enters visual-block selection.
+Terminal Ctrl+C remains a shell interrupt; both paste shortcuts work in the focused terminal.
+
 ```lua
 editor.bind("Ctrl+Alt+W", "wrap in quotes")
 editor.bind("Ctrl+Alt+B", "open buffers")

@@ -22,6 +22,8 @@ const EditorState = state_mod.EditorState;
 /// copies what it retains.
 pub const InputEvent = union(enum) {
     insert_text: []const u8,
+    clipboard_copy,
+    clipboard_paste,
     backspace,
     delete_forward,
     newline,
@@ -92,7 +94,7 @@ pub const InputEvent = union(enum) {
     notebook_insert_code,
     notebook_insert_markdown,
     chat_request,
-    /// Ctrl+V: open the visual-block selection modal.
+    /// Ctrl+Alt+V: open the visual-block selection modal.
     modal_visual_block,
     /// Alt+Up/Down move the selected post-stream review hunk.
     hunk_previous,
@@ -316,6 +318,8 @@ pub const Harness = struct {
             .agent_inline_request,
             .chat_request,
             .modal_visual_block,
+            .clipboard_copy,
+            .clipboard_paste,
             .save,
             .format_buffer,
             .font_increase,

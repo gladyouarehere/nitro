@@ -1,6 +1,14 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Shared system clipboard installed (2026-10-26):** Ctrl+V/Ctrl+Shift+V paste
+  literal clipboard text; Ctrl+C/Ctrl+Shift+C copy document selections. Vim
+  yanks/deletes/changes publish to the clipboard and p/P read it, retaining
+  local linewise types. Ctrl+Alt+V replaces Ctrl+V for block selection.
+  Native Wayland keyboard/clipboard/save/undo checks, Linux fast build,
+  659/689 tests (30 skips), five launcher checks and Windows x64 fast
+  cross-build pass. Installed under `~/.local`; restart existing Nitro windows.
+
 - **Parallel agent work integrated (2026-10-25):** merged the remaining
   `fix/pane-mouse-resizing` commit into main; every other fetched branch was
   already included. Explorer context menus and terminal/AI resizing coexist.
@@ -1317,6 +1325,19 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-26 — Share the system clipboard across shortcuts and Vim
+- Phase: 6.1 — Goal: Shared system clipboard for copy/paste shortcuts and Vim operators
+- Did: added explicit copy/paste input events; mapped Ctrl+V/Ctrl+Shift+V to clipboard paste and Ctrl+C/Ctrl+Shift+C to selection copy. Preserve terminal Ctrl+C as ETX and prevent shifted terminal copy from touching a hidden document selection. Move block selection to Ctrl+Alt+V.
+- Did: read SDL's current clipboard for p/P, validate UTF-8 at the boundary, preserve local linewise register metadata and infer external linewise text from its trailing newline. Empty clipboard text never falls back to a stale register. Publish Vim yank, delete, change and block-register text; report SDL copy/read failures.
+- Did: route shortcut paste as literal text through existing focused overlays/terminal and the editor's single-undo insertion path. Preserve inclusive Vim visual replacement and notebook fences; do not reinterpret clipboard text as normal-mode commands or turn a pasted space into indentation. Cancel pending normal-mode operators while preserving insert mode; command-line paste stays in the command line.
+- Changed/deleted: modified `src/core/harness.zig`, `src/platform/sdl.zig`, `src/editor/modal.zig`, `src/editor/run.zig`, `AGENTS.md`, `EXTENDING.md`, `GOAL.md`, `PROGRESS.md`. Added one modal regression for stale/empty clipboard precedence, UTF-8, external linewise paste and final-line yank metadata; extended the existing shortcut matrix. No dependencies or user settings added; untracked `BUGS/` untouched.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false`; `zig build test -Dsystem-install=false --summary all` — Linux build succeeds, 659/689 tests pass, 30 skip, installer checks and five launcher lifecycle tests pass; final invocation reuses cached unit results. `zig build -Dtarget=x86_64-windows -Doptimize=fast -Dsystem-install=false --prefix /tmp/nitro-clipboard-windows` succeeds; Windows runtime is not verified.
+- Verified: Python Eval launches real native Wayland editors on an isolated nested Hyprland display (`WAYLAND_DISPLAY=wayland-2`, temporary `XDG_CONFIG_HOME`), drives actual keyboard input with `wtype`, sets/reads external clipboard text with `wl-copy --type text/plain;charset=utf-8` / `wl-paste --no-newline`, and asserts exact saved fixture bytes after Ctrl+S. Ctrl+V, Ctrl+Shift+V, p/P, yy/yiw/Y, both copy chords, visual/block yanks, UTF-8 and multiline paste, empty clipboard, visual replacement, single-step undo, literal spaces, insert/non-modal editing, pending-delete cancellation and command-line routing pass. Terminal Ctrl+C interrupts `sleep 30`; shifted paste submits a shell command; shifted terminal copy leaves the clipboard unchanged. Inspected `grim -o CLIPBOARD` captures.
+- Verified: three alternating offscreen 500-frame typing pairs (`run --no-session --no-ui-state --frames 500 --window 1000x800 --type` with insert-entry `i` plus 160 `x` characters), 120 input samples each: before input-process→submit p99 0.94/0.74/0.72ms, after 0.75/0.77/0.82ms; frame p99 before 0.99/1.00/0.96ms, after 1.11/0.93/0.99ms. Clipboard IO/allocation occurs only on explicit input, not the idle/animation frame path. Display-side photons are unmeasured.
+- Verified: `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds. Installed `nitro --foreground <fixture> --no-session --no-ui-state` passes native external clipboard paste/save/undo and clean exit. Existing user editor processes were not restarted.
+- Notes/deviations: no persistent desktop rules/config were changed. `AQ_BACKEND=headless` did not prevent a nested Wayland output; moved the temporary compositor by its PID to workspace 10, created its private headless output and disabled the nested output before keyboard checks. Genuine virtual-keyboard serials prove clipboard publication; unfocused scripted SDL events alone cannot. Private compositor stopped and temporary config removed after verification; captures/logs remain under `/tmp/nitro-clipboard-eejy6919`. No X11 or Windows clipboard runtime check.
+
 
 ## 2026-10-25 — Merge remaining parallel agent work into main
 - Phase: 6.1 — Goal: Integrate all worktree and branch histories into main

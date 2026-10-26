@@ -36,6 +36,7 @@ pub const View = struct {
     cursor: usize,
     anchor: ?usize = null,
     block_anchor: ?Point = null,
+    clipboard_text: ?[]const u8 = null,
 };
 
 /// What the runner should do. Byte ranges are document offsets, already
@@ -928,12 +929,17 @@ pub const Modal = struct {
                 return .{ .open = .{ .at = lineStart(text, cursor), .text = "\n" } };
             },
             'p', 'P' => {
-                if (self.register.items.len == 0) return .none;
-                const at = if (self.register_linewise)
+                const paste = view.clipboard_text orelse self.register.items;
+                if (paste.len == 0) return .none;
+                const linewise = if (std.mem.eql(u8, paste, self.register.items))
+                    self.register_linewise
+                else
+                    std.mem.endsWith(u8, paste, "\n");
+                const at = if (linewise)
                     (if (ch == 'p') @min(lineEnd(text, cursor) + 1, text.len) else lineStart(text, cursor))
                 else
                     (if (ch == 'p') forward(text, cursor, 1) else cursor);
-                return .{ .insert = .{ .at = at, .text = self.register.items } };
+                return .{ .insert = .{ .at = at, .text = paste } };
             },
             'u' => return .undo,
             ':' => {
@@ -1294,6 +1300,25 @@ test "yank fills the register without changing the document, then p pastes" {
     // An empty register pastes nothing rather than an empty edit.
     modal.register.clearRetainingCapacity();
     try testing.expectEqual(Effect.none, try press(&modal, text, 0, "p"));
+}
+
+test "clipboard paste overrides stale registers and preserves linewise yanks" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha\nlast";
+    _ = try press(&modal, text, 0, "yy");
+    const character = try modal.key(.{ .text = text, .cursor = 1, .clipboard_text = "λ" }, 'p');
+    try testing.expectEqual(@as(usize, 2), character.insert.at);
+    try testing.expectEqualStrings("λ", character.insert.text);
+    const line = try modal.key(.{ .text = text, .cursor = 1, .clipboard_text = "external\n" }, 'P');
+    try testing.expectEqual(@as(usize, 0), line.insert.at);
+    try testing.expectEqualStrings("external\n", line.insert.text);
+    try testing.expectEqual(Effect.none, try modal.key(.{ .text = text, .cursor = 1, .clipboard_text = "" }, 'p'));
+    _ = try press(&modal, text, 6, "yy");
+    const last = try modal.key(.{ .text = text, .cursor = 1, .clipboard_text = "last" }, 'p');
+    try testing.expectEqual(@as(usize, 6), last.insert.at);
+    try testing.expectEqualStrings("last", last.insert.text);
 }
 
 test "insert entries put the cursor where vim puts it" {

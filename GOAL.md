@@ -241,8 +241,12 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       transaction, and spring-driven fractional wheel scrolling (2026-09-07)
 - [x] Goal column across vertical movement — vertical moves retain the intended byte column
       across short lines and restore it when a later line permits it (2026-09-09)
-- [x] Visual block mode (`Ctrl+V`) — rectangular line/byte-column selection with
-      newline-excluding multi-range d/c/y/x operations and block highlighting (2026-09-09)
+- [x] Visual block mode (`Ctrl+Alt+V`) — rectangular line/byte-column selection with
+      newline-excluding multi-range d/c/y/x operations and block highlighting (2026-09-09;
+      shortcut revised 2026-10-26 to reserve Ctrl+V for clipboard paste)
+- [x] Shared system clipboard: Ctrl+C/Ctrl+Shift+C, Ctrl+V/Ctrl+Shift+V and Vim
+      yanks/deletes/changes plus p/P, with literal one-undo paste and retained
+      local linewise-register semantics (2026-10-26).
 - [x] Multiple open buffers: every opened file keeps its own text, undo history, cursor, journal
       and modified flag in `editor/buffers.zig`; `M-w` opens the same fuzzy picker,
       `M-o`/`M-i` walk its visited-buffer history, and `Ctrl+Shift+B`, `:buffers`/`:ls` and

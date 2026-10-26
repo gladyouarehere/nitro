@@ -268,6 +268,14 @@ inline controls on screen — an off-screen selected hunk receives no decision u
 scroll-follow brings it into view.
 
 Keybinds (interactive): arrows move the cursor (Up/Down keep the byte column); Ctrl+Alt+Up/Down add a cursor on the adjacent line at the same byte column, and Ctrl+Alt+Backspace removes the newest secondary cursor. While multiple cursors exist, ordinary typing, deletion, newline, movement and Home/End apply to every cursor; undo/redo remains one transaction.
+Clipboard: Ctrl+V and Ctrl+Shift+V paste literal system clipboard text, including in Vim normal
+and insert modes; Ctrl+C and Ctrl+Shift+C copy the current selection. Vim y/yy/Y and all
+yank motions publish to the system clipboard, as do Vim deletes/changes that fill the unnamed
+register. Vim p/P read the current system clipboard, retaining local linewise-yank semantics;
+external text ending in a newline is treated as linewise. An empty clipboard pastes nothing.
+Ctrl+Alt+V opens Vim visual-block selection. In a focused terminal, Ctrl+C remains interrupt,
+both paste shortcuts send clipboard text to the shell, and Ctrl+Shift+C does not copy a hidden
+document selection.
 Mouse input: left-click places the caret, left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Wheel/trackpad input scrolls the surface under the pointer (Explorer, document/preview, AI pane, terminal, picker, or completions) without changing keyboard focus; clicking changes focus. Explorer keeps its header/footer fixed and every expanded row is reachable; terminal history scrolls independently per tab. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
 Pointer capture starts only from a real left-button press. Button-free motion,
 release polling, and focus loss cancel a missed release without inventing a new

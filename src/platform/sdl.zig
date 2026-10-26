@@ -125,6 +125,8 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             return .word_next;
         },
         c.SDLK_C => {
+            if (ctrl and !alt and !repeat and composition_len == 0)
+                return if (shift) .clipboard_copy else .{ .terminal_control = 3 };
             // M-c: project-wide text search in the picker window.
             if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
             return .search_open;
@@ -136,10 +138,9 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             return .save;
         },
         c.SDLK_V => {
-            // Ctrl+V opens the visual-block selection modal. Keep plain V
-            // available to SDL text input and reject shifted/alt variants.
-            if (!ctrl or shift or alt or repeat or composition_len > 0) return null;
-            return .modal_visual_block;
+            if (!ctrl or repeat or composition_len > 0) return null;
+            if (alt) return if (!shift) .modal_visual_block else null;
+            return .clipboard_paste;
         },
         c.SDLK_T => {
             // Ctrl+T: create and select a new terminal tab.
@@ -578,12 +579,22 @@ pub const Platform = struct {
         return .{ @intCast(@max(w, 0)), @intCast(@max(h, 0)) };
     }
 
-    /// Copies a status/diagnostic message through SDL's platform clipboard.
-    /// This is called only from pointer input, never from the frame hot path.
+    /// Publishes copied text through SDL's system clipboard on explicit input.
     pub fn setClipboardText(self: *Platform, text: []const u8) bool {
         const owned = self.allocator.dupeSentinel(u8, text, 0) catch return false;
         defer self.allocator.free(owned);
         return c.SDL_SetClipboardText(owned.ptr);
+    }
+
+    /// The caller releases SDL's buffer with SDL_free after consuming it.
+    pub fn getClipboardText(_: *Platform) ![:0]u8 {
+        const text = c.SDL_GetClipboardText() orelse return error.ClipboardUnavailable;
+        const bytes = std.mem.span(text);
+        if (!std.unicode.utf8ValidateSlice(bytes)) {
+            c.SDL_free(text);
+            return error.InvalidUtf8;
+        }
+        return bytes;
     }
 
     /// Drains the SDL event queue, appending translated editor events to
@@ -885,14 +896,17 @@ test "key mapping matrix" {
     // swallowed by an active IME composition.
     try expectMap(c.SDLK_S, ctrl, false, 0, .save);
     try expectMap(c.SDLK_S, ctrl, true, 0, null);
-    // Ctrl+V opens visual-block selection: only the plain, non-repeating
-    // chord outside an active IME composition is intercepted.
-    try expectMap(c.SDLK_V, ctrl, false, 0, .modal_visual_block);
+    try expectMap(c.SDLK_V, ctrl, false, 0, .clipboard_paste);
+    try expectMap(c.SDLK_V, ctrl | shift, false, 0, .clipboard_paste);
     try expectMap(c.SDLK_V, ctrl, true, 0, null);
     try expectMap(c.SDLK_V, ctrl, false, 1, null);
-    try expectMap(c.SDLK_V, ctrl | shift, false, 0, null);
-    try expectMap(c.SDLK_V, ctrl | alt, false, 0, null);
+    try expectMap(c.SDLK_V, ctrl | alt, false, 0, .modal_visual_block);
     try expectMap(c.SDLK_V, none, false, 0, null);
+    try expectMap(c.SDLK_C, ctrl, false, 0, .terminal_control);
+    try testing.expectEqual(@as(u8, 3), mapKey(c.SDLK_C, ctrl, false, 0).?.terminal_control);
+    try expectMap(c.SDLK_C, ctrl | shift, false, 0, .clipboard_copy);
+    try expectMap(c.SDLK_C, ctrl, true, 0, null);
+    try expectMap(c.SDLK_C, ctrl | shift, false, 1, null);
     try expectMap(c.SDLK_S, ctrl, false, 1, null);
     try expectMap(c.SDLK_S, none, false, 0, null);
     // Ctrl+P is terminal history navigation; M-q opens the file picker and

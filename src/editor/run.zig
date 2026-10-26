@@ -3059,6 +3059,7 @@ pub const ModalRequests = struct {
     confirm_discard: *?u64,
     status_message: *[]const u8,
     clipboard: *platform_mod.Platform,
+    modal: *modal_mod.Modal,
     edit_bounds: ?notebook_canvas_mod.codecRange = null,
 };
 
@@ -3098,7 +3099,7 @@ pub fn applyModalEffect(
         .none, .passthrough => return,
         .move => |target| try editor.cursorTo(target),
         .yank => |yank| {
-            _ = requests.clipboard.setClipboardText(yank.text);
+            if (!requests.clipboard.setClipboardText(yank.text)) requests.status_message.* = "Could not copy to clipboard";
             editor.clearSelection();
             try editor.cursorTo(yank.range.start);
         },
@@ -3106,8 +3107,8 @@ pub fn applyModalEffect(
         .select_clear => editor.clearSelection(),
         .block_operator => |block| {
             if (block.ranges.len == 0) return;
+            if (!requests.clipboard.setClipboardText(block.text)) requests.status_message.* = "Could not copy to clipboard";
             if (block.operator == 'y') {
-                _ = requests.clipboard.setClipboardText(block.text);
                 editor.clearSelection();
                 try editor.cursorTo(block.ranges[0].start);
             } else {
@@ -3132,6 +3133,7 @@ pub fn applyModalEffect(
         },
         .delete, .change => |range| {
             if (range.end > range.start) {
+                if (!requests.clipboard.setClipboardText(requests.modal.register.items)) requests.status_message.* = "Could not copy to clipboard";
                 try editor.applyTransaction(
                     .{ .ops = &.{.{ .delete = .{ .start = range.start, .end = range.end } }} },
                     .{ .undo_cursor = range.end, .redo_cursor = range.start },
@@ -6377,6 +6379,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 notebook_canvas.rebuild(current.lines, notebookVisibleLines(current.lines, open_path, true), notebook_canvas.rect, lineHeight(layout_font_px), cache, h.editor().notebook_markdown_edit, current.cursor_line, id);
             }
             var event = events.items[event_index];
+            const clipboard_paste = event == .clipboard_paste;
+            var clipboard_text: ?[:0]u8 = null;
+            defer if (clipboard_text) |text| platform_mod.c.SDL_free(text.ptr);
+            if (clipboard_paste and !close_prompt_open and !tree_context.opened) {
+                clipboard_text = platform.getClipboardText() catch {
+                    status_message = "Could not read clipboard";
+                    continue;
+                };
+                if (clipboard_text.?.len == 0) continue;
+                event = .{ .insert_text = clipboard_text.? };
+            }
+            if (event == .terminal_control and event.terminal_control == 3 and !terminal.focused)
+                event = .clipboard_copy;
             const event_size = platform.pixelSize();
             terminal_height_px = terminalHeight(&workspace_slots[active_workspace], event_size, chrome_layout_font_px, metrics_shown);
             chat_width_px = chatWidth(&workspace_slots[active_workspace], event_size[0], if (file_tree.isVisible()) file_tree_width_px else 0);
@@ -7381,6 +7396,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (terminal.focused and terminal.activeTabId() != null) {
                 var forwarded = true;
                 switch (event) {
+                    .clipboard_copy => {},
                     .insert_text => |text| terminal.enqueueInputActive(text) catch {
                         status_message = "terminal input unavailable";
                     },
@@ -7686,6 +7702,33 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 continue;
             }
+            if (event == .clipboard_copy) {
+                const text = try h.editor().buffer.bytes(allocator);
+                defer allocator.free(text);
+                if (modal.enabled and modal.selecting()) {
+                    const effect = try modal.key(.{
+                        .text = text,
+                        .cursor = h.editor().cursor,
+                        .anchor = h.editor().selection_anchor,
+                        .block_anchor = visual_block_anchor,
+                    }, 'y');
+                    try applyModalEffect(&h, effect, .{
+                        .save = &save_requested,
+                        .quit = &quit_command,
+                        .confirm_discard = &close_confirm_gen,
+                        .status_message = &status_message,
+                        .clipboard = &platform,
+                        .modal = &modal,
+                    });
+                    visual_span = null;
+                    visual_blocks = &.{};
+                    visual_block_anchor = null;
+                } else {
+                    const range = h.editor().selectionRange() orelse continue;
+                    if (!platform.setClipboardText(text[range.start..range.end])) status_message = "Could not copy to clipboard";
+                }
+                continue;
+            }
             const visual_input_kind = document_mod.kind(open_path);
             if (visual_input_kind == .pdf or (visual_input_kind == .markdown and h.editor().markdown_preview)) {
                 const preview_max = @max(0.0, document_height - contentHeightAtTopPx(@floatFromInt(platform.pixelSize()[1]), documentTopPx(chrome_layout_font_px, metrics_shown, picker.open), chrome_layout_font_px));
@@ -7713,7 +7756,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (notebook_mod.isNotebook(open_path) and notebook_canvas.enabled and notebook_canvas.count == 0) {
                 switch (event) {
                     .insert_text => |bytes| {
-                        if (modal.enabled and modal.mode != .insert) {
+                        if (!clipboard_paste and modal.enabled and modal.mode != .insert) {
                             if (bytes.len == 1 and std.mem.indexOfScalar(u8, "iIaA", bytes[0]) != null) modal.mode = .insert;
                             continue;
                         }
@@ -7730,7 +7773,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     else => {},
                 }
             }
-            if (notebook_mod.isNotebook(open_path) and notebook_canvas.enabled and event == .insert_text and (!modal.enabled or modal.mode == .insert)) {
+            if (notebook_mod.isNotebook(open_path) and notebook_canvas.enabled and event == .insert_text and (clipboard_paste or !modal.enabled or modal.mode == .insert)) {
                 if (notebook_canvas.cellAtLine(h.display().cursor_line)) |index| {
                     if (notebook_canvas.cells[index].kind == .markdown) h.editor().notebook_markdown_edit = index;
                 }
@@ -7824,6 +7867,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // not enter a document mutation or modal dispatch path.
             if ((!modal.enabled or modal.mode == .insert) and
                 moveCompletionForEvent(&lsp_completion, event, h.editor().history.generation(), h.editor().cursor)) continue;
+            if (clipboard_paste and modal.enabled and modal.mode != .insert and modal.mode != .command_line) {
+                const text = try h.editor().buffer.bytes(allocator);
+                defer allocator.free(text);
+                const view: modal_mod.View = .{ .text = text, .cursor = h.editor().cursor, .anchor = h.editor().selection_anchor };
+                if (modal.highlightRange(view)) |range| {
+                    h.editor().setSelectionAnchor(range.start);
+                    try h.editor().cursorTo(range.end);
+                }
+                _ = modal.escape(view);
+                visual_span = null;
+                visual_blocks = &.{};
+                visual_block_anchor = null;
+            }
             if (notebook_canvas.enabled and notebook_mod.isNotebook(open_path) and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_canvas.generation == h.editor().history.generation()) {
                 const current = h.display();
                 if (try notebook_canvas_mod.routeInput(notebook_canvas, h.editor(), event, current.lines, current.line_offsets, current.cursor_line)) {
@@ -7831,7 +7887,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     continue;
                 }
             }
-            h.editor().tabs_for_indent = true;
+            h.editor().tabs_for_indent = !clipboard_paste;
             if (open_path != null and isPythonPath(open_path.?)) {
                 const edits_indent = switch (event) {
                     .newline, .completion_accept, .backspace, .delete_forward => true,
@@ -7854,13 +7910,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // where only Escape is special. The picker and the find bar
             // above win over both: an open overlay is the innermost thing
             // focused.
-            if (modal.enabled and (modal.mode != .insert or event == .completion_dismiss)) {
+            if (modal.enabled and (!clipboard_paste or modal.mode == .command_line) and (modal.mode != .insert or event == .completion_dismiss)) {
                 const requests: ModalRequests = .{
                     .save = &save_requested,
                     .quit = &quit_command,
                     .confirm_discard = &close_confirm_gen,
                     .status_message = &status_message,
                     .clipboard = &platform,
+                    .modal = &modal,
                     .edit_bounds = if (notebook_canvas.enabled and notebook_mod.isNotebook(open_path) and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path)) notebook_canvas.editBounds(h.display().lines, h.display().line_offsets, h.display().cursor_line) else null,
                 };
                 var consumed = true;
@@ -7910,12 +7967,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         for (bytes) |ch| {
                             const text = try h.editor().buffer.bytes(allocator);
                             defer allocator.free(text);
+                            const reads_clipboard = modal.mode == .normal and (ch == 'p' or ch == 'P') and
+                                !modal.pending_replace and modal.pending_find == null and modal.pending_object == null and !modal.pending_g;
+                            const paste = if (reads_clipboard) platform.getClipboardText() catch {
+                                status_message = "Could not read clipboard";
+                                continue;
+                            } else null;
+                            defer if (paste) |value| platform_mod.c.SDL_free(value.ptr);
                             var effect = try modal.key(
                                 .{
                                     .text = text,
                                     .cursor = h.editor().cursor,
                                     .anchor = h.editor().selection_anchor,
                                     .block_anchor = visual_block_anchor,
+                                    .clipboard_text = paste,
                                 },
                                 ch,
                             );
@@ -9316,6 +9381,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         if (ai_client) |client| client.cancel(id);
                     }
                     try h.push(event);
+                    if (clipboard_paste) _ = try h.run();
                 },
             }
         }
