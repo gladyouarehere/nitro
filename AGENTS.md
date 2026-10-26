@@ -175,7 +175,9 @@ interactive workspace switching still restores its own focus. Fullscreen follows
 the selected startup pane without changing the saved split layout.
 
 Drag Explorer's right border, the terminal's top border, or the AI pane's left
-border to resize it without changing keyboard focus. Terminal height and AI
+border to resize it without changing keyboard focus. Each divider has a centered
+grip bar and a 28-drawable-pixel hit buffer on either side along its full length.
+Terminal height and AI
 width are workspace-owned, persist with UI preferences and directory sessions,
 and clamp to leave usable document space when the window gets smaller.
 

@@ -12259,6 +12259,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
 
+        if (left_panel_w > 0) {
+            const grip_h = @min(@as(f32, 48), @max(0, panel_bottom - terminal_h - tabs_top));
+            tree_style.rounded(&batcher, .{ .x = left_panel_w - 2, .y = (tabs_top + panel_bottom - terminal_h - grip_h) * 0.5, .w = 4, .h = grip_h }, tree_style.muted);
+        }
+        if (right_panel_w > 0) {
+            const grip_h = @min(@as(f32, 48), @max(0, panel_bottom - terminal_h - panel_top));
+            tree_style.rounded(&batcher, .{ .x = viewport_w - right_panel_w - 2, .y = (panel_top + panel_bottom - terminal_h - grip_h) * 0.5, .w = 4, .h = grip_h }, tree_style.muted);
+        }
+        if (terminal.isVisible()) {
+            const grip_w = @min(@as(f32, 48), viewport_w);
+            tree_style.rounded(&batcher, .{ .x = (viewport_w - grip_w) * 0.5, .y = panel_bottom - terminal_h - 2, .w = grip_w, .h = 4 }, tree_style.muted);
+        }
+
         // Terminal rendering temporarily uses its own text metrics. Restore
         // the fixed chrome face before global toasts and overlays are shaped.
         font.setPixelHeight(@floatFromInt(chrome_layout_font_px));

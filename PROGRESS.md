@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Visible resize grips installed (2026-10-26):** centered bars mark Explorer's
+  right edge, the terminal's top edge and the AI pane's left edge. The existing
+  28-drawable-pixel hit buffer remains active along each whole divider.
+  Linux fast build, actual Vulkan captures and off-center/release drag checks
+  pass; installed under `~/.local`. Restart existing Nitro windows.
+
 - **Terminal toggle hint installed (2026-10-26):** the terminal's top-right
   corner shows `M-m toggle`, with shell output reserved below the hint row.
   Linux fast build and an actual offscreen Vulkan capture verified; installed
@@ -1330,6 +1336,18 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-26 — Make pane resize dividers discoverable
+- Phase: 6.1 — Goal: Visible resize affordances for Explorer, terminal and AI panes
+- Did: draw muted rounded 4-by-48-pixel grips centered on Explorer's right border, the terminal's top border and the AI pane's left border. Clamp grip lengths to available space; compose after surface contents and before overlays. Reuse the existing rounded solid-batch primitive, with no new allocation, state, hover timer or input behavior.
+- Did: preserve and verify the existing 28-drawable-pixel invisible hit buffer on both sides along each divider. Off-center presses preserve the pointer-to-divider offset; release stops resizing. No larger click-stealing area was introduced.
+- Changed/deleted: modified `src/editor/run.zig`, `AGENTS.md`, `EXTENDING.md`, `GOAL.md`, `PROGRESS.md`. No files, dependencies, settings or permanent tests added; untracked `BUGS/` untouched.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false` succeeds. Python Eval launches the actual editor with `SDL_VIDEO_DRIVER=offscreen`, isolated `XDG_CONFIG_HOME`, `run --no-session --no-ui-state --window 1000x800 --frames 240 --script SCRIPT --capture PATH`. Base script `M-m|wait:30|click:600,300|C-l|wait:30` shows all three bars; inspected initial and resized Vulkan captures.
+- Verified: append `down:500,602|move:500,502|up:500,502|wait:10|down:424,300|move:374,300|up:374,300|wait:10|down:660,300|move:610,300|up:610,300|move:800,700|wait:20` to the base script. Presses approximately 20px off each divider resize terminal/tree/AI by 100/50/50px. FFmpeg RGB readback assertions find the original grips at (403,344)/(680,359)/(500,582) and moved grips at (353,294)/(630,309)/(500,482), including the final post-release pointer move. Separate 40px-off presses leave all three original grip pixels unchanged. A first 29px-off negative probe caught the tree divider, so the negative check uses a clearly outside 40px margin rather than claiming an exact pixel-edge boundary.
+- Verified: three alternating 500-frame all-pane typing pairs with the same base script and `--type` containing `i` plus 160 `x` characters, 120 measured input samples: input-process→submit p99 before 2.29/1.76/1.68ms, after 1.91/1.67/2.66ms; frame p99 before 2.72/2.13/1.69ms, after 2.15/2.04/3.46ms. All stay below 5ms in this workload; photons unmeasured. Short startup/drag smokes still show the pre-existing synchronous terminal-start cost and are not steady-input performance evidence.
+- Verified: `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds.
+- Notes/deviations: UI-only change plus proof of the already implemented hit padding; no input code changed. No full-suite rerun or Windows/native-compositor rendering check. Captures/runtime/performance logs remain in `/tmp/nitro-resize-grips-r69scp93`; no throwaway scripts left in the repository. Existing user windows were not restarted.
+
 
 ## 2026-10-26 — Show the terminal toggle shortcut
 - Phase: 6.1 — Goal: Bottom terminal surface shortcut discoverability
