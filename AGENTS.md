@@ -46,6 +46,13 @@ every layer owned by us. Full context: **GOAL.md** (what to build, why, decision
     project changes and push every resulting commit to its configured upstream branch. Never
     leave a completed commit only in the local repository. If a push fails, record the local
     commit hash and exact blocker in `PROGRESS.md` and tell the user; retry when the blocker clears.
+11. **Merge completed worktree branches into `main`/`master`.** After verifying and committing
+    work in a worktree, merge its branch into the repository's primary branch (`main`, or
+    `master` when that is the primary branch), verify the combined result, and push the primary
+    branch to its configured upstream. A pushed worktree branch alone is not completion.
+    Preserve unrelated user changes; never reset, discard, or overwrite them to make a merge
+    succeed. Resolve integration conflicts without dropping either change; if safe integration
+    is blocked, record the exact blocker in `PROGRESS.md` and tell the user.
 
 ## Commands
 
