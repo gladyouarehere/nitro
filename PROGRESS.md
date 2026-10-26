@@ -17,11 +17,10 @@
   Worktree `/home/user/nitro-power-saver-scroll`, branch `fix/power-saver-scroll`, merged
   into main alongside the Explorer/diagnostic/fullscreen fixes; installed binaries unchanged.
 
-- **Theme-matched resize borders installed (2026-10-26):** full-length 16-pixel dark-slate bars mark
-  Explorer's right edge, the terminal's top edge and the AI pane's left edge. The existing
-  28-drawable-pixel hit buffer remains active along each whole divider.
-  Linux fast build, actual Vulkan captures and off-center/release drag checks
-  pass; installed under `~/.local`. Restart existing Nitro windows.
+- **Hairline pane dividers (2026-10-26):** the 16-pixel slate slabs over Explorer, terminal
+  and AI edges are gone; each panel's own 1-pixel theme hairline marks the edge, and document
+  text clips 12px before the AI pane. The 28-drawable-pixel hit buffer is unchanged.
+  Linux fast build and actual Vulkan captures verified.
 
 - **Terminal toggle hint installed (2026-10-26):** the terminal's top-right
   corner shows `M-m toggle`, with shell output reserved below the hint row.
@@ -1352,6 +1351,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-26 — Replace slab resize borders with theme hairlines
+- Phase: 6.1 — Goal: Pane resize affordance styling
+- Did: per user feedback (slabs ugly, text crowding them), deleted the three 16px `tree_style.border` overlay quads; each panel already draws its own 1px hairline (Explorer `tree_style.border`, AI/terminal `picker_border_color`), so these now show. The slabs also covered 8px of every neighbouring surface, which is what put AI-pane/document text against the bar. Document scissor now ends 12px before the AI pane, so long lines no longer run into the divider or bleed under the translucent panel.
+- Changed/deleted: `src/editor/run.zig`, `AGENTS.md`, `EXTENDING.md`, `PROGRESS.md`. Input/hit-buffer code untouched.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false` ok. `SDL_VIDEO_DRIVER=offscreen ./zig-out/bin/nitro run --no-session --no-ui-state --window 1000x800 --frames 240 --file src/editor/tree_style.zig --script 'M-m|wait:30|click:600,300|C-l|wait:30' --capture …` (with and without `M-e`) — inspected captures: 1px edges on all three dividers, 12px text gap before AI pane. frame p50/p99 0.87/1.85ms.
+- Notes/deviations: `tools/visual/regress.sh` not run (needs compositor routing); goldens with visible dividers may need `--update`. Visual-only; no full test suite.
 
 ## 2026-10-26 — Require and perform completed-worktree integration
 - Phase: 6 — Goal: Integrate the verified power-saver scrolling fix

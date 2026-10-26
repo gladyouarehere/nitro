@@ -11280,7 +11280,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         batcher.pushScissor(.{
             .x = if (notebook_canvas.enabled) content_left else 0,
             .y = content_top_px,
-            .w = if (notebook_canvas.enabled) notebook_canvas.textWidth() else if (notebook_rect) |rect| rect.x else @as(f32, @floatFromInt(px_size[0])),
+            // Stop text 12px short of the AI pane so it never runs into the divider.
+            .w = if (notebook_canvas.enabled) notebook_canvas.textWidth() else if (notebook_rect) |rect| rect.x else @as(f32, @floatFromInt(px_size[0])) - if (notebook_chat_shown) chat_width_px + 12 else 0,
             .h = content_h_px,
         });
 
@@ -12332,16 +12333,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     batcher.popScissor();
                 }
             }
-        }
-
-        if (left_panel_w > 0) {
-            batcher.quad(.{ .x = left_panel_w - 8, .y = tabs_top, .w = 16, .h = @max(0, panel_bottom - terminal_h - tabs_top) }, tree_style.border);
-        }
-        if (right_panel_w > 0) {
-            batcher.quad(.{ .x = viewport_w - right_panel_w - 8, .y = panel_top, .w = 16, .h = @max(0, panel_bottom - terminal_h - panel_top) }, tree_style.border);
-        }
-        if (terminalShown(pane_tree, &terminal) and !pane_tree.isFullscreen()) {
-            batcher.quad(.{ .x = 0, .y = panel_bottom - terminal_h - 8, .w = viewport_w, .h = 16 }, tree_style.border);
         }
 
         // Terminal rendering temporarily uses its own text metrics. Restore
