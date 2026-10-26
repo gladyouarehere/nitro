@@ -1,7 +1,7 @@
 # PROGRESS — nitro work log
 
 ## Current Status
-- **Wide resize borders installed (2026-10-26):** full-length eight-pixel bars mark
+- **Theme-matched resize borders installed (2026-10-26):** full-length 16-pixel dark-slate bars mark
   Explorer's right edge, the terminal's top edge and the AI pane's left edge. The existing
   28-drawable-pixel hit buffer remains active along each whole divider.
   Linux fast build, actual Vulkan captures and off-center/release drag checks
@@ -1336,6 +1336,15 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-26 — Thicken resize borders and match the existing theme
+- Phase: 6.1 — Goal: Pane resize affordance styling
+- Did: double all three full-length resize borders from 8 to 16 drawable pixels, keeping them centered on the same dividers. Replace the blue connection accent with the existing Explorer `tree_style.border` dark-slate color. Input bounds and the 28px grab buffer are unchanged.
+- Changed/deleted: `src/editor/run.zig`, `AGENTS.md`, `EXTENDING.md`, `PROGRESS.md`. No new colors, settings, dependencies, branches or allocation.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false` succeeds. `SDL_VIDEO_DRIVER=offscreen ./zig-out/bin/nitro run --no-session --no-ui-state --window 1000x800 --frames 240 --script 'M-m|wait:30|click:600,300|C-l|wait:30' --capture /tmp/nitro-slate-dividers.png` succeeds; inspected the actual Vulkan capture with all three thicker, theme-matched borders.
+- Verified: frame p50/p99 0.62/1.40ms. Four startup inputs report input-process→submit p99 44.15ms, including the existing synchronous terminal startup; no steady-input or photon-performance claim.
+- Notes/deviations: visual constants only, with no changes to resizing behavior. No full-suite or Windows rendering check. Install with the existing user-prefix installer; running user windows need a restart.
+
 
 ## 2026-10-26 — Replace small grips with full-length resize borders
 - Phase: 6.1 — Goal: Discoverable pane resizing

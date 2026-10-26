@@ -12260,13 +12260,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
 
         if (left_panel_w > 0) {
-            batcher.quad(.{ .x = left_panel_w - 4, .y = tabs_top, .w = 8, .h = @max(0, panel_bottom - terminal_h - tabs_top) }, tree_style.connection_border);
+            batcher.quad(.{ .x = left_panel_w - 8, .y = tabs_top, .w = 16, .h = @max(0, panel_bottom - terminal_h - tabs_top) }, tree_style.border);
         }
         if (right_panel_w > 0) {
-            batcher.quad(.{ .x = viewport_w - right_panel_w - 4, .y = panel_top, .w = 8, .h = @max(0, panel_bottom - terminal_h - panel_top) }, tree_style.connection_border);
+            batcher.quad(.{ .x = viewport_w - right_panel_w - 8, .y = panel_top, .w = 16, .h = @max(0, panel_bottom - terminal_h - panel_top) }, tree_style.border);
         }
         if (terminal.isVisible()) {
-            batcher.quad(.{ .x = 0, .y = panel_bottom - terminal_h - 4, .w = viewport_w, .h = 8 }, tree_style.connection_border);
+            batcher.quad(.{ .x = 0, .y = panel_bottom - terminal_h - 8, .w = viewport_w, .h = 16 }, tree_style.border);
         }
 
         // Terminal rendering temporarily uses its own text metrics. Restore
