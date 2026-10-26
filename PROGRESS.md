@@ -1,8 +1,8 @@
 # PROGRESS — nitro work log
 
 ## Current Status
-- **Visible resize grips installed (2026-10-26):** centered bars mark Explorer's
-  right edge, the terminal's top edge and the AI pane's left edge. The existing
+- **Wide resize borders installed (2026-10-26):** full-length eight-pixel bars mark
+  Explorer's right edge, the terminal's top edge and the AI pane's left edge. The existing
   28-drawable-pixel hit buffer remains active along each whole divider.
   Linux fast build, actual Vulkan captures and off-center/release drag checks
   pass; installed under `~/.local`. Restart existing Nitro windows.
@@ -1336,6 +1336,14 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-26 — Replace small grips with full-length resize borders
+- Phase: 6.1 — Goal: Discoverable pane resizing
+- Did: replace the three small centered grips with full-length, eight-drawable-pixel-wide blue-grey borders, as clarified by the user. Preserve the 28px invisible drag buffer and all input/layout behavior. Use three solid quads instead of rounded grip strips.
+- Changed/deleted: `src/editor/run.zig`, `AGENTS.md`, `EXTENDING.md`, `GOAL.md`, `PROGRESS.md`. No dependencies, settings or tests added.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false` succeeds. `SDL_VIDEO_DRIVER=offscreen ./zig-out/bin/nitro run --no-session --no-ui-state --window 1000x800 --frames 240 --script 'M-m|wait:30|click:600,300|C-l|wait:30' --capture /tmp/nitro-wide-dividers.png` succeeds; inspected all three full-length borders in the actual Vulkan capture. Frame p50/p99 0.68/2.27ms; four startup inputs give p99 35.52ms, not steady-input or photon evidence.
+- Notes/deviations: visual-only correction to the preceding session; prior buffered-drag checks still cover the unchanged input code. No full-suite or Windows rendering run. User installation uses the existing installer; restart running editors to load the change.
+
 
 ## 2026-10-26 — Make pane resize dividers discoverable
 - Phase: 6.1 — Goal: Visible resize affordances for Explorer, terminal and AI panes

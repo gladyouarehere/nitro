@@ -31,7 +31,7 @@ editor.settings.text_sharpen = 0.4  -- 0..1; --text-sharpen on the command line 
 ```
 
 Drag Explorer's right edge, the terminal's top edge, or the AI pane's left edge
-to resize that surface. A centered grip bar marks each edge; the invisible drag
+to resize that surface. An eight-pixel-wide border marks the full edge; the invisible drag
 target extends 28 drawable pixels to either side, so an off-center press still
 works anywhere along the divider. Dragging preserves keyboard focus and text selection;
 terminal and AI sizes are bounded to leave document space. The AI divider also
