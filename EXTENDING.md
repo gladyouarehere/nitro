@@ -38,6 +38,18 @@ terminal and AI sizes are bounded to leave document space. The AI divider also
 works while its prompt is open. Smaller windows temporarily clamp the displayed
 size; growing the window restores the requested size.
 
+Explorer shows one selection highlight: its keyboard/pointer selection while Explorer
+has focus, otherwise the active document's file. Hover uses a quieter background;
+the modified-file dot still tracks the open document independently.
+
+M-f toggles fullscreen for the focused editor or terminal pane. Press it again to
+restore the workspace's previous surfaces and sizes. A fullscreen terminal keeps
+the same shell and tab; M-f is an editor shortcut, not shell forward-word.
+LSP explanations are prefixed `LSP:` and right-aligned inside the document pane,
+including with Explorer or AI open. They never cover source text; narrow panes
+truncate the explanation or hide it when no useful space remains. Unregistered
+file types do not start a language server or inherit another file's diagnostics.
+
 Interactive sessions automatically remember each workspace's pane font zoom,
 shared chrome zoom, Explorer width/visibility, terminal height, AI pane width,
 selected workspace and modal-mode toggle in `~/.config/nitro/ui.json` (`$XDG_CONFIG_HOME/nitro/ui.json`, or

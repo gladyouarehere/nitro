@@ -290,7 +290,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 
 - [x] Persistent split-pane layout: vertical/horizontal splits, directional focus
       (`M-hjkl`), directional swaps (`M-HJKL`), fullscreen (`M-f`), close/reopen,
-      and bounded undo/redo of layout state (2026-09-09)
+      and bounded undo/redo of layout state (2026-09-09; focused editor/terminal
+      fullscreen presentation and exact surface restoration verified 2026-10-26)
 - [x] VS Code-style file tree model and sidebar toggle (`M-e`), with bounded
       worker-fed scans, deterministic sorting, click expansion, selection, file
       open integration, parent/forward directory history, and icon-only creation
@@ -399,11 +400,13 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       drawing (2026-10-07)
 - [x] Quiet right-side diagnostic explanations: error-first, first-line,
       UTF-8-safe clipping; accepted same-version publications refresh owned
-      snapshots, stale/foreign publications are rejected (2026-10-07)
+      snapshots, stale/foreign publications are rejected (2026-10-07;
+      buffer-owned snapshots, explicit LSP attribution and pane-right alignment 2026-10-26)
 - [x] Unambiguous surface focus and full-height sidebar: opening a file hands
       input to the document, only the keyboard-owning surface draws a caret or
       focus frame, and the file tree rises alongside the buffer tabs instead of
-      reserving a decorative cap (2026-09-14)
+      reserving a decorative cap (2026-09-14; single focus-aware Explorer
+      selection highlight verified 2026-10-26)
 - [x] Editor-first startup keyboard focus across launch paths, overriding restored
       focus with AI/terminal/Explorer fallback while preserving interactive workspace
       focus restoration (2026-10-22).

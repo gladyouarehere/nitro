@@ -360,6 +360,10 @@ messages use their first line and truncate safely, or disappear when insufficien
 space remains, without covering code or evaluator results. Accepted same-version
 publications refresh both underlines and explanations. Diagnostics are hidden while
 the document changes and appear after about 650ms of typing silence.
+Diagnostic explanation ownership follows the active buffer slot as well as its
+generation; switching to an unknown/empty file clears the previous LSP snapshot.
+Server explanations use an explicit `LSP:` prefix and align to the actual document
+right edge, excluding the visible AI pane, while preserving source clearance.
 Status toasts are reserved for editor actions and failures: a banner at the top
 right under the buffer tabs, fading after about three seconds. Drag-selecting
 text copies the selection; the copy glyph copies the complete message and turns
@@ -397,6 +401,9 @@ Multiple Nitro processes may open the same file writable. Saves acquire a short-
 per-file lock only for the atomic WAL/checkpoint; a concurrent save reports a
 non-modal conflict without discarding local text. External saves are adopted
 automatically within the file-follow interval, with one undo step and no prompt.
+Explorer selection precedence: only one row gets the selected fill/accent. When Explorer
+owns keyboard focus it is the selected node; otherwise it is the active document's file.
+Hover stays visually quieter and the active document's modified dot is independent.
 The Meta-e file tree reserves its sidebar width from the document viewport, so text, carets, selection geometry, and mouse hit testing begin to its right. The slate sidebar has an Explorer heading and shortcut keycap, raised SSH/Docker connection tiles with terminal/container marks, conventional back/forward arrows followed by inset page-plus/folder-plus creation controls, then the current project name. Its roomier rows use analytic disclosure triangles, blue folders, restrained file-type colors, indentation guides, and rounded hover/selection backgrounds. Icons and indentation scale with the sidebar font. The active file is highlighted and shows a dot when modified; long names end in an ellipsis. Clicking a directory expands/collapses it, double-clicking its name/icon opens it, and single-clicking a file opens one replaceable preview. The preview is pinned into the buffer list only by double-clicking it or by the first edit; clicking another file first replaces it. Disclosure-triangle clicks always toggle. A dedicated lazy worker reads only the root and expanded directories, including empty folders, then swaps the complete root and rows together; failed navigation retains the previous tree and reports an error. Expansion and visibility participate in idle redraw detection. The footer reports visible items (including directories). The connection prompt replaces the sidebar action row; opening a tile preloads the latest target for that kind, and Ctrl-P/Ctrl-N cycle separate in-session SSH or Docker histories. Creation controls open the centered filename prompt with Ctrl+A/B/D/E/F readline editing. The sidebar auto-sizes within 280–480 drawable pixels and remains manually resizable per workspace; M-q also creates a missing filename and opens it with document focus, ready to type. Only the current keyboard owner presents focus chrome: the tree receives a theme-blue outline, while the document caret, secondary carets, IME target, and completion panel are absent whenever another surface owns input.
 Files created through the sidebar, M-x `create file`, or a nonmatching M-q query
 open as pinned buffers immediately. Switching to Scratch or another file retains
@@ -417,12 +424,17 @@ through the visited-buffer history. Meta+1…9 switches editor workspaces. A wor
 current pane tree; later switches restore its own split geometry, focused pane,
 fullscreen state, layout undo history, file-tree presentation, selected terminal
 tab, terminal visibility/focus, and pane-local font scales. Pane mutations never cross workspace slots.
+M-f is always Nitro's focused editor/terminal fullscreen toggle, including while a
+terminal owns input; it is not forwarded as shell Meta-f. Fullscreen hides other
+surfaces without changing their saved visibility or sizes; a second M-f restores them.
+The terminal retains its shell/tab. Fullscreen remains workspace-owned through the
+existing pane tree; no separate visibility snapshot is persisted.
 `M-x switch workspace` opens the same nine-slot selector. Ctrl+T creates a terminal
 tab; terminal and clean-buffer closing remains available from M-x. M-m opens
 the detected `$SHELL` on Linux (falling back through installed shells) or a ConPTY-backed
 system PowerShell on Windows (falling back to `cmd.exe`), focuses its terminal pane,
 and draws a terminal caret there. Meta+Q, M-x, and Meta-e are Nitro
-commands; shell line editing chords Ctrl+A/B/D/E/F and Meta+B/D/F/Backspace are
+commands; shell line editing chords Ctrl+A/B/D/E/F and Meta+B/D/Backspace are
 forwarded to the focused terminal, while workspace switching, pane focus, and
 history in the fuzzy picker before starting the command in a bash terminal;
 M-u runs `run-last-shell-cmd` immediately. In the M-U history picker, Enter or

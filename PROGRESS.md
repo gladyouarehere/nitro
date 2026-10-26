@@ -1,6 +1,15 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Explorer, diagnostics and pane fullscreen repaired (2026-10-26):**
+  Explorer uses one focus-aware selection highlight. LSP notes identify their
+  source and align inside the actual document pane; switching files clears
+  foreign diagnostic snapshots, including empty unknown `.ci` files. M-f toggles
+  focused editor/terminal fullscreen and restores configured surfaces/sizes.
+  Linux fast build, 665/695 tests (30 skips), installer checks/five launcher tests,
+  Windows x64 fast cross-build and real offscreen Vulkan/clangd smokes pass.
+  Installed under `~/.local`; restart existing Nitro windows.
+
 - **Theme-matched resize borders installed (2026-10-26):** full-length 16-pixel dark-slate bars mark
   Explorer's right edge, the terminal's top edge and the AI pane's left edge. The existing
   28-drawable-pixel hit buffer remains active along each whole divider.
@@ -1336,6 +1345,22 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-26 — Repair Explorer selection, diagnostic ownership and pane fullscreen
+- Phase: 6.1 — Goal: Correct surface focus, language diagnostic presentation and fullscreen toggling
+- Did: choose a single selected Explorer row: selected node while the tree owns keyboard focus, active file otherwise. Keep hover quieter and the active document's modified dot independent. Fix both selected background and accent together, rather than clearing keyboard selection.
+- Did: trace `.ci` error to stale diagnostic snapshots, not extension matching: `.ci` correctly starts no server, but cached spans survived a buffer switch with `diag_gen=0`, matching an empty buffer's generation. Track stable buffer-slot ownership and centrally free foreign/no-owner snapshots; stop response draining after definition navigation can retire a client. Keep explicitly registered custom languages supported.
+- Did: prefix real server notes with `LSP:`, right-align measured/clipped text within the actual document pane, exclude visible AI width and notebook output bounds, preserve source clearance and UTF-8 ellipsis. Parser-only syntax diagnostics remain underline-only.
+- Did: make M-f an always-global focused editor/terminal fullscreen toggle, no longer shell Meta-f. Reuse workspace-owned PaneTree fullscreen; project tree/AI/terminal visibility without mutating saved flags or dimensions. Terminal fullscreen retains its tab/shell and fills the content area with an opaque background; second toggle restores the configured presentation. Fullscreen resize gestures cannot overwrite saved sizes.
+- Changed/deleted: modified `src/editor/run.zig`, `src/editor/extensions.zig`, `AGENTS.md`, `EXTENDING.md`, `GOAL.md`, `PROGRESS.md`; no files/dependencies/settings added. Added meaningful regressions for unknown/custom language matching, C → empty unknown → C diagnostic ownership, pane-relative diagnostic clipping/alignment and fullscreen restoration/workspace ownership/retained shell input. Removed obsolete terminal Meta-f override. User `BUGS/` untouched.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false` succeeds; `zig build test -Dsystem-install=false --summary all` — 665/695 pass, 30 skip, installer checks and five launcher tests pass. `zig build -Dtarget=x86_64-windows -Doptimize=fast -Dsystem-install=false --prefix /tmp/nitro-surfaces-windows` succeeds. Initial integration corrected removed Zig string-repeat syntax, a test-local shadowing declaration and a one-slot preference fixture that needed all nine workspaces. Final cross-build ran separately after the combined command exceeded its aggregate deadline.
+- Verified: Python Eval launches actual `run --no-session --no-ui-state --window 1000x800 --frames 220 --script SCRIPT --capture PATH` with `SDL_VIDEO_DRIVER=offscreen`, isolated config and a disposable workspace. `wait:40|click:80,268|wait:30` selects/expands `main` while README remains open; appending `click:600,300` returns the single highlight to README. FFmpeg RGB assertions find exactly one selected band, with separate keyboard-down and hover checks; inspected actual captures.
+- Verified: real clangd on `int x = absent;` produces one labelled right-aligned note; opening empty `sdkconfig.ci` via `wait:2500|M-q|type:sdkconfig.ci|enter|wait:1000` clears all red diagnostic pixels and reports no spans. Switching back to C restores its diagnostics; direct `.ci` startup has none. Inspected 900/1200px windowed, 1500px AI-pane and editor-fullscreen captures, including truncation and source clearance.
+- Verified: real M-f editor/terminal fullscreen and restore captures, with `M-m|wait:40|M-f|type:printf FINAL_SHELL|enter|wait:60` proving the same live shell accepts input fullscreen. Opaque terminal pixels cover hidden editor chrome; restoration shows Explorer and terminal in their prior regions. Resized terminal to 284px, toggled both targets, typed/saved `FULLSCREEN_EDIT` in the document and asserted the UI profile still stores 284px and visible Explorer. Deterministic tests cover workspace independence/persisted configuration.
+- Verified: three 500-frame offscreen typing runs per binary (`--type` = `i` plus 160 `x` characters), 120 samples each: original input-process→submit p99 4.50/4.68/4.39ms, final 1.26/1.61/1.92ms; frame p99 original 4.58/0.89/0.94ms, final 2.30/1.84/1.49ms. Runs were not interleaved and host load varied, so no improvement claim. No new per-frame persistent allocation; photons unmeasured. Terminal startup/AI-open smokes still exceed 5ms during existing process-start work and are not steady-input evidence.
+- Verified: `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds. Installed launcher executes a terminal command fullscreen and restores the `.ci` workspace without stray diagnostics.
+- Notes/deviations: delivered all three user requests together because they touch shared focus/surface geometry. No live native-compositor/physical-keyboard or Windows runtime check; actual offscreen GPU surfaces and real Linux clangd/shell exercised. Captures/logs remain under `/tmp/nitro-tree-highlight-x2blwsl3`; no throwaway scripts in the repository. Existing user processes were not restarted.
+
 
 ## 2026-10-26 — Thicken resize borders and match the existing theme
 - Phase: 6.1 — Goal: Pane resize affordance styling

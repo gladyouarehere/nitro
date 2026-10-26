@@ -314,6 +314,20 @@ test "C and C++ filename policy preserves case distinction and modules" {
     try std.testing.expectEqualStrings("/fonts/custom.ttf", runtime.font_path.?);
 }
 
+test "unknown extensions stay unregistered unless a language explicitly claims them" {
+    var runtime = try Runtime.initWithConfig(std.testing.allocator, false);
+    defer runtime.deinit();
+    for ([_][]const u8{ "sdkconfig.ci", "sdkconfig", "main.ci", "main.c.bak", "" }) |path| {
+        try std.testing.expect(runtime.language(path) == null);
+    }
+    try runtime.evaluate("editor.language('config', {extensions={'.ci'}, server={'config-lsp', '--stdio'}})");
+    try runtime.catalog();
+    const language_config = runtime.language("sdkconfig.ci").?;
+    try std.testing.expectEqualStrings("config", language_config.name);
+    try std.testing.expectEqualStrings("config-lsp", language_config.server[0]);
+    try std.testing.expectEqualStrings("c", runtime.language("main.c").?.name);
+}
+
 test "extension command edits through undo and errors leave the document intact" {
     const a = std.testing.allocator;
     var runtime = try Runtime.initWithConfig(a, false);

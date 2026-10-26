@@ -729,6 +729,13 @@ fn diagnosticNoteOnLine(spans: []const DiagSpan, line_start: usize, line_len: us
     return result;
 }
 
+fn diagnosticNoteBounds(document_right: f32, source_right: f32, em: f32) ?struct { left: f32, right: f32 } {
+    const right = document_right - 16;
+    const left = @max(source_right + 2 * em, right - 40 * em);
+    if (right - left < 8 * em) return null;
+    return .{ .left = left, .right = right };
+}
+
 fn diagnosticSnapshotChanged(publication_version: ?i64, document_version: i64, cached_version: i64, revision: u64, cached_revision: u64) bool {
     const accepted_version = publication_version orelse document_version;
     return accepted_version == document_version and
@@ -3003,6 +3010,43 @@ fn drawTreeLabel(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: 
     const written = try drawText(arena, batcher, font, if (truncated) label[0..prefix] else label, x, top + baseline, color);
     if (truncated) _ = try drawText(arena, batcher, font, "…", x + written, top + baseline, color);
 }
+
+fn drawLspDiagnosticNote(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: *outline_mod.Font, message: []const u8, left: f32, right: f32, top: f32, height: f32, baseline: f32, color: [4]u8) !void {
+    const attribution_width = try shape.runWidth(font, &.{ 'L', 'S', 'P', ':', ' ' }, &.{});
+    const available = right - left - attribution_width;
+    const ellipsis_width = (try font.glyph('…')).advance;
+    if (available < ellipsis_width) return;
+    const first_end = std.mem.indexOfAny(u8, message, "\r\n") orelse message.len;
+    const label = message[0..first_end];
+    const view = try std.unicode.Utf8View.init(label);
+    var it = view.iterator();
+    var column: usize = 0;
+    var width: f32 = 0;
+    var prefix: usize = 0;
+    var prefix_width: f32 = 0;
+    var truncated = false;
+    while (it.nextCodepoint()) |cp| {
+        width += (try shape.nextGlyph(font, cp, &column)).advance;
+        if (width <= available - ellipsis_width) {
+            prefix = it.i;
+            prefix_width = width;
+        }
+        if (width > available) {
+            truncated = true;
+            break;
+        }
+    }
+    const shown_width = if (truncated) prefix_width + ellipsis_width else width;
+    const x = right - attribution_width - shown_width;
+    const parent = batcher.activeScissor();
+    const clip_top = @max(top, parent.y);
+    const clip_left = @max(left, parent.x);
+    batcher.pushScissor(.{ .x = clip_left, .y = clip_top, .w = @max(0, @min(right, parent.x + parent.w) - clip_left), .h = @max(0, @min(top + height, parent.y + parent.h) - clip_top) });
+    defer batcher.popScissor();
+    _ = try drawText(arena, batcher, font, "LSP: ", x, top + baseline, color);
+    const written = try drawText(arena, batcher, font, if (truncated) label[0..prefix] else label, x + attribution_width, top + baseline, color);
+    if (truncated) _ = try drawText(arena, batcher, font, "…", x + attribution_width + written, top + baseline, color);
+}
 /// Shorten long file paths in the middle: keep the filename visible while
 /// the directory prefix ends in an ellipsis. Draw within the row scissor.
 fn drawPickerPath(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: *outline_mod.Font, path: []const u8, x: f32, top: f32, right: f32, height: f32, baseline: f32, color: [4]u8) !void {
@@ -3690,6 +3734,24 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
 
 fn releaseLanguageServer(request: OpenRequest, client: *lsp_mod.client.Client) !void {
     if (request.lsp_lifecycle) |lifecycle| try lifecycle.retire(client) else deinitClient(client, request.allocator);
+}
+
+fn clearForeignDiagnosticSnapshot(
+    allocator: std.mem.Allocator,
+    active_slot: usize,
+    lsp_active: bool,
+    owner_slot: *usize,
+    spans: *[]DiagSpan,
+    snapshot_version: *i64,
+    snapshot_revision: *u64,
+) void {
+    // Buffer generations are local: an empty new file can also be generation zero.
+    if (owner_slot.* == active_slot and lsp_active) return;
+    freeDiagnosticSpans(allocator, spans.*);
+    spans.* = &.{};
+    owner_slot.* = active_slot;
+    snapshot_version.* = -1;
+    snapshot_revision.* = 0;
 }
 
 /// Kills the active buffer: activates the oldest parked buffer, then destroys
@@ -4605,13 +4667,27 @@ fn focusStartup(pane_tree: *panes_mod.PaneTree, terminal: *terminal_mod.Terminal
     return pane_tree.activeKind();
 }
 
+// Fullscreen projects the owned surfaces without changing saved visibility or sizes.
+fn treeShown(pane_tree: *const panes_mod.PaneTree, tree: *const file_tree_mod.FileTree) bool {
+    return !pane_tree.isFullscreen() and tree.isVisible();
+}
+
+fn terminalShown(pane_tree: *const panes_mod.PaneTree, terminal: *const terminal_mod.Terminal) bool {
+    return terminal.isVisible() and (!pane_tree.isFullscreen() or terminal.focused);
+}
+
+fn chatShown(pane_tree: *const panes_mod.PaneTree, saved_visible: bool, agent_visible: bool) bool {
+    return !pane_tree.isFullscreen() and (saved_visible or agent_visible);
+}
+
 // Keep saved sizes usable in smaller windows without losing the requested size.
 fn fitPanelSize(requested: f32, minimum: f32, available: f32, reserve: f32) f32 {
     const maximum = @max(0, available - reserve);
     return std.math.clamp(requested, @min(minimum, maximum), maximum);
 }
 
-fn terminalHeight(slot: *const WorkspaceChrome, size: [2]u32, chrome_px: u32, metrics: bool) f32 {
+fn terminalHeight(slot: *const WorkspaceChrome, pane_tree: *const panes_mod.PaneTree, terminal: *const terminal_mod.Terminal, size: [2]u32, chrome_px: u32, metrics: bool) f32 {
+    if (pane_tree.isFullscreen()) return if (terminalShown(pane_tree, terminal)) @max(0, statusBarTopPx(size[1], chrome_px) - sidebarTopPx(chrome_px, metrics)) else 0;
     return fitPanelSize(slot.terminal_height_px, 96, statusBarTopPx(size[1], chrome_px) - documentTopPx(chrome_px, metrics, false), 96);
 }
 
@@ -4975,6 +5051,7 @@ fn terminalGlobalEvent(event: harness_mod.InputEvent) bool {
 fn terminalGlobalEventKeepsFocus(event: harness_mod.InputEvent) bool {
     return switch (event) {
         .workspace_switch,
+        .pane_fullscreen,
         .font_increase,
         .font_decrease,
         .font_reset,
@@ -4982,16 +5059,6 @@ fn terminalGlobalEventKeepsFocus(event: harness_mod.InputEvent) bool {
         .font_decrease_all,
         .font_reset_all,
         => true,
-        else => false,
-    };
-}
-
-/// A few editor chords have useful shell meanings. They keep their editor
-/// mapping outside a terminal, but a focused PTY gets the corresponding Meta
-/// byte sequence instead.
-fn terminalEventOverridesGlobal(event: harness_mod.InputEvent) bool {
-    return switch (event) {
-        .pane_fullscreen => true, // M-f: readline forward-word
         else => false,
     };
 }
@@ -6024,6 +6091,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var lsp_snapshot_revision: u64 = 0;
     var diag_spans: []DiagSpan = &.{};
     var diag_gen: u64 = 0;
+    var diag_slot: usize = active_tab_slot;
     var lsp_diag_frames: u64 = 0;
     var lsp_completion_requests: u64 = 0;
     var lsp_completion_responses: u64 = 0;
@@ -6393,13 +6461,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (event == .terminal_control and event.terminal_control == 3 and !terminal.focused)
                 event = .clipboard_copy;
             const event_size = platform.pixelSize();
-            terminal_height_px = terminalHeight(&workspace_slots[active_workspace], event_size, chrome_layout_font_px, metrics_shown);
-            chat_width_px = chatWidth(&workspace_slots[active_workspace], event_size[0], if (file_tree.isVisible()) file_tree_width_px else 0);
+            terminal_height_px = terminalHeight(&workspace_slots[active_workspace], pane_tree, &terminal, event_size, chrome_layout_font_px, metrics_shown);
+            chat_width_px = chatWidth(&workspace_slots[active_workspace], event_size[0], if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
             if (event == .notebook_run_cell or event == .notebook_run_advance) {
                 const python_document = open_path != null and isPythonPath(open_path.?) and documentFocused(.{
                     .pane_kind = pane_tree.activeKind(),
                     .terminal = terminal.focused,
-                    .tree_visible = file_tree.isVisible(),
+                    .tree_visible = treeShown(pane_tree, &file_tree),
                     .tree = file_tree.focused,
                     .find = find.isOpen(),
                     .agent_prompt = agent_prompt_open,
@@ -6417,7 +6485,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     (!modal.enabled or modal.mode == .insert) and documentFocused(.{
                     .pane_kind = pane_tree.activeKind(),
                     .terminal = terminal.focused,
-                    .tree_visible = file_tree.isVisible(),
+                    .tree_visible = treeShown(pane_tree, &file_tree),
                     .tree = file_tree.focused,
                     .picker = picker.open,
                     .find = find.isOpen(),
@@ -6514,14 +6582,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
             if (event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_RIGHT) {
                 tree_context.close();
-                if (file_tree.isVisible() and !picker.open and !close_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null and !agent_prompt_open) {
+                if (treeShown(pane_tree, &file_tree) and !picker.open and !close_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null and !agent_prompt_open) {
                     const scale = windowScale(&platform);
                     const px = event.mouse_button_down.x * scale;
                     const py = event.mouse_button_down.y * scale;
                     const size = platform.pixelSize();
                     const tree_font = paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px);
                     const row_h = tree_style.rowHeight(tree_font);
-                    const list = treeListRect(size, chrome_layout_font_px, metrics_shown, if (terminal.isVisible()) terminal_height_px else 0, file_tree_width_px, tree_font);
+                    const list = treeListRect(size, chrome_layout_font_px, metrics_shown, if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0, file_tree_width_px, tree_font);
                     if (pointInRect(px, py, list)) {
                         const row: usize = @intFromFloat(@max(0, @floor((py - list.y + workspace_slots[active_workspace].tree_scroll.spring.value) / row_h)));
                         if (file_tree.visibleChildAt(row)) |id| {
@@ -6548,7 +6616,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // Dividers own pointer gestures before terminal/prompt routing.
             // Resizing leaves keyboard focus and the current selection alone.
             if ((event == .mouse_button_down or event == .mouse_motion) and
-                !picker.open and !close_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null)
+                !pane_tree.isFullscreen() and !picker.open and !close_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null)
             {
                 const size = event_size;
                 const width: f32 = @floatFromInt(size[0]);
@@ -6605,14 +6673,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const size = platform.pixelSize();
                 const viewport_w_now: f32 = @floatFromInt(size[0]);
                 const bottom = statusBarTopPx(size[1], chrome_layout_font_px);
-                const terminal_height: f32 = if (terminal.isVisible()) terminal_height_px else 0;
+                const terminal_height: f32 = if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0;
                 const top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
-                const doc_left = content_left_px + (if (file_tree.isVisible()) file_tree_width_px else 0);
-                const chat_visible = workspace_slots[active_workspace].chat_visible or (agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing()));
+                const doc_left = content_left_px + (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
+                const chat_visible = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible, agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing()));
                 var viewports = surface_scroll.Viewports{
                     .document = .{ .x = doc_left, .y = top, .w = @max(0, viewport_w_now - doc_left), .h = @max(0, bottom - terminal_height - top) },
-                    .tree = if (file_tree.isVisible()) .{ .x = 0, .y = sidebarTopPx(chrome_layout_font_px, metrics_shown), .w = file_tree_width_px, .h = @max(0, bottom - terminal_height - sidebarTopPx(chrome_layout_font_px, metrics_shown)) } else null,
-                    .terminal = if (terminal.isVisible()) .{ .x = 0, .y = bottom - terminal_height, .w = viewport_w_now, .h = terminal_height } else null,
+                    .tree = if (treeShown(pane_tree, &file_tree)) .{ .x = 0, .y = sidebarTopPx(chrome_layout_font_px, metrics_shown), .w = file_tree_width_px, .h = @max(0, bottom - terminal_height - sidebarTopPx(chrome_layout_font_px, metrics_shown)) } else null,
+                    .terminal = if (terminalShown(pane_tree, &terminal)) .{ .x = 0, .y = bottom - terminal_height, .w = viewport_w_now, .h = terminal_height } else null,
                     .chat = if (chat_visible) .{ .x = viewport_w_now - chat_width_px, .y = top, .w = chat_width_px, .h = @max(0, bottom - terminal_height - top) } else null,
                 };
                 if (picker.open) {
@@ -7266,7 +7334,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             const py = mouse.y * scale;
                             const px_size_now = platform.pixelSize();
                             const doc_left = content_left_px +
-                                (if (file_tree.isVisible()) file_tree_width_px else 0);
+                                (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                             const viewport_w_now: f32 = @floatFromInt(px_size_now[0]);
                             const panel = pickerPanelRect(viewport_w_now, doc_left, chrome_layout_font_px, contentTopPxShown(chrome_layout_font_px, metrics_shown), picker.window().count);
                             if (px >= panel.x and px <= panel.x + panel.w and py >= panel.y and py <= panel.y + panel.h) {
@@ -7287,7 +7355,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const px_size_now = platform.pixelSize();
                         const viewport_w_now: f32 = @floatFromInt(px_size_now[0]);
                         const doc_left = content_left_px +
-                            (if (file_tree.isVisible()) file_tree_width_px else 0);
+                            (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                         const panel = pickerPanelRect(viewport_w_now, doc_left, chrome_layout_font_px, contentTopPxShown(chrome_layout_font_px, metrics_shown), picker.window().count);
                         if (px >= panel.x and px <= panel.x + panel.w and py >= panel.y and py <= panel.y + panel.h) {
                             picker.hovered = if (pickerRowAt(panel, chrome_layout_font_px, py)) |row|
@@ -7388,8 +7456,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 continue;
             }
             if (terminal.focused and terminalGlobalEvent(event) and
-                !terminalGlobalEventKeepsFocus(event) and
-                !terminalEventOverridesGlobal(event))
+                !terminalGlobalEventKeepsFocus(event))
             {
                 terminal.focused = false;
             }
@@ -7483,9 +7550,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .scheme_describe => terminal.enqueueInputActive("\x1bd") catch {
                         status_message = "terminal input unavailable";
                     },
-                    .pane_fullscreen => terminal.enqueueInputActive("\x1bf") catch {
-                        status_message = "terminal input unavailable";
-                    },
                     // Alt+Backspace is hunk rejection in the editor, but a
                     // focused terminal needs backward-word erase. Send the
                     // readline control directly: this is understood by bash,
@@ -7501,7 +7565,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
             // A visible, focused file tree owns navigation and editing keys.
             // The document must not keep receiving text behind the sidebar.
-            if (file_tree.isVisible() and file_tree.focused) {
+            if (treeShown(pane_tree, &file_tree) and file_tree.focused) {
                 switch (event) {
                     .cursor_up => {
                         _ = file_tree.handleKey(.up);
@@ -8122,10 +8186,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     if (!terminal.focused and !picker.open and lsp_completion.visible()) {
                         const current_px = platform.pixelSize();
                         const completion_content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else content_left_px +
-                            (if (file_tree.isVisible()) file_tree_width_px else 0);
+                            (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                         const completion_content_top = if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else documentTopPx(chrome_layout_font_px, metrics_shown, false);
                         const completion_content_bottom = statusBarTopPx(current_px[1], chrome_layout_font_px) -
-                            if (terminal.isVisible()) terminal_height_px else 0;
+                            if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0;
                         const completion_font_px = paneLayoutFontPx(
                             &workspace_slots[active_workspace],
                             .editor,
@@ -8161,7 +8225,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     lsp_completion_request_id = 0;
                     lsp_completion_suppress_generation = h.editor().history.generation();
                     const terminal_top = statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px) - terminal_height_px;
-                    if (terminal.isVisible() and py >= terminal_top and
+                    if (terminalShown(pane_tree, &terminal) and py >= terminal_top and
                         py < statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px))
                     {
                         terminal.focused = true;
@@ -8177,14 +8241,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         ghost.visible() or staging.live().len != 0) continue;
                     const tree_top = sidebarTopPx(chrome_layout_font_px, metrics_shown);
                     const document_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
-                    const tabs_doc_left = content_left_px + (if (file_tree.isVisible()) file_tree_width_px else 0);
+                    const tabs_doc_left = content_left_px + (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                     if (!notebook_mod.isNotebook(open_path)) if (notebook_result) |*result| {
                         if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == h.editor().history.generation() and
                             (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
                         {
                             const size = platform.pixelSize();
-                            const chat_shown = agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing());
-                            const rect = notebookOutputRect(@as(f32, @floatFromInt(size[0])) - if (chat_shown) chat_width_px else 0, tabs_doc_left, document_top, @max(0, statusBarTopPx(size[1], chrome_layout_font_px) - document_top - if (terminal.isVisible()) terminal_height_px else 0));
+                            const chat_shown = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible, agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing()));
+                            const rect = notebookOutputRect(@as(f32, @floatFromInt(size[0])) - if (chat_shown) chat_width_px else 0, tabs_doc_left, document_top, @max(0, statusBarTopPx(size[1], chrome_layout_font_px) - document_top - if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0));
                             if (pointInRect(px, py, rect)) {
                                 mouse_drag_active = false;
                                 continue;
@@ -8308,7 +8372,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         }
                         continue;
                     }
-                    if (file_tree.isVisible() and px < content_left_px + file_tree_width_px and py >= tree_top) {
+                    if (treeShown(pane_tree, &file_tree) and px < content_left_px + file_tree_width_px and py >= tree_top) {
                         file_tree.focused = true;
                         const tree_top_now = tree_top;
                         const tree_list_bottom = statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px) -
@@ -8385,7 +8449,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const current_px = platform.pixelSize();
                     const current_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
                     const doc_left = content_left_px +
-                        (if (file_tree.isVisible()) file_tree_width_px else 0);
+                        (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                     const current_content_h = contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
                     const native_notebook = notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_mod.isNotebook(open_path);
                     const line = (if (native_notebook) notebook_canvas.lineAt(py, scroll_spring.value) else documentLineAtTop(
@@ -8437,14 +8501,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const list_top = tree_top + tree_style.header_rows * tree_line_height;
                         const list_bottom = tree_bottom - tree_line_height;
                         tree_control_hovered = 0;
-                        if (file_tree.isVisible() and px >= content_left_px and px < content_left_px + file_tree_width_px) {
+                        if (treeShown(pane_tree, &file_tree) and px >= content_left_px and px < content_left_px + file_tree_width_px) {
                             if (py >= tree_top + tree_line_height and py < tree_top + 2 * tree_line_height) {
                                 tree_control_hovered = if (px - content_left_px < file_tree_width_px * 0.5) 1 else 2;
                             } else if (remote_connect_prompt.kind == null and py >= tree_top + 2 * tree_line_height and py < tree_top + 3 * tree_line_height) {
                                 tree_control_hovered = 3 + @as(u8, @intFromFloat((px - content_left_px) / (file_tree_width_px * 0.25)));
                             }
                         }
-                        if (file_tree.isVisible() and px < content_left_px + file_tree_width_px and
+                        if (treeShown(pane_tree, &file_tree) and px < content_left_px + file_tree_width_px and
                             py >= list_top and py < list_bottom)
                         {
                             const row = @as(usize, @intFromFloat(@floor((py - list_top + workspace_slots[active_workspace].tree_scroll.spring.value) / tree_line_height)));
@@ -8459,7 +8523,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const current_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
                     const current_content_h = contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
                     const doc_left = content_left_px +
-                        (if (file_tree.isVisible()) file_tree_width_px else 0);
+                        (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                     const native_notebook = notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_mod.isNotebook(open_path);
                     const line = (if (native_notebook) notebook_canvas.lineAt(py, scroll_spring.value) else documentLineAtTop(
                         py,
@@ -8713,7 +8777,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .buffer_close => {
                     const force = buffer_close_force;
                     buffer_close_force = false;
-                    if (terminal.focused or terminal.visible) {
+                    if (terminal.focused or terminalShown(pane_tree, &terminal)) {
                         if (terminal.activeTabId()) |tab| {
                             terminal.closeTab(tab) catch {
                                 status_message = "cannot close terminal tab";
@@ -9439,10 +9503,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         const notebook_size = platform.pixelSize();
-        terminal_height_px = terminalHeight(&workspace_slots[active_workspace], notebook_size, chrome_layout_font_px, metrics_shown);
-        chat_width_px = chatWidth(&workspace_slots[active_workspace], notebook_size[0], if (file_tree.isVisible()) file_tree_width_px else 0);
-        const notebook_chat_visible = agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing());
-        const notebook_available: f32 = @as(f32, @floatFromInt(notebook_size[0])) - content_left_px - (if (file_tree.isVisible()) file_tree_width_px else 0) - (if (notebook_chat_visible) chat_width_px else 0);
+        terminal_height_px = terminalHeight(&workspace_slots[active_workspace], pane_tree, &terminal, notebook_size, chrome_layout_font_px, metrics_shown);
+        chat_width_px = chatWidth(&workspace_slots[active_workspace], notebook_size[0], if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
+        const notebook_chat_visible = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible, agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing()));
+        const notebook_available: f32 = @as(f32, @floatFromInt(notebook_size[0])) - content_left_px - (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0) - (if (notebook_chat_visible) chat_width_px else 0);
         const notebook_row = lineHeight(layout_font_px);
         const notebook_card_width = @max(1, @min(notebook_available - 2 * @min(notebook_row * 0.8, notebook_available * 0.04), notebook_row * 48));
         const notebook_markdown_width = @max(1, notebook_card_width - notebook_row * 2.5) + 24;
@@ -10109,7 +10173,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const document_kind = document_mod.kind(open_path);
         const document_visual = document_kind == .pdf or
             (document_kind == .markdown and h.editor().markdown_preview);
-        const document_width = @as(f32, @floatFromInt(platform.pixelSize()[0])) - content_left_px - (if (file_tree.isVisible()) file_tree_width_px else 0);
+        const document_width = @as(f32, @floatFromInt(platform.pixelSize()[0])) - content_left_px - (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
         const requested_key = [5]u64{ active_tab_slot, h.editor().history.generation(), h.editor().pdf_page, if (document_kind == .markdown) @as(u32, @bitCast(document_width)) else 0, if (document_kind == .markdown) @as(u32, @bitCast(editor_font_px)) else 0 };
         if (document_key != null and !std.meta.eql(document_key.?, requested_key)) {
             if (document_result) |*result| result.deinit(allocator);
@@ -10159,8 +10223,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const visible_source_lines = notebookVisibleLines(display.lines, open_path, if (notebook_result) |result| result.notebook and result.buffer_id == notebookBufferId(active_tab_slot, open_path) else false);
         const px_size = platform.pixelSize();
         const document_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
-        const document_left = content_left_px + (if (file_tree.isVisible()) file_tree_width_px else 0);
-        const document_h = @max(0, contentHeightAtTopPx(@floatFromInt(px_size[1]), document_top, chrome_layout_font_px) - if (terminal.isVisible()) terminal_height_px else 0);
+        const document_left = content_left_px + (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
+        const document_h = @max(0, contentHeightAtTopPx(@floatFromInt(px_size[1]), document_top, chrome_layout_font_px) - if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0);
         const line_h_px = lineHeight(layout_font_px);
         notebook_canvas.enabled = notebook_mod.isNotebook(open_path) and !edit_controller.active() and !edit_controller.reviewing() and !ghost.visible() and staging.live().len == 0;
         const notebook_cache: ?*const notebook_view_mod.Result = if (notebook_result) |*result| if (result.buffer_id == notebookBufferId(active_tab_slot, open_path)) result else null else null;
@@ -10440,7 +10504,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // clangd sees settled documents, not every keystroke.
         // A dead server (EOF, broken pipe, failed dispatch reply) stops all
         // syncing and polling for the rest of the run — no respawn attempts.
-        if (navigation_mode == .lsp and lsp_client != null) {
+        if (navigation_mode == .lsp and lsp_client != null) lsp_sync: {
             const c = lsp_client.?;
             if (!c.server_alive) {
                 // Say it once, on the transition. The server's own stderr is
@@ -10459,7 +10523,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const completion_owned = !document_visual and (!modal.enabled or modal.mode == .insert) and documentFocused(.{
                     .pane_kind = pane_tree.activeKind(),
                     .terminal = terminal.focused,
-                    .tree_visible = file_tree.isVisible(),
+                    .tree_visible = treeShown(pane_tree, &file_tree),
                     .tree = file_tree.focused,
                     .picker = picker.open,
                     .find = find.isOpen(),
@@ -10740,6 +10804,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 try h.refreshDisplay();
                                 definition_request_id = 0;
                                 status_message = "definition found";
+                                // Opening may retire c; never drain the old document again.
+                                if (outcome == .opened) break :lsp_sync;
                             },
                             .failed => status_message = "definition file could not be opened",
                         }
@@ -10791,17 +10857,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         freeDiagnosticSpans(allocator, diag_spans);
                         diag_spans = spans;
                         diag_gen = lsp_synced_gen;
+                        diag_slot = active_tab_slot;
                         lsp_snapshot_version = d.version orelse c.doc_version;
                         lsp_snapshot_revision = c.diagnostics_revision;
                     }
                 }
             } // server_alive
         }
+        clearForeignDiagnosticSnapshot(
+            allocator,
+            active_tab_slot,
+            navigation_mode == .lsp and lsp_client != null,
+            &diag_slot,
+            &diag_spans,
+            &lsp_snapshot_version,
+            &lsp_snapshot_revision,
+        );
 
         const document_has_focus = !document_visual and (!notebook_canvas.enabled or (notebook_canvas.count != 0 and !notebook_canvas.hidden(display.cursor_line))) and documentFocused(.{
             .pane_kind = pane_tree.activeKind(),
             .terminal = terminal.isFocused(),
-            .tree_visible = file_tree.isVisible(),
+            .tree_visible = treeShown(pane_tree, &file_tree),
             .tree = file_tree.focused,
             .picker = picker.open,
             .find = find.isOpen(),
@@ -10810,7 +10886,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .agent_prompt = agent_prompt_open,
             .close_prompt = close_prompt_open,
         });
-        const sidebar_running = file_tree.isVisible() and file_tree.focused and
+        const sidebar_running = treeShown(pane_tree, &file_tree) and file_tree.focused and
             !terminal.isFocused() and !picker.open and !find.isOpen() and
             remote_connect_prompt.kind == null and create_prompt.kind == null and
             !agent_prompt_open and !close_prompt_open;
@@ -10823,7 +10899,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const chat_row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .chat, initial_font_px));
         workspace_slots[active_workspace].chat_scroll.clamp(@as(f32, @floatFromInt(chatRowCount(&agent, chatColumns(paneFontPx(&workspace_slots[active_workspace], .chat, initial_font_px), chat_width_px)))) * chat_row_h, @max(0, content_h_px - if (agent_prompt_open) chat_row_h + 6 else @as(f32, 0)));
         workspace_slots[active_workspace].chat_scroll.step(scroll_animation_dt);
-        if (terminal.isVisible()) if (terminal.activeTab()) |tab| {
+        if (terminalShown(pane_tree, &terminal)) if (terminal.activeTab()) |tab| {
             const row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px));
             tab.scroll.clamp(@as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, @max(0, terminal_height_px - row_h - 12));
             tab.scroll.step(scroll_animation_dt);
@@ -10893,7 +10969,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         while (desktop_launcher.poll()) |ok| {
             status_message = if (ok) "Folder opened" else "Could not open folder — check your file manager or terminal installation";
         }
-        if (!file_tree.isVisible() or picker.open or close_prompt_open or create_prompt.kind != null or remote_connect_prompt.kind != null) tree_context.close();
+        if (!treeShown(pane_tree, &file_tree) or picker.open or close_prompt_open or create_prompt.kind != null or remote_connect_prompt.kind != null) tree_context.close();
         const workspace_snapshot = agent_workspace.snapshot();
         const workspace_selected_sequence = if (workspace_snapshot.selected_entry) |entry| entry.sequence else 0;
         var state_scan_status_buf: [64]u8 = undefined;
@@ -11186,7 +11262,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         font.setPixelHeight(editor_font_px);
-        const notebook_chat_shown = agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or agent_workspace.snapshot().request != null or edit_controller.active() or edit_controller.reviewing());
+        const notebook_chat_shown = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible, agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or workspace_snapshot.request != null or edit_controller.active() or edit_controller.reviewing()));
         const notebook_rect: ?batcher_mod.Rect = if (notebook_canvas.enabled) null else if (notebook_result) |result|
             if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == display.generation and
                 (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
@@ -11438,14 +11514,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const evaluation_on_line = (if (scheme_result) |result| result.line == line_index and result.text.len != 0 else false) or
                         (if (clojure_result) |result| result.line == line_index and result.text.len != 0 else false);
                     if (if (evaluation_on_line) null else diagnosticNoteOnLine(server_spans, line_start, line.len)) |note| {
-                        const right = batcher.activeScissor().x + batcher.activeScissor().w - 16;
+                        const scissor = batcher.activeScissor();
+                        const pane_right = if (notebook_canvas.enabled) content_left + notebook_canvas.textWidth() else if (notebook_rect) |rect| rect.x else @as(f32, @floatFromInt(px_size[0])) - if (notebook_chat_shown) chat_width_px else 0;
+                        const document_right = @min(pane_right, scissor.x + scissor.w);
                         const source_right = content_left + try shape.runWidth(&font, cps, &.{});
                         const em = paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px);
-                        const note_left = @max(source_right + 2 * em, right - 40 * em);
-                        if (right - note_left >= 8 * em) {
-                            const first_end = std.mem.indexOfAny(u8, note.message, "\r\n") orelse note.message.len;
+                        if (diagnosticNoteBounds(document_right, source_right, em)) |bounds| {
                             font.setPixelHeight(em * 0.85);
-                            try drawTreeLabel(arena, &batcher, &font, note.message[0..first_end], note_left, rendered_line_top, right, line_h_px, baselineOffset(layout_font_px), scaledColor(severityColor(note.severity), 0.72));
+                            try drawLspDiagnosticNote(arena, &batcher, &font, note.message, bounds.left, bounds.right, rendered_line_top, line_h_px, baselineOffset(layout_font_px), scaledColor(severityColor(note.severity), 0.72));
                             font.setPixelHeight(em);
                         }
                     }
@@ -11704,7 +11780,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             lsp_completion_visible_frames += 1;
             const viewport_width: f32 = @floatFromInt(px_size[0]);
             const completion_bottom = statusBarTopPx(px_size[1], chrome_layout_font_px) -
-                if (terminal.isVisible()) terminal_height_px else 0;
+                if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0;
             if (completionPanelLayout(
                 viewport_width,
                 content_left,
@@ -11873,17 +11949,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // Surface drawing is intentionally direct Batcher work: the models
         // own state, while the runner owns only these few panel rectangles.
         const viewport_w: f32 = @floatFromInt(px_size[0]);
-        const left_panel_w: f32 = if (file_tree.isVisible()) file_tree_width_px else 0;
-        const workspace_visible = workspace_slots[active_workspace].chat_visible or ((agent_workspace_slot == active_workspace) and (agent_prompt_open or
-            agent.isChat() or
-            agent_prompt_surface == .chat or
-            pane_tree.activeKind() == .chat or
-            workspace_snapshot.request != null or
-            edit_controller.active() or
-            edit_controller.reviewing()));
+        const left_panel_w: f32 = if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0;
+        const workspace_visible = notebook_chat_shown;
         const right_panel_w: f32 = if (workspace_visible) chat_width_px else 0;
         const panel_top = content_top_px;
-        const terminal_h: f32 = if (terminal.isVisible()) terminal_height_px else 0;
+        const terminal_h: f32 = if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0;
         const panel_bottom = statusBarTopPx(px_size[1], chrome_layout_font_px);
         if (left_panel_w > 0) {
             const tree_panel_top = tabs_top;
@@ -12036,13 +12106,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const node = file_tree.node(id).?;
                 const row_top = list_top + @as(f32, @floatFromInt(row)) * tree_line_h_px - tree_offset;
                 if (row_top >= footer_top) break;
-                const selected = file_tree.selectedId() == id;
                 const active_file = if (open_path) |active| std.mem.eql(u8, active, node.path) else false;
+                const selected = if (file_tree.focused) file_tree.selectedId() == id else active_file;
                 const hovered = file_tree.hovered_row == row;
-                if (selected or active_file or hovered) {
-                    tree_style.rounded(&batcher, .{ .x = 8, .y = row_top + 2, .w = left_panel_w - 16, .h = tree_line_h_px - 4 }, if (selected or active_file) tree_style.selected else tree_style.hover);
+                if (selected or hovered) {
+                    tree_style.rounded(&batcher, .{ .x = 8, .y = row_top + 2, .w = left_panel_w - 16, .h = tree_line_h_px - 4 }, if (selected) tree_style.selected else tree_style.hover);
                 }
-                if (selected or active_file) tree_style.rounded(&batcher, .{ .x = 8, .y = row_top + 10, .w = 3, .h = tree_line_h_px - 20 }, tree_style.accent);
+                if (selected) tree_style.rounded(&batcher, .{ .x = 8, .y = row_top + 10, .w = 3, .h = tree_line_h_px - 20 }, tree_style.accent);
                 const depth = file_tree.depth(id);
                 const indent = tree_style.indent(depth, icon_scale);
                 var level: usize = 1;
@@ -12055,7 +12125,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     tree_style.folder(&batcher, indent + 17 * icon_scale, cy, icon_scale, tree_style.accent);
                 } else tree_style.fileIcon(&batcher, path, indent + 17 * icon_scale, cy, icon_scale);
                 const label_right = left_panel_w - (if (active_file and unsaved) @as(f32, 30) else 18);
-                try drawTreeLabel(arena, &batcher, &font, path, indent + 41 * icon_scale, row_top, label_right, tree_line_h_px, label_baseline, if (selected or active_file or node.kind == .directory) cursor_color else text_color);
+                try drawTreeLabel(arena, &batcher, &font, path, indent + 41 * icon_scale, row_top, label_right, tree_line_h_px, label_baseline, if (selected or node.kind == .directory) cursor_color else text_color);
                 if (active_file and unsaved) tree_style.rounded(&batcher, .{ .x = left_panel_w - 23, .y = cy - 3, .w = 6, .h = 6 }, status_modified_color);
             }
             if (file_tree.visibleChildCount() == 0) {
@@ -12179,7 +12249,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
             font.setPixelHeight(editor_font_px);
         }
-        if (terminal.isVisible()) {
+        if (terminalShown(pane_tree, &terminal)) {
             const terminal_font_px = paneFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px);
             const terminal_layout_font_px = paneLayoutFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px);
             font.setPixelHeight(terminal_font_px);
@@ -12189,7 +12259,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .y = y,
                 .w = viewport_w,
                 .h = terminal_h,
-            }, picker_panel_color);
+            }, .{ picker_panel_color[0], picker_panel_color[1], picker_panel_color[2], 255 });
             batcher.quad(.{ .x = 0, .y = y, .w = viewport_w, .h = 1 }, picker_border_color);
             const terminal_line_h = lineHeight(terminal_layout_font_px);
             const hint = "M-m toggle";
@@ -12265,7 +12335,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         if (right_panel_w > 0) {
             batcher.quad(.{ .x = viewport_w - right_panel_w - 8, .y = panel_top, .w = 16, .h = @max(0, panel_bottom - terminal_h - panel_top) }, tree_style.border);
         }
-        if (terminal.isVisible()) {
+        if (terminalShown(pane_tree, &terminal) and !pane_tree.isFullscreen()) {
             batcher.quad(.{ .x = 0, .y = panel_bottom - terminal_h - 8, .w = viewport_w, .h = 16 }, tree_style.border);
         }
 
@@ -13177,6 +13247,91 @@ test "a running server is reused for its own language and replaced otherwise" {
     try testing.expect(!serverServes(&client, runtime.language("other.py").?));
 }
 
+test "unknown startup does not queue a language server" {
+    const a = testing.allocator;
+    var runtime = try extensions_mod.Runtime.initWithConfig(a, false);
+    defer runtime.deinit();
+    var lifecycle: lsp_mod.lifecycle.Lifecycle = .{ .allocator = a };
+    try testing.expect(startLanguageServer(a, testing.io, &runtime, "sdkconfig.ci", ".", null, &lifecycle, null) == null);
+    try testing.expect(!lifecycle.pending);
+    try testing.expectEqual(@as(usize, 0), lifecycle.requests.count());
+}
+
+test "C to empty unknown file and back cannot retain another buffer's diagnostic snapshot" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.c", .data = "int main(void) {}\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sdkconfig.ci", .data = "" });
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &directory);
+    const c_path = try std.fs.path.join(a, &.{ directory[0..len], "main.c" });
+    defer a.free(c_path);
+    const unknown_path = try std.fs.path.join(a, &.{ directory[0..len], "sdkconfig.ci" });
+    defer a.free(unknown_path);
+    var h = harness_mod.Harness.init(a);
+    defer h.deinit();
+    var buffers = buffers_mod.Buffers.init(a);
+    defer buffers.deinit();
+    var syntax = try highlight_mod.Highlighter.create(a, false);
+    defer syntax.destroy();
+    var journal: ?*persistence_mod.Journal = null;
+    defer if (journal) |j| j.destroy();
+    var runtime = try extensions_mod.Runtime.initWithConfig(a, false);
+    defer runtime.deinit();
+    var path: ?[]const u8 = null;
+    var owned: ?[]u8 = null;
+    defer if (owned) |p| a.free(p);
+    var dirty = false;
+    var lsp: ?*lsp_mod.client.Client = null;
+    defer if (lsp) |client| deinitClient(client, a);
+    var language: ?[]const u8 = null;
+    var phase: LspPhase = .initializing;
+    var read_only = false;
+    var stamp: ?persistence_mod.SourceStamp = null;
+    var active_slot: usize = std.math.maxInt(usize);
+    var next_slot: usize = 0;
+    var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = unknown_path, .harness = &h, .highlight = &syntax, .buffers = &buffers, .active_slot = &active_slot, .next_slot = &next_slot, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned };
+    try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+    try testing.expect(lsp == null and language == null);
+    try testing.expectEqual(@as(u64, 0), h.display().generation);
+    const unknown_slot = active_slot;
+    var owner_slot = active_slot;
+    var spans: []DiagSpan = &.{};
+    defer freeDiagnosticSpans(a, spans);
+    var snapshot_version: i64 = -1;
+    var revision: u64 = 0;
+    for (0..2) |_| {
+        // An unspawned initializing client exercises real reuse without installed tooling.
+        const client = try a.create(lsp_mod.client.Client);
+        client.* = try lsp_mod.client.Client.init(a, "file:///placeholder.c", "c");
+        client.command = runtime.language(c_path).?.server;
+        lsp = client;
+        phase = .initializing;
+        request.path = c_path;
+        try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+        try testing.expectEqualStrings("c", language.?);
+        try testing.expectEqualStrings("c", lsp.?.language_id);
+        clearForeignDiagnosticSnapshot(a, active_slot, true, &owner_slot, &spans, &snapshot_version, &revision);
+        try testing.expectEqual(@as(usize, 0), spans.len);
+        spans = try a.alloc(DiagSpan, 1);
+        spans[0] = .{ .start = 0, .end = 0, .severity = 1, .message = try a.dupe(u8, "Too many errors emitted, stopping now") };
+        snapshot_version = 1;
+        revision = 1;
+        clearForeignDiagnosticSnapshot(a, active_slot, true, &owner_slot, &spans, &snapshot_version, &revision);
+        try testing.expectEqual(@as(usize, 1), spans.len);
+        request.path = unknown_path;
+        try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
+        try testing.expectEqual(unknown_slot, active_slot);
+        try testing.expectEqual(@as(u64, 0), h.display().generation);
+        try testing.expect(lsp == null and language == null);
+        clearForeignDiagnosticSnapshot(a, active_slot, false, &owner_slot, &spans, &snapshot_version, &revision);
+        try testing.expectEqual(@as(usize, 0), spans.len);
+        try testing.expectEqual(@as(i64, -1), snapshot_version);
+        try testing.expectEqual(@as(u64, 0), revision);
+    }
+}
+
 test "frame pacing holds one refresh period per frame and never banks a debt" {
     try testing.expectEqual(@as(u64, 4_166_666), refreshPeriodNs(240));
     try testing.expectEqual(@as(u64, 8_333_333), refreshPeriodNs(120));
@@ -13984,8 +14139,8 @@ test "global editor commands escape terminal input" {
     try testing.expect(terminalGlobalEventKeepsFocus(.font_increase));
     try testing.expect(terminalGlobalEventKeepsFocus(.{ .workspace_switch = 0 }));
     try testing.expect(!terminalGlobalEventKeepsFocus(.picker_files));
-    try testing.expect(terminalEventOverridesGlobal(.pane_fullscreen));
-    try testing.expect(!terminalEventOverridesGlobal(.file_tree_toggle));
+    try testing.expect(terminalGlobalEvent(.pane_fullscreen));
+    try testing.expect(terminalGlobalEventKeepsFocus(.pane_fullscreen));
     try testing.expect(!terminalGlobalEvent(.{ .insert_text = "" }));
     try testing.expect(!terminalGlobalEvent(.cursor_left));
     try testing.expect(!terminalGlobalEvent(.{ .terminal_control = 0 }));
@@ -14997,6 +15152,52 @@ test "diagnostic explanations outlive server messages and select the line error"
     try testing.expect(diagnosticNoteOnLine(spans, 6, 0) == null);
 }
 
+test "diagnostic note geometry follows document edges and leaves source clear" {
+    const windowed = diagnosticNoteBounds(1000, 360, 20).?;
+    try testing.expectEqual(@as(f32, 984), windowed.right);
+    try testing.expectEqual(@as(f32, 400), windowed.left);
+    const with_ai = diagnosticNoteBounds(1000 - 240, 360, 20).?;
+    try testing.expectEqual(@as(f32, 744), with_ai.right);
+    try testing.expectEqual(@as(f32, 400), with_ai.left);
+    const fullscreen = diagnosticNoteBounds(1920, 360, 20).?;
+    try testing.expectEqual(@as(f32, 1904), fullscreen.right);
+    try testing.expectEqual(@as(f32, 1104), fullscreen.left);
+    try testing.expect(diagnosticNoteBounds(600, 400, 20) == null);
+    try testing.expect(diagnosticNoteBounds(760, 600, 20) == null);
+}
+
+test "diagnostic notes right align short and UTF-8 clipped messages within the pane" {
+    const bytes = try readFont(testing.allocator, testing.io, null);
+    defer testing.allocator.free(bytes);
+    var font = try outline_mod.Font.init(testing.allocator, bytes, 20);
+    defer font.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var batcher = batcher_mod.Batcher.init(testing.allocator);
+    defer batcher.deinit();
+    const bounds = diagnosticNoteBounds(760, 360, 20).?;
+    const long_message = "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé";
+    for ([_][]const u8{ "é", long_message }, [_]u21{ 'é', '…' }) |message, last_cp| {
+        batcher.reset();
+        batcher.pushScissor(.{ .x = 280, .y = 0, .w = 480, .h = 100 });
+        try drawLspDiagnosticNote(arena.allocator(), &batcher, &font, message, bounds.left, bounds.right, 0, 30, 20, text_color);
+        try testing.expect(batcher.glyphs.items.len != 0);
+        const first = batcher.glyphs.items[0];
+        try testing.expect(first.rect[0] - (try font.glyph('L')).bearing_x >= bounds.left);
+        const last = batcher.glyphs.items[batcher.glyphs.items.len - 1];
+        const glyph = try font.glyph(last_cp);
+        try testing.expectEqual(glyph.curve_first, last.first);
+        try testing.expectApproxEqAbs(bounds.right, last.rect[0] - glyph.bearing_x + glyph.advance, 0.01);
+        for (batcher.ops.items) |op| {
+            try testing.expectEqual(bounds.left, op.scissor.x);
+            try testing.expectEqual(bounds.right, op.scissor.x + op.scissor.w);
+        }
+    }
+    batcher.reset();
+    try drawLspDiagnosticNote(arena.allocator(), &batcher, &font, "é", 400, 420, 0, 30, 20, text_color);
+    try testing.expectEqual(@as(usize, 0), batcher.glyphs.items.len);
+}
+
 fn diagnosticSpanAllocationFailures(allocator: std.mem.Allocator) !void {
     const text = "impot\n";
     var index = try lsp_mod.position.LineIndex.init(allocator, text);
@@ -15559,17 +15760,80 @@ test "notebook Vim ranges cannot delete or replace hidden cell metadata" {
 
 test "panel sizing reserves document space and restores requested sizes after window growth" {
     var slot: WorkspaceChrome = .{ .terminal_height_px = 400, .chat_width_px = 500 };
+    var panes = try panes_mod.PaneTree.init(testing.allocator);
+    defer panes.deinit();
+    var terminal = try terminal_mod.Terminal.init(testing.allocator, .{});
+    defer terminal.deinit();
     const large = [2]u32{ 1280, 900 };
     const small = [2]u32{ 600, 300 };
-    try testing.expectEqual(@as(f32, 400), terminalHeight(&slot, large, 20, false));
+    try testing.expectEqual(@as(f32, 400), terminalHeight(&slot, &panes, &terminal, large, 20, false));
     const available = statusBarTopPx(small[1], 20) - documentTopPx(20, false, false);
-    try testing.expectEqual(available - 96, terminalHeight(&slot, small, 20, false));
+    try testing.expectEqual(available - 96, terminalHeight(&slot, &panes, &terminal, small, 20, false));
     try testing.expectEqual(@as(f32, 160), chatWidth(&slot, small[0], 280));
     try testing.expectEqual(@as(f32, 0), chatWidth(&slot, 320, 280));
     try testing.expectEqual(@as(f32, 500), chatWidth(&slot, large[0], 280));
-    try testing.expectEqual(@as(f32, 400), terminalHeight(&slot, large, 20, false));
+    try testing.expectEqual(@as(f32, 400), terminalHeight(&slot, &panes, &terminal, large, 20, false));
     slot.terminal_height_px = 1;
     slot.chat_width_px = 1;
-    try testing.expectEqual(@as(f32, 96), terminalHeight(&slot, large, 20, false));
+    try testing.expectEqual(@as(f32, 96), terminalHeight(&slot, &panes, &terminal, large, 20, false));
     try testing.expectEqual(@as(f32, 160), chatWidth(&slot, large[0], 280));
+}
+
+test "fullscreen projects editor and terminal without changing owned workspace presentation" {
+    var layouts = try panes_mod.WorkspaceLayouts.init(testing.allocator);
+    defer layouts.deinit();
+    const panes = layouts.current();
+    var terminal = try terminal_mod.Terminal.init(testing.allocator, .{});
+    defer terminal.deinit();
+    const tab = try terminal.openTab("retained shell");
+    terminal.visible = true;
+    terminal.focused = false;
+    var tree = file_tree_mod.FileTree.init(testing.allocator);
+    defer tree.deinit();
+    tree.setVisible(true);
+    const slot: WorkspaceChrome = .{ .initialized = true, .tree_visible = true, .terminal_visible = true, .chat_visible = true, .tree_width_px = 387, .terminal_height_px = 251, .chat_width_px = 433 };
+    const size = [2]u32{ 1400, 1000 };
+    const height = terminalHeight(&slot, panes, &terminal, size, 20, false);
+    const width = chatWidth(&slot, size[0], slot.tree_width_px);
+    var slots: [panes_mod.max_workspaces]WorkspaceChrome = @splat(.{});
+    slots[0] = slot;
+    const prefs = currentUIPreferences(&slots, 0, &tree, slot.tree_width_px, 20, false, false);
+
+    try panes.toggleFullscreen();
+    try testing.expect(!treeShown(panes, &tree));
+    try testing.expect(!terminalShown(panes, &terminal));
+    try testing.expect(!chatShown(panes, true, true));
+    try testing.expectEqual(@as(f32, 0), terminalHeight(&slot, panes, &terminal, size, 20, false));
+    try panes.toggleFullscreen();
+    try testing.expect(treeShown(panes, &tree));
+    try testing.expect(terminalShown(panes, &terminal));
+    try testing.expect(chatShown(panes, true, false));
+    try testing.expectEqual(height, terminalHeight(&slot, panes, &terminal, size, 20, false));
+
+    terminal.focused = true;
+    try panes.toggleFullscreen();
+    try testing.expect(terminalShown(panes, &terminal));
+    try testing.expect(!treeShown(panes, &tree));
+    try testing.expectEqual(statusBarTopPx(size[1], 20) - sidebarTopPx(20, false), terminalHeight(&slot, panes, &terminal, size, 20, false));
+    _ = terminalHeight(&slot, panes, &terminal, .{ 700, 400 }, 20, false);
+    try testing.expect(terminal.focused);
+    try testing.expectEqual(@as(?usize, tab), terminal.activeTabId());
+    try terminal.enqueueInputActive("still the same shell");
+    var input: [64]u8 = undefined;
+    try testing.expectEqualStrings("still the same shell", input[0..terminal.activeTab().?.peekInput(&input)]);
+
+    // The pane tree remains the only fullscreen state, including workspace ownership.
+    const second = try layouts.switchTo(1);
+    try second.toggleFullscreen();
+    try testing.expect(!second.isFullscreen());
+    try testing.expect((try layouts.switchTo(0)).isFullscreen());
+    const saved = try panes.exportLayout(testing.allocator);
+    defer testing.allocator.free(saved.nodes);
+    try testing.expect(saved.fullscreen);
+    try testing.expect(tree.isVisible() and terminal.isVisible());
+    try testing.expectEqualDeep(prefs, currentUIPreferences(&slots, 0, &tree, slot.tree_width_px, 20, false, false));
+    try panes.toggleFullscreen();
+    try testing.expectEqual(height, terminalHeight(&slot, panes, &terminal, size, 20, false));
+    try testing.expectEqual(width, chatWidth(&slot, size[0], slot.tree_width_px));
+    try testing.expect(terminal.focused and treeShown(panes, &tree));
 }
