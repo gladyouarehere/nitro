@@ -1,6 +1,9 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **ctags navigation works on real `ctags -R` output (2026-10-26):** pattern addresses,
+  files up to 1 GiB, merged ancestor tags files, mode-independent `tags find`, and
+  Vim `gd`. ESP-IDF (225 MiB, 1.57M tags) loads in ~0.6 s on the worker.
 - **Explorer, diagnostics and pane fullscreen repaired (2026-10-26):**
   Explorer uses one focus-aware selection highlight. LSP notes identify their
   source and align inside the actual document pane; switching files clears
@@ -531,6 +534,34 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-10-26 — ctags navigation on large real projects
+- Phase: 6 — Goal: ctags definition index (bug fix)
+- Did: `ctags -R` in `~/esp-idf` gave no navigation, for five reasons: (1) only `-n` numeric
+  addresses parsed, so every `/^…$/` pattern record was dropped; (2) the 64 MiB read cap
+  rejected the 225 MiB file; (3) a 1M-entry cap rejected 1.57M tags; (4) Vim `gd` was not
+  bound (`g` + `d` was a no-op); (5) `tags find` refused in LSP mode. The index now keeps the
+  file bytes plus sorted u32 record offsets (no per-entry string copies), parses records on
+  demand, and resolves patterns against the opened buffer (`tags.locate`; falls back to
+  `line:`/numeric line). Loading walks from the startup directory to `/` and merges every
+  `tags` file nearest-first (Vim `tags=./tags;`), because a stray `hello_world/tags` was
+  shadowing the project's. `gd` emits `Effect.goto_definition` → the existing
+  `.goto_definition` event (tags in TAGS mode, LSP otherwise). `tags find` uses the index in
+  any mode and requests a load when none is present.
+- Changed/deleted: `src/editor/tags.zig` (index/parse/locate/worker load rewritten, tests),
+  `src/editor/modal.zig` (`gd`, test), `src/editor/run.zig` (picker labels/ids, open path,
+  pattern locate, mode-independent `tags find`, 1 GiB messages), `AGENTS.md` (tags docs).
+- Verified: `zig build test -Dsystem-install=false --summary all` → 22/22 steps, 669/699
+  passed (30 skipped). ReleaseFast worker load of `~/esp-idf` from
+  `examples/get-started/hello_world/main`: 1,570,493 records from 2 files in 595 ms (was
+  1404 ms before per-file sort + merge; one file alone 511 ms). Routed `nitro run` smokes in
+  `~/esp-idf`: `tags status` → "tags: 1570493 symbols"; LSP mode + M-x `tags find` on
+  `esp_chip_info` → picker 15/15; TAGS mode + `gd` + Enter → opened
+  `components/esp_hw_support/port/esp32/chip_info.c` with the caret on
+  `void esp_chip_info(esp_chip_info_t* out_info)`.
+- Notes/deviations: memory ≈ total tags file size + 4 bytes/record (~231 MiB for ESP-IDF);
+  mmap was skipped because Windows cannot rename `tags generate` output over a mapped file.
+  Load is not on the frame path. Identical duplicate patterns resolve to their first match.
 
 ## 2026-10-24 — Mouse-resizable terminal and AI panes
 - Phase: 6.1 — Goal: Mouse-resizable terminal and AI panes

@@ -353,9 +353,14 @@ Failed setup leaves editing available; M-x `lsp restart` retries, with details
 in `${XDG_DATA_HOME:-~/.local/share}/nitro/go/install.log`. See `EXTENDING.md`.
 An installed `ctags` provides an LSP-independent definition index. In M-x,
 `tags generate` runs `ctags -R -n` for the startup project and atomically writes
-its `tags` file; `tags reload` reads an existing numeric-address tags file,
-and `tags status` reports the index size. `tags mode` closes the current LSP client and disables its
-diagnostics and completions; F12 or `tags find` resolves the word at the cursor
+its `tags` file; `tags reload` re-reads every `tags` file from the startup
+directory up to `/` (Vim's `tags=./tags;`), nearest first, so a nested tags file
+never hides the project's. Plain `ctags -R` pattern addresses and `-n` line
+numbers both work; files up to 1 GiB load (ESP-IDF's 225 MiB / 1.57M tags in
+about 0.5 s on the worker, kept in memory at roughly the file's size).
+`tags status` reports the index size. `tags find` always uses the index,
+loading it first if needed. `tags mode` closes the current LSP client and disables its
+diagnostics and completions; F12 and Vim `gd` then resolve the word at the cursor
 through the index, opening a picker when several definitions match. `lsp mode`
 restores the language server for the open file. Shift+F12 references are LSP
 only because ctags indexes definitions. The bottom bar shows `LSP` or `TAGS`

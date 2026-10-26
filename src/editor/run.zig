@@ -3214,6 +3214,8 @@ pub fn applyModalEffect(
             requests.save.* = true;
             requests.quit.* = true;
         },
+        // Dispatched by the caller as a `.goto_definition` event.
+        .goto_definition => {},
         .quit_discard => {
             // Reuses the existing close decision: arming the confirmation at
             // the current generation makes the very next close discard.
@@ -6341,13 +6343,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 if (tag_index) |old| tags_worker.retire(old);
                 tag_index = next;
                 if (result.operation == .generate) {
-                    status_message = std.fmt.bufPrint(&tag_status_buf, "tags generated: {d} symbols", .{next.entries.items.len}) catch "tags generated";
+                    status_message = std.fmt.bufPrint(&tag_status_buf, "tags generated: {d} symbols", .{next.records.len}) catch "tags generated";
                     status_seen = null;
                 }
             } else if (result.operation == .generate) {
                 status_message = switch (result.outcome) {
                     .ctags_missing => "ctags is not installed or not on PATH",
-                    .too_large => "tags file exceeds the 64 MiB limit",
+                    .too_large => "tags file exceeds the 1 GiB limit",
                     else => "ctags generation failed",
                 };
             }
@@ -7161,12 +7163,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 },
                                 .tags => {
                                     const index = if (tag_index) |*loaded| loaded else continue;
-                                    if (entry.id >= index.entries.items.len) continue;
+                                    if (entry.id >= index.records.len) continue;
                                     if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
                                         status_message = "finish or dismiss the proposed edit before switching files";
                                         continue;
                                     }
-                                    const tag = index.entries.items[entry.id];
+                                    const tag = index.entry(entry.id);
+                                    const tag_path = try index.path(allocator, entry.id);
+                                    defer allocator.free(tag_path);
                                     while (try h.step()) {}
                                     unsaved = unsaved or h.editor().history.generation() != journal_noted_gen;
                                     if (ghost.cancel()) |id| if (ai_client) |client| client.cancel(id);
@@ -7175,7 +7179,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                     const outcome = try openFileInSession(.{
                                         .allocator = allocator,
                                         .io = io,
-                                        .path = tag.path,
+                                        .path = tag_path,
                                         .harness = &h,
                                         .highlight = &highlight,
                                         .buffers = &buffers,
@@ -7221,11 +7225,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                     }
                                     const bytes = try h.editor().buffer.bytes(allocator);
                                     defer allocator.free(bytes);
-                                    var offset: usize = 0;
-                                    var line_seen: usize = 1;
-                                    while (line_seen < tag.line and offset < bytes.len) : (offset += 1) {
-                                        if (bytes[offset] == '\n') line_seen += 1;
-                                    }
+                                    const offset = tags_mod.locate(tag, bytes);
                                     try h.editor().cursorTo(offset);
                                     h.editor().clearSelection();
                                     follow_cursor = true;
@@ -8076,6 +8076,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 effect.open.text = open_buf[0 .. count + 1];
                             }
                             try applyModalEffect(&h, effect, requests);
+                            if (effect == .goto_definition) try events.insert(allocator, event_index + 1, .goto_definition);
                             if (effect == .open and ch == 'O') try h.editor().cursorTo(effect.open.at + effect.open.text.len - 1);
                             visual_span = modal.highlightRange(.{
                                 .text = text,
@@ -9093,18 +9094,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     status_message = if (tag_pending != 0)
                         "tags index loading…"
                     else if (tag_index) |index|
-                        std.fmt.bufPrint(&tag_status_buf, "tags: {d} symbols; {s} mode", .{ index.entries.items.len, @tagName(navigation_mode) }) catch "tags ready"
+                        std.fmt.bufPrint(&tag_status_buf, "tags: {d} symbols; {s} mode", .{ index.records.len, @tagName(navigation_mode) }) catch "tags ready"
                     else switch (tag_outcome) {
                         .missing => "no tags file — run “tags generate”",
-                        .too_large => "tags file exceeds the 64 MiB limit",
+                        .too_large => "tags file exceeds the 1 GiB limit",
                         else => "tags index unavailable — run “tags generate”",
                     };
                     status_seen = null;
                 },
                 .tags_find, .goto_definition => {
                     const command = std.meta.activeTag(event);
-                    if (navigation_mode == .tags) {
+                    if (command == .tags_find or navigation_mode == .tags) {
                         const index = if (tag_index) |*loaded| loaded else {
+                            // A tags file written after startup (or after a failed load) is picked up here.
+                            if (tag_pending == 0 and tags_worker.request(.load)) tag_pending += 1;
                             status_message = if (tag_pending != 0) "tags index loading…" else "no tags index — run “tags generate”";
                             continue;
                         };
@@ -9115,7 +9118,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             continue;
                         };
                         const matches = index.matches(source[range.start..range.end]);
-                        if (matches.len == 0) {
+                        if (matches.start == matches.end) {
                             status_message = "symbol not found in tags";
                             continue;
                         }
@@ -9123,19 +9126,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         defer tag_entries.deinit(allocator);
                         var label_arena = std.heap.ArenaAllocator.init(allocator);
                         defer label_arena.deinit();
-                        const first = (@intFromPtr(matches.ptr) - @intFromPtr(index.entries.items.ptr)) / @sizeOf(tags_mod.Entry);
-                        for (matches, 0..) |match, i| {
-                            const label = try std.fmt.allocPrint(label_arena.allocator(), "{s} — {s}:{d}", .{ match.name, match.path, match.line });
-                            try tag_entries.append(allocator, .{ .text = label, .detail = match.kind, .id = @intCast(first + i) });
+                        for (matches.start..matches.end) |i| {
+                            const match = index.entry(i);
+                            const label = if (match.line) |line|
+                                try std.fmt.allocPrint(label_arena.allocator(), "{s} — {s}:{d}", .{ match.name, match.path, line })
+                            else
+                                try std.fmt.allocPrint(label_arena.allocator(), "{s} — {s}", .{ match.name, match.path });
+                            try tag_entries.append(allocator, .{ .text = label, .detail = match.kind, .id = @intCast(i) });
                         }
                         try picker.show(.tags, tag_entries.items);
-                        if (matches.len == 1 and command == .goto_definition)
+                        const single = matches.end - matches.start == 1;
+                        if (single and command == .goto_definition)
                             try events.insert(allocator, event_index + 1, .newline);
-                        status_message = if (matches.len == 1) "tag found" else "multiple tag definitions — choose one";
-                        continue;
-                    }
-                    if (command == .tags_find) {
-                        status_message = "switch to tags mode first";
+                        status_message = if (single) "tag found" else "multiple tag definitions — choose one";
                         continue;
                     }
                     if (lsp_client) |client| {
