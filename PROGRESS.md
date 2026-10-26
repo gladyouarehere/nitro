@@ -1,6 +1,14 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Power-saver scrolling fixed in an isolated worktree (2026-10-26):** high-rate input no longer
+  banks future frame deadlines; ongoing wheel motion uses elapsed wall time. On this Intel
+  laptop in power-saver mode, measured post-gesture presentation intervals improve from
+  18.57ms to 8.41ms median on the 120Hz panel; input-process-to-submit p99 improves from
+  7.09ms to 4.04ms. Linux fast build, regression suite and native Wayland capture pass.
+  Worktree `/home/user/nitro-power-saver-scroll`, branch `fix/power-saver-scroll`; not installed
+  or merged into main. Existing user changes are untouched.
+
 - **Theme-matched resize borders installed (2026-10-26):** full-length 16-pixel dark-slate bars mark
   Explorer's right edge, the terminal's top edge and the AI pane's left edge. The existing
   28-drawable-pixel hit buffer remains active along each whole divider.
@@ -1336,6 +1344,17 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-26 — Fix power-saver scroll timing
+- Phase: 6 — Goal: Display-paced, clock-correct scrolling
+- Did: fix `paceFrame` so an input-triggered frame rendered before the next display deadline shares that deadline instead of advancing it again. A 1ms-input simulation previously accumulated 7341.67ms of future deadline after one second; the regression now bounds it to one refresh period. Keep immediate input wakeups and the existing late-frame rebase.
+- Did: sample animation time after the SDL wait, not before it. Apply the one-refresh idle-motion cap only when the wheel's target scroll spring was at rest; ongoing gestures retain real elapsed time when power saving makes frames slower than the display refresh. Preserve the shared source/tree/terminal/chat/preview routing, analytic text and idle-build skipping without new allocation, settings, dependencies or renderer changes.
+- Changed/deleted: modified `src/editor/run.zig`, `GOAL.md`, `PROGRESS.md`. Added one deterministic early-input pacing regression. Temporary Vulkan presentation tracer, X11 injection helpers and fixtures remained outside the repository and were removed after measurement.
+- Verified: before the fix, `zig build test -Doptimize=fast --summary all` failed specifically on `input wakes cannot push animation pacing beyond the next refresh` (659 source tests passed, 30 skipped, one failed). After the fix, `zig build -Doptimize=fast -Dsystem-install=false && zig build test -Doptimize=fast --summary all` succeeds: 660/690 source tests pass, 30 skip; 34 sidecar tests previously passed and are cached; installer checks and five launcher checks pass.
+- Verified: actual interactive Vulkan/XWayland runs, no `--frames` (so real pacing and idle gates remain enabled), on the Intel Arrow Lake integrated GPU with `powerprofilesctl get` reporting `power-saver` before and after. A Python ctypes/X11 harness sends 250 wheel press/release pairs at 4ms spacing to only the child window, waits 800ms and sends `WM_DELETE_WINDOW`. Child command: `SDL_VIDEO_DRIVER=x11 SDL_VIDEO_X11_XINPUT2=0 LD_LIBRARY_PATH=/tmp/nitro-scroll-trace NITRO_TRACE_PATH=/tmp/nitro-scroll-events-{before,after}.times <binary> run --no-ui-state --no-session --window 1280x800 --file /tmp/nitro-scroll-fixture/code.txt`. The temporary loader wrapper timestamps `vkQueuePresentKHR` in memory and flushes at normal exit.
+- Verified: in the first 400ms after the wheel burst, actual presentation intervals improve from median/p99 18.57/19.57ms (20 intervals, all above 12ms) to 8.41/10.34ms (39 intervals, none above 12ms): approximately 54 to 119 FPS by median interval. Input-process-to-submit p99 improves from 7.09ms to 4.04ms, 120 samples each. During the burst, median presentation intervals are 4.97ms before and 4.03ms after; early input still bypasses pacing. GPU graphics averages are 4.83ms before and 3.94ms after; no claim of a shader optimization.
+- Verified: native Wayland highlighted-source scroll/capture: `./zig-out/bin/nitro run --frames 720 --no-ui-state --no-session --window 1280x800 --file /tmp/nitro-scroll-fixture/code.c --script 'type:G|wait:100|<600 wheel:900,400,0,0.5 actions>' --capture /tmp/nitro-scroll-native-after.png --capture-frame 650`. The fixture has 12,000 C functions. Inspected the actual 2560x1600 capture: source colors, fractional scrolling and chrome intact. Frame p50/p99 3.65/4.16ms; input-process-to-submit p99 4.09ms over 120 samples; GPU graphics average 3.47ms. Before-fix equivalent source run: frame p50/p99 3.63/6.51ms and input-process-to-submit p99 6.45ms. Scripted runs do not exercise the pacer; the independent interactive check above does.
+- Notes/deviations: user-requested worktree `/home/user/nitro-power-saver-scroll`, branch `fix/power-saver-scroll`, based on `d14bf476`; original worktree's uncommitted `EXTENDING.md`, `src/editor/run.zig` and `BUGS/` were not copied or modified. Temporary compositor routing was reloaded away; `hyprctl configerrors` is empty. No power-profile changes, installation, merge, physical-touchpad comparison, browser profiling, Windows runtime check or measured input-to-photon claim. Existing rendering costs remain; this corrects scheduling and animation time rather than reducing text quality or forcing higher power.
 
 ## 2026-10-26 — Thicken resize borders and match the existing theme
 - Phase: 6.1 — Goal: Pane resize affordance styling

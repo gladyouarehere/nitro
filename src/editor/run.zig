@@ -2072,8 +2072,8 @@ pub fn animationDeltaSeconds(previous_ns: u64, current_ns: u64) f32 {
 /// A wheel arriving after an idle wait is new motion. The elapsed idle time
 /// belongs to the old, settled frame and must not advance the new scroll by
 /// tens of milliseconds before its first presentation.
-pub fn scrollAnimationDeltaSeconds(frame_dt: f32, wheel_input: bool, refresh_hz: f32) f32 {
-    if (!wheel_input or !std.math.isFinite(refresh_hz) or refresh_hz <= 0) return frame_dt;
+pub fn scrollAnimationDeltaSeconds(frame_dt: f32, new_wheel_motion: bool, refresh_hz: f32) f32 {
+    if (!new_wheel_motion or !std.math.isFinite(refresh_hz) or refresh_hz <= 0) return frame_dt;
     return @min(frame_dt, 1.0 / refresh_hz);
 }
 
@@ -3323,10 +3323,13 @@ pub fn refreshPeriodNs(vsync_hz: f32) u64 {
 /// the refresh rate. A frame that overran by more than a period gives up on
 /// catching up and re-bases, so a slow patch cannot bank a debt of instant
 /// frames.
+/// Input may wake before the target; those extra frames share its deadline.
 pub fn paceFrame(target: *u64, now_ns: u64, period_ns: u64) i32 {
     if (period_ns == 0) return 0;
-    if (target.* + period_ns < now_ns) target.* = now_ns;
-    target.* += period_ns;
+    if (target.* <= now_ns) {
+        if (target.* + period_ns < now_ns) target.* = now_ns;
+        target.* += period_ns;
+    }
     if (target.* <= now_ns) return 0;
     return @intCast(@min((target.* - now_ns) / std.time.ns_per_ms, 16));
 }
@@ -6282,8 +6285,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         syncToastLifecycle(&status_message, &status_seen, &status_deadline_ns, &status_select_drag, &status_copied, &status_selection_start, &status_selection_end, frame_start);
-        const animation_dt = animationDeltaSeconds(previous_animation_ns, frame_start);
-        previous_animation_ns = frame_start;
         const pre = events.items.len;
         // Deterministic offline review actions travel through the same input
         // dispatch as real keys, and only after a review control was actually
@@ -6342,6 +6343,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         platform.binding_mode = if (modal.enabled) @tagName(modal.mode) else "insert";
         platform.binding_language = if (active_language) |language| language.name else "plain_text";
         const pumped = platform.pump(&events, &text_buf);
+        const animation_now = nowNs(io);
+        const animation_dt = animationDeltaSeconds(previous_animation_ns, animation_now);
+        previous_animation_ns = animation_now;
         // The first query can precede the window's Wayland output assignment.
         // Requery when SDL tells us it was shown or its display/mode changed.
         // No display-mode query runs on ordinary animation frames.
@@ -6365,7 +6369,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             meter.onInputProcessed(appended, input_process_start_ns);
         }
         var manual_completion = false;
-        var wheel_input_this_frame = false;
+        var new_wheel_motion = false;
         var event_index = pre;
         while (event_index < events.items.len) : (event_index += 1) {
             // A structure-aware edit must see all earlier events from this
@@ -6634,27 +6638,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             surface_scroll.tuneWheelSpring(&notebook_output_x_spring, wheel.x);
                             notebook_output_scroll = std.math.clamp(notebook_output_scroll - wheel.y * lineHeight(layout_font_px) * 3, 0, @max(0, notebookOutputHeight(result.cells[index], rect, lineHeight(layout_font_px)) - rect.h + lineHeight(layout_font_px) + 16));
                             notebook_output_scroll_x = @max(0, notebook_output_scroll_x - wheel.x * lineHeight(layout_font_px) * 3);
-                            wheel_input_this_frame = true;
+                            new_wheel_motion = new_wheel_motion or (notebook_output_spring.atRest() and notebook_output_x_spring.atRest());
                             continue;
                         };
                     }
                 };
                 switch (viewports.at(px, py)) {
                     .tree => {
-                        wheel_input_this_frame = true;
+                        new_wheel_motion = new_wheel_motion or workspace_slots[active_workspace].tree_scroll.spring.atRest();
                         const row_h = tree_style.rowHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
                         const list = treeListRect(size, chrome_layout_font_px, metrics_shown, terminal_height, file_tree_width_px, paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
                         workspace_slots[active_workspace].tree_scroll.wheel(wheel.y, row_h, @as(f32, @floatFromInt(file_tree.visibleChildCount())) * row_h, list.h);
                         file_tree.hovered_row = null;
                     },
                     .terminal => if (terminal.activeTab()) |tab| {
-                        wheel_input_this_frame = true;
+                        new_wheel_motion = new_wheel_motion or tab.scroll.spring.atRest();
                         const row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px));
                         // This viewport follows the newest output at distance zero.
                         tab.scroll.wheel(-wheel.y, row_h, @as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, terminal_height - 8);
                     },
                     .chat => {
-                        wheel_input_this_frame = true;
+                        new_wheel_motion = new_wheel_motion or workspace_slots[active_workspace].chat_scroll.spring.atRest();
                         const row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .chat, initial_font_px));
                         const columns = chatColumns(paneFontPx(&workspace_slots[active_workspace], .chat, initial_font_px), chat_width_px);
                         workspace_slots[active_workspace].chat_scroll.wheel(wheel.y, row_h, @as(f32, @floatFromInt(chatRowCount(&agent, columns))) * row_h, @max(0, viewports.chat.?.h - if (agent_prompt_open) row_h + 6 else @as(f32, 0)));
@@ -6668,13 +6672,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         lsp_completion.select(selected);
                     },
                     .document => {
-                        wheel_input_this_frame = true;
                         if (document_mod.kind(open_path) == .pdf or h.editor().markdown_preview) {
+                            new_wheel_motion = new_wheel_motion or (document_spring.atRest() and document_x_spring.atRest());
                             surface_scroll.tuneWheelSpring(&document_spring, wheel.y);
                             surface_scroll.tuneWheelSpring(&document_x_spring, wheel.x);
                             h.editor().document_scroll = std.math.clamp(h.editor().document_scroll - wheel.y * lineHeight(layout_font_px) * 3, 0, @max(0, document_height - viewports.document.h));
                             h.editor().document_scroll_x = std.math.clamp(h.editor().document_scroll_x - wheel.x * lineHeight(layout_font_px) * 3, 0, document_max_horizontal);
                         } else {
+                            new_wheel_motion = new_wheel_motion or scroll_spring.atRest();
                             surface_scroll.tuneWheelSpring(&scroll_spring, wheel.y);
                             scroll_target_px = if (notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path))
                                 std.math.clamp(scroll_target_px - wheel.y * lineHeight(layout_font_px) * 3, 0, @max(0, notebook_canvas.height - notebook_canvas.bodyRect().h))
@@ -10816,7 +10821,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             !agent_prompt_open and !close_prompt_open;
 
         const tree_row_h = tree_style.rowHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
-        const scroll_animation_dt = scrollAnimationDeltaSeconds(animation_dt, wheel_input_this_frame, vsync_hz);
+        const scroll_animation_dt = scrollAnimationDeltaSeconds(animation_dt, new_wheel_motion, vsync_hz);
         const tree_list = treeListRect(px_size, chrome_layout_font_px, metrics_shown, if (terminal.isVisible()) terminal_height_px else 0, file_tree_width_px, paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
         workspace_slots[active_workspace].tree_scroll.clamp(@as(f32, @floatFromInt(file_tree.visibleChildCount())) * tree_row_h, tree_list.h);
         workspace_slots[active_workspace].tree_scroll.step(scroll_animation_dt);
@@ -13217,6 +13222,21 @@ test "frame pacing holds one refresh period per frame and never banks a debt" {
     var unused: u64 = 0;
     try testing.expectEqual(@as(i32, 0), paceFrame(&unused, start, 0));
     try testing.expectEqual(@as(u64, 0), unused);
+}
+
+test "input wakes cannot push animation pacing beyond the next refresh" {
+    const period = refreshPeriodNs(120);
+    const start: u64 = 1_000_000_000;
+    var target: u64 = 0;
+    _ = paceFrame(&target, start, period);
+    for (1..1001) |ms| {
+        const now = start + ms * std.time.ns_per_ms;
+        _ = paceFrame(&target, now, period);
+        try testing.expect(target <= now + period);
+    }
+    const next = target;
+    _ = paceFrame(&target, next, period);
+    try testing.expectEqual(next + period, target);
 }
 
 test "changedRange narrows to the edit and never splits a codepoint" {

@@ -270,6 +270,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [x] Pace frames to the display — MAILBOX never throttles, so anything animating rendered ~2200 fps
       while typing; drawn frames are now spaced one refresh period apart, waking early only for real
       input, and p99 input→submit improved rather than regressed (2026-09-08)
+- [x] Keep scrolling clock-correct under power saver: early input wakes share the next refresh
+      deadline; ongoing wheel motion uses elapsed time rather than a one-refresh cap (2026-10-26).
 - [x] Skip the layout and batch build too when idle — a pre-layout state fingerprint skips
       both stages when the displayed state is unchanged (2026-09-09)
 - [x] Background file scan for the picker — M-q opens immediately while a bounded worker
