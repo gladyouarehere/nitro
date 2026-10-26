@@ -64,6 +64,8 @@ pub const Effect = union(enum) {
     save,
     quit,
     save_and_quit,
+    /// `gd` — the runner's goto-definition (LSP, or ctags in tags mode).
+    goto_definition,
     /// `:q!` — leave without saving.
     quit_discard,
     /// A `:` line that is not a known command.
@@ -714,6 +716,10 @@ pub const Modal = struct {
             if (ch == 'g') {
                 const target = startOfLine(text, self.takeCount(1) - 1);
                 return self.applyMotion(view, target, true);
+            }
+            if (ch == 'd' and self.operator == null) {
+                self.count = 0;
+                return .goto_definition;
             }
             return .none;
         }
@@ -1581,6 +1587,15 @@ test "escape leaves insert mode and steps the cursor back" {
     _ = modal.escape(.{ .text = text, .cursor = 0 });
     try testing.expectEqual(@as(?u8, null), modal.operator);
     try testing.expectEqual(@as(usize, 0), modal.count);
+}
+
+test "gd requests goto definition without moving; dgd is not an operator motion" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    try testing.expectEqual(Effect.goto_definition, try press(&modal, "foo bar\n", 4, "gd"));
+    try testing.expectEqual(Mode.normal, modal.mode);
+    try testing.expectEqual(Effect.none, try press(&modal, "foo bar\n", 4, "dgd"));
 }
 
 test "the colon line runs w, q, wq and reports anything else" {
