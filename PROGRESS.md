@@ -1383,6 +1383,15 @@
 
 ## Log
 
+## 2026-10-27 — Reconcile all branches and worktrees with main
+- Phase: 6 — Goal: Integrate all available changes into the primary branch
+- Did: fetch and prune origin; confirm every local and fetched remote branch is already an ancestor of main, all five secondary worktrees are clean, and no stashes exist. Include the remaining untracked blur report without changing its contents.
+- Changed/deleted: added `BUGS/1.md`; modified `PROGRESS.md`. No source changes, branch deletion, or worktree removal.
+- Verified: `git fetch --all --prune`; `git for-each-ref --no-merged main --format='%(refname:short)' refs/heads refs/remotes` returns no refs. `zig build -Doptimize=fast -Dsystem-install=false && zig build test --summary all` succeeds, 22/22 test steps successful (Zig test results cached); installer checks and five launcher tests pass.
+- Verified: `env SDL_VIDEO_DRIVER=offscreen ./zig-out/bin/nitro run --no-session --no-ui-state --frames 240 --window 1000x800 --file GOAL.md --script 'wait:30|wheel:600,300,0,-3|wait:60|M-f|wait:30|wheel:600,300,0,-3|wait:30|M-f' --capture /tmp/nitro-main-integration-20261027.png` exits successfully; inspected the Vulkan capture after scrolling/fullscreen restoration. Frame p50/p99 0.92/1.83ms; input-process-to-submit p99 1.17ms over four inputs, not a steady-input or photon measurement.
+- Notes/deviations: worktrees and branch refs retained; installed binaries unchanged. Markdown highlighting query remains unavailable in the smoke. The blur report is preserved, not resolved by this integration-only session. No Windows runtime or native compositor verification.
+
+
 ## 2026-10-26 — Replace slab resize borders with theme hairlines
 - Phase: 6.1 — Goal: Pane resize affordance styling
 - Did: per user feedback (slabs ugly, text crowding them), deleted the three 16px `tree_style.border` overlay quads; each panel already draws its own 1px hairline (Explorer `tree_style.border`, AI/terminal `picker_border_color`), so these now show. The slabs also covered 8px of every neighbouring surface, which is what put AI-pane/document text against the bar. Document scissor now ends 12px before the AI pane, so long lines no longer run into the divider or bleed under the translucent panel.
