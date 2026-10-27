@@ -11995,7 +11995,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             font.setPixelHeight(tree_font_px);
             batcher.pushScissor(.{ .x = 0, .y = tree_panel_top, .w = left_panel_w, .h = tree_h });
             batcher.quad(.{ .x = 0, .y = tree_panel_top, .w = left_panel_w, .h = tree_h }, tree_style.background);
-            batcher.quad(.{ .x = left_panel_w - 1, .y = tree_panel_top, .w = 1, .h = tree_h }, tree_style.border);
+            batcher.quad(.{ .x = left_panel_w - 4, .y = tree_panel_top, .w = 4, .h = tree_h }, tree_style.border);
+            tree_style.rounded(&batcher, .{ .x = left_panel_w - 4, .y = tree_panel_top + @max(0, (tree_h - 36) * 0.5), .w = 4, .h = @min(36, tree_h) }, tree_style.muted);
 
             // Quiet title and a separate keycap establish the panel hierarchy.
             font.setPixelHeight(tree_font_px * 0.78);
@@ -12199,7 +12200,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             font.setPixelHeight(chat_font_px);
             const x = viewport_w - right_panel_w;
             batcher.quad(.{ .x = x, .y = panel_top, .w = right_panel_w, .h = panel_bottom - panel_top - terminal_h }, picker_panel_color);
-            batcher.quad(.{ .x = x, .y = panel_top, .w = 1, .h = panel_bottom - panel_top - terminal_h }, picker_border_color);
+            const divider_h = panel_bottom - panel_top - terminal_h;
+            batcher.quad(.{ .x = x, .y = panel_top, .w = 4, .h = divider_h }, tree_style.border);
+            tree_style.rounded(&batcher, .{ .x = x, .y = panel_top + @max(0, (divider_h - 36) * 0.5), .w = 4, .h = @min(36, divider_h) }, tree_style.muted);
             const chat_bottom = panel_bottom - terminal_h - if (agent_prompt_open) chat_line_h_px + 6 else @as(f32, 0);
             batcher.pushScissor(.{ .x = x + 1, .y = panel_top, .w = right_panel_w - 2, .h = @max(0, chat_bottom - panel_top) });
             const chat_top = panel_top - workspace_slots[active_workspace].chat_scroll.spring.value;
@@ -12289,7 +12292,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .w = viewport_w,
                 .h = terminal_h,
             }, .{ picker_panel_color[0], picker_panel_color[1], picker_panel_color[2], 255 });
-            batcher.quad(.{ .x = 0, .y = y, .w = viewport_w, .h = 1 }, picker_border_color);
+            batcher.quad(.{ .x = 0, .y = y, .w = viewport_w, .h = 4 }, tree_style.border);
+            tree_style.rounded(&batcher, .{ .x = @max(0, (viewport_w - 36) * 0.5), .y = y, .w = @min(36, viewport_w), .h = 4 }, tree_style.muted);
             const terminal_line_h = lineHeight(terminal_layout_font_px);
             const hint = "M-m toggle";
             const hint_width = try shape.runWidth(&font, try shape.decode(arena, hint), &.{});

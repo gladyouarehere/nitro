@@ -1383,6 +1383,17 @@
 
 ## Log
 
+## 2026-10-27 — Restore visible pane resize affordances
+- Phase: 6.1 — Goal: Pane resize affordance styling
+- Did: restore discoverable draggable borders on Explorer, terminal and AI. Each uses a slim 4-drawable-pixel slate rail with a brighter 36-pixel rounded center grip, placed inside its panel rather than over document text. Keep the 16px document inset, existing 28px hit buffer, focus behavior and resizing logic unchanged.
+- Changed/deleted: `src/editor/run.zig`, `EXTENDING.md`, `AGENTS.md`, `PROGRESS.md`. No new settings, dependencies, frame allocations, or tests.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false` succeeds. Python Eval launches `SDL_VIDEO_DRIVER=offscreen` with isolated config, `run --no-session --no-ui-state --window 1000x800 --frames 260 --script SCRIPT --capture PATH`. Base script `M-m|wait:40|click:600,300|C-l|wait:30` shows all three rails/grips; inspected actual Vulkan captures before and after dragging.
+- Verified: append `down:500,582|move:500,482|up:500,482|wait:15|down:402,300|move:352,300|up:352,300|wait:15|down:680,300|move:630,300|up:630,300|move:800,700|wait:20`. FFmpeg RGB assertions verify the terminal grip moves 100px, Explorer/AI grips each move 50px, and a post-release pointer move does not continue dragging. Evidence: `/tmp/nitro-divider-rails-w1iw9jig`. First tree probe at x=387 was outside the existing hit zone; corrected to the actual rail at x=402.
+- Verified: initial/resized frame p50/p99 0.59/2.16ms and 0.56/2.21ms. Sparse startup/drag input-process-to-submit p99 31.35/46.88ms includes existing terminal process startup; not steady-input or photon evidence, and no performance-improvement claim.
+- Verified: `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds.
+- Notes/deviations: styling-only; no hover state or additional abstraction. No full-suite, native-compositor, or Windows rendering rerun. Installed under the user prefix; running editor windows need a restart.
+
+
 ## 2026-10-27 — Tighten folder double clicks and add Explorer Trash
 - Phase: 6.1 — Goal: Explorer pointer interaction and context actions
 - Did: require folder-name double clicks to arrive within 250ms as well as SDL's double-click classification and the same path; slower repeated clicks toggle expansion. Add Delete (Trash) for files and folders, worker-owned `gio trash` on Linux and PowerShell/.NET Recycle Bin on Windows, operation-specific failure/success notices, and Explorer refresh after success. Hide deletion for the displayed root; never fall back to permanent deletion.
