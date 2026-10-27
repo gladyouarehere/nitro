@@ -1305,7 +1305,7 @@ pub const picker_detail_color: [4]u8 = .{ 0x6A, 0x73, 0x7D, 255 };
 pub const file_tree_panel_width_px: f32 = 320;
 const file_tree_min_width_px: f32 = 280;
 const file_tree_max_width_px: f32 = 480;
-const file_tree_divider_hit_px: f32 = 28;
+const file_tree_divider_hit_px: f32 = 56;
 const top_tab_max_width_px: f32 = 220;
 const top_tab_min_width_px: f32 = 64;
 const top_tab_gap_px: f32 = 8;
@@ -6663,10 +6663,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         pane_resize_drag = .chat;
                         pane_resize_offset = px - (width - chat_width_px);
                     } else if (file_tree.isVisible() and py >= sidebarTopPx(chrome_layout_font_px, metrics_shown) and py < terminal_top and
-                        @abs(px - (content_left_px + tree_width)) <= file_tree_divider_hit_px)
+                        @abs(px - tree_width) <= file_tree_divider_hit_px)
                     {
                         pane_resize_drag = .tree;
-                        pane_resize_offset = px - (content_left_px + tree_width);
+                        pane_resize_offset = px - tree_width;
                     }
                     if (pane_resize_drag != null) continue;
                 } else if (event == .mouse_motion) {
@@ -6676,7 +6676,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const slot = &workspace_slots[active_workspace];
                         switch (pane) {
                             .tree => {
-                                file_tree_width_px = clampFileTreeWidth(mouse.x * scale - pane_resize_offset - content_left_px);
+                                file_tree_width_px = clampFileTreeWidth(mouse.x * scale - pane_resize_offset);
                                 slot.tree_width_px = file_tree_width_px;
                                 slot.tree_width_manual = true;
                             },
@@ -11995,8 +11995,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             font.setPixelHeight(tree_font_px);
             batcher.pushScissor(.{ .x = 0, .y = tree_panel_top, .w = left_panel_w, .h = tree_h });
             batcher.quad(.{ .x = 0, .y = tree_panel_top, .w = left_panel_w, .h = tree_h }, tree_style.background);
-            batcher.quad(.{ .x = left_panel_w - 4, .y = tree_panel_top, .w = 4, .h = tree_h }, tree_style.border);
-            tree_style.rounded(&batcher, .{ .x = left_panel_w - 4, .y = tree_panel_top + @max(0, (tree_h - 36) * 0.5), .w = 4, .h = @min(36, tree_h) }, tree_style.muted);
+            batcher.quad(.{ .x = left_panel_w - 8, .y = tree_panel_top, .w = 8, .h = tree_h }, tree_style.border);
+            tree_style.rounded(&batcher, .{ .x = left_panel_w - 8, .y = tree_panel_top + @max(0, (tree_h - 36) * 0.5), .w = 8, .h = @min(36, tree_h) }, tree_style.muted);
 
             // Quiet title and a separate keycap establish the panel hierarchy.
             font.setPixelHeight(tree_font_px * 0.78);
@@ -12201,8 +12201,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const x = viewport_w - right_panel_w;
             batcher.quad(.{ .x = x, .y = panel_top, .w = right_panel_w, .h = panel_bottom - panel_top - terminal_h }, picker_panel_color);
             const divider_h = panel_bottom - panel_top - terminal_h;
-            batcher.quad(.{ .x = x, .y = panel_top, .w = 4, .h = divider_h }, tree_style.border);
-            tree_style.rounded(&batcher, .{ .x = x, .y = panel_top + @max(0, (divider_h - 36) * 0.5), .w = 4, .h = @min(36, divider_h) }, tree_style.muted);
+            batcher.quad(.{ .x = x, .y = panel_top, .w = 8, .h = divider_h }, tree_style.border);
+            tree_style.rounded(&batcher, .{ .x = x, .y = panel_top + @max(0, (divider_h - 36) * 0.5), .w = 8, .h = @min(36, divider_h) }, tree_style.muted);
             const chat_bottom = panel_bottom - terminal_h - if (agent_prompt_open) chat_line_h_px + 6 else @as(f32, 0);
             batcher.pushScissor(.{ .x = x + 1, .y = panel_top, .w = right_panel_w - 2, .h = @max(0, chat_bottom - panel_top) });
             const chat_top = panel_top - workspace_slots[active_workspace].chat_scroll.spring.value;
@@ -12292,8 +12292,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .w = viewport_w,
                 .h = terminal_h,
             }, .{ picker_panel_color[0], picker_panel_color[1], picker_panel_color[2], 255 });
-            batcher.quad(.{ .x = 0, .y = y, .w = viewport_w, .h = 4 }, tree_style.border);
-            tree_style.rounded(&batcher, .{ .x = @max(0, (viewport_w - 36) * 0.5), .y = y, .w = @min(36, viewport_w), .h = 4 }, tree_style.muted);
+            batcher.quad(.{ .x = 0, .y = y, .w = viewport_w, .h = 8 }, tree_style.border);
+            tree_style.rounded(&batcher, .{ .x = @max(0, (viewport_w - 36) * 0.5), .y = y, .w = @min(36, viewport_w), .h = 8 }, tree_style.muted);
             const terminal_line_h = lineHeight(terminal_layout_font_px);
             const hint = "M-m toggle";
             const hint_width = try shape.runWidth(&font, try shape.decode(arena, hint), &.{});

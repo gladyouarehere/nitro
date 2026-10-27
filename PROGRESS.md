@@ -1383,6 +1383,18 @@
 
 ## Log
 
+## 2026-10-27 — Double pane divider hit areas and visible thickness
+- Phase: 6.1 — Goal: Mouse-resizable workspace surfaces
+- Did: increase invisible resize tolerance from 28 to 56 drawable pixels on either side of all three pane boundaries; thicken slate rails and rounded grips from 4 to 8px. Center Explorer hit testing and drag offsets on its actual boundary rather than the document's inset, making the enlarged zone symmetric without a drag jump. Keep document spacing unchanged.
+- Changed/deleted: `src/editor/run.zig`, `EXTENDING.md`, `AGENTS.md`, `PROGRESS.md`. No new settings, allocations, dependencies, or permanent tests; existing geometry tests retained.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false && zig build test --summary all` succeeds; 669/699 tests pass, 30 skip; installer checks and five launcher tests pass.
+- Verified: Python Eval runs actual offscreen Vulkan `run --no-session --no-ui-state --window 1000x800 --frames 260 --script SCRIPT --capture PATH` with isolated config. Base `M-m|wait:40|click:600,300|C-l|wait:30`; each probe appends down/move/up at terminal y=534/630, Explorer x=355/451, AI x=632/728, moving terminal -100px and each vertical border -50px. FFmpeg RGB assertions confirm presses 48px on both sides resize all three panes, with release ending the gesture. Separate presses 64px away (terminal y=646, Explorer x=467, AI x=744) leave all sizes unchanged.
+- Verified: inspected before/after GPU captures and asserted thicker grip interiors. Initial exact eight-full-pixel assertion encountered fractional Explorer geometry rasterizing the nominal 8px grip to seven fully covered pixels; corrected the readback check to interior coverage, without changing rendering. Evidence: `/tmp/nitro-wide-dividers-45vwvlom`.
+- Verified: initial/negative-side/positive-side/outside frame p50/p99 0.62/2.43, 0.57/2.37, 0.57/2.49, 0.57/2.23ms. Sparse startup/gesture input-process-to-submit p99 32.51/46.90/47.26/47.54ms includes terminal startup; not steady-state performance or photon evidence. No extra frame work beyond changing dimensions.
+- Verified: `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds.
+- Notes/deviations: deliberate tradeoff: near-border presses now prefer resizing over text selection across a wider area. Native physical-pointer and Windows rendering not rechecked. Restart running Nitro windows for the installed change.
+
+
 ## 2026-10-27 — Restore visible pane resize affordances
 - Phase: 6.1 — Goal: Pane resize affordance styling
 - Did: restore discoverable draggable borders on Explorer, terminal and AI. Each uses a slim 4-drawable-pixel slate rail with a brighter 36-pixel rounded center grip, placed inside its panel rather than over document text. Keep the 16px document inset, existing 28px hit buffer, focus behavior and resizing logic unchanged.
