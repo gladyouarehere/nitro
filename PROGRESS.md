@@ -1383,6 +1383,16 @@
 
 ## Log
 
+## 2026-10-27 — Give editor text breathing room beside Explorer
+- Phase: 6.1 — Goal: Workspace chrome reserves document space
+- Did: increase the shared content-left inset from 8 to 16 drawable pixels. Existing text, caret, selection, completion and pointer geometry consume the same inset; no separate drawing offset or new setting.
+- Changed/deleted: `src/editor/run.zig`, `PROGRESS.md`. Remove an incidental picker x-coordinate assertion and a default-coordinate wrapper test rather than pinning their expectations to the new spacing; retain picker interaction and pane-scaled hit-testing coverage.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false && zig build test --summary all` succeeds: 668/698 tests pass, 30 skip; installer checks and five launcher tests pass. Initial tests caught the two old hard-coded inset expectations, removed as above.
+- Verified: `env SDL_VIDEO_DRIVER=offscreen ./zig-out/bin/nitro run --no-session --no-ui-state --frames 240 --window 1000x800 --file src/editor/tree_style.zig --script 'wait:30|click:432,220|wait:30' --capture /tmp/nitro-editor-inset-20261027.png` succeeds; inspected the actual Vulkan capture with the wider border-to-text gap. Frame p50/p99 1.02/2.90ms; input-process-to-submit p99 1.25ms over two inputs, not steady-state latency evidence. No new frame work or allocation.
+- Verified: `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds.
+- Notes/deviations: shared inset also increases the document's left margin when Explorer is hidden. No Windows/native-compositor or golden-suite run; Zig language server is unavailable on this host. Restart running editor windows to load the installed change.
+
+
 ## 2026-10-27 — Reconcile all branches and worktrees with main
 - Phase: 6 — Goal: Integrate all available changes into the primary branch
 - Did: fetch and prune origin; confirm every local and fetched remote branch is already an ancestor of main, all five secondary worktrees are clean, and no stashes exist. Include the remaining untracked blur report without changing its contents.

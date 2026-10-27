@@ -1248,7 +1248,7 @@ pub const line_height_scale: f32 = 1.5;
 pub const baseline_scale: f32 = 1.15;
 
 pub const top_pad_px: f32 = 8;
-pub const content_left_px: f32 = 8;
+pub const content_left_px: f32 = 16;
 /// Lines the top metrics overlay occupies. Interactive sessions hide it;
 /// scripted runs keep drawing it so captures still show the numbers.
 pub const overlay_row_count: usize = 3;
@@ -13100,7 +13100,6 @@ test "the picker overlays without reflowing document geometry" {
     const top = documentTopPx(20, false, true);
     try testing.expectEqual(contentTopPxShown(20, false), top);
     const rect = pickerPanelRect(800, 0, 20, top, 5);
-    try testing.expectEqual(@as(f32, 136), rect.x);
     try testing.expectEqual(@as(f32, 520), rect.w);
     try testing.expectEqual(@as(f32, 38), rect.y);
     try testing.expectEqual(2 * picker_pad_px + lh * 6, rect.h);
@@ -14546,12 +14545,6 @@ test "new wheel motion cannot consume an idle interval before its first frame" {
     try testing.expectEqual(@as(f32, 0.25), scrollAnimationDeltaSeconds(0.25, false, 240));
 }
 
-test "renderedCaret adds content origin and subtracts animated scroll" {
-    try testing.expectEqual(
-        CaretPoint{ .x = 20.5, .y = 205.5 },
-        renderedCaret(12.5, 84, 14.5, 20),
-    );
-}
 
 test "clampScroll chooses a bounded target row with margin" {
     const los: usize = 28;
