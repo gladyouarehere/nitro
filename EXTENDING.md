@@ -42,6 +42,14 @@ Explorer shows one selection highlight: its keyboard/pointer selection while Exp
 has focus, otherwise the active document's file. Hover uses a quieter background;
 the modified-file dot still tracks the open document independently.
 
+Folder names open on a double-click within 250ms; slower repeated clicks only
+expand/collapse them. Disclosure arrows always toggle. Right-click a file or
+folder for **Delete (Trash)**, which moves it and any contents to the desktop
+Trash on a worker, then refreshes Explorer. The displayed root cannot be deleted
+from this menu. Linux requires `gio` and filesystem Trash support; Windows uses
+the Recycle Bin. Failure leaves the item in place; there is no permanent-delete
+fallback. Open buffers stay open with their text; saving one can recreate its file.
+
 M-f toggles fullscreen for the focused editor or terminal pane. Press it again to
 restore the workspace's previous surfaces and sizes. A fullscreen terminal keeps
 the same shell and tab; M-f is an editor shortcut, not shell forward-word.

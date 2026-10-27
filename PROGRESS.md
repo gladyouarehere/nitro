@@ -1383,6 +1383,17 @@
 
 ## Log
 
+## 2026-10-27 — Tighten folder double clicks and add Explorer Trash
+- Phase: 6.1 — Goal: Explorer pointer interaction and context actions
+- Did: require folder-name double clicks to arrive within 250ms as well as SDL's double-click classification and the same path; slower repeated clicks toggle expansion. Add Delete (Trash) for files and folders, worker-owned `gio trash` on Linux and PowerShell/.NET Recycle Bin on Windows, operation-specific failure/success notices, and Explorer refresh after success. Hide deletion for the displayed root; never fall back to permanent deletion.
+- Changed/deleted: `src/editor/run.zig`, `src/editor/tree_context.zig`, `EXTENDING.md`, `PROGRESS.md`. Replace incidental fixed menu-index assertions with root-protection/reset coverage; add timing boundary coverage.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false && zig build test --summary all && zig build -Dtarget=x86_64-windows -Doptimize=fast -Dsystem-install=false --prefix /tmp/nitro-tree-actions-windows` succeeds; 669/699 tests pass, 30 skip, installer checks and five launcher tests pass.
+- Verified: Python Eval launches real offscreen Vulkan `run --no-session --no-ui-state --frames 220 --window 1000x800 --script SCRIPT --capture PATH` in disposable home-filesystem fixtures with isolated XDG config/data. `wait:30|rightclick:80,270|up|enter|wait:80` trashes a folder with a nested file, then a file; assertions verify original paths disappear and exact payloads survive in isolated Trash. Inspected final menu, refreshed tree/success notice, and root menu without Delete. Final folder/file frame p99 0.76/0.84ms, input-process-to-submit p99 2.77/3.07ms over four inputs each; not steady-state or photon evidence.
+- Verified: the initial `/tmp` fixture cannot be trashed by this host's GIO (`Trashing on system internal mounts is not supported`); inspected failure notice and verified the folder remained intact. Retried on the home filesystem successfully, without a destructive fallback.
+- Verified: `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds.
+- Notes/deviations: no physical-pointer timing/native-compositor or Windows Recycle Bin runtime check. Linux needs `gio` and filesystem Trash support. Open buffers retain their text and saving can recreate a trashed file, documented explicitly. Restart running editors to load the installed fix.
+
+
 ## 2026-10-27 — Give editor text breathing room beside Explorer
 - Phase: 6.1 — Goal: Workspace chrome reserves document space
 - Did: increase the shared content-left inset from 8 to 16 drawable pixels. Existing text, caret, selection, completion and pointer geometry consume the same inset; no separate drawing offset or new setting.

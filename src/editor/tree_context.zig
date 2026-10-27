@@ -10,6 +10,7 @@ pub const Action = enum {
     terminal,
     copy_relative,
     copy_absolute,
+    delete,
 
     pub fn label(self: Action) []const u8 {
         return switch (self) {
@@ -17,16 +18,18 @@ pub const Action = enum {
             .terminal => "Open in Terminal",
             .copy_relative => "Copy Relative Path",
             .copy_absolute => "Copy Absolute Path",
+            .delete => "Delete (Trash)",
         };
     }
 };
 
-const folder_actions = [_]Action{ .file_explorer, .terminal, .copy_relative, .copy_absolute };
-const file_actions = [_]Action{ .copy_relative, .copy_absolute };
+const folder_actions = [_]Action{ .file_explorer, .terminal, .copy_relative, .copy_absolute, .delete };
+const file_actions = [_]Action{ .copy_relative, .copy_absolute, .delete };
 
 pub const Menu = struct {
     opened: bool = false,
     directory: bool = false,
+    deletable: bool = true,
     path_buf: [max_path]u8 = undefined,
     path_len: usize = 0,
     x: f32 = 0,
@@ -39,6 +42,7 @@ pub const Menu = struct {
         @memcpy(self.path_buf[0..target.len], target);
         self.path_len = target.len;
         self.directory = directory;
+        self.deletable = true;
         self.x = x;
         self.y = y;
         self.selected = 0;
@@ -56,7 +60,8 @@ pub const Menu = struct {
     }
 
     pub fn actions(self: *const Menu) []const Action {
-        return if (self.directory) &folder_actions else &file_actions;
+        const items: []const Action = if (self.directory) &folder_actions else &file_actions;
+        return items[0 .. items.len - @intFromBool(!self.deletable)];
     }
 
     pub fn rect(self: *const Menu, size: [2]u32, font_px: u32) Rect {
@@ -102,12 +107,14 @@ const Request = struct {
     len: usize,
 };
 
+pub const Result = struct { action: Action, ok: bool };
+
 pub const Launcher = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     environ: ?*const std.process.Environ.Map,
     requests: spsc.Spsc(Request, 4) = .{},
-    results: spsc.Spsc(bool, 8) = .{},
+    results: spsc.Spsc(Result, 8) = .{},
     stop: std.atomic.Value(bool) = .init(false),
     epoch: std.atomic.Value(u32) = .init(0),
     thread: ?std.Thread = null,
@@ -128,7 +135,7 @@ pub const Launcher = struct {
     }
 
     pub fn request(self: *Launcher, action: Action, path: []const u8) bool {
-        if (path.len == 0 or path.len > max_path or (action != .file_explorer and action != .terminal)) return false;
+        if (path.len == 0 or path.len > max_path or (action != .file_explorer and action != .terminal and action != .delete)) return false;
         var req = Request{ .action = action, .len = path.len };
         @memcpy(req.path[0..path.len], path);
         self.requests.push(req) catch return false;
@@ -136,7 +143,7 @@ pub const Launcher = struct {
         return true;
     }
 
-    pub fn poll(self: *Launcher) ?bool {
+    pub fn poll(self: *Launcher) ?Result {
         return self.results.pop();
     }
 
@@ -151,7 +158,7 @@ pub const Launcher = struct {
             const epoch = self.epoch.load(.acquire);
             if (self.requests.pop()) |req| {
                 const ok = self.launch(req.action, req.path[0..req.len]);
-                self.results.push(ok) catch {};
+                self.results.push(.{ .action = req.action, .ok = ok }) catch {};
             } else if (!self.stop.load(.acquire)) {
                 if (builtin.os.tag == .linux) {
                     _ = std.os.linux.futex_4arg(&self.epoch.raw, .{ .cmd = .WAIT, .private = true }, epoch, null);
@@ -161,6 +168,7 @@ pub const Launcher = struct {
     }
 
     fn launch(self: *Launcher, action: Action, path: []const u8) bool {
+        if (action == .delete) return self.trash(path);
         if (builtin.os.tag == .windows) {
             // Native argv bypasses cmd/PowerShell parsing entirely. Closing
             // our handles detaches ownership without stopping the application.
@@ -180,6 +188,22 @@ pub const Launcher = struct {
         }) catch return false;
         const term = child.wait(self.io) catch return false;
         return term.success();
+    }
+
+    fn trash(self: *Launcher, path: []const u8) bool {
+        if (builtin.os.tag == .windows) {
+            const escaped = std.mem.replaceOwned(u8, self.allocator, path, "'", "''") catch return false;
+            defer self.allocator.free(escaped);
+            const script = std.fmt.allocPrint(self.allocator, "Add-Type -AssemblyName Microsoft.VisualBasic; $p = '{s}'; try {{ if ([System.IO.Directory]::Exists($p)) {{ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, 'OnlyErrorDialogs', 'SendToRecycleBin') }} else {{ [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin') }} }} catch {{ exit 1 }}", .{escaped}) catch return false;
+            defer self.allocator.free(script);
+            return self.runTrash(&.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script });
+        }
+        return self.runTrash(&.{ "gio", "trash", "--", path });
+    }
+
+    fn runTrash(self: *Launcher, argv: []const []const u8) bool {
+        var child = std.process.spawn(self.io, .{ .argv = argv, .environ_map = self.environ, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return false;
+        return (child.wait(self.io) catch return false).success();
     }
 };
 
@@ -218,13 +242,23 @@ test "context menu preserves clicked path and clamps rows to the window" {
     try t.expectEqualStrings("/a/b", menu.path());
     const r = menu.rect(.{ 800, 600 }, 20);
     try t.expect(r.x >= 0 and r.x + r.w <= 800 and r.y + r.h <= 600);
-    try t.expectEqual(@as(?usize, 3), menu.rowAt(.{ 800, 600 }, 20, r.x + 10, r.y + r.h - 8));
     try t.expectEqual(@as(?usize, null), menu.rowAt(.{ 800, 600 }, 20, r.x - 1, r.y + 10));
     menu.move(false);
-    try t.expectEqual(@as(?usize, 3), menu.selected);
     menu.close();
     menu.open("/a/file", false, 0, 0);
-    try t.expectEqualSlices(Action, &.{ .copy_relative, .copy_absolute }, menu.actions());
+}
+
+test "root protection cannot leak to the next clicked item" {
+    var menu = Menu{};
+    menu.open("/project", true, 0, 0);
+    menu.deletable = false;
+    try std.testing.expect(std.mem.indexOfScalar(Action, menu.actions(), .delete) == null);
+    menu.close();
+    menu.open("/project/child", true, 0, 0);
+    try std.testing.expect(std.mem.indexOfScalar(Action, menu.actions(), .delete) != null);
+    menu.close();
+    menu.open("/project/file", false, 0, 0);
+    try std.testing.expect(std.mem.indexOfScalar(Action, menu.actions(), .delete) != null);
 }
 
 test "relative clipboard paths retain literal special characters and workspace origin" {

@@ -1249,6 +1249,17 @@ pub const baseline_scale: f32 = 1.15;
 
 pub const top_pad_px: f32 = 8;
 pub const content_left_px: f32 = 16;
+
+fn treeDoubleClick(clicks: u8, elapsed_ns: u64) bool {
+    return clicks == 2 and elapsed_ns <= 250 * std.time.ns_per_ms;
+}
+
+test "Explorer rejects slow repeated clicks even when SDL calls them a double click" {
+    try std.testing.expect(treeDoubleClick(2, 200 * std.time.ns_per_ms));
+    try std.testing.expect(treeDoubleClick(2, 250 * std.time.ns_per_ms));
+    try std.testing.expect(!treeDoubleClick(2, 251 * std.time.ns_per_ms));
+    try std.testing.expect(!treeDoubleClick(1, 100 * std.time.ns_per_ms));
+}
 /// Lines the top metrics overlay occupies. Interactive sessions hide it;
 /// scripted runs keep drawing it so captures still show the numbers.
 pub const overlay_row_count: usize = 3;
@@ -5615,6 +5626,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var list_wheel_remainder: [2]f32 = .{ 0, 0 };
     var last_tree_click_path: [file_tree_mod.max_path_bytes]u8 = undefined;
     var last_tree_click_len: usize = 0;
+    var last_tree_click_ns: u64 = 0;
 
     const project_root = projectRootForPath(options.file_path orelse ".");
     var terminal = try terminal_mod.Terminal.init(allocator, .{});
@@ -6583,6 +6595,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .file_explorer, .terminal => {
                         status_message = if (desktop_launcher.request(action, tree_context.path())) "Opening folder…" else "Could not queue folder launch";
                     },
+                    .delete => {
+                        status_message = if (tree_context.deletable and desktop_launcher.request(action, tree_context.path())) "Moving to Trash…" else "Could not queue deletion";
+                    },
                 }
                 continue;
             }
@@ -6608,6 +6623,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         if (file_tree.rootPath()) |root| tree_context.open(root, true, px, py);
                     }
                     if (tree_context.opened) {
+                        if (file_tree.rootPath()) |root| tree_context.deletable = !std.mem.eql(u8, root, tree_context.path());
                         mouse_drag_active = false;
                         pane_resize_drag = null;
                         status_select_drag = false;
@@ -8431,7 +8447,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 file_tree.selected = node_id;
                                 if (node.kind == .directory) {
                                     const disclosure_end = tree_style.indent(file_tree.depth(node_id), tree_style.iconScale(@floatFromInt(tree_layout_font_px))) + 14 * tree_style.iconScale(@floatFromInt(tree_layout_font_px));
-                                    if (mouse.clicks == 2 and px > disclosure_end and std.mem.eql(u8, last_tree_click_path[0..last_tree_click_len], node.path)) {
+                                    if (treeDoubleClick(mouse.clicks, frame_start -| last_tree_click_ns) and px > disclosure_end and std.mem.eql(u8, last_tree_click_path[0..last_tree_click_len], node.path)) {
                                         // Handle this before another queued click changes selection.
                                         try events.insert(allocator, event_index + 1, .tree_open_directory);
                                         last_tree_click_len = 0;
@@ -8439,6 +8455,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         _ = file_tree.toggleExpanded(node_id);
                                         @memcpy(last_tree_click_path[0..node.path.len], node.path);
                                         last_tree_click_len = node.path.len;
+                                        last_tree_click_ns = frame_start;
                                     }
                                 } else {
                                     tree_preview_open = mouse.clicks < 2;
@@ -10974,8 +10991,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             visual_blocks = &.{};
             visual_block_anchor = null;
         }
-        while (desktop_launcher.poll()) |ok| {
-            status_message = if (ok) "Folder opened" else "Could not open folder — check your file manager or terminal installation";
+        while (desktop_launcher.poll()) |result| {
+            if (result.action == .delete) {
+                status_message = if (result.ok) "Moved to Trash" else "Could not move to Trash — item retained; check Trash support and permissions";
+                if (result.ok) file_tree.revision +%= 1;
+            } else status_message = if (result.ok) "Folder opened" else "Could not open folder — check your file manager or terminal installation";
         }
         if (!treeShown(pane_tree, &file_tree) or picker.open or close_prompt_open or create_prompt.kind != null or remote_connect_prompt.kind != null) tree_context.close();
         const workspace_snapshot = agent_workspace.snapshot();
