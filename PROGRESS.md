@@ -9,8 +9,8 @@
   switches present instantly (no caret/scroll fly-in); Vim Ctrl-D/U, M-./M-, half pages and
   `zz`; held j/k scroll glides (6Hz keyboard-scroll spring); buffers are per workspace (fresh
   workspace = empty scratch) and workspace chips are clickable; typing in a focused Explorer
-  finds rows (Esc restores). `tools/languages/install.sh` builds a pinned tree-sitter-zig into
-  the managed grammar dir — run it to get Zig highlighting. 702/704 tests pass.
+  finds rows (Esc restores). Zig highlighting installs itself: the first `.zig` open builds the
+  pinned tree-sitter-zig in the background and open Zig buffers reparse when it lands. 703/705 pass.
 - **Search rows, line numbers, click targets (2026-10-29):** M-c results show colored,
   aligned `dir/file:line` plus highlighted matches; M-x `toggle line numbers` (remembered);
   buffer tabs accept clicks in gaps/padding; clicks on indentation place the caret (divider
@@ -1397,6 +1397,29 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-29 — Zig grammar installs itself on first open
+- Phase: user-requested polish (no roadmap item)
+- Did: the user expects language support to provision automatically, like Go/Python. The Zig
+  grammar step moved into `src/editor/zig_grammar_install.sh`, embedded by the new
+  `grammar_tools.zig` runtime (worker thread, killable process group, atomic status, one-shot
+  reload flag). The frame loop calls `ensure()` while a `.zig` file is active; when an install
+  creates a grammar that was missing, the active and parked Zig buffers get fresh highlighters
+  seeded with their full source. `languages.lua` points Zig at the managed path unconditionally
+  (`managed_tree_sitter`), and a missing query file no longer logs an error. The script installs
+  the library before the query (the editor reads the query first) and the version marker last,
+  each by atomic rename; it uses clang, cc or gcc. `tools/languages/install.sh` now runs the same
+  script instead of its inline copy.
+- Changed/deleted: created src/editor/grammar_tools.zig, src/editor/zig_grammar_install.sh;
+  modified src/editor/run.zig, src/tests.zig, src/extensions/languages.lua,
+  tools/languages/install.sh, AGENTS.md, PROGRESS.md
+- Verified: `zig build -Dsystem-install=false` ok; `zig build test --summary all` → 22/22 steps,
+  703/705 (2 skipped), new runtime test (single worker, one reload, failure, prompt cancel). End to
+  end with an empty `XDG_DATA_HOME`: `nitro run --file sample.zig --frames 15000` downloaded,
+  verified (`tree-sitter-zig.tar.xz: OK`), compiled and installed the grammar, and the final capture
+  shows the open file highlighted (keywords, types, numbers, builtins). `bash -n` on both scripts.
+- Notes/deviations: per-frame cost is one `endsWith` on the active path plus an atomic swap; the
+  rebuild happens once per session. Installed binaries under /usr/local still need `zig build`.
 
 ## 2026-10-29 — LSP stuck as "failed" after directory-session restore
 - Phase: 6 — Goal: LSP lifecycle (bug fix)

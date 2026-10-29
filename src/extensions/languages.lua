@@ -45,6 +45,20 @@ local function tree_sitter(name)
   }
 end
 
+-- Grammars no distribution packages (Zig) live only in the managed directory.
+-- The path is returned even before the editor's first-open installer has
+-- built it, so highlighting starts as soon as that background install lands.
+local function managed_tree_sitter(name)
+  if package.config:sub(1, 1) == "\\" then return tree_sitter(name) end
+  local data = os.getenv("XDG_DATA_HOME") or ((os.getenv("HOME") or "") .. "/.local/share")
+  local managed = data .. "/nitro/tree-sitter/"
+  return {
+    grammar = managed .. "libtree-sitter-" .. name .. ".so",
+    symbol = "tree_sitter_" .. name:gsub("-", "_"),
+    highlights_file = managed .. "queries/" .. name .. "/highlights.scm",
+  }
+end
+
 language("python", { ".py", ".pyi", ".ipynb" }, { "pyright-langserver", "--stdio" }, { grammar = "builtin:python" })
 language("typescript", { ".ts", ".mts", ".cts" }, { "typescript-language-server", "--stdio" })
 language("typescriptreact", { ".tsx" }, { "typescript-language-server", "--stdio" })
@@ -58,7 +72,7 @@ language("scss", { ".scss" }, { "vscode-css-language-server", "--stdio" })
 language("less", { ".less" }, { "vscode-css-language-server", "--stdio" })
 language("yaml", { ".yml", ".yaml" }, { "yaml-language-server", "--stdio" })
 language("shellscript", { ".sh", ".bash" }, { "bash-language-server", "start" }, tree_sitter("bash"))
-language("zig", { ".zig" }, { "zls" }, tree_sitter("zig"))
+language("zig", { ".zig" }, { "zls" }, managed_tree_sitter("zig"))
 language("rust", { ".rs" }, { "rust-analyzer" }, tree_sitter("rust"))
 language("go", { ".go" }, { "gopls" })
 language("lua", { ".lua" }, { "lua-language-server" }, tree_sitter("lua"))

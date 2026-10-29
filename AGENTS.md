@@ -144,6 +144,7 @@ nitro examples/experiment_lab.ipynb              # saved experiment comparisons 
 ./tools/lsp/install.sh                           # install pinned npm servers and Zig-compatible ZLS into ~/.local/share/nitro/lsp
 ./tools/languages/install.sh                     # install pinned Babashka + Chez into ~/.local/share/nitro/languages, and the
                                                  #   checksum-pinned tree-sitter-zig grammar into ~/.local/share/nitro/tree-sitter
+                                                 #   (the editor also builds that grammar itself on the first .zig open)
 ./tools/go/install.sh                            # install Go/gofmt + 24 Go tools; also runs on first Go open (Linux)
 ./tools/go/install.sh --check                    # report Go toolbox availability; no writes or downloads
 python3 tools/go/test-install.py                 # offline Go installer checks (isolated fixtures)
@@ -351,6 +352,11 @@ the current symbol's definition, and Shift+F12 / `lsp find references` opens all
 local-file references in the fuzzy picker. `./install_arch_packages.sh` and
 `./install_fedora_packages.sh` provide fresh-machine setup for their respective
 distributions, including shipped servers, formatters, grammars, and evaluator runtimes.
+Zig highlighting uses tree-sitter-zig, which no distribution packages: on Linux the first
+`.zig` open runs the embedded `src/editor/zig_grammar_install.sh` on a worker (pinned release,
+SHA-256 checked, compiled with clang/cc/gcc into `${XDG_DATA_HOME:-~/.local/share}/nitro/tree-sitter`,
+log `zig-install.log` there). The file stays plain meanwhile and every open `.zig` buffer reparses
+with the grammar as soon as it lands; setup installers run the same script.
 On Linux, opening the first Go file starts a background check/install of Go,
 gofmt and the complete managed Go toolbox. The editor starts gopls as soon as
 it is available, while optional tools finish. Arch/Fedora setup runs the same
@@ -795,6 +801,7 @@ nitro/
 │   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig + tree_context.zig (menu/desktop launches), terminal.zig + Linux PTY / Windows ConPTY transports,
 │   │                  #   python_env.zig + python_tools.zig + python_modules.zig (worker-cached import candidates),
 │   │                  #   go_tools.zig + go_tools_install.sh (shared setup/first-open Go toolbox),
+│   │                  #   grammar_tools.zig + zig_grammar_install.sh (shared setup/first-open Zig grammar),
 │   │                  #   python_indent.zig (literal/logical-statement context), formatter.zig, document.zig + markdown_view.zig
 │   │                  #   notebook.zig + notebook_cli.zig (loss-preserving percent codec/export), notebook_lsp.zig,
 │   │                  #   notebook_session.zig + notebook_kernel.zig/.py + notebook_view.zig + notebook_png.c (kernel and native output cache),

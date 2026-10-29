@@ -171,6 +171,7 @@ const project_context_mod = @import("project_context.zig");
 const python_env_mod = @import("python_env.zig");
 const python_tools_mod = @import("python_tools.zig");
 const go_tools_mod = @import("go_tools.zig");
+const grammar_tools_mod = @import("grammar_tools.zig");
 const python_modules_mod = @import("python_modules.zig");
 const python_indent_mod = @import("python_indent.zig");
 const remote_workspace_mod = @import("remote_workspace.zig");
@@ -3985,7 +3986,10 @@ fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extension
                 @embedFile("../extensions/clojure/highlights.scm")
             else if (language.query_file) |query_path| blk: {
                 owned_query = std.Io.Dir.cwd().readFileAlloc(io, query_path, allocator, .limited(1024 * 1024)) catch |err| {
-                    std.debug.print("nitro: highlighting query unavailable for {s}: {s}\n", .{ language.name, @errorName(err) });
+                    // A managed grammar not yet installed is expected: its
+                    // first-open installer may still be running.
+                    if (err != error.FileNotFound)
+                        std.debug.print("nitro: highlighting query unavailable for {s}: {s}\n", .{ language.name, @errorName(err) });
                     break :blk null;
                 };
                 break :blk owned_query;
@@ -5932,6 +5936,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     defer python_tooling.deinit();
     var go_tooling = try go_tools_mod.Runtime.init(allocator, io, options.child_environ);
     defer go_tooling.deinit();
+    // Grammars no distribution packages build in the background on first use.
+    var grammar_tooling = try grammar_tools_mod.Runtime.init(allocator, io, options.child_environ);
+    defer grammar_tooling.deinit();
     var go_tooling_status: go_tools_mod.Status = .idle;
     var python_environment: ?python_env_mod.Environment = null;
     defer if (python_environment) |*environment| environment.deinit();
@@ -10557,6 +10564,25 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
 
         // -- 3.1 highlight worker feed ---------------------------------------
+        // A managed grammar (Zig) installs itself on first use; once a
+        // missing one lands, every open buffer of that language reparses
+        // with it.
+        if (open_path) |path| if (grammar_tools_mod.handles(path)) grammar_tooling.ensure();
+        if (grammar_tooling.takeReload()) {
+            if (open_path) |path| if (grammar_tools_mod.handles(path)) {
+                const syntax = try createSyntax(allocator, io, &extensions, path);
+                highlight.destroy();
+                highlight = syntax;
+                highlight.observe(h.editor());
+                highlight.provideFullSource(try h.editor().buffer.bytes(allocator));
+            };
+            for (buffers.items.items) |*buffer| if (buffer.path) |path| if (grammar_tools_mod.handles(path)) {
+                const syntax = try createSyntax(allocator, io, &extensions, path);
+                syntax.provideFullSource(try buffer.state.buffer.bytes(allocator));
+                buffer.highlight.destroy();
+                buffer.highlight = syntax;
+            };
+        }
         // Mutations this frame (queued events and any stream commit) were
         // observed by the highlighter; ship them to the parse worker. The
         // full-source path is the rare repair/overflow fallback (one

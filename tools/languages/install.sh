@@ -15,13 +15,9 @@ readonly CHEZ_ARCHIVE="csv${CHEZ_VERSION}.tar.gz"
 readonly CHEZ_URL="https://github.com/cisco/ChezScheme/releases/download/v${CHEZ_VERSION}/${CHEZ_ARCHIVE}"
 readonly CHEZ_SHA256='2e74952db7bc177f0c3602e2217a341ba677d733eec4cd7726418c3a4e1ef308'
 
-readonly ZIG_GRAMMAR_VERSION='1.1.2'
-readonly ZIG_GRAMMAR_URL="https://github.com/tree-sitter-grammars/tree-sitter-zig/releases/download/v${ZIG_GRAMMAR_VERSION}/tree-sitter-zig.tar.xz"
-readonly ZIG_GRAMMAR_SHA256='80cbc2cae284b539930f9958003f8f28d4c056ddc3bed912f61bf64e7d6fd680'
-
 readonly DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/nitro/languages"
-# The editor's managed grammar location (src/extensions/languages.lua).
-readonly GRAMMAR_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/nitro/tree-sitter"
+# The editor embeds this same grammar installer for the first .zig open.
+readonly ZIG_GRAMMAR_INSTALLER="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../../src/editor/zig_grammar_install.sh"
 readonly BIN_DIR="$DATA_DIR/bin"
 readonly CHEZ_PREFIX="$DATA_DIR/chez-$CHEZ_VERSION"
 
@@ -42,21 +38,9 @@ chez_ok() {
   [[ -x "$BIN_DIR/scheme" ]] && "$BIN_DIR/scheme" --version 2>&1 | grep -Fq "$CHEZ_VERSION"
 }
 
-zig_grammar_ok() {
-  [[ -r "$GRAMMAR_DIR/libtree-sitter-zig.so" &&
-     -r "$GRAMMAR_DIR/queries/zig/highlights.scm" &&
-     -r "$GRAMMAR_DIR/zig.version" &&
-     $(<"$GRAMMAR_DIR/zig.version") == "$ZIG_GRAMMAR_VERSION:$ZIG_GRAMMAR_SHA256" ]]
-}
-
 check_runtimes() {
   local failed=0
-  if zig_grammar_ok; then
-    printf '  [ok]      managed %-32s %s\n' "tree-sitter-zig $ZIG_GRAMMAR_VERSION" "$GRAMMAR_DIR/libtree-sitter-zig.so"
-  else
-    printf '  [missing] managed tree-sitter-zig %s\n' "$ZIG_GRAMMAR_VERSION" >&2
-    failed=1
-  fi
+  bash "$ZIG_GRAMMAR_INSTALLER" --check || failed=1
   if bb_ok; then
     printf '  [ok]      managed %-32s %s\n' "Babashka $BB_VERSION" "$BIN_DIR/bb"
   else
@@ -77,7 +61,7 @@ if (( check_only )); then
   exit
 fi
 
-for required in curl sha256sum tar xz install make clang; do
+for required in curl sha256sum tar install make clang; do
   command -v "$required" >/dev/null 2>&1 || {
     printf '%s is required to install Nitro language runtimes\n' "$required" >&2
     exit 1
@@ -115,21 +99,7 @@ else
   ln -sfn "$CHEZ_PREFIX/bin/petite" "$BIN_DIR/petite"
 fi
 
-if zig_grammar_ok; then
-  printf 'tree-sitter-zig %s is already installed in %s.\n' "$ZIG_GRAMMAR_VERSION" "$GRAMMAR_DIR"
-else
-  printf 'Downloading and building tree-sitter-zig %s...\n' "$ZIG_GRAMMAR_VERSION"
-  curl -SLf --progress-bar -o "$runtime_tmp/tree-sitter-zig.tar.xz" "$ZIG_GRAMMAR_URL"
-  printf '%s  %s\n' "$ZIG_GRAMMAR_SHA256" "$runtime_tmp/tree-sitter-zig.tar.xz" | sha256sum -c -
-  mkdir "$runtime_tmp/tree-sitter-zig"
-  tar -xJf "$runtime_tmp/tree-sitter-zig.tar.xz" -C "$runtime_tmp/tree-sitter-zig"
-  clang -shared -fPIC -O2 -I "$runtime_tmp/tree-sitter-zig/src" \
-    "$runtime_tmp/tree-sitter-zig/src/parser.c" -o "$runtime_tmp/libtree-sitter-zig.so"
-  mkdir -p "$GRAMMAR_DIR/queries/zig"
-  install -m 644 "$runtime_tmp/libtree-sitter-zig.so" "$GRAMMAR_DIR/libtree-sitter-zig.so"
-  install -m 644 "$runtime_tmp/tree-sitter-zig/queries/highlights.scm" "$GRAMMAR_DIR/queries/zig/highlights.scm"
-  printf '%s:%s\n' "$ZIG_GRAMMAR_VERSION" "$ZIG_GRAMMAR_SHA256" > "$GRAMMAR_DIR/zig.version"
-fi
+bash "$ZIG_GRAMMAR_INSTALLER"
 
 check_runtimes
 printf 'Language runtimes installed in %s.\n' "$DATA_DIR"
