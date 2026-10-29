@@ -2,7 +2,7 @@
 
 ## Current Status
 - **Jumps land centered with a fading line highlight; double-click detection no longer
-  depends on the platform click count (2026-10-29).** 715/717 tests pass.
+  depends on the platform click count (2026-10-29).** 714/716 tests pass (the log entry below says 715/717 in error).
 - **No colour flicker while typing, horizontal scroll, `::`/`->` completion (2026-10-29).**
   Installed builds are optimized again (`-Doptimize=fast`). 712/714 tests pass.
 - **M-s LSP symbol picker and incremental `/` search (2026-10-29).** 710/712 tests pass.
