@@ -66,6 +66,12 @@ pub const InputEvent = union(enum) {
     /// it instead; the runner owns that gate.
     word_previous,
     word_next,
+    /// Vim Ctrl+D / Ctrl+U and Meta+. / Meta+,: move the caret and the view
+    /// half a screen down/up, keeping the caret's row on screen.
+    scroll_half_page_down,
+    scroll_half_page_up,
+    /// Vim `zz`: scroll so the caret line sits in the middle of the view.
+    scroll_center,
     /// Scheme evaluation is available from M-x; Meta+B evaluates the whole
     /// buffer and Meta+D describes the symbol. Meta+E owns the file tree.
     scheme_eval_form,
@@ -345,6 +351,9 @@ pub const Harness = struct {
             .buffer_history_next,
             .word_previous,
             .word_next,
+            .scroll_half_page_down,
+            .scroll_half_page_up,
+            .scroll_center,
             .search_open,
             .extension_command,
             .picker_next,

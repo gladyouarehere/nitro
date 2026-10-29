@@ -291,6 +291,59 @@ pub const FileTree = struct {
         }
     };
 
+    pub const FindDirection = enum { forward, backward };
+
+    /// Whether a node's name contains `query`, ignoring ASCII case. An empty
+    /// query matches nothing, so idle rows never look found.
+    pub fn nameMatches(self: *const FileTree, id: NodeId, query: []const u8) bool {
+        if (query.len == 0) return false;
+        const node_name = self.name(id) orelse return false;
+        if (query.len > node_name.len) return false;
+        for (0..node_name.len - query.len + 1) |start| {
+            if (std.ascii.eqlIgnoreCase(node_name[start..][0..query.len], query)) return true;
+        }
+        return false;
+    }
+
+    /// Type-to-find: selects the visible row (below the view root) whose name
+    /// contains `query`, walking from the selection in `direction` and
+    /// wrapping. The selection itself is a candidate unless `skip_current`,
+    /// so a growing query stays put while it still matches. Returns false,
+    /// leaving the selection alone, when no visible row matches.
+    pub fn selectMatch(self: *FileTree, query: []const u8, direction: FindDirection, skip_current: bool) bool {
+        var rows = self.visibleChildren();
+        var index: usize = 0;
+        var current: ?usize = null;
+        var first: ?NodeId = null;
+        var last: ?NodeId = null;
+        var before: ?NodeId = null;
+        var after: ?NodeId = null;
+        while (rows.next()) |id| : (index += 1) {
+            if (self.selected == id) current = index;
+            if (!self.nameMatches(id, query)) continue;
+            if (first == null) first = id;
+            last = id;
+            if (current != null and current.? == index) {
+                if (!skip_current) {
+                    before = id;
+                    if (after == null) after = id;
+                }
+            } else if (current == null) {
+                before = id;
+            } else if (after == null) {
+                after = id;
+            }
+        }
+        // Without a selected row every match counts as "after" it.
+        if (current == null) after = first;
+        const found = switch (direction) {
+            .forward => after orelse first,
+            .backward => before orelse last,
+        } orelse return false;
+        self.selected = found;
+        return true;
+    }
+
     pub fn visibleChildren(self: *const FileTree) VisibleChildren {
         var iterator = VisibleChildren{ .tree = self };
         if (self.root()) |id| if (self.node(id).?.expanded) {
@@ -664,4 +717,40 @@ test "keyboard navigation expands collapses and toggles visibility" {
     _ = tree.handleKey(.toggle_visibility);
     try testing.expect(!tree.isVisible());
     try testing.expectEqual(@as(usize, 3), tree.visibleCount());
+}
+
+test "type-to-find selects visible matches, wraps, and ignores case" {
+    const testing = std.testing;
+    var tree = FileTree.init(testing.allocator);
+    defer tree.deinit();
+    const id = try tree.beginRefresh("/p");
+    try tree.appendScanBatch(id, &.{
+        .{ .path = "src/main.zig", .kind = .file },
+        .{ .path = "Makefile", .kind = .file },
+        .{ .path = "readme.md", .kind = .file },
+        .{ .path = "notes.md", .kind = .file },
+    });
+    try tree.finishRefresh(id);
+    // Rows: src, Makefile, notes.md, readme.md (directories first, then names).
+    try testing.expect(tree.selectMatch("MD", .forward, false));
+    const first = tree.selectedId().?;
+    try testing.expect(tree.nameMatches(first, "md"));
+    // A growing query keeps a selection that still matches.
+    try testing.expect(tree.selectMatch(".md", .forward, false));
+    try testing.expectEqual(first, tree.selectedId().?);
+    // Next skips the current row; next again wraps back.
+    try testing.expect(tree.selectMatch(".md", .forward, true));
+    const second = tree.selectedId().?;
+    try testing.expect(second != first);
+    try testing.expect(tree.selectMatch(".md", .forward, true));
+    try testing.expectEqual(first, tree.selectedId().?);
+    try testing.expect(tree.selectMatch(".md", .backward, true));
+    try testing.expectEqual(second, tree.selectedId().?);
+    // Collapsed directories hide their children from the search.
+    try testing.expect(!tree.selectMatch("main", .forward, false));
+    try testing.expectEqual(second, tree.selectedId().?);
+    _ = tree.setExpanded(tree.lookup("/p/src").?, true);
+    try testing.expect(tree.selectMatch("main", .forward, false));
+    try testing.expectEqualStrings("main.zig", tree.name(tree.selectedId().?).?);
+    try testing.expect(!tree.nameMatches(first, ""));
 }

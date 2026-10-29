@@ -142,7 +142,8 @@ nitro examples/experiment_lab.ipynb              # saved experiment comparisons 
 ./zig-out/bin/nitro logout openrouter|chatgpt|claude   # remove one browser-login credential
 ./zig-out/bin/nitro auth                              # show browser-login status without exposing tokens
 ./tools/lsp/install.sh                           # install pinned npm servers and Zig-compatible ZLS into ~/.local/share/nitro/lsp
-./tools/languages/install.sh                     # install pinned Babashka + Chez into ~/.local/share/nitro/languages
+./tools/languages/install.sh                     # install pinned Babashka + Chez into ~/.local/share/nitro/languages, and the
+                                                 #   checksum-pinned tree-sitter-zig grammar into ~/.local/share/nitro/tree-sitter
 ./tools/go/install.sh                            # install Go/gofmt + 24 Go tools; also runs on first Go open (Linux)
 ./tools/go/install.sh --check                    # report Go toolbox availability; no writes or downloads
 python3 tools/go/test-install.py                 # offline Go installer checks (isolated fixtures)
@@ -422,7 +423,7 @@ automatically within the file-follow interval, with one undo step and no prompt.
 Explorer selection precedence: only one row gets the selected fill/accent. When Explorer
 owns keyboard focus it is the selected node; otherwise it is the active document's file.
 Hover stays visually quieter and the active document's modified dot is independent.
-The Meta-e file tree reserves its sidebar width from the document viewport, so text, carets, selection geometry, and mouse hit testing begin to its right. The slate sidebar has an Explorer heading and shortcut keycap, raised SSH/Docker connection tiles with terminal/container marks, conventional back/forward arrows followed by inset page-plus/folder-plus creation controls, then the current project name. Its roomier rows use analytic disclosure triangles, blue folders, restrained file-type colors, indentation guides, and rounded hover/selection backgrounds. Icons and indentation scale with the sidebar font. The active file is highlighted and shows a dot when modified; long names end in an ellipsis. Clicking a directory expands/collapses it, double-clicking its name/icon opens it, and single-clicking a file opens one replaceable preview. The preview is pinned into the buffer list only by double-clicking it or by the first edit; clicking another file first replaces it. Disclosure-triangle clicks always toggle. A dedicated lazy worker reads only the root and expanded directories, including empty folders, then swaps the complete root and rows together; failed navigation retains the previous tree and reports an error. Expansion and visibility participate in idle redraw detection. The footer reports visible items (including directories). The connection prompt replaces the sidebar action row; opening a tile preloads the latest target for that kind, and Ctrl-P/Ctrl-N cycle separate in-session SSH or Docker histories. Creation controls open the centered filename prompt with Ctrl+A/B/D/E/F readline editing. The sidebar auto-sizes within 280–480 drawable pixels and remains manually resizable per workspace; M-q also creates a missing filename and opens it with document focus, ready to type. Only the current keyboard owner presents focus chrome: the tree receives a theme-blue outline, while the document caret, secondary carets, IME target, and completion panel are absent whenever another surface owns input.
+The Meta-e file tree reserves its sidebar width from the document viewport, so text, carets, selection geometry, and mouse hit testing begin to its right. The slate sidebar has an Explorer heading and shortcut keycap, raised SSH/Docker connection tiles with terminal/container marks, conventional back/forward arrows followed by inset page-plus/folder-plus creation controls, then the current project name. Its roomier rows use analytic disclosure triangles, blue folders, restrained file-type colors, indentation guides, and rounded hover/selection backgrounds. Icons and indentation scale with the sidebar font. The active file is highlighted and shows a dot when modified; long names end in an ellipsis. Clicking a directory expands/collapses it, double-clicking its name/icon opens it, and single-clicking a file opens one replaceable preview. The preview is pinned into the buffer list only by double-clicking it or by the first edit; clicking another file first replaces it. Disclosure-triangle clicks always toggle. A dedicated lazy worker reads only the root and expanded directories, including empty folders, then swaps the complete root and rows together; failed navigation retains the previous tree and reports an error. Expansion and visibility participate in idle redraw detection. The footer reports visible items (including directories). The connection prompt replaces the sidebar action row; opening a tile preloads the latest target for that kind, and Ctrl-P/Ctrl-N cycle separate in-session SSH or Docker histories. Creation controls open the centered filename prompt with Ctrl+A/B/D/E/F readline editing. Typing while the tree owns focus finds: the query (shown in the footer) selects the next visible row whose name contains it, ignoring case; Up/Down step between matches, Backspace edits the query, Escape restores the selection and the normal footer, and Enter opens the selected file or toggles a directory. (Letters therefore no longer trigger creation; use the toolbar buttons or M-x `create file`.) The sidebar auto-sizes within 280–480 drawable pixels and remains manually resizable per workspace; M-q also creates a missing filename and opens it with document focus, ready to type. Only the current keyboard owner presents focus chrome: the tree receives a theme-blue outline, while the document caret, secondary carets, IME target, and completion panel are absent whenever another surface owns input.
 Files created through the sidebar, M-x `create file`, or a nonmatching M-q query
 open as pinned buffers immediately. Switching to Scratch or another file retains
 the new buffer before its first edit; directory creation only refreshes Explorer.
@@ -442,6 +443,15 @@ through the visited-buffer history. Meta+1…9 switches editor workspaces. A wor
 current pane tree; later switches restore its own split geometry, focused pane,
 fullscreen state, layout undo history, file-tree presentation, selected terminal
 tab, terminal visibility/focus, and pane-local font scales. Pane mutations never cross workspace slots.
+Buffers belong to workspaces (2026-10-29): a buffer joins the workspace it is activated in, and
+the tab bar, M-w, M-o/M-i and `:bn`/`:bp` show only the current workspace's buffers. A fresh
+workspace starts on one empty `[scratch]` buffer; returning to a workspace reactivates the buffer
+it last showed. Opening the same file from two workspaces shares one buffer in both. Killing a
+buffer falls back to another of the workspace's buffers, else a new scratch. Membership is
+session-local: on startup every open/restored buffer belongs to the starting workspace. Clicking
+a workspace chip in the bottom bar switches to it (the compact large-scale bar is not clickable).
+Switching documents (tab, Explorer, picker, workspace) presents the new caret and scroll
+position instantly; only motion within one document animates.
 M-f is always Nitro's focused editor/terminal fullscreen toggle, including while a
 terminal owns input; it is not forwarded as shell Meta-f. Fullscreen hides other
 surfaces without changing their saved visibility or sizes; a second M-f restores them.
@@ -590,6 +600,12 @@ one. `v`/`V` select, motions extend, and `d`/`c`/`y`/`x` act on the selection.
 Added 2026-09-08: text objects (`iw aw i( a{ i" …`, so `ciw`/`daw`/`di(` work)
 with counts that multiply an operator count; `f`/`F`/`t`/`T` with `;`/`,`;
 `r`; `s`/`S`/`X`; `/` and `?` search with `n`/`N` and `*`/`#`; `J`; and `%`.
+Added 2026-10-29: Ctrl+D/Ctrl+U (normal/visual) and Meta+./Meta+, (any mode,
+repeatable) move the caret and the view half a screen, so the caret keeps its
+row; they scroll Markdown preview/PDF views directly. `zz` centers the caret
+line. Keyboard line scrolling (holding j/k past the scroll margin) uses a 6Hz
+spring with the caret's vertical motion matched to it, so held keys glide
+instead of stepping once per key repeat; half pages and `zz` use the caret's 12Hz.
 
 The selection lives in `EditorState.selection_anchor` — a compatibility offset
 cache backed by a persistent rope anchor — not in the modal engine, so the view

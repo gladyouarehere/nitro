@@ -1265,6 +1265,30 @@ test "Explorer rejects slow repeated clicks even when SDL calls them a double cl
 pub const overlay_row_count: usize = 3;
 pub const cursor_width_px: f32 = 2;
 pub const scroll_margin_lines: usize = 3;
+/// Left edge of the first status-bar workspace chip, in drawable pixels.
+const workspace_chip_start: f32 = 8;
+
+/// The workspace whose status-bar chip contains drawable x, given the chip
+/// pitch the bar last drew (0 when only the compact landmarks are shown).
+fn workspaceChipAt(x: f32, step: f32, count: usize) ?usize {
+    if (step <= 0 or x < workspace_chip_start) return null;
+    const index: usize = @intFromFloat(@floor((x - workspace_chip_start) / step));
+    return if (index < count) index else null;
+}
+
+test "workspace chips hit-test by pitch and ignore the compact bar" {
+    try std.testing.expectEqual(@as(?usize, 0), workspaceChipAt(9, 24, 9));
+    try std.testing.expectEqual(@as(?usize, 2), workspaceChipAt(8 + 2 * 24 + 1, 24, 9));
+    try std.testing.expectEqual(@as(?usize, null), workspaceChipAt(8 + 9 * 24, 24, 9));
+    try std.testing.expectEqual(@as(?usize, null), workspaceChipAt(4, 24, 9));
+    try std.testing.expectEqual(@as(?usize, null), workspaceChipAt(40, 0, 9));
+}
+/// Keyboard line scrolling (j/k past the scroll margin) uses a
+/// softer spring than the caret: key repeat arrives every ~33ms, and at the
+/// caret's 12Hz each line settles before the next one starts, so held keys
+/// scrolled in visible steps. 6Hz carries velocity across repeats.
+pub const keyboard_scroll_omega: f32 = 2.0 * std.math.pi * 6.0;
+const caret_omega: f32 = 2.0 * std.math.pi * (spring_mod.Spring.Options{}).frequency_hz;
 pub const blink_period_ms: u64 = 530;
 pub const latency_window: usize = 120;
 pub const default_refresh_hz: f32 = 60.0;
@@ -3294,8 +3318,8 @@ pub fn applyModalEffect(
             requests.save.* = true;
             requests.quit.* = true;
         },
-        // Dispatched by the caller as a `.goto_definition` event.
-        .goto_definition => {},
+        // Dispatched by the caller as `.goto_definition`/`.scroll_center` events.
+        .goto_definition, .scroll_center => {},
         .quit_discard => {
             // Reuses the existing close decision: arming the confirmation at
             // the current generation makes the very next close discard.
@@ -3591,6 +3615,12 @@ fn usesGoTools(extensions: *extensions_mod.Runtime, path: []const u8) bool {
         std.mem.eql(u8, language.server[0], "gopls");
 }
 
+/// Identity of the document the editor pane presents: its buffer slot plus
+/// path, because a replaced Explorer preview can reuse the same slot.
+fn presentedDocumentId(slot: usize, path: ?[]const u8) u64 {
+    return std.hash.Wyhash.hash(slot, path orelse "");
+}
+
 pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     // Reserve both lifecycle messages before changing any buffer ownership.
     // A burst of opens may defer language tooling, but never blocks input.
@@ -3839,8 +3869,8 @@ fn clearForeignDiagnosticSnapshot(
     snapshot_revision.* = 0;
 }
 
-/// Kills the active buffer: activates the oldest parked buffer, then destroys
-/// the parked entry whose tab slot was the active one. Shared by the
+/// Kills the active buffer: activates the parked buffer at `next_index`, then
+/// destroys the parked entry whose tab slot was the active one. Shared by the
 /// `.buffer_close` command and the prompt's save-then-close decision.
 ///
 /// `request` is an open template whose `path` is overwritten here; every other
@@ -3849,6 +3879,7 @@ fn clearForeignDiagnosticSnapshot(
 fn closeActiveBuffer(
     request: OpenRequest,
     closing_slot: usize,
+    next_index: usize,
     buffer_history: *BufferHistory,
     journal_noted_gen: *u64,
     lsp_snapshot_version: *i64,
@@ -3857,14 +3888,14 @@ fn closeActiveBuffer(
         if (request.status_message) |message| message.* = "Language tooling queue busy; retry close";
         return;
     };
-    if (request.buffers.items.items.len == 0) {
+    if (next_index >= request.buffers.items.items.len) {
         if (request.status_message) |message| message.* = "cannot close the last buffer";
         return;
     }
     var open = request;
-    if (request.buffers.items.items[0].path) |path| {
+    if (request.buffers.items.items[next_index].path) |path| {
         open.path = path;
-        open.buffer_index = 0;
+        open.buffer_index = next_index;
         if (try openFileInSession(open) != .opened) {
             if (request.status_message) |message| message.* = "could not close buffer";
             return;
@@ -3874,7 +3905,7 @@ fn closeActiveBuffer(
         // reload. Park the closing document, then make that state active.
         // Transfer the active path to its parked entry so no filename is
         // resolved or allocated on this switch.
-        const next = request.buffers.items.orderedRemove(0);
+        const next = request.buffers.items.orderedRemove(next_index);
         const old = buffers_mod.Buffer{
             .path = request.open_path_owned.*,
             .state = request.harness.editor_state,
@@ -4988,10 +5019,13 @@ fn showBufferPicker(
     allocator: std.mem.Allocator,
     picker: *picker_mod.Picker,
     buffers: *const buffers_mod.Buffers,
+    members: *const WorkspaceBuffers,
+    workspace: usize,
 ) !void {
     var entries: std.ArrayList(picker_mod.Entry) = .empty;
     defer entries.deinit(allocator);
     for (buffers.items.items, 0..) |buffer, i| {
+        if (!bufferInWorkspace(members, buffer.tab_slot, workspace)) continue;
         const detail: []const u8 = if (buffer.modified) "[+]" else "open";
         try entries.append(allocator, .{
             .text = buffer.path orelse "[untitled]",
@@ -5071,6 +5105,81 @@ fn shellCommandFailureMessage(err: anyerror) []const u8 {
         error.CommandTooLarge => "shell command is too long",
         else => "could not start shell command",
     };
+}
+
+/// Which workspaces show each buffer, keyed by its stable tab slot: bit N is
+/// workspace N. A buffer joins the workspace it is activated in, so one file
+/// opened from two workspaces appears in both; a fresh workspace has none.
+const WorkspaceBuffers = std.AutoHashMap(usize, u16);
+
+fn workspaceBit(workspace: usize) u16 {
+    return @as(u16, 1) << @intCast(workspace);
+}
+
+fn bufferInWorkspace(members: *const WorkspaceBuffers, slot: usize, workspace: usize) bool {
+    const mask = members.get(slot) orelse return false;
+    return mask & workspaceBit(workspace) != 0;
+}
+
+fn noteWorkspaceBuffer(members: *WorkspaceBuffers, slot: usize, workspace: usize) !void {
+    const entry = try members.getOrPut(slot);
+    if (!entry.found_existing) entry.value_ptr.* = 0;
+    entry.value_ptr.* |= workspaceBit(workspace);
+}
+
+/// A parked buffer belonging to `workspace`: `preferred` when it is one,
+/// otherwise the first in tab order.
+fn workspaceBufferIndex(buffers: *const buffers_mod.Buffers, members: *const WorkspaceBuffers, workspace: usize, preferred: ?usize) ?usize {
+    if (preferred) |slot| if (inactiveBufferIndexForSlot(buffers, slot)) |index| {
+        if (bufferInWorkspace(members, slot, workspace)) return index;
+    };
+    for (buffers.items.items, 0..) |buffer, index| {
+        if (bufferInWorkspace(members, buffer.tab_slot, workspace)) return index;
+    }
+    return null;
+}
+
+fn workspaceBufferCount(buffers: *const buffers_mod.Buffers, members: *const WorkspaceBuffers, workspace: usize) usize {
+    var count: usize = 0;
+    for (buffers.items.items) |buffer| {
+        if (bufferInWorkspace(members, buffer.tab_slot, workspace)) count += 1;
+    }
+    return count;
+}
+
+/// The parked buffer `workspace` falls back to when its active buffer goes
+/// away: one of its own, else a new empty scratch buffer parked for it.
+fn workspaceFallbackIndex(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    extensions: *extensions_mod.Runtime,
+    buffers: *buffers_mod.Buffers,
+    members: *WorkspaceBuffers,
+    next_slot: *usize,
+    workspace: usize,
+) !usize {
+    if (workspaceBufferIndex(buffers, members, workspace, null)) |index| return index;
+    try buffers.items.ensureUnusedCapacity(allocator, 1);
+    try members.ensureUnusedCapacity(1);
+    var state = @import("state.zig").EditorState.init(allocator);
+    errdefer state.deinit();
+    const syntax = try createSyntax(allocator, io, extensions, "");
+    const slot = next_slot.*;
+    next_slot.* += 1;
+    buffers.insertByTabSlot(.{ .path = null, .state = state, .highlight = syntax, .journal = null, .modified = false, .tab_slot = slot });
+    members.putAssumeCapacity(slot, workspaceBit(workspace));
+    return inactiveBufferIndexForSlot(buffers, slot).?;
+}
+
+test "workspace buffer membership is per slot and per workspace" {
+    var members = WorkspaceBuffers.init(testing.allocator);
+    defer members.deinit();
+    try noteWorkspaceBuffer(&members, 4, 0);
+    try noteWorkspaceBuffer(&members, 4, 2);
+    try testing.expect(bufferInWorkspace(&members, 4, 0));
+    try testing.expect(bufferInWorkspace(&members, 4, 2));
+    try testing.expect(!bufferInWorkspace(&members, 4, 1));
+    try testing.expect(!bufferInWorkspace(&members, 5, 0));
 }
 
 fn inactiveBufferIndexForSlot(buffers: *const buffers_mod.Buffers, slot: usize) ?usize {
@@ -5982,6 +6091,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // trackpad or high-resolution wheel glide through partial rows.
     var scroll_target_px: f32 = 0;
     var follow_cursor = true;
+    // Half-page scrolling acts during event handling, before this frame's
+    // layout, so it moves by the rows the previous frame showed.
+    var half_page_rows: usize = 1;
+    var half_page_line_h_px: f32 = 0;
+    var center_cursor_requested = false;
+    // Explorer type-to-find: the query typed while the tree owns focus and
+    // the selection it started from, restored by Escape.
+    var tree_find_buf: [128]u8 = undefined;
+    var tree_find_len: usize = 0;
+    var tree_find_origin: ?file_tree_mod.NodeId = null;
+    // Last drawn workspace chip pitch; 0 while the compact bar is shown.
+    var workspace_chip_step: f32 = 0;
     var mouse_drag_active = false;
     var mouse_drag_moved = false;
     var mouse_anchor_start: usize = 0;
@@ -5996,6 +6117,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var chat_width_px: f32 = 320;
     var cursor_x_spring = spring_mod.Spring.init(0, .{});
     var cursor_y_spring = spring_mod.Spring.init(0, .{});
+    // Caret/scroll motion animates within one document only. A different
+    // buffer (tab, Explorer, picker, workspace) presents at its targets.
+    var presented_document: u64 = presentedDocumentId(active_tab_slot, open_path);
     // Staging borrows `h`'s editor (a stable pointer into the Harness local),
     // so it must be declared AFTER `h`: reverse-order defers then run
     // `staging.deinit()` before `h.deinit()`, never the other way round.
@@ -6242,6 +6366,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         buffer_history.deinit();
         buffer_history = restored_history;
     }
+    // Membership is session-local: everything open at startup, including
+    // restored buffers, belongs to the starting workspace.
+    var workspace_buffers = WorkspaceBuffers.init(allocator);
+    defer workspace_buffers.deinit();
+    // Each workspace's active buffer when it was last left.
+    var workspace_active_slots: [panes_mod.max_workspaces]?usize = @splat(null);
+    try noteWorkspaceBuffer(&workspace_buffers, active_tab_slot, active_workspace);
+    for (buffers.items.items) |buffer| try noteWorkspaceBuffer(&workspace_buffers, buffer.tab_slot, active_workspace);
     if (open_path) |path| {
         lsp_language = if (extensions.language(path)) |language| language.name else null;
         if (isPythonPath(path)) {
@@ -7666,12 +7798,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (treeShown(pane_tree, &file_tree) and file_tree.focused) {
                 switch (event) {
                     .cursor_up => {
-                        _ = file_tree.handleKey(.up);
+                        if (tree_find_len == 0 or !file_tree.selectMatch(tree_find_buf[0..tree_find_len], .backward, true))
+                            _ = file_tree.handleKey(.up);
                         revealTreeSelection(&file_tree, &workspace_slots[active_workspace], initial_font_px, treeListRect(platform.pixelSize(), chrome_layout_font_px, metrics_shown, if (terminal.isVisible()) terminal_height_px else 0, file_tree_width_px, paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px)).h);
                         continue;
                     },
                     .cursor_down => {
-                        _ = file_tree.handleKey(.down);
+                        if (tree_find_len == 0 or !file_tree.selectMatch(tree_find_buf[0..tree_find_len], .forward, true))
+                            _ = file_tree.handleKey(.down);
                         revealTreeSelection(&file_tree, &workspace_slots[active_workspace], initial_font_px, treeListRect(platform.pixelSize(), chrome_layout_font_px, metrics_shown, if (terminal.isVisible()) terminal_height_px else 0, file_tree_width_px, paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px)).h);
                         continue;
                     },
@@ -7695,20 +7829,51 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         revealTreeSelection(&file_tree, &workspace_slots[active_workspace], initial_font_px, treeListRect(platform.pixelSize(), chrome_layout_font_px, metrics_shown, if (terminal.isVisible()) terminal_height_px else 0, file_tree_width_px, paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px)).h);
                         continue;
                     },
+                    // Typing finds: the query selects the next visible row
+                    // whose name contains it; arrows step between matches,
+                    // Escape restores the selection it started from.
                     .insert_text => |text| {
-                        for (text) |ch| {
-                            if (ch == 'n' or ch == 'N') {
-                                try events.append(allocator, .tree_create_file);
-                                break;
-                            }
-                            if (ch == 'd' or ch == 'D') {
-                                try events.append(allocator, .tree_create_directory);
-                                break;
-                            }
+                        if (text.len == 0 or tree_find_len + text.len > tree_find_buf.len) continue;
+                        if (std.mem.indexOfAny(u8, text, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f") != null) continue;
+                        if (tree_find_len == 0) tree_find_origin = file_tree.selectedId();
+                        @memcpy(tree_find_buf[tree_find_len..][0..text.len], text);
+                        tree_find_len += text.len;
+                        if (file_tree.selectMatch(tree_find_buf[0..tree_find_len], .forward, false))
+                            revealTreeSelection(&file_tree, &workspace_slots[active_workspace], initial_font_px, treeListRect(platform.pixelSize(), chrome_layout_font_px, metrics_shown, if (terminal.isVisible()) terminal_height_px else 0, file_tree_width_px, paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px)).h);
+                        continue;
+                    },
+                    .backspace => {
+                        if (tree_find_len == 0) continue;
+                        tree_find_len -= 1;
+                        while (tree_find_len > 0 and tree_find_buf[tree_find_len] & 0xc0 == 0x80) tree_find_len -= 1;
+                        // Re-search the shorter query from where finding began.
+                        file_tree.selected = tree_find_origin;
+                        if (tree_find_len > 0) _ = file_tree.selectMatch(tree_find_buf[0..tree_find_len], .forward, false);
+                        revealTreeSelection(&file_tree, &workspace_slots[active_workspace], initial_font_px, treeListRect(platform.pixelSize(), chrome_layout_font_px, metrics_shown, if (terminal.isVisible()) terminal_height_px else 0, file_tree_width_px, paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px)).h);
+                        continue;
+                    },
+                    .completion_dismiss => if (tree_find_len > 0) {
+                        tree_find_len = 0;
+                        file_tree.selected = tree_find_origin;
+                        revealTreeSelection(&file_tree, &workspace_slots[active_workspace], initial_font_px, treeListRect(platform.pixelSize(), chrome_layout_font_px, metrics_shown, if (terminal.isVisible()) terminal_height_px else 0, file_tree_width_px, paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px)).h);
+                        continue;
+                    },
+                    // Enter opens the selected file or toggles a directory,
+                    // ending any find.
+                    .newline => {
+                        tree_find_len = 0;
+                        const selected_id = file_tree.selectedId() orelse continue;
+                        const selected = file_tree.node(selected_id) orelse continue;
+                        if (selected.kind == .directory) {
+                            _ = file_tree.toggleExpanded(selected_id);
+                        } else {
+                            tree_preview_open = false;
+                            try picker.show(.files, &[_]picker_mod.Entry{.{ .text = selected.path }});
+                            try events.insert(allocator, event_index + 1, .newline);
                         }
                         continue;
                     },
-                    .backspace, .delete_forward, .newline, .cursor_left_select, .cursor_right_select, .cursor_up_select, .cursor_down_select, .cursor_home_select, .cursor_end_select, .cursor_add_up, .cursor_add_down, .cursor_remove => continue,
+                    .delete_forward, .cursor_left_select, .cursor_right_select, .cursor_up_select, .cursor_down_select, .cursor_home_select, .cursor_end_select, .cursor_add_up, .cursor_add_down, .cursor_remove => continue,
                     .file_tree_toggle => {
                         file_tree.toggleVisibility();
                         status_message = "file tree hidden";
@@ -7906,12 +8071,23 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         force_redraw = true;
                         continue;
                     },
+                    .scroll_half_page_down, .scroll_half_page_up => {
+                        const half = @as(f32, @floatFromInt(half_page_rows / 2)) * half_page_line_h_px;
+                        h.editor().document_scroll = std.math.clamp(h.editor().document_scroll + (if (event == .scroll_half_page_down) half else -half), 0, preview_max);
+                        force_redraw = true;
+                        continue;
+                    },
                     .cursor_left, .cursor_right => {
                         if (visual_input_kind == .pdf) h.editor().document_scroll_x = std.math.clamp(h.editor().document_scroll_x + (if (event == .cursor_right) @as(f32, 1) else @as(f32, -1)) * lineHeight(layout_font_px) * 3, 0, document_max_horizontal);
                         force_redraw = true;
                         continue;
                     },
-                    .edit_request, .agent_inline_request, .scheme_expand_form, .modal_visual_block, .cursor_add_up, .cursor_add_down, .cursor_remove, .extension_command, .backspace, .delete_forward, .newline, .undo, .redo, .completion_accept, .terminal_control, .hunk_accept, .hunk_reject => continue,
+                    .edit_request, .agent_inline_request, .scheme_expand_form, .modal_visual_block, .cursor_add_up, .cursor_add_down, .cursor_remove, .extension_command, .backspace, .delete_forward, .newline, .undo, .redo, .completion_accept, .hunk_accept, .hunk_reject => continue,
+                    .terminal_control => |control| {
+                        if ((control == 4 or control == 21) and modal.enabled and modal.mode != .insert)
+                            try events.insert(allocator, event_index + 1, if (control == 4) .scroll_half_page_down else .scroll_half_page_up);
+                        continue;
+                    },
                     else => {},
                 }
             }
@@ -8170,6 +8346,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             }
                             try applyModalEffect(&h, effect, requests);
                             if (effect == .goto_definition) try events.insert(allocator, event_index + 1, .goto_definition);
+                            if (effect == .scroll_center) try events.insert(allocator, event_index + 1, .scroll_center);
                             if (effect == .open and ch == 'O') try h.editor().cursorTo(effect.open.at + effect.open.text.len - 1);
                             visual_span = modal.highlightRange(.{
                                 .text = text,
@@ -8216,9 +8393,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             if (std.mem.eql(u8, command, "bn") or std.mem.eql(u8, command, "bnext") or std.mem.eql(u8, command, "bp") or std.mem.eql(u8, command, "bprevious")) {
                                 const previous = command[1] == 'p';
                                 _ = modal.commandSubmit();
-                                if (buffers.items.items.len > 0) {
+                                const parked = workspaceBufferCount(&buffers, &workspace_buffers, active_workspace);
+                                if (parked > 0) {
                                     try events.append(allocator, .picker_buffers);
-                                    if (previous) for (1..buffers.items.items.len) |_| {
+                                    if (previous) for (1..parked) |_| {
                                         try events.append(allocator, .cursor_down);
                                     };
                                     try events.append(allocator, .newline);
@@ -8265,6 +8443,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const scale = windowScale(&platform);
                     const px = mouse.x * scale;
                     const py = mouse.y * scale;
+                    if (!picker.open and !close_prompt_open and py >= statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px)) {
+                        if (workspaceChipAt(px, workspace_chip_step, workspace_slots.len)) |slot|
+                            try events.insert(allocator, event_index + 1, .{ .workspace_switch = slot });
+                        continue;
+                    }
                     if (status_message.len != 0 and !picker.open and !close_prompt_open) {
                         const viewport_w_now: f32 = @floatFromInt(platform.pixelSize()[0]);
                         const estimated_text_width = @as(f32, @floatFromInt(status_message.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62;
@@ -8446,10 +8629,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         var drawn_tabs: usize = 0;
                         var active_drawn = false;
                         const total_tabs = buffers.items.items.len + 1;
+                        // Position among the workspace's own parked buffers,
+                        // which is their order in the buffer picker.
+                        var picker_index: usize = 0;
+                        var shown_tabs: usize = 0;
                         while (drawn_tabs < total_tabs) : (drawn_tabs += 1) {
                             const draw_active = !active_drawn and
                                 (inactive_index >= buffers.items.items.len or
                                     active_tab_slot < buffers.items.items[inactive_index].tab_slot);
+                            if (!draw_active and !bufferInWorkspace(&workspace_buffers, buffers.items.items[inactive_index].tab_slot, active_workspace)) {
+                                inactive_index += 1;
+                                continue;
+                            }
                             const name = if (draw_active)
                                 active_name
                             else if (buffers.items.items[inactive_index].path) |path|
@@ -8457,20 +8648,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             else
                                 "[scratch]";
                             const width = topTabWidthPx(name, chrome_layout_font_px);
-                            const claim_left = if (drawn_tabs == 0) tabs_doc_left else tab_x - top_tab_gap_px / 2;
+                            const claim_left = if (shown_tabs == 0) tabs_doc_left else tab_x - top_tab_gap_px / 2;
                             if (px >= claim_left and px < tab_x + width + top_tab_gap_px / 2) {
                                 if (!draw_active) {
                                     try events.append(allocator, .picker_buffers);
-                                    for (0..inactive_index) |_| try events.append(allocator, .cursor_down);
+                                    for (0..picker_index) |_| try events.append(allocator, .cursor_down);
                                     try events.append(allocator, .newline);
                                 }
                                 break;
                             }
                             tab_x += width + top_tab_gap_px;
+                            shown_tabs += 1;
                             if (draw_active) {
                                 active_drawn = true;
                             } else {
                                 inactive_index += 1;
+                                picker_index += 1;
                             }
                         }
                         continue;
@@ -8685,15 +8878,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 },
                 .picker_buffers => {
                     find.close();
-                    try showBufferPicker(allocator, &picker, &buffers);
+                    try showBufferPicker(allocator, &picker, &buffers, &workspace_buffers, active_workspace);
                 },
                 .buffer_history_previous, .buffer_history_next => {
                     find.close();
                     const is_previous = event == .buffer_history_previous;
-                    const target_slot = if (is_previous)
-                        buffer_history.previous()
-                    else
-                        buffer_history.next();
+                    // History is shared; steps skip other workspaces' buffers.
+                    var target_slot: ?usize = null;
+                    while (if (is_previous) buffer_history.previous() else buffer_history.next()) |candidate| {
+                        if (bufferInWorkspace(&workspace_buffers, candidate, active_workspace)) {
+                            target_slot = candidate;
+                            break;
+                        }
+                    }
                     const slot = target_slot orelse {
                         status_message = if (is_previous) "no previous buffer" else "no next buffer";
                         continue;
@@ -8702,7 +8899,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         status_message = "buffer history entry is no longer open";
                         continue;
                     };
-                    try showBufferPicker(allocator, &picker, &buffers);
+                    try showBufferPicker(allocator, &picker, &buffers, &workspace_buffers, active_workspace);
                     if (!picker.selectId(@intCast(target_index))) {
                         status_message = "buffer history entry is unavailable";
                         continue;
@@ -8845,6 +9042,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 },
                 .workspace_switch => |target| {
                     if (target >= workspace_slots.len or target == active_workspace) continue;
+                    try noteWorkspaceBuffer(&workspace_buffers, active_tab_slot, active_workspace);
+                    workspace_active_slots[active_workspace] = active_tab_slot;
                     workspace_slots[active_workspace].initialized = true;
                     workspace_slots[active_workspace].tree_visible = file_tree.isVisible();
                     workspace_slots[active_workspace].tree_focused = file_tree.focused;
@@ -8868,6 +9067,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     terminal.visible = slot.terminal_visible;
                     terminal.focused = slot.terminal_focused;
                     status_message = "workspace switched";
+                    // Show the target's own buffer: the one it last had
+                    // active, else any of its buffers, else (a fresh
+                    // workspace) an empty scratch buffer. Activation goes
+                    // through the buffer picker exactly like M-w + Enter.
+                    if (!bufferInWorkspace(&workspace_buffers, active_tab_slot, target)) {
+                        const index = workspaceBufferIndex(&buffers, &workspace_buffers, target, workspace_active_slots[target]) orelse
+                            try workspaceFallbackIndex(allocator, io, &extensions, &buffers, &workspace_buffers, &next_tab_slot, target);
+                        try showBufferPicker(allocator, &picker, &buffers, &workspace_buffers, target);
+                        if (picker.selectId(@intCast(index))) {
+                            try events.insert(allocator, event_index + 1, .newline);
+                        } else picker.hide();
+                    }
                 },
                 .workspace_picker => {
                     var entries: [9]picker_mod.Entry = undefined;
@@ -8926,7 +9137,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .python_tools = &python_tooling,
                             .go_tools = &go_tooling,
                             .status_message = &status_message,
-                        }, active_tab_slot, &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
+                        }, active_tab_slot, try workspaceFallbackIndex(allocator, io, &extensions, &buffers, &workspace_buffers, &next_tab_slot, active_workspace), &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
                     }
                 },
                 .scheme_eval_form, .scheme_eval_buffer, .scheme_expand_form, .scheme_describe => {
@@ -9155,8 +9366,28 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 },
                 .terminal_control => |control| switch (control) {
                     23 => if (!modal.enabled or modal.mode == .insert) try h.editor().deletePreviousWord(),
+                    // Vim Ctrl+D / Ctrl+U outside insert mode.
+                    4, 21 => if (modal.enabled and modal.mode != .insert)
+                        try events.insert(allocator, event_index + 1, if (control == 4) .scroll_half_page_down else .scroll_half_page_up),
                     else => {},
                 },
+                .scroll_half_page_down, .scroll_half_page_up => {
+                    if (ghost.cancel()) |id| if (ai_client) |client| client.cancel(id);
+                    const rows: isize = @intCast(@max(1, half_page_rows / 2));
+                    const delta = if (event == .scroll_half_page_down) rows else -rows;
+                    const before = h.display().cursor_line;
+                    if (!modal.selecting()) h.editor().clearSelection();
+                    try h.editor().moveCursorLine(delta);
+                    try h.refreshDisplay();
+                    // The view moves by the lines the caret actually moved,
+                    // so the caret keeps its row unless a document edge stops it.
+                    const moved = @as(f32, @floatFromInt(h.display().cursor_line)) - @as(f32, @floatFromInt(before));
+                    scroll_target_px = @max(0, scroll_target_px + moved * half_page_line_h_px);
+                    // Same rate as the caret, so it keeps its screen row.
+                    scroll_spring.angular_frequency = caret_omega;
+                    follow_cursor = true;
+                },
+                .scroll_center => center_cursor_requested = true,
                 .completion_request => manual_completion = true,
                 .tags_mode => {
                     if (navigation_mode != .tags) {
@@ -10194,7 +10425,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .python_tools = &python_tooling,
                             .go_tools = &go_tooling,
                             .status_message = &status_message,
-                        }, active_tab_slot, &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
+                        }, active_tab_slot, try workspaceFallbackIndex(allocator, io, &extensions, &buffers, &workspace_buffers, &next_tab_slot, active_workspace), &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
                     }
                 } else |err| {
                     quit_requested = false;
@@ -10332,6 +10563,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         highlight.collect(h.display().generation);
 
         // -- 4. cursor-follow targets ---------------------------------------
+        // Whatever this frame left active belongs to the current workspace.
+        try noteWorkspaceBuffer(&workspace_buffers, active_tab_slot, active_workspace);
         var display = h.display();
         const visible_source_lines = notebookVisibleLines(display.lines, open_path, if (notebook_result) |result| result.notebook and result.buffer_id == notebookBufferId(active_tab_slot, open_path) else false);
         const px_size = platform.pixelSize();
@@ -10369,6 +10602,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const content_h_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().h else document_h;
         const visible_rows: usize = @max(1, @as(usize, @intFromFloat(@floor(content_h_px / line_h_px))));
         const max_scroll_px = @max(0, (if (notebook_canvas.enabled) notebook_canvas.height else @as(f32, @floatFromInt(visible_source_lines)) * line_h_px) - content_h_px);
+        half_page_rows = visible_rows;
+        half_page_line_h_px = line_h_px;
+        if (center_cursor_requested) {
+            center_cursor_requested = false;
+            const caret_y = if (notebook_canvas.enabled) notebook_canvas.lineY(display.cursor_line) else @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
+            // Whole-line target: cursor-follow below works in rows.
+            scroll_target_px = @floor((caret_y + line_h_px * 0.5 - content_h_px * 0.5) / line_h_px) * line_h_px;
+            scroll_spring.angular_frequency = caret_omega;
+        }
         scroll_target_px = std.math.clamp(scroll_target_px, 0, max_scroll_px);
         const target_top: usize = @intFromFloat(@floor(scroll_target_px / line_h_px));
         if (follow_cursor and notebook_canvas.enabled) {
@@ -10379,7 +10621,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         } else if (follow_cursor) {
             const followed_top = clampScroll(target_top, display.cursor_line, visible_rows, @max(1, visible_source_lines), scroll_margin_lines);
             scroll_top = followed_top;
-            if (followed_top != target_top) scroll_target_px = @as(f32, @floatFromInt(followed_top)) * line_h_px;
+            if (followed_top != target_top) {
+                scroll_target_px = @as(f32, @floatFromInt(followed_top)) * line_h_px;
+                scroll_spring.angular_frequency = keyboard_scroll_omega;
+            }
         } else scroll_top = target_top;
 
         // -- 5. arena reset -> build the frame ------------------------------
@@ -11011,6 +11256,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .agent_prompt = agent_prompt_open,
             .close_prompt = close_prompt_open,
         });
+        // A find ends when the tree loses keyboard focus.
+        if (!file_tree.focused or !treeShown(pane_tree, &file_tree)) tree_find_len = 0;
         const sidebar_running = treeShown(pane_tree, &file_tree) and file_tree.focused and
             !terminal.isFocused() and !picker.open and !find.isOpen() and
             remote_connect_prompt.kind == null and create_prompt.kind == null and
@@ -11029,11 +11276,26 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             tab.scroll.clamp(@as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, @max(0, terminal_height_px - row_h - 12));
             tab.scroll.step(scroll_animation_dt);
         };
+        const document_now = presentedDocumentId(active_tab_slot, open_path);
+        if (document_now != presented_document) {
+            presented_document = document_now;
+            document_x_spring.snap(h.editor().document_scroll_x);
+            document_spring.snap(h.editor().document_scroll);
+            scroll_spring.snap(scroll_y_target);
+            cursor_x_spring.snap(cursor_x_target);
+            cursor_y_spring.snap(cursor_y_target);
+        }
         document_x_spring.retarget(h.editor().document_scroll_x);
         document_x_spring.step(scroll_animation_dt);
         document_spring.retarget(h.editor().document_scroll);
         document_spring.step(scroll_animation_dt);
         scroll_spring.retarget(scroll_y_target);
+        // While the keyboard scrolls the view, the caret's vertical spring
+        // matches it so the caret stays on its line as the text glides.
+        cursor_y_spring.angular_frequency = if (!scroll_spring.atRest() and scroll_spring.angular_frequency == keyboard_scroll_omega)
+            keyboard_scroll_omega
+        else
+            caret_omega;
         cursor_x_spring.retarget(cursor_x_target);
         cursor_y_spring.retarget(cursor_y_target);
         scroll_spring.step(scroll_animation_dt);
@@ -11313,6 +11575,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const draw_active = !active_drawn and
                 (inactive_index >= buffers.items.items.len or
                     active_tab_slot < buffers.items.items[inactive_index].tab_slot);
+            if (!draw_active and !bufferInWorkspace(&workspace_buffers, buffers.items.items[inactive_index].tab_slot, active_workspace)) {
+                inactive_index += 1;
+                continue;
+            }
             const name = if (draw_active)
                 active_tab_name
             else if (buffers.items.items[inactive_index].path) |path|
@@ -12003,7 +12269,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 status_bar_color,
             );
             const baseline = bar_top + 2 + baselineOffset(chrome_layout_font_px);
-            const workspace_start: f32 = 8;
+            const workspace_start = workspace_chip_start;
             var clock_buf: [8]u8 = undefined;
             const clock = localClockLabel(&clock_buf);
             const mode_label = if (navigation_mode == .tags) "TAGS" else "LSP";
@@ -12014,6 +12280,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const full_workspace_end = workspace_start + @as(f32, @floatFromInt(workspace_slots.len)) * full_workspace_step;
             const compact_workspace = full_workspace_end + 12 + right_width > viewport_width - 12;
             var workspace_end: f32 = workspace_start;
+            workspace_chip_step = if (compact_workspace) 0 else full_workspace_step;
             if (compact_workspace) {
                 // At large chrome scales the nine individual chips consume
                 // the clock's space. Keep the first/current/last landmarks
@@ -12290,9 +12557,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             batcher.popScissor();
             batcher.quad(.{ .x = 16, .y = footer_top, .w = left_panel_w - 32, .h = 1 }, tree_style.border);
             font.setPixelHeight(tree_font_px * 0.78);
-            var tree_footer: [48]u8 = undefined;
-            const footer = std.fmt.bufPrint(&tree_footer, "{d} items{s}", .{ file_tree.visibleChildCount(), if (tree_refresh_active) " · loading…" else "" }) catch "Files";
-            _ = try drawText(arena, &batcher, &font, footer, 16, footer_top + label_baseline - 2, tree_style.muted);
+            var tree_footer: [160]u8 = undefined;
+            if (tree_find_len > 0) {
+                const found = if (file_tree.selectedId()) |id| file_tree.nameMatches(id, tree_find_buf[0..tree_find_len]) else false;
+                const footer = std.fmt.bufPrint(&tree_footer, "find: {s}{s}", .{ tree_find_buf[0..tree_find_len], if (found) "" else "  (no match)" }) catch "find";
+                _ = try drawText(arena, &batcher, &font, footer, 16, footer_top + label_baseline - 2, if (found) tree_style.accent else tree_style.muted);
+            } else {
+                const footer = std.fmt.bufPrint(&tree_footer, "{d} items{s}", .{ file_tree.visibleChildCount(), if (tree_refresh_active) " · loading…" else "" }) catch "Files";
+                _ = try drawText(arena, &batcher, &font, footer, 16, footer_top + label_baseline - 2, tree_style.muted);
+            }
             if (sidebar_running) tree_style.outline(
                 &batcher,
                 .{ .x = 0, .y = tree_panel_top, .w = left_panel_w, .h = tree_h },
@@ -14111,7 +14384,7 @@ test "closeActiveBuffer refuses without a parked buffer and kills the active one
     defer history.deinit();
     var request: OpenRequest = .{ .allocator = a, .io = testing.io, .path = first, .harness = &h, .highlight = &syntax, .buffers = &buffers, .active_slot = &active_slot, .next_slot = &next_slot, .extensions = &runtime, .journal = &journal, .unsaved = &dirty, .lsp = &lsp, .lsp_language = &language, .lsp_phase = &phase, .read_only = &read_only, .source_stamp = &stamp, .open_path = &path, .open_path_owned = &owned, .status_message = &message };
     // Nothing parked: the last buffer cannot close.
-    try closeActiveBuffer(request, active_slot, &history, &noted_gen, &snapshot_version);
+    try closeActiveBuffer(request, active_slot, 0, &history, &noted_gen, &snapshot_version);
     try testing.expectEqualStrings("cannot close the last buffer", message);
 
     // Opening `first` parks the untitled start buffer; opening `second` parks
@@ -14124,7 +14397,7 @@ test "closeActiveBuffer refuses without a parked buffer and kills the active one
     try testing.expectEqual(OpenOutcome.opened, try openFileInSession(request));
     try testing.expectEqual(@as(usize, 2), buffers.items.items.len);
     noted_gen = h.editor().history.generation();
-    try closeActiveBuffer(request, active_slot, &history, &noted_gen, &snapshot_version);
+    try closeActiveBuffer(request, active_slot, 0, &history, &noted_gen, &snapshot_version);
     try testing.expectEqualStrings("buffer closed", message);
     // The untitled start buffer remains parked; `first` is foreground again.
     try testing.expectEqual(@as(usize, 1), buffers.items.items.len);
@@ -14151,7 +14424,7 @@ test "closeActiveBuffer refuses without a parked buffer and kills the active one
     try testing.expect(close_force);
     try testing.expect(!save_requested);
     try testing.expect(events.items[0] == .buffer_close);
-    try closeActiveBuffer(request, active_slot, &history, &noted_gen, &snapshot_version);
+    try closeActiveBuffer(request, active_slot, 0, &history, &noted_gen, &snapshot_version);
     try testing.expectEqualStrings("buffer closed", message);
     try testing.expectEqual(@as(usize, 0), buffers.items.items.len);
     try testing.expect(path == null);

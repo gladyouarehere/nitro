@@ -340,9 +340,16 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             return .scheme_describe;
         },
         c.SDLK_PERIOD => {
+            // M-.: half a screen down (Vim's Ctrl+D), repeatable while held.
+            if (alt and !ctrl and !shift) return if (composition_len == 0) .scroll_half_page_down else null;
             // Ctrl+.: expand the form at the cursor (macroexpansion view).
             if (!ctrl or alt or shift or repeat or composition_len > 0) return null;
             return .scheme_expand_form;
+        },
+        c.SDLK_COMMA => {
+            // M-,: half a screen up (Vim's Ctrl+U), repeatable while held.
+            if (!alt or ctrl or shift or composition_len > 0) return null;
+            return .scroll_half_page_up;
         },
         else => return null,
     }
@@ -355,13 +362,14 @@ fn keycodeFor(name: []const u8) ?c.SDL_Keycode {
         const ch = name[0];
         if ((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9')) return ch;
         if (ch >= 'A' and ch <= 'Z') return ch + ('a' - 'A');
-        if (ch == '-' or ch == '\\' or ch == '|' or ch == '[' or ch == ']' or ch == '.') {
+        if (ch == '-' or ch == '\\' or ch == '|' or ch == '[' or ch == ']' or ch == '.' or ch == ',') {
             return switch (ch) {
                 '-' => c.SDLK_MINUS,
                 '\\', '|' => c.SDLK_BACKSLASH,
                 '[' => c.SDLK_LEFTBRACKET,
                 ']' => c.SDLK_RIGHTBRACKET,
                 '.' => c.SDLK_PERIOD,
+                ',' => c.SDLK_COMMA,
                 else => unreachable,
             };
         }
@@ -995,6 +1003,16 @@ test "terminal editing chords retain their shell events" {
     try expectMap(c.SDLK_D, alt, false, 0, .scheme_describe);
     try expectMap(c.SDLK_F, alt, false, 0, .pane_fullscreen);
     try expectMap(c.SDLK_BACKSPACE, alt, false, 0, .hunk_reject);
+}
+
+test "meta comma and period scroll half pages, including on key repeat" {
+    const alt = c.SDL_KMOD_ALT;
+    try expectMap(c.SDLK_PERIOD, alt, false, 0, .scroll_half_page_down);
+    try expectMap(c.SDLK_COMMA, alt, false, 0, .scroll_half_page_up);
+    try expectMap(c.SDLK_PERIOD, alt, true, 0, .scroll_half_page_down);
+    try expectMap(c.SDLK_PERIOD, c.SDL_KMOD_CTRL, false, 0, .scheme_expand_form);
+    try testing.expectEqual(std.meta.activeTag(scriptKey("M-,").?), .scroll_half_page_up);
+    try testing.expectEqual(std.meta.activeTag(scriptKey("M-.").?), .scroll_half_page_down);
 }
 
 test "word jump bracket mappings and script chords" {

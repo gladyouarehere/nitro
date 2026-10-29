@@ -66,6 +66,8 @@ pub const Effect = union(enum) {
     save_and_quit,
     /// `gd` — the runner's goto-definition (LSP, or ctags in tags mode).
     goto_definition,
+    /// `zz` — the runner centres the view on the caret line.
+    scroll_center,
     /// `:q!` — leave without saving.
     quit_discard,
     /// A `:` line that is not a known command.
@@ -283,6 +285,8 @@ pub const Modal = struct {
     operator: ?u8 = null,
     /// A `g` waiting for its second key.
     pending_g: bool = false,
+    /// A `z` waiting for its second key.
+    pending_z: bool = false,
     pending_object: ?bool = null,
     operator_count: usize = 1,
     pending_find: ?u8 = null,
@@ -346,6 +350,7 @@ pub const Modal = struct {
         self.count = 0;
         self.operator = null;
         self.pending_g = false;
+        self.pending_z = false;
         self.pending_object = null;
         self.operator_count = 1;
         self.pending_find = null;
@@ -723,6 +728,14 @@ pub const Modal = struct {
             }
             return .none;
         }
+        if (self.pending_z) {
+            self.pending_z = false;
+            if (ch == 'z' and self.operator == null) {
+                self.count = 0;
+                return .scroll_center;
+            }
+            return .none;
+        }
         // A leading zero is the "start of line" motion; later zeros are digits.
         if (ch >= '1' and ch <= '9' or (ch == '0' and self.count != 0)) {
             self.count = @min(100000, self.count *| 10 +| (ch - '0'));
@@ -796,6 +809,10 @@ pub const Modal = struct {
             },
             'g' => {
                 self.pending_g = true;
+                return .none;
+            },
+            'z' => {
+                self.pending_z = true;
                 return .none;
             },
             'h' => return self.applyMotion(view, backward(text, cursor, self.takeCount(1)), false),
@@ -1596,6 +1613,16 @@ test "gd requests goto definition without moving; dgd is not an operator motion"
     try testing.expectEqual(Effect.goto_definition, try press(&modal, "foo bar\n", 4, "gd"));
     try testing.expectEqual(Mode.normal, modal.mode);
     try testing.expectEqual(Effect.none, try press(&modal, "foo bar\n", 4, "dgd"));
+}
+
+test "zz centres the view without moving; z then another key does nothing" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    try testing.expectEqual(Effect.scroll_center, try press(&modal, "foo bar\n", 4, "zz"));
+    try testing.expectEqual(Mode.normal, modal.mode);
+    try testing.expectEqual(Effect.none, try press(&modal, "foo bar\n", 4, "zx"));
+    try testing.expectEqual(Effect.none, try press(&modal, "foo bar\n", 4, "dzz"));
 }
 
 test "the colon line runs w, q, wq and reports anything else" {

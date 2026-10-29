@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Navigation polish, workspace buffers, Explorer find, Zig grammar (2026-10-29):** document
+  switches present instantly (no caret/scroll fly-in); Vim Ctrl-D/U, M-./M-, half pages and
+  `zz`; held j/k scroll glides (6Hz keyboard-scroll spring); buffers are per workspace (fresh
+  workspace = empty scratch) and workspace chips are clickable; typing in a focused Explorer
+  finds rows (Esc restores). `tools/languages/install.sh` builds a pinned tree-sitter-zig into
+  the managed grammar dir — run it to get Zig highlighting. 702/704 tests pass.
 - **Search rows, line numbers, click targets (2026-10-29):** M-c results show colored,
   aligned `dir/file:line` plus highlighted matches; M-x `toggle line numbers` (remembered);
   buffer tabs accept clicks in gaps/padding; clicks on indentation place the caret (divider
@@ -1387,6 +1393,41 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-29 — Instant document switches, half-page scrolling, workspace buffers, Explorer find, Zig grammar
+- Phase: user-requested polish (no roadmap item)
+- Did: (1) caret/scroll/document springs snap to their targets when the presented document
+  (buffer slot + path) changes, so tab/Explorer/picker/workspace switches no longer animate in;
+  in-document motion still animates. (2) New events `scroll_half_page_down/up` (Vim Ctrl-D/U in
+  normal/visual, M-./M-, everywhere, repeatable) move caret and view by half the previous
+  frame's rows; visual documents scroll directly. Modal `zz` → `scroll_center`. (3) Keyboard
+  cursor-follow scrolling retunes the scroll spring to 6Hz and matches the caret's y spring to
+  it while scrolling: at 12Hz each key-repeat line settled ~70% before the next one, which read
+  as stepping. (4) Workspace-scoped buffers: `WorkspaceBuffers` (slot → workspace bitmask),
+  noted for the active buffer each frame; tab bar, tab clicks, M-w, M-o/M-i, `:bn`/`:bp` filter
+  by it; switching workspaces activates the target's last/any buffer or parks a fresh scratch;
+  `closeActiveBuffer` takes an explicit fallback index. (5) Bottom-bar workspace chips are
+  clickable. (6) Explorer type-to-find (`FileTree.selectMatch`/`nameMatches`), footer shows the
+  query, Esc restores selection, Enter opens/toggles; replaces the n/d letter shortcuts.
+  (7) Zig: `languages.lua` uses `tree_sitter("zig")`; `tools/languages/install.sh` downloads
+  tree-sitter-zig v1.1.2 (sha256 80cbc2ca…d680), compiles it with clang into
+  `$XDG_DATA_HOME/nitro/tree-sitter`, and installs its highlights query. No distro packages it.
+- Changed/deleted: src/editor/run.zig, src/editor/modal.zig, src/editor/file_tree.zig,
+  src/core/harness.zig, src/platform/sdl.zig, src/extensions/languages.lua,
+  tools/languages/install.sh, AGENTS.md, PROGRESS.md
+- Verified: `zig build -Dsystem-install=false` ok; `zig build test --summary all` → 22/22 steps,
+  702/704 tests (2 skipped), new tests for zz, M-,/M-. mapping, chip hit-testing, workspace
+  membership, tree find. Captures: switching a.c(line 400)↔b.c lands at final caret/scroll on the
+  first frames; C-d/M-. trace scroll target +19 rows with caret +19; fresh workspace shows only
+  `[scratch]`, workspaces keep separate tabs and restore their active buffer; chip click switches;
+  Explorer find selects/escapes. Perf (900-frame typing smoke, 3 runs each, same host): HEAD
+  frame p99 1.09–1.32ms, input→submit p99 9.61–10.26ms; this change frame p99 1.09–1.43ms,
+  input→submit p99 9.49–9.77ms — no regression (this host's file-backed smoke runs ~10ms both).
+- Notes/deviations: the Zig grammar was compiled and its query inspected, but loading the
+  downloaded .so in the editor was not exercised here (sandbox policy); the stderr paths that
+  would report a load/query failure stayed silent in the one attempted run. Workspace buffer
+  membership is not persisted in directory sessions. KDE host: no Hyprland routing, smoke
+  windows appeared on the user's screen.
 
 ## 2026-10-29 — Readable search rows, line numbers, forgiving tab and indent clicks
 - Phase: 6.1 — Goal: Mouse-resizable workspace surfaces (usability fixes reported by the user)
