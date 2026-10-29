@@ -1401,6 +1401,19 @@
 
 ## Log
 
+## 2026-10-29 — Hover highlight survives wheel scrolling
+- Phase: user-requested polish (no roadmap item)
+- Did: the hovered word was re-derived every frame from the text under the pointer, so a
+  wheel notch (text slides under a still pointer) cleared or changed it. It is now evaluated only
+  after pointer motion (`hover_moved`): staying on the lit word keeps it, another word clears it
+  until the pointer rests 350ms, and a document switch clears it. The idle wake applies only
+  while a moved pointer is still settling.
+- Changed/deleted: src/editor/run.zig, AGENTS.md, PROGRESS.md
+- Verified: `zig build test --summary all` → 22/22 steps, 705/707 (2 skipped). Capture on an
+  81-line file: rest on `count` 1400 frames, `wheel:183,76,0,-1`, wait 800 → view scrolled and
+  every whole-word `count` still lit (`count2`… not).
+- Notes/deviations: no frame-path cost added (one fewer hit test per frame than before).
+
 ## 2026-10-29 — Double-click selects a word; hover highlights its occurrences
 - Phase: user-requested polish (no roadmap item)
 - Did: a left press with SDL click count ≥ 2 on a word sets the selection anchor at the word start

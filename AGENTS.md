@@ -293,7 +293,9 @@ document selection.
 Mouse input: left-click places the caret, double-click selects the word under the pointer (a Vim visual selection in modal editing), left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Wheel/trackpad input scrolls the surface under the pointer (Explorer, document/preview, AI pane, terminal, picker, or completions) without changing keyboard focus; clicking changes focus. Explorer keeps its header/footer fixed and every expanded row is reachable; terminal history scrolls independently per tab. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
 Resting the pointer on a word in the document for 350ms highlights every whole-word
 occurrence of it in the visible lines (a quiet background beneath any selection); the idle
-loop wakes at that deadline, and the hovered word is part of the redraw fingerprint.
+loop wakes at that deadline, and the hovered word is part of the redraw fingerprint. The lit
+word follows the pointer, not the text under it: wheel scrolling keeps it, moving within the
+same word keeps it, and only moving onto another word (or switching documents) clears it.
 Pointer capture starts only from a real left-button press. Button-free motion,
 release polling, and focus loss cancel a missed release without inventing a new
 drag; overlays cannot retain document capture. A plain caret click clears an old

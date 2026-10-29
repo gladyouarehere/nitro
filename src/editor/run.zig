@@ -6155,8 +6155,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var tree_find_origin: ?file_tree_mod.NodeId = null;
     // Hover highlighting: where the pointer rests over the document, since
     // when, and the word whose visible occurrences are lit after the delay.
+    // The lit word belongs to the pointer, not to the text under it: only
+    // pointer motion re-evaluates it (`hover_moved`), so wheel scrolling,
+    // which slides other text under a still pointer, keeps the highlight.
     var hover_point: ?harness_mod.MousePoint = null;
     var hover_since_ns: u64 = 0;
+    var hover_moved = false;
     var hover_word_buf: [128]u8 = undefined;
     var hover_word_len: usize = 0;
     // Last drawn workspace chip pitch; 0 while the compact bar is shown.
@@ -8855,6 +8859,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     if (hover_point == null or hover_point.?.x != mouse.x or hover_point.?.y != mouse.y) {
                         hover_point = .{ .x = mouse.x, .y = mouse.y };
                         hover_since_ns = frame_start;
+                        hover_moved = true;
                     }
                     if (status_select_drag) {
                         const scale = windowScale(&platform);
@@ -10702,21 +10707,30 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const max_scroll_px = @max(0, (if (notebook_canvas.enabled) notebook_canvas.height else @as(f32, @floatFromInt(visible_source_lines)) * line_h_px) - content_h_px);
         half_page_rows = visible_rows;
         half_page_line_h_px = line_h_px;
-        hover_word_len = 0;
-        if (hover_point) |point| if (!notebook_canvas.enabled and !document_visual and !mouse_drag_active and
-            !picker.open and frame_start -| hover_since_ns >= hover_delay_ns)
-        {
+        if (notebook_canvas.enabled or document_visual or mouse_drag_active or picker.open) {
+            hover_word_len = 0;
+        } else if (hover_moved) if (hover_point) |point| {
+            // The word now under the moved pointer (null over whitespace or
+            // outside the text). Staying on the lit word keeps it lit;
+            // reaching another word clears it until the pointer rests.
+            var under: []const u8 = "";
             const scale = windowScale(&platform);
             if (point.x * scale >= content_left) {
                 if (documentLineAtTop(point.y * scale, scroll_spring.value, layout_font_px, display.lines.len, content_h_px, content_top_px)) |line| {
                     const text = display.lines[line];
                     const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), text, point.x, scale, content_left);
                     if (wordContaining(text, hit.cell_start)) |word| if (word.end - word.start <= hover_word_buf.len) {
-                        hover_word_len = word.end - word.start;
-                        @memcpy(hover_word_buf[0..hover_word_len], text[word.start..word.end]);
+                        under = text[word.start..word.end];
                     };
                 }
             }
+            if (hover_word_len != 0 and std.mem.eql(u8, under, hover_word_buf[0..hover_word_len])) {
+                hover_moved = false;
+            } else if (frame_start -| hover_since_ns >= hover_delay_ns) {
+                hover_word_len = under.len;
+                @memcpy(hover_word_buf[0..under.len], under);
+                hover_moved = false;
+            } else hover_word_len = 0;
         };
         if (center_cursor_requested) {
             center_cursor_requested = false;
@@ -11393,6 +11407,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const document_now = presentedDocumentId(active_tab_slot, open_path);
         if (document_now != presented_document) {
             presented_document = document_now;
+            hover_word_len = 0;
             document_x_spring.snap(h.editor().document_scroll_x);
             document_spring.snap(h.editor().document_scroll);
             scroll_spring.snap(scroll_y_target);
@@ -11664,7 +11679,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             );
             if (lsp_lifecycle.pending or tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             // Wake when a resting pointer's hover delay elapses.
-            if (hover_point != null and nowNs(io) -| hover_since_ns < hover_delay_ns)
+            if (hover_moved and nowNs(io) -| hover_since_ns < hover_delay_ns)
                 platform.idle_wait_ms = @min(platform.idle_wait_ms, (hover_delay_ns - (nowNs(io) -| hover_since_ns)) / std.time.ns_per_ms + 1);
             continue;
         }
@@ -13313,7 +13328,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             );
             if (tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             // Wake when a resting pointer's hover delay elapses.
-            if (hover_point != null and nowNs(io) -| hover_since_ns < hover_delay_ns)
+            if (hover_moved and nowNs(io) -| hover_since_ns < hover_delay_ns)
                 platform.idle_wait_ms = @min(platform.idle_wait_ms, (hover_delay_ns - (nowNs(io) -| hover_since_ns)) / std.time.ns_per_ms + 1);
             continue;
         }
