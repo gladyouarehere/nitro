@@ -17,6 +17,7 @@ pub const Preferences = struct {
     active_workspace: usize = 0,
     modal: ?bool = null,
     modal_default: bool = true,
+    line_numbers: ?bool = null,
 };
 
 pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Preferences {
@@ -58,9 +59,10 @@ const Update = struct {
     workspace_mask: u16 = 0,
     modal_changed: bool = false,
     active_changed: bool = false,
+    line_numbers_changed: bool = false,
 };
 fn changes(old: Preferences, new: Preferences) Update {
-    var update = Update{ .value = new, .modal_changed = old.modal != new.modal or old.modal_default != new.modal_default, .active_changed = old.active_workspace != new.active_workspace };
+    var update = Update{ .value = new, .modal_changed = old.modal != new.modal or old.modal_default != new.modal_default, .active_changed = old.active_workspace != new.active_workspace, .line_numbers_changed = old.line_numbers != new.line_numbers };
     for (old.workspaces, new.workspaces, 0..) |before, after, i| {
         if (!std.meta.eql(before, after)) update.workspace_mask |= @as(u16, 1) << @intCast(i);
     }
@@ -75,6 +77,7 @@ fn merge(p: *Preferences, update: Update) void {
         p.modal_default = update.value.modal_default;
     }
     if (update.active_changed) p.active_workspace = update.value.active_workspace;
+    if (update.line_numbers_changed) p.line_numbers = update.value.line_numbers;
 }
 pub const Store = struct {
     allocator: std.mem.Allocator,
@@ -101,7 +104,7 @@ pub const Store = struct {
     }
     pub fn submit(self: *Store, value: Preferences) void {
         const update = changes(self.last, value);
-        if (update.workspace_mask == 0 and !update.modal_changed and !update.active_changed) {
+        if (update.workspace_mask == 0 and !update.modal_changed and !update.active_changed and !update.line_numbers_changed) {
             self.pending = null;
             return;
         }

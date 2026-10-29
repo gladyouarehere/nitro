@@ -183,7 +183,9 @@ the selected startup pane without changing the saved split layout.
 
 Drag Explorer's right border, the terminal's top border, or the AI pane's left
 border to resize it without changing keyboard focus. Each divider has an 8-pixel
-slate rail and brighter rounded center grip, with a 56-drawable-pixel hit buffer on either side.
+slate rail and brighter rounded center grip. Explorer keeps a 56-drawable-pixel hit buffer on
+its own side; sides where text or controls begin (document, terminal tabs, AI pane) get 12, so
+clicks on a line's indentation or last rows place the caret instead of resizing.
 Terminal height and AI
 width are workspace-owned, persist with UI preferences and directory sessions,
 and clamp to leave usable document space when the window gets smaller.
@@ -329,8 +331,12 @@ caret is inside its prefix; suite colons add one tab. Escape dismisses;
 Ctrl+F opens the non-modal find bar; typing highlights literal matches and
 shows the current/total count, Enter advances with wraparound, Up moves to the
 previous match, and Escape or Ctrl+F closes it while keeping the current match selected.
+M-x `toggle line numbers` shows a document gutter (remembered in `ui.json`;
+`editor.settings.line_numbers` sets the default). Buffer tabs accept clicks in the
+gaps between them, the top padding, and 6px below the tab row.
 M-c opens a project-wide text search in the same picker window (native Zig scan —
-no external grep): rows are `path:line: text` streamed in while the search runs,
+no external grep): rows show a dim directory, blue filename and amber line number in an
+aligned column, then the matched source with each query occurrence highlighted; they stream in while the search runs,
 and Enter opens the hit's file at its line. M-[ and M-] jump to the previous or
 next whole-word occurrence of the word under the cursor, wrapping; while an AI
 timeline is visible the same chords scrub the timeline instead.

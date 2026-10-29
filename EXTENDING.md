@@ -23,6 +23,7 @@ rest of the editor comes up with defaults.
 ```lua
 editor.settings.vim = true          -- modal editing on from the first frame
 editor.settings.caret_blink = false -- keep the caret solid; avoids periodic redraws
+editor.settings.line_numbers = true -- gutter default; M-x `toggle line numbers` overrides and is remembered
 editor.settings.font_size = 18      -- 8..96 (default 20)
 -- Optional custom TTF; the default is the bundled JetBrains Mono Nerd Font.
 editor.settings.font_path = "/absolute/path/to/font.ttf"

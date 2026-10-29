@@ -1,6 +1,11 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Search rows, line numbers, click targets (2026-10-29):** M-c results show colored,
+  aligned `dir/file:line` plus highlighted matches; M-x `toggle line numbers` (remembered);
+  buffer tabs accept clicks in gaps/padding; clicks on indentation place the caret (divider
+  zones no longer reach 40px into text). 697/699 tests pass. Open bug: M-q create with an
+  absolute path produced a 0xAA-named file.
 - **ctags navigation works on real `ctags -R` output (2026-10-26):** pattern addresses,
   files up to 1 GiB, merged ancestor tags files, mode-independent `tags find`, and
   Vim `gd`. ESP-IDF (225 MiB, 1.57M tags) loads in ~0.6 s on the worker.
@@ -1382,6 +1387,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-29 — Readable search rows, line numbers, forgiving tab and indent clicks
+- Phase: 6.1 — Goal: Mouse-resizable workspace surfaces (usability fixes reported by the user)
+- Did: M-c rows draw ripgrep-style — dim directory, blue filename, amber `:line` in a shared column (widest visible label, capped at 45% of the panel), then the source with case-insensitive query occurrences on an amber band. New M-x `toggle line numbers`: a ≥3-digit gutter between the document edge and text, caret line brighter; persisted as `line_numbers` in ui.json, default from `editor.settings.line_numbers` (false). Click/drag, IME caret and completion origin include the gutter; the picker panel stays anchored to the document edge. Buffer-tab hit testing now splits the 8px inter-tab gaps between neighbours, reaches up through the top padding and 6px below the row. Fixed: clicks on the first indentation level did not move the caret — the 2026-10-27 symmetric 56px Explorer divider zone extended 40px into the text (text starts 16px past the border). Same flaw ate the document's last rows/terminal tabs (terminal divider) and AI-pane edges. Dividers now keep 56px only on the Explorer side and 12px wherever content begins.
+- Changed/deleted: `src/editor/run.zig`, `src/editor/palette.zig`, `src/editor/extensions.zig`, `src/editor/ui_preferences.zig`, `src/core/harness.zig`, `AGENTS.md`, `EXTENDING.md`, `PROGRESS.md`.
+- Verified: `zig build -Dsystem-install=false` ok; `zig build test --summary all` 697/699 pass, 2 skip. Real Vulkan captures (`run --no-session --no-ui-state --window 1280x800 --script … --capture`): M-c `drawText` shows aligned colored rows with highlighted matches; click at logical (225,106) inside a tab-indented line now moves the caret there (before: stayed on line 1); `M-x|type:toggle line numbers|enter` draws numbers 1–10 and a click lands on the right column with the gutter on. Typing benchmark (`--frames 900 --type …`, ui-state line_numbers false/true): frame p50 1.04/1.08ms, p99 1.30/1.30ms, input→submit p99 10.61/11.92ms (same noisy level as this host's other scripted runs).
+- Notes/deviations: tab-gap clicks verified by code review only — a scripted `--file` + M-q run kept a single tab. Found (not fixed): typing an absolute path that matches nothing into M-q and pressing Enter created an empty file in the cwd whose name was all 0xAA bytes (undefined memory) — a use-after-free/undefined buffer in the M-q create path; the stray file was deleted. No hyprctl on this host, so smoke windows were not routed.
 
 ## 2026-10-27 — Double pane divider hit areas and visible thickness
 - Phase: 6.1 — Goal: Mouse-resizable workspace surfaces

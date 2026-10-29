@@ -1302,14 +1302,28 @@ pub const picker_selected_color: [4]u8 = .{ 0x2B, 0x3A, 0x52, 255 };
 pub const picker_hover_color: [4]u8 = .{ 0x24, 0x2B, 0x38, 255 };
 pub const picker_prompt_color: [4]u8 = .{ 0x7A, 0xB8, 0xF0, 255 };
 pub const picker_detail_color: [4]u8 = .{ 0x6A, 0x73, 0x7D, 255 };
+/// Band behind each query occurrence in an M-c result's source text.
+pub const search_match_color: [4]u8 = .{ 0x6B, 0x55, 0x1E, 255 };
+/// Space between the M-c path column and the matched source.
+const search_column_gap_px: f32 = 24;
+/// Line numbers in the document gutter; the caret's line uses status text.
+pub const line_number_color: [4]u8 = .{ 0x4E, 0x56, 0x63, 255 };
 pub const file_tree_panel_width_px: f32 = 320;
 const file_tree_min_width_px: f32 = 280;
 const file_tree_max_width_px: f32 = 480;
+/// Resize tolerance on a divider side with nothing clickable near the edge
+/// (the Explorer's row ends).
 const file_tree_divider_hit_px: f32 = 56;
+/// Tolerance on a side where text or controls start right at the border:
+/// the document's first indent level, its last rows, terminal tabs, the AI
+/// pane. A wider zone there turns ordinary clicks into resize drags.
+const divider_content_hit_px: f32 = 12;
 const top_tab_max_width_px: f32 = 220;
 const top_tab_min_width_px: f32 = 64;
 const top_tab_gap_px: f32 = 8;
 const top_tab_text_inset_px: f32 = 10;
+/// Clicks this far below the tab row still select a tab.
+const top_tab_hit_slop_px: f32 = 6;
 const python_indent = @import("python_indent.zig");
 
 fn topTabCellPx(font_px: u32) f32 {
@@ -3096,6 +3110,61 @@ fn drawPickerPath(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font:
     try drawTreeLabel(arena, batcher, font, path[0..slash], x, top, separator_x, height, baseline, color);
     _ = try drawText(arena, batcher, font, "/", separator_x, top + baseline, color);
     _ = try drawText(arena, batcher, font, filename, name_x, top + baseline, color);
+}
+
+/// One M-c result row, ripgrep-style: a dim directory, the filename in the
+/// prompt blue and an amber line number fill a shared path column; the
+/// matched source starts at `content_x` so every row's code lines up, with
+/// each case-insensitive occurrence of `query` on a highlight band.
+fn drawSearchHitRow(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: *outline_mod.Font, hit: picker_mod.SearchHit, query: []const u8, x: f32, content_x: f32, top: f32, right: f32, height: f32, baseline: f32, selected: bool) !void {
+    if (right <= x) return;
+    const line_label = try std.fmt.allocPrint(arena, ":{d}", .{hit.line});
+    const line_w = try shape.runWidth(font, try shape.decode(arena, line_label), &.{});
+    const path_right = @max(x, @min(right, content_x - search_column_gap_px) - line_w);
+    const path_w = try shape.runWidth(font, try shape.decode(arena, hit.path), &.{});
+    const slash = std.mem.lastIndexOfScalar(u8, hit.path, '/');
+    const name = if (slash) |s| hit.path[s + 1 ..] else hit.path;
+    const dir = if (slash) |s| hit.path[0 .. s + 1] else "";
+    const name_color = if (selected) cursor_color else picker_prompt_color;
+    var path_end: f32 = undefined;
+    if (path_w <= path_right - x) {
+        const dir_w = try drawText(arena, batcher, font, dir, x, top + baseline, picker_detail_color);
+        _ = try drawText(arena, batcher, font, name, x + dir_w, top + baseline, name_color);
+        path_end = x + path_w;
+    } else {
+        // Too long: keep the filename whole and ellipsize the directory.
+        const name_w = try shape.runWidth(font, try shape.decode(arena, name), &.{});
+        if (name_w >= path_right - x) {
+            try drawTreeLabel(arena, batcher, font, name, x, top, path_right, height, baseline, name_color);
+        } else {
+            const name_x = path_right - name_w;
+            try drawTreeLabel(arena, batcher, font, dir, x, top, name_x, height, baseline, picker_detail_color);
+            _ = try drawText(arena, batcher, font, name, name_x, top + baseline, name_color);
+        }
+        path_end = path_right;
+    }
+    _ = try drawText(arena, batcher, font, line_label, path_end, top + baseline, status_modified_color);
+
+    if (right <= content_x) return;
+    const parent = batcher.activeScissor();
+    const clip_left = @max(content_x, parent.x);
+    batcher.pushScissor(.{ .x = clip_left, .y = top, .w = @max(0, @min(right, parent.x + parent.w) - clip_left), .h = height });
+    defer batcher.popScissor();
+    // Bands go first so the text draws over them.
+    if (query.len != 0 and query.len <= hit.text.len) {
+        var i: usize = 0;
+        while (i + query.len <= hit.text.len) {
+            if (!std.ascii.eqlIgnoreCase(hit.text[i..][0..query.len], query)) {
+                i += 1;
+                continue;
+            }
+            const before = try shape.runWidth(font, try shape.decode(arena, hit.text[0..i]), &.{});
+            const match_w = try shape.runWidth(font, try shape.decode(arena, hit.text[i..][0..query.len]), &.{});
+            batcher.quad(.{ .x = content_x + before, .y = top + 2, .w = match_w, .h = height - 4 }, search_match_color);
+            i += query.len;
+        }
+    }
+    try drawTreeLabel(arena, batcher, font, hit.text, content_x, top, right, height, baseline, if (selected) cursor_color else text_color);
 }
 
 /// Session flags a modal effect can set. Passed as pointers because the
@@ -5023,6 +5092,7 @@ fn terminalGlobalEvent(event: harness_mod.InputEvent) bool {
         .palette,
         .quit,
         .toggle_modal,
+        .toggle_line_numbers,
         .format_buffer,
         .file_tree_toggle,
         .tree_create_file,
@@ -5880,6 +5950,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             modal.enabled = enabled;
         };
     };
+    // Line-number gutter: ui.json remembers an M-x toggle; until one happens
+    // the `editor.settings.line_numbers` default decides.
+    var line_numbers_pref: ?bool = if (preferences) |store| store.loaded.line_numbers else null;
+    var line_numbers = line_numbers_pref orelse extensions.line_numbers;
+    // Last drawn gutter width; mouse hit testing runs before the frame that
+    // recomputes it, so it reads the geometry actually on screen.
+    var line_gutter_px: f32 = 0;
     // What the view highlights. Recomputed after every modal key from the
     // same text the engine saw, so the highlight is byte-for-byte the range
     // an operator would consume — a selection that draws one span and deletes
@@ -6653,17 +6730,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const px = mouse.x * scale;
                     const py = mouse.y * scale;
                     if (terminal.isVisible() and px >= 0 and px < width and
-                        py >= top and py < bottom and @abs(py - terminal_top) <= file_tree_divider_hit_px)
+                        py >= top and py < bottom and py >= terminal_top - divider_content_hit_px and py <= terminal_top + divider_content_hit_px)
                     {
                         pane_resize_drag = .terminal;
                         pane_resize_offset = py - terminal_top;
                     } else if (chat_visible and chat_width_px > 0 and py >= top and py < terminal_top and
-                        @abs(px - (width - chat_width_px)) <= file_tree_divider_hit_px)
+                        @abs(px - (width - chat_width_px)) <= divider_content_hit_px)
                     {
                         pane_resize_drag = .chat;
                         pane_resize_offset = px - (width - chat_width_px);
                     } else if (file_tree.isVisible() and py >= sidebarTopPx(chrome_layout_font_px, metrics_shown) and py < terminal_top and
-                        @abs(px - tree_width) <= file_tree_divider_hit_px)
+                        px >= tree_width - file_tree_divider_hit_px and px <= tree_width + divider_content_hit_px)
                     {
                         pane_resize_drag = .tree;
                         pane_resize_offset = px - tree_width;
@@ -6711,7 +6788,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 if (close_prompt_open and pointInRect(px, py, closePromptRect(viewport_w_now, @floatFromInt(size[1]), chrome_layout_font_px))) continue;
                 if (!picker.open and documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .find = find.isOpen(), .agent_prompt = agent_prompt_open }) and lsp_completion.visible()) {
-                    const caret = renderedCaretAt(cursor_x_spring.value, cursor_y_spring.value, scroll_spring.value, if (notebook_canvas.enabled) notebook_canvas.textLeft() else doc_left, if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else top);
+                    const caret = renderedCaretAt(cursor_x_spring.value, cursor_y_spring.value, scroll_spring.value, if (notebook_canvas.enabled) notebook_canvas.textLeft() else doc_left + line_gutter_px, if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else top);
                     if (completionPanelLayout(viewport_w_now, doc_left, top, bottom - terminal_height, lineHeight(layout_font_px), caret, lsp_completion.items.len, lsp_completion.selected, lsp_completion.scroll)) |layout| viewports.completion = .{ .x = layout.rect.x, .y = layout.rect.y, .w = layout.rect.w, .h = layout.rect.h };
                 }
                 if (!notebook_mod.isNotebook(open_path) and !picker.open and !close_prompt_open) if (notebook_result) |*result| {
@@ -8207,7 +8284,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     }
                     if (!terminal.focused and !picker.open and lsp_completion.visible()) {
                         const current_px = platform.pixelSize();
-                        const completion_content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else content_left_px +
+                        const completion_content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else content_left_px + line_gutter_px +
                             (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                         const completion_content_top = if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else documentTopPx(chrome_layout_font_px, metrics_shown, false);
                         const completion_content_bottom = statusBarTopPx(current_px[1], chrome_layout_font_px) -
@@ -8359,7 +8436,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         force_redraw = true;
                         continue;
                     }
-                    if (py >= tree_top and py < document_top and px >= tabs_doc_left) {
+                    // Tabs are forgiving targets: the band reaches up through
+                    // the top padding and a little into the document, and each
+                    // tab owns half of the gap on either side of it.
+                    if (py >= tree_top - top_pad_px and py < document_top + top_tab_hit_slop_px and px >= tabs_doc_left) {
                         var tab_x = tabs_doc_left + top_tab_gap_px;
                         const active_name = if (open_path) |path| std.fs.path.basename(path) else "[scratch]";
                         var inactive_index: usize = 0;
@@ -8377,7 +8457,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             else
                                 "[scratch]";
                             const width = topTabWidthPx(name, chrome_layout_font_px);
-                            if (px >= tab_x and px < tab_x + width) {
+                            const claim_left = if (drawn_tabs == 0) tabs_doc_left else tab_x - top_tab_gap_px / 2;
+                            if (px >= claim_left and px < tab_x + width + top_tab_gap_px / 2) {
                                 if (!draw_active) {
                                     try events.append(allocator, .picker_buffers);
                                     for (0..inactive_index) |_| try events.append(allocator, .cursor_down);
@@ -8485,7 +8566,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     )) orelse continue;
                     if (line >= current_display.lines.len) continue;
                     const prefix_len = if (native_notebook) notebook_canvas.prefix(line, current_display.lines[line]) else 0;
-                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line][prefix_len..], mouse.x, scale, if (native_notebook) notebook_canvas.textLeft() else doc_left);
+                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line][prefix_len..], mouse.x, scale, if (native_notebook) notebook_canvas.textLeft() else doc_left + line_gutter_px);
                     const offset = current_display.line_offsets[line] + prefix_len + hit.caret;
                     try h.editor().cursorTo(offset);
                     h.editor().clearSelection();
@@ -8560,7 +8641,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const prefix_len = if (native_notebook) notebook_canvas.prefix(line, current_display.lines[line]) else 0;
                     const current: harness_mod.MousePoint = .{ .x = mouse.x, .y = mouse.y };
                     if (!mouse_drag_moved and !mouseDragThresholdPassed(mouse_press, current)) continue;
-                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line][prefix_len..], mouse.x, scale, if (native_notebook) notebook_canvas.textLeft() else doc_left);
+                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line][prefix_len..], mouse.x, scale, if (native_notebook) notebook_canvas.textLeft() else doc_left + line_gutter_px);
                     const offset = current_display.line_offsets[line] + prefix_len + hit.caret;
                     const anchor = mouseDragAnchor(mouse_anchor_start, mouse_anchor_end, mouse_press, mouse_press_line, current, line);
                     if (offset == anchor) {
@@ -9399,6 +9480,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     else
                         "modal editing off";
                 },
+                .toggle_line_numbers => {
+                    line_numbers = !line_numbers;
+                    line_numbers_pref = line_numbers;
+                    status_message = if (line_numbers) "line numbers on" else "line numbers off";
+                },
                 // Pane-local zoom. The analytic path scales exact outlines on
                 // the GPU, so this is a scale change and nothing else: no
                 // atlas rebake, no re-upload, no glyph cache to invalidate.
@@ -9536,7 +9622,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const notebook_card_width = @max(1, @min(notebook_available - 2 * @min(notebook_row * 0.8, notebook_available * 0.04), notebook_row * 48));
         const notebook_markdown_width = @max(1, notebook_card_width - notebook_row * 2.5) + 24;
         if (preferences) |store| {
-            store.submit(currentUIPreferences(&workspace_slots, active_workspace, &file_tree, file_tree_width_px, initial_font_px, modal.enabled, modal_default));
+            var current_preferences = currentUIPreferences(&workspace_slots, active_workspace, &file_tree, file_tree_width_px, initial_font_px, modal.enabled, modal_default);
+            current_preferences.line_numbers = line_numbers_pref;
+            store.submit(current_preferences);
             if (store.failed.swap(false, .acq_rel)) status_message = "UI preferences could not be saved";
         }
         const notebook_font = paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px);
@@ -10265,7 +10353,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         const content_top_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else document_top;
-        const content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else document_left;
+        // Line numbers sit in a gutter between the document's left edge and
+        // its text: at least three digits wide so short files do not jump as
+        // they grow, plus a gap before the code. Notebooks and visual
+        // documents (PDF, Markdown preview) have no source lines to number.
+        line_gutter_px = 0;
+        if (line_numbers and !notebook_canvas.enabled and !document_visual) {
+            var digits: usize = 1;
+            var remaining = visible_source_lines;
+            while (remaining >= 10) : (remaining /= 10) digits += 1;
+            const digit_w = (try font.glyph('0')).advance;
+            line_gutter_px = @as(f32, @floatFromInt(@max(digits, 3))) * digit_w + 2 * digit_w;
+        }
+        const content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else document_left + line_gutter_px;
         const content_h_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().h else document_h;
         const visible_rows: usize = @max(1, @as(usize, @intFromFloat(@floor(content_h_px / line_h_px))));
         const max_scroll_px = @max(0, (if (notebook_canvas.enabled) notebook_canvas.height else @as(f32, @floatFromInt(visible_source_lines)) * line_h_px) - content_h_px);
@@ -11348,6 +11448,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const line = full_line[prefix_len..];
                 const rendered_line_top = content_top_px + (if (notebook_canvas.enabled) notebook_canvas.lineY(line_index) else @as(f32, @floatFromInt(line_index)) * line_h_px) - scroll_spring.value;
                 const baseline = rendered_line_top + baselineOffset(layout_font_px);
+                if (line_gutter_px > 0) {
+                    // Right-aligned against the gap before the text; the
+                    // caret's line reads brighter so it can be found at a glance.
+                    var number_buf: [24]u8 = undefined;
+                    const number = std.fmt.bufPrint(&number_buf, "{d}", .{line_index + 1}) catch "";
+                    const digit_w = (try font.glyph('0')).advance;
+                    const number_x = content_left - 2 * digit_w - @as(f32, @floatFromInt(number.len)) * digit_w;
+                    _ = try drawText(arena, &batcher, &font, number, number_x, baseline, if (line_index == display.cursor_line) status_text_color else line_number_color);
+                }
                 const cps = try shape.decode(arena, line);
                 // Per-codepoint syntax kinds for this line (frame-arena owned).
                 const kinds = try highlight_mod.lineKinds(arena, hl_tokens, line, line_start);
@@ -12428,7 +12537,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // flows underneath it. Same geometry as the input handlers.
         if (picker.open) {
             const view = picker.window();
-            const panel = pickerPanelRect(viewport_w, content_left, chrome_layout_font_px, contentTopPxShown(chrome_layout_font_px, metrics_shown), view.count);
+            const panel = pickerPanelRect(viewport_w, document_left, chrome_layout_font_px, contentTopPxShown(chrome_layout_font_px, metrics_shown), view.count);
             const panel_w = panel.w;
             const panel_x = panel.x;
             const panel_y = panel.y;
@@ -12501,6 +12610,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 picker_detail_color,
             );
 
+            // M-c rows share one source column: as wide as the longest
+            // visible "path:line", capped so the code keeps most of the row.
+            var search_content_x = text_x;
+            if (picker.kind == .search) {
+                var widest: f32 = 0;
+                for (0..view.count) |row| {
+                    const entry = picker.entries.items[picker.ranked.items[view.first + row].index];
+                    if (entry.id >= search_scan.hits.items.len) continue;
+                    const hit = search_scan.hits.items[entry.id];
+                    const label = try std.fmt.allocPrint(arena, "{s}:{d}", .{ hit.path, hit.line });
+                    widest = @max(widest, try shape.runWidth(&font, try shape.decode(arena, label), &.{}));
+                }
+                const column_cap = (panel_w - 2 * pad) * 0.45;
+                search_content_x = text_x + @min(widest, column_cap) + search_column_gap_px;
+            }
+
             for (0..view.count) |row| {
                 const ranked = picker.ranked.items[view.first + row];
                 const entry = picker.entries.items[ranked.index];
@@ -12533,7 +12658,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 batcher.pushScissor(.{ .x = text_x, .y = row_y, .w = @max(0, text_right - text_x), .h = chrome_line_h_px });
                 const label_color = if (selected) cursor_color else text_color;
-                if (picker.kind == .files) {
+                if (picker.kind == .search and entry.id < search_scan.hits.items.len) {
+                    try drawSearchHitRow(arena, &batcher, &font, search_scan.hits.items[entry.id], picker.query.items, text_x, search_content_x, row_y, text_right, chrome_line_h_px, baselineOffset(chrome_layout_font_px), selected);
+                } else if (picker.kind == .files) {
                     try drawPickerPath(arena, &batcher, &font, entry.text, text_x, row_y, text_right, chrome_line_h_px, baselineOffset(chrome_layout_font_px), label_color);
                 } else {
                     try drawTreeLabel(arena, &batcher, &font, entry.text, text_x, row_y, text_right, chrome_line_h_px, baselineOffset(chrome_layout_font_px), label_color);

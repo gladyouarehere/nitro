@@ -44,6 +44,8 @@ pub const Runtime = struct {
     /// redraws, which is the difference between a settled GPU and one woken
     /// twice a second forever.
     caret_blink: bool = true,
+    /// `editor.settings.line_numbers`: gutter default before any M-x toggle.
+    line_numbers: bool = false,
     font_size: ?u32 = null,
     font_path: ?[]const u8 = null,
     vim_configured: bool = false,
@@ -126,6 +128,9 @@ pub const Runtime = struct {
         c.lua_settop(l, -2);
         _ = c.lua_getfield(l, -1, "caret_blink");
         if (c.lua_type(l, -1) != c.LUA_TNIL) self.caret_blink = c.lua_toboolean(l, -1) != 0;
+        c.lua_settop(l, -2);
+        _ = c.lua_getfield(l, -1, "line_numbers");
+        if (c.lua_type(l, -1) != c.LUA_TNIL) self.line_numbers = c.lua_toboolean(l, -1) != 0;
         c.lua_settop(l, -2);
         _ = c.lua_getfield(l, -1, "font_size");
         const size = c.lua_tonumberx(l, -1, null);

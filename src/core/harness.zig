@@ -114,6 +114,7 @@ pub const InputEvent = union(enum) {
     /// Named-command actions that do not otherwise have a core input event.
     quit,
     toggle_modal,
+    toggle_line_numbers,
     palette,
     picker_files,
     /// Ctrl+F: the non-modal find bar. Runner-intercepted like the picker.
@@ -330,6 +331,7 @@ pub const Harness = struct {
             .font_reset_all,
             .quit,
             .toggle_modal,
+            .toggle_line_numbers,
             .palette,
             .picker_files,
             .tree_create_file,
