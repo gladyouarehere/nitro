@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **LSP after directory-session restore (2026-10-29):** a bare `nitro` (or `nitro FILE`) that
+  restored a saved session left clangd/Pyright/gopls stuck reporting "LSP failed"; restore runs
+  in tags mode, which sets `lsp_phase = .failed`, and the real startup never reset it. Fixed in
+  `src/editor/run.zig`; worktree `../nitro-lsp-restore`, branch `fix/session-restore-lsp`.
 - **Search rows, line numbers, click targets (2026-10-29):** M-c results show colored,
   aligned `dir/file:line` plus highlighted matches; M-x `toggle line numbers` (remembered);
   buffer tabs accept clicks in gaps/padding; clicks on indentation place the caret (divider
@@ -539,6 +543,27 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-10-29 — LSP stuck as "failed" after directory-session restore
+- Phase: 6 — Goal: LSP lifecycle (bug fix)
+- Did: `nitro` in `~/PrismLauncher` showed "LSP failed" although clangd was running and
+  `build/compile_commands.json` loaded fine. Cause: `restoreSessionBuffers` opens files with
+  `navigation_mode = .tags` (so restore never spawns a server per buffer), and that path sets
+  `lsp_phase = .failed`. The post-restore startup block then started the server without
+  resetting the phase, and the initialize-response handler (plus the deferred Python/Go
+  starts) only proceed from `.initializing` — so didOpen was never sent. The startup block
+  now resets `lsp_phase = .initializing` before starting.
+- Changed/deleted: `src/editor/run.zig` (startup LSP block), `PROGRESS.md`.
+- Verified: `zig build test -Dsystem-install=false --summary all` → 22/22 steps succeeded.
+  Interactive A/B on a scratch copy of `AccountListPage.cpp` with PrismLauncher's real compile
+  flags and an isolated `XDG_CONFIG_HOME`: launch with the file (saves session), then a bare
+  launch that restores it, SIGTERM after 12s. Unfixed: bare launch never published
+  diagnostics and did not exit on two SIGTERMs (killed). Fixed: `lsp_diag_spans=3`, clean exit.
+  `nitro lsp-check` passes on PrismLauncher `.cpp`/`.h` (it never used session restore).
+- Notes/deviations: scripted `--frames` runs bypass directory sessions, which is why no
+  existing smoke caught this; positional `nitro FILE` launches with a saved session were
+  affected too. No unit test added — the logic is inline in `run()`. Hyprland routing was
+  unavailable (host now runs KDE), so the A/B windows briefly appeared on the desktop.
 
 ## 2026-10-26 — ctags navigation on large real projects
 - Phase: 6 — Goal: ctags definition index (bug fix)
