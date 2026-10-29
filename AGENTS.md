@@ -290,7 +290,7 @@ external text ending in a newline is treated as linewise. An empty clipboard pas
 Ctrl+Alt+V opens Vim visual-block selection. In a focused terminal, Ctrl+C remains interrupt,
 both paste shortcuts send clipboard text to the shell, and Ctrl+Shift+C does not copy a hidden
 document selection.
-Mouse input: left-click places the caret, double-click selects the word under the pointer (a Vim visual selection in modal editing), left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Wheel/trackpad input scrolls the surface under the pointer (Explorer, document/preview, AI pane, terminal, picker, or completions) without changing keyboard focus; clicking changes focus. Explorer keeps its header/footer fixed and every expanded row is reachable; terminal history scrolls independently per tab. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
+Mouse input: left-click places the caret, double-click selects the word under the pointer (a Vim visual selection in modal editing; a second press within 400ms and 4px also counts, whatever click count the platform reports), left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Wheel/trackpad input scrolls the surface under the pointer (Explorer, document/preview, AI pane, terminal, picker, or completions) without changing keyboard focus; clicking changes focus. Explorer keeps its header/footer fixed and every expanded row is reachable; terminal history scrolls independently per tab. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
 Resting the pointer on a word in the document for 350ms highlights every whole-word
 occurrence of it in the visible lines (a quiet background beneath any selection); the idle
 loop wakes at that deadline, and the hovered word is part of the redraw fingerprint. The lit
@@ -534,6 +534,10 @@ and `rustfmt` for Rust. Python tooling is auto-provisioned on first Python open;
 a missing or failing formatter never discards the buffer, and the original
 bytes are saved.
 
+Jump landing (2026-10-29): every navigation jump — LSP/`gd` definitions, tag definitions,
+references, M-s symbols and M-c search hits — centers its line in the same frame (cross-file
+jumps open already centered) and lights the line with an accent band that holds briefly and
+fades out over 700ms (`jumpFlashAlpha`); the idle loop keeps drawing while it fades.
 Horizontal scroll (2026-10-29): source lines longer than the text area scroll sideways to
 keep the caret visible with four columns of context (`horizontalFollow`, its own spring,
 snapped on document switches); the gutter is drawn outside the text clip, and mouse hit

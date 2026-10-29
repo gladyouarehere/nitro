@@ -1,6 +1,8 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Jumps land centered with a fading line highlight; double-click detection no longer
+  depends on the platform click count (2026-10-29).** 715/717 tests pass.
 - **No colour flicker while typing, horizontal scroll, `::`/`->` completion (2026-10-29).**
   Installed builds are optimized again (`-Doptimize=fast`). 712/714 tests pass.
 - **M-s LSP symbol picker and incremental `/` search (2026-10-29).** 710/712 tests pass.
@@ -1405,6 +1407,24 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-29 — Centered, highlighted jump landings; robust double-click
+- Phase: user-requested polish (no roadmap item)
+- Did: (1) Double-click word selection was reported not working in real use, though scripted
+  `dclick` (platform click count 2) worked in Vim and non-Vim mode, with and without a prior
+  hover, on debug and fast builds. Real double clicks could not be synthesized here (no
+  ydotool/xdotool). `documentDoubleClick` now also accepts a press within 400ms and 4 logical px
+  of the previous document press, so selection no longer depends on SDL/compositor click
+  counting; a third press starts over. (2) `jump_requested`, set by definition (same and other
+  file), tag, reference, symbol and search-hit jumps, is applied at layout: it centers the
+  landing line in that frame (so cross-file opens snap straight to centered) and starts a 700ms
+  accent band on it (hold 25%, quadratic fade; fingerprint + 16ms idle wake while it runs).
+- Changed/deleted: src/editor/run.zig, AGENTS.md, PROGRESS.md
+- Verified: `zig build test --summary all` → 22/22 steps, 715/717 (2 skipped); new tests for
+  double-click detection and the flash curve. Captures: `click|click` (both count 1) selects
+  `count`; clangd `?target_fn⏎gd` centers `static int target_fn` with the band visible.
+- Notes/deviations: if double-click still fails for the user, the cause is outside the paths
+  testable here; ask what happens (no selection, selection then cleared, or wrong word).
 
 ## 2026-10-29 — Typing flicker, horizontal caret follow, completion after :: and ->
 - Phase: user-reported bugs (no roadmap item)

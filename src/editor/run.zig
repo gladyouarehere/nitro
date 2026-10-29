@@ -1364,6 +1364,27 @@ test "horizontal follow scrolls only when the caret nears an edge" {
 
 /// Pointer stillness before the hovered word's occurrences light up.
 pub const hover_delay_ns: u64 = 350 * std.time.ns_per_ms;
+/// How long a jump's landing line stays highlighted.
+pub const jump_flash_duration_ns: u64 = 700 * std.time.ns_per_ms;
+
+/// Opacity of the landing-line highlight `elapsed` after a jump: full for a
+/// short hold, then easing out so it fades rather than blinks off.
+fn jumpFlashAlpha(elapsed_ns: u64) f32 {
+    const hold: f32 = 0.25;
+    const t = std.math.clamp(@as(f32, @floatFromInt(elapsed_ns)) / @as(f32, @floatFromInt(jump_flash_duration_ns)), 0, 1);
+    if (t <= hold) return 1;
+    const fade = (t - hold) / (1 - hold);
+    return (1 - fade) * (1 - fade);
+}
+
+test "jump flash holds, then fades out to nothing" {
+    try testing.expectEqual(@as(f32, 1), jumpFlashAlpha(0));
+    try testing.expectEqual(@as(f32, 1), jumpFlashAlpha(100 * std.time.ns_per_ms));
+    const mid = jumpFlashAlpha(450 * std.time.ns_per_ms);
+    try testing.expect(mid > 0 and mid < 1);
+    try testing.expectEqual(@as(f32, 0), jumpFlashAlpha(jump_flash_duration_ns));
+}
+
 /// One step of the install card's eight-dot spinner.
 pub const grammar_spinner_step_ns: u64 = 90 * std.time.ns_per_ms;
 pub const status_bar_color: [4]u8 = .{ 0x18, 0x1B, 0x22, 255 };
@@ -1666,6 +1687,23 @@ fn wordRunBefore(text: []const u8, from: usize) ?WordRange {
         }
     }
     return null;
+}
+
+/// A document press completes a double click when the platform says so, or
+/// when it follows the previous press within 400ms at nearly the same spot:
+/// some compositor/SDL combinations report every press as a single click.
+fn documentDoubleClick(clicks: u8, since_previous_ns: u64, previous: harness_mod.MousePoint, current: harness_mod.MousePoint) bool {
+    if (clicks >= 2) return true;
+    return since_previous_ns <= 400 * std.time.ns_per_ms and
+        @abs(current.x - previous.x) <= 4 and @abs(current.y - previous.y) <= 4;
+}
+
+test "document double clicks come from the platform count or from timing" {
+    const at: harness_mod.MousePoint = .{ .x = 100, .y = 50 };
+    try testing.expect(documentDoubleClick(2, std.time.ns_per_s, at, at));
+    try testing.expect(documentDoubleClick(1, 200 * std.time.ns_per_ms, at, .{ .x = 102, .y = 51 }));
+    try testing.expect(!documentDoubleClick(1, 600 * std.time.ns_per_ms, at, at));
+    try testing.expect(!documentDoubleClick(1, 200 * std.time.ns_per_ms, at, .{ .x = 140, .y = 50 }));
 }
 
 /// The word (alnum/underscore run) that actually contains byte `at`; unlike
@@ -6211,6 +6249,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var half_page_rows: usize = 1;
     var half_page_line_h_px: f32 = 0;
     var center_cursor_requested = false;
+    // A navigation jump (definition, tag, reference, symbol, search hit):
+    // layout centers the landing line in the same frame and starts a brief
+    // highlight on it so the eye finds where it arrived.
+    var jump_requested = false;
+    var jump_flash_line: usize = 0;
+    var jump_flash_ns: u64 = 0;
     // Explorer type-to-find: the query typed while the tree owns focus and
     // the selection it started from, restored by Escape.
     var tree_find_buf: [128]u8 = undefined;
@@ -6222,6 +6266,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // pointer motion re-evaluates it (`hover_moved`), so wheel scrolling,
     // which slides other text under a still pointer, keeps the highlight.
     var hover_point: ?harness_mod.MousePoint = null;
+    // The previous document press, for double-click detection that does not
+    // depend on the platform's click count.
+    var last_doc_press: harness_mod.MousePoint = .{ .x = -1000, .y = -1000 };
+    var last_doc_press_ns: u64 = 0;
     var hover_since_ns: u64 = 0;
     var hover_moved = false;
     var hover_word_buf: [128]u8 = undefined;
@@ -7527,6 +7575,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                     try h.editor().cursorTo(offset);
                                     h.editor().clearSelection();
                                     follow_cursor = true;
+                                    jump_requested = true;
                                     try h.refreshDisplay();
                                 },
                                 .tags => {
@@ -7597,6 +7646,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                     try h.editor().cursorTo(offset);
                                     h.editor().clearSelection();
                                     follow_cursor = true;
+                                    jump_requested = true;
                                     try h.refreshDisplay();
                                     status_message = "tag definition opened";
                                 },
@@ -7606,7 +7656,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                     h.editor().clearSelection();
                                     if (modal.enabled and modal.mode != .insert) modal.mode = .normal;
                                     follow_cursor = true;
-                                    center_cursor_requested = true;
+                                    jump_requested = true;
                                     try h.refreshDisplay();
                                 },
                                 .references => {
@@ -7686,6 +7736,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                             try h.editor().cursorTo(offset);
                                             h.editor().clearSelection();
                                             follow_cursor = true;
+                                            jump_requested = true;
                                             try h.refreshDisplay();
                                             status_message = "reference opened";
                                         },
@@ -8940,7 +8991,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     // Double-click selects the word under the pointer, as a
                     // visual selection in modal editing (the caret sits on
                     // its last character, which visual mode includes).
-                    if (mouse.clicks >= 2) if (wordContaining(current_display.lines[line], prefix_len + hit.cell_start)) |word| {
+                    const double_click = documentDoubleClick(mouse.clicks, frame_start -| last_doc_press_ns, last_doc_press, .{ .x = mouse.x, .y = mouse.y });
+                    last_doc_press = .{ .x = mouse.x, .y = mouse.y };
+                    last_doc_press_ns = if (double_click) 0 else frame_start;
+                    if (double_click) if (wordContaining(current_display.lines[line], prefix_len + hit.cell_start)) |word| {
                         const word_start = current_display.line_offsets[line] + word.start;
                         const word_end = current_display.line_offsets[line] + word.end;
                         h.editor().setSelectionAnchor(word_start);
@@ -10867,6 +10921,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 hover_moved = false;
             } else hover_word_len = 0;
         };
+        if (jump_requested) {
+            jump_requested = false;
+            center_cursor_requested = true;
+            jump_flash_line = display.cursor_line;
+            jump_flash_ns = @max(frame_start, 1);
+        }
+        if (jump_flash_ns != 0 and frame_start -| jump_flash_ns >= jump_flash_duration_ns) jump_flash_ns = 0;
         if (center_cursor_requested) {
             center_cursor_requested = false;
             const caret_y = if (notebook_canvas.enabled) notebook_canvas.lineY(display.cursor_line) else @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
@@ -11428,6 +11489,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             const offset = lsp_mod.position.positionToByte(c.doc, &c.index, target.start);
                             try h.editor().cursorTo(offset);
                             h.editor().clearSelection();
+                            follow_cursor = true;
+                            jump_requested = true;
                             try h.refreshDisplay();
                             status_message = "definition found";
                             definition_request_id = 0;
@@ -11471,6 +11534,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 const offset = lsp_mod.position.positionToByte(text, &index, target.start);
                                 try h.editor().cursorTo(offset);
                                 h.editor().clearSelection();
+                                follow_cursor = true;
+                                jump_requested = true;
                                 try h.refreshDisplay();
                                 definition_request_id = 0;
                                 status_message = "definition found";
@@ -11839,6 +11904,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const state_fingerprint = source_state_fingerprint ^ std.hash.Wyhash.hash(0, std.mem.asBytes(&document_fields)) ^ std.hash.Wyhash.hash(1, std.mem.asBytes(&surface_fields)) ^
             std.hash.Wyhash.hash(2, hover_word_buf[0..hover_word_len]) ^
             std.hash.Wyhash.hash(4, std.mem.asBytes(&[2]u32{ @bitCast(scroll_x_spring.value), @bitCast(scroll_x_spring.target) })) ^
+            (if (jump_flash_ns != 0) std.hash.Wyhash.hash(5, std.mem.asBytes(&[2]u64{ jump_flash_line, (frame_start -| jump_flash_ns) / (8 * std.time.ns_per_ms) })) else 0) ^
             (if (grammar_card_shown) std.hash.Wyhash.hash(3, std.mem.asBytes(&[3]u64{
                 grammar_card_stage,
                 @as(u32, @bitCast(grammar_card_spring.value)),
@@ -11867,8 +11933,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
             if (lsp_lifecycle.pending or tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
-            // The install card's spinner and bar keep animating.
-            if (grammar_card_shown) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            // The install card's spinner and bar and a jump's fading
+            // highlight keep animating.
+            if (grammar_card_shown or jump_flash_ns != 0) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             // Wake when a resting pointer's hover delay elapses.
             if (hover_moved and nowNs(io) -| hover_since_ns < hover_delay_ns)
                 platform.idle_wait_ms = @min(platform.idle_wait_ms, (hover_delay_ns - (nowNs(io) -| hover_since_ns)) / std.time.ns_per_ms + 1);
@@ -12081,6 +12148,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     text_left,
                     baseline,
                 );
+                // A jump's landing line, briefly lit behind its text.
+                if (jump_flash_ns != 0 and line_index == jump_flash_line) {
+                    const alpha = jumpFlashAlpha(frame_start -| jump_flash_ns);
+                    const accent = tree_style.accent;
+                    batcher.quad(.{ .x = content_left - 6, .y = rendered_line_top, .w = @as(f32, @floatFromInt(px_size[0])) - content_left + 6, .h = line_h_px }, .{ accent[0], accent[1], accent[2], @intFromFloat(70 * alpha) });
+                }
                 // Every visible whole-word occurrence of the hovered word.
                 if (hover_word_len != 0) {
                     const word = hover_word_buf[0..hover_word_len];
@@ -13585,8 +13658,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
             if (tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
-            // The install card's spinner and bar keep animating.
-            if (grammar_card_shown) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            // The install card's spinner and bar and a jump's fading
+            // highlight keep animating.
+            if (grammar_card_shown or jump_flash_ns != 0) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             // Wake when a resting pointer's hover delay elapses.
             if (hover_moved and nowNs(io) -| hover_since_ns < hover_delay_ns)
                 platform.idle_wait_ms = @min(platform.idle_wait_ms, (hover_delay_ns - (nowNs(io) -| hover_since_ns)) / std.time.ns_per_ms + 1);
