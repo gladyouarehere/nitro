@@ -6375,6 +6375,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     try noteWorkspaceBuffer(&workspace_buffers, active_tab_slot, active_workspace);
     for (buffers.items.items) |buffer| try noteWorkspaceBuffer(&workspace_buffers, buffer.tab_slot, active_workspace);
     if (open_path) |path| {
+        // Session restore opens buffers in tags mode so it never spawns a
+        // server per restored file, which leaves the phase at .failed. The
+        // initialize handler and the deferred Python/Go starts only proceed
+        // from .initializing, so the real startup must reset it.
+        lsp_phase = .initializing;
         lsp_language = if (extensions.language(path)) |language| language.name else null;
         if (isPythonPath(path)) {
             python_tooling.ensure();
