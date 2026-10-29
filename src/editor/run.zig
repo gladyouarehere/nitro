@@ -1317,6 +1317,11 @@ pub const hunk_selected_color: [4]u8 = .{ 0xD6, 0xB4, 0x62, 255 };
 /// Visual-mode selection. Opaque and drawn UNDER the glyphs, so selected text
 /// keeps its syntax colours instead of being washed out by an overlay.
 pub const selection_color: [4]u8 = .{ 0x2D, 0x40, 0x5C, 255 };
+/// Background behind every visible occurrence of the hovered word: quieter
+/// than the selection so a real selection still reads first.
+pub const hover_match_color: [4]u8 = .{ 0x2E, 0x35, 0x44, 255 };
+/// Pointer stillness before the hovered word's occurrences light up.
+pub const hover_delay_ns: u64 = 350 * std.time.ns_per_ms;
 pub const status_bar_color: [4]u8 = .{ 0x18, 0x1B, 0x22, 255 };
 pub const status_text_color: [4]u8 = .{ 0x9A, 0xA6, 0xB8, 255 };
 pub const status_modified_color: [4]u8 = .{ 0xE5, 0xC0, 0x7B, 255 };
@@ -1617,6 +1622,40 @@ fn wordRunBefore(text: []const u8, from: usize) ?WordRange {
         }
     }
     return null;
+}
+
+/// The word (alnum/underscore run) that actually contains byte `at`; unlike
+/// `wordRangeAt` it never reaches forward to a later word. Double-click
+/// selection and hover highlighting use it so whitespace selects nothing.
+fn wordContaining(text: []const u8, at: usize) ?WordRange {
+    const range = wordRangeAt(text, at) orelse return null;
+    return if (range.start <= at and at < range.end) range else null;
+}
+
+test "wordContaining only returns the word under the byte" {
+    try testing.expectEqual(WordRange{ .start = 4, .end = 9 }, wordContaining("let count = 1;", 6).?);
+    try testing.expectEqual(WordRange{ .start = 0, .end = 3 }, wordContaining("let count = 1;", 0).?);
+    try testing.expect(wordContaining("let count = 1;", 3) == null);
+    try testing.expect(wordContaining("let count = 1;", 14) == null);
+}
+
+/// Whole-word occurrences of `word` in `line`: the byte offset of the first
+/// one at or after `from`, skipping matches inside a longer identifier.
+fn nextWholeWord(line: []const u8, word: []const u8, from: usize) ?usize {
+    var search = from;
+    while (std.mem.indexOfPos(u8, line, search, word)) |at| {
+        const end = at + word.len;
+        if ((at == 0 or !isWordByte(line[at - 1])) and (end == line.len or !isWordByte(line[end]))) return at;
+        search = at + 1;
+    }
+    return null;
+}
+
+test "nextWholeWord skips identifiers that merely contain the word" {
+    const line = "count = counter + count_x + count;";
+    try testing.expectEqual(@as(?usize, 0), nextWholeWord(line, "count", 0));
+    try testing.expectEqual(@as(?usize, 28), nextWholeWord(line, "count", 1));
+    try testing.expectEqual(@as(?usize, null), nextWholeWord(line, "count", 29));
 }
 
 /// The word (alnum/underscore run) containing `cursor`, or the next word
@@ -2968,7 +3007,7 @@ pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8, bindings: []c
             try actions.append(allocator, .{ .key = .{ .mouse_wheel = .{ .mouse_x = values[0], .mouse_y = values[1], .x = values[2], .y = values[3] } } });
             continue;
         }
-        if (std.mem.startsWith(u8, token, "click:") or std.mem.startsWith(u8, token, "rightclick:") or std.mem.startsWith(u8, token, "down:") or
+        if (std.mem.startsWith(u8, token, "click:") or std.mem.startsWith(u8, token, "dclick:") or std.mem.startsWith(u8, token, "rightclick:") or std.mem.startsWith(u8, token, "down:") or
             std.mem.startsWith(u8, token, "up:") or std.mem.startsWith(u8, token, "move:"))
         {
             const colon = std.mem.indexOfScalar(u8, token, ':').?;
@@ -2976,7 +3015,13 @@ pub fn parseScript(allocator: std.mem.Allocator, spec: []const u8, bindings: []c
             const x = std.fmt.parseFloat(f32, coords.next() orelse return error.InvalidScript) catch return error.InvalidScript;
             const y = std.fmt.parseFloat(f32, coords.next() orelse return error.InvalidScript) catch return error.InvalidScript;
             if (coords.next() != null or !std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidScript;
-            const mouse: harness_mod.MouseButton = .{ .x = x, .y = y, .button = if (std.mem.startsWith(u8, token, "rightclick:")) platform_mod.c.SDL_BUTTON_RIGHT else platform_mod.c.SDL_BUTTON_LEFT };
+            const mouse: harness_mod.MouseButton = .{
+                .x = x,
+                .y = y,
+                .button = if (std.mem.startsWith(u8, token, "rightclick:")) platform_mod.c.SDL_BUTTON_RIGHT else platform_mod.c.SDL_BUTTON_LEFT,
+                // `dclick:` is the second press of a double click.
+                .clicks = if (std.mem.startsWith(u8, token, "dclick:")) 2 else 1,
+            };
             if (std.mem.startsWith(u8, token, "move:")) {
                 try actions.append(allocator, .{ .key = .{ .mouse_motion = .{ .x = x, .y = y } } });
             } else {
@@ -6108,6 +6153,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var tree_find_buf: [128]u8 = undefined;
     var tree_find_len: usize = 0;
     var tree_find_origin: ?file_tree_mod.NodeId = null;
+    // Hover highlighting: where the pointer rests over the document, since
+    // when, and the word whose visible occurrences are lit after the delay.
+    var hover_point: ?harness_mod.MousePoint = null;
+    var hover_since_ns: u64 = 0;
+    var hover_word_buf: [128]u8 = undefined;
+    var hover_word_len: usize = 0;
     // Last drawn workspace chip pitch; 0 while the compact bar is shown.
     var workspace_chip_step: f32 = 0;
     var mouse_drag_active = false;
@@ -8787,8 +8838,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     mouse_drag_active = true;
                     mouse_drag_moved = false;
                     visual_span = null;
+                    // Double-click selects the word under the pointer, as a
+                    // visual selection in modal editing (the caret sits on
+                    // its last character, which visual mode includes).
+                    if (mouse.clicks >= 2) if (wordContaining(current_display.lines[line], prefix_len + hit.cell_start)) |word| {
+                        const word_start = current_display.line_offsets[line] + word.start;
+                        const word_end = current_display.line_offsets[line] + word.end;
+                        h.editor().setSelectionAnchor(word_start);
+                        try h.editor().cursorTo(if (modal.enabled) word_end - 1 else word_end);
+                        if (modal.enabled) modal.mode = .visual;
+                        try h.refreshDisplay();
+                        mouse_drag_active = false;
+                    };
                 },
                 .mouse_motion => |mouse| {
+                    if (hover_point == null or hover_point.?.x != mouse.x or hover_point.?.y != mouse.y) {
+                        hover_point = .{ .x = mouse.x, .y = mouse.y };
+                        hover_since_ns = frame_start;
+                    }
                     if (status_select_drag) {
                         const scale = windowScale(&platform);
                         const px = mouse.x * scale;
@@ -10635,6 +10702,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const max_scroll_px = @max(0, (if (notebook_canvas.enabled) notebook_canvas.height else @as(f32, @floatFromInt(visible_source_lines)) * line_h_px) - content_h_px);
         half_page_rows = visible_rows;
         half_page_line_h_px = line_h_px;
+        hover_word_len = 0;
+        if (hover_point) |point| if (!notebook_canvas.enabled and !document_visual and !mouse_drag_active and
+            !picker.open and frame_start -| hover_since_ns >= hover_delay_ns)
+        {
+            const scale = windowScale(&platform);
+            if (point.x * scale >= content_left) {
+                if (documentLineAtTop(point.y * scale, scroll_spring.value, layout_font_px, display.lines.len, content_h_px, content_top_px)) |line| {
+                    const text = display.lines[line];
+                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), text, point.x, scale, content_left);
+                    if (wordContaining(text, hit.cell_start)) |word| if (word.end - word.start <= hover_word_buf.len) {
+                        hover_word_len = word.end - word.start;
+                        @memcpy(hover_word_buf[0..hover_word_len], text[word.start..word.end]);
+                    };
+                }
+            }
+        };
         if (center_cursor_requested) {
             center_cursor_requested = false;
             const caret_y = if (notebook_canvas.enabled) notebook_canvas.lineY(display.cursor_line) else @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
@@ -11555,7 +11638,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             @bitCast(workspace_slots[active_workspace].chat_scroll.spring.value),     @bitCast(workspace_slots[active_workspace].chat_scroll.spring.target),
             if (terminal.activeTab()) |tab| @bitCast(tab.scroll.spring.value) else 0, if (terminal.activeTab()) |tab| @bitCast(tab.scroll.spring.target) else 0,
         };
-        const state_fingerprint = source_state_fingerprint ^ std.hash.Wyhash.hash(0, std.mem.asBytes(&document_fields)) ^ std.hash.Wyhash.hash(1, std.mem.asBytes(&surface_fields));
+        const state_fingerprint = source_state_fingerprint ^ std.hash.Wyhash.hash(0, std.mem.asBytes(&document_fields)) ^ std.hash.Wyhash.hash(1, std.mem.asBytes(&surface_fields)) ^
+            std.hash.Wyhash.hash(2, hover_word_buf[0..hover_word_len]);
 
         // While a streamed edit animates, its per-run scale springs step
         // below the summary's reach; the gate stands down until the
@@ -11579,6 +11663,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
             if (lsp_lifecycle.pending or tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            // Wake when a resting pointer's hover delay elapses.
+            if (hover_point != null and nowNs(io) -| hover_since_ns < hover_delay_ns)
+                platform.idle_wait_ms = @min(platform.idle_wait_ms, (hover_delay_ns - (nowNs(io) -| hover_since_ns)) / std.time.ns_per_ms + 1);
             continue;
         }
 
@@ -11782,6 +11869,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     content_left,
                     baseline,
                 );
+                // Every visible whole-word occurrence of the hovered word.
+                if (hover_word_len != 0) {
+                    const word = hover_word_buf[0..hover_word_len];
+                    var from: usize = 0;
+                    while (nextWholeWord(line, word, from)) |at| : (from = at + word.len) {
+                        const x0 = content_left + (shape.runWidth(&font, cps[0..codepointIndexOf(line, at)], &.{}) catch 0);
+                        const x1 = content_left + (shape.runWidth(&font, cps[0..codepointIndexOf(line, at + word.len)], &.{}) catch 0);
+                        if (x1 > x0) batcher.quad(.{ .x = x0, .y = rendered_line_top, .w = x1 - x0, .h = line_h_px }, hover_match_color);
+                    }
+                }
                 // Selection highlight, drawn before this line's glyphs so the
                 // text keeps its own colours on top of it. The selection is a
                 // byte range over the whole document; this is its intersection
@@ -13215,6 +13312,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
             if (tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            // Wake when a resting pointer's hover delay elapses.
+            if (hover_point != null and nowNs(io) -| hover_since_ns < hover_delay_ns)
+                platform.idle_wait_ms = @min(platform.idle_wait_ms, (hover_delay_ns - (nowNs(io) -| hover_since_ns)) / std.time.ns_per_ms + 1);
             continue;
         }
         platform.idle_wait_ms = 0;

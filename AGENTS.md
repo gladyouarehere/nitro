@@ -112,6 +112,7 @@ nitro --ui-state /tmp/nitro-profile.json         # use a separate persistent UI 
 nitro --no-ui-state                             # ignore saved UI choices and disable UI preference writes
 ./zig-out/bin/nitro run --frames N --script "C-p|type:ve.c|enter|wait:20"  # scripted keys, one action per presented frame
 ./zig-out/bin/nitro run --frames N --script "click:80,190|down:470,240|move:390,240|up:390,240" # pointer gestures in logical window coordinates
+./zig-out/bin/nitro run --frames N --script "click:183,76|dclick:183,76|wait:60" # dclick = second press of a double click
 ./zig-out/bin/nitro run --frames N --script "wheel:80,250,0,-3|wait:120" # pointer x,y + wheel x,y; hover scrolls without changing focus
 ./zig-out/bin/nitro run --frames N --script "wait:30|rightclick:80,270|down|enter" # Explorer context menu; coordinates are logical window pixels
 ./zig-out/bin/nitro run --frames N --capture out.png [--capture-frame M]   # write a presented frame as a PNG, read back from the swapchain
@@ -289,7 +290,10 @@ external text ending in a newline is treated as linewise. An empty clipboard pas
 Ctrl+Alt+V opens Vim visual-block selection. In a focused terminal, Ctrl+C remains interrupt,
 both paste shortcuts send clipboard text to the shell, and Ctrl+Shift+C does not copy a hidden
 document selection.
-Mouse input: left-click places the caret, left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Wheel/trackpad input scrolls the surface under the pointer (Explorer, document/preview, AI pane, terminal, picker, or completions) without changing keyboard focus; clicking changes focus. Explorer keeps its header/footer fixed and every expanded row is reachable; terminal history scrolls independently per tab. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
+Mouse input: left-click places the caret, double-click selects the word under the pointer (a Vim visual selection in modal editing), left-drag selects text, and typing or Backspace/Delete replaces/removes the selection through one undo step. Wheel/trackpad input scrolls the surface under the pointer (Explorer, document/preview, AI pane, terminal, picker, or completions) without changing keyboard focus; clicking changes focus. Explorer keeps its header/footer fixed and every expanded row is reachable; terminal history scrolls independently per tab. Shift+arrows extend a selection. Wheel and trackpad deltas drive the same critically damped scroll spring, preserving fractional-pixel motion; a new keyboard/caret action resumes cursor-follow.
+Resting the pointer on a word in the document for 350ms highlights every whole-word
+occurrence of it in the visible lines (a quiet background beneath any selection); the idle
+loop wakes at that deadline, and the hovered word is part of the redraw fingerprint.
 Pointer capture starts only from a real left-button press. Button-free motion,
 release polling, and focus loss cancel a missed release without inventing a new
 drag; overlays cannot retain document capture. A plain caret click clears an old

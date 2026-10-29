@@ -1,6 +1,9 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Double-click word selection and hover occurrence highlighting (2026-10-29):** double-click
+  selects the word (Vim visual in modal mode); resting the pointer 350ms on a word lights all its
+  whole-word occurrences in view. 705/707 tests pass.
 - **LSP after directory-session restore (2026-10-29):** a bare `nitro` (or `nitro FILE`) that
   restored a saved session left clangd/Pyright/gopls stuck reporting "LSP failed"; restore runs
   in tags mode, which sets `lsp_phase = .failed`, and the real startup never reset it. Fixed in
@@ -1397,6 +1400,26 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-29 — Double-click selects a word; hover highlights its occurrences
+- Phase: user-requested polish (no roadmap item)
+- Did: a left press with SDL click count ≥ 2 on a word sets the selection anchor at the word start
+  and the caret at its end (last character + Vim visual mode when modal), and ends the drag so
+  motion cannot reshape it; whitespace selects nothing (`wordContaining`). Pointer motion records
+  `hover_point`/`hover_since_ns`; once it has rested `hover_delay_ns` (350ms) over document text,
+  layout hit-tests that one line and keeps the word (≤128 bytes). The line loop draws
+  `hover_match_color` behind every whole-word occurrence (`nextWholeWord`) before the selection.
+  The word's hash joins the state fingerprint, and both idle-wait sites shorten their wait to the
+  hover deadline so a resting pointer lights up without another event. Scripts gain `dclick:x,y`.
+- Changed/deleted: src/editor/run.zig, AGENTS.md, PROGRESS.md
+- Verified: `zig build -Dsystem-install=false` ok; `zig build test --summary all` → 22/22 steps,
+  705/707 (2 skipped), new tests for `wordContaining` and `nextWholeWord`. Captures on
+  `int count = 0; int counter = count + 1; count = count * 2;`: `click|dclick` on `count` shows it
+  selected with the visual caret on `t`; `move` + wait shows all four `count` lit and `counter` not.
+  Perf (900-frame typing smoke ×3): frame p99 0.73–0.76ms, input→submit p99 9.42–9.54ms
+  (earlier same-host baseline 9.5–10.3ms) — no regression; no frame-path allocation added.
+- Notes/deviations: leaving the window sends no motion, so a highlight stays until the pointer
+  moves again; notebooks and visual documents are excluded.
 
 ## 2026-10-29 — Zig grammar installs itself on first open
 - Phase: user-requested polish (no roadmap item)
