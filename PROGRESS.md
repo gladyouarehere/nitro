@@ -1,6 +1,8 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **No colour flicker while typing, horizontal scroll, `::`/`->` completion (2026-10-29).**
+  Installed builds are optimized again (`-Doptimize=fast`). 712/714 tests pass.
 - **M-s LSP symbol picker and incremental `/` search (2026-10-29).** 710/712 tests pass.
 - **Undo no longer empties freshly opened files; Zig install shows a centered progress card
   (2026-10-29).** 707/709 tests pass.
@@ -1403,6 +1405,33 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-29 — Typing flicker, horizontal caret follow, completion after :: and ->
+- Phase: user-reported bugs (no roadmap item)
+- Did: (1) Flicker: `Highlighter.collect` dropped the current result whenever the display
+  generation moved, so every keystroke rendered the whole document unpainted until the worker's
+  reparse landed (visible in debug builds, briefly in fast ones). `noteMutation` now shifts the
+  current tokens/syntax spans through each edit in place (no allocation) and marks them
+  `current_shifted`; collect keeps a shifted result until the matching generation arrives;
+  `syntax()` still returns only an exact parse. Also: the last three installs used plain
+  `zig build` (Debug, ~146MB); the previous user install was an optimized build, so this session
+  reinstalls with `-Doptimize=fast`. (2) Horizontal scroll: source text had none. `horizontalFollow`
+  keeps the caret plus four columns inside the text area; `scroll_x_spring` animates it, snaps on
+  document switches, joins the state fingerprint; drawing uses `text_left` for glyphs, selection,
+  hover, diagnostics, secondary/primary carets; line numbers moved to a pre-pass outside the text
+  scissor, which starts at the text edge while scrolled; mouse/hover hit tests subtract the offset.
+  (3) Completion auto-request now also fires right after `::` and `->` (it only knew `.` or two
+  identifier characters), so `Enum::` lists members.
+- Changed/deleted: src/editor/highlight.zig, src/editor/run.zig, src/editor/lsp_completion.zig,
+  AGENTS.md, PROGRESS.md
+- Verified: `zig build test --summary all` → 22/22 steps, 712/714 (2 skipped); new tests for
+  token shifting, horizontal follow, `::`/`->` triggers. Captures: frames 33/34 right after typing
+  keep all syntax colours (shifted); `$` on a 60-term line scrolls to `// END_MARKER`, `0` returns;
+  clangd `Color::` lists Blue/Green/Red; rust-analyzer `Shape::` lists Circle/Square. Perf
+  (900-frame typing ×3, debug): frame p99 0.69–0.95ms, input→submit p99 9.51–10.10ms (same-host
+  baseline 9.4–10.3ms).
+- Notes/deviations: no horizontal wheel/trackpad scrolling of source yet; the view follows the
+  caret only.
 
 ## 2026-10-29 — M-s document-symbol picker; incremental / and ? search
 - Phase: user-requested features (no roadmap item)

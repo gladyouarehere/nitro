@@ -245,6 +245,11 @@ pub const Highlighter = struct {
     /// `collect`/`destroy` (the frame derives per-line kind arrays from them,
     /// so nothing token-sized is copied per frame).
     current: ?Result = null,
+    /// `current` was shifted through every edit since its parse (see
+    /// `noteMutation`), so it still lines up with the text and keeps painting
+    /// until the reparse for the new generation lands. Without this every
+    /// keystroke rendered the whole document unpainted for a frame or more.
+    current_shifted: bool = false,
 
     /// Heap-allocates the highlighter: the worker thread borrows the pointer,
     /// so a `Highlighter` must not move once running. `threaded` spawns the
@@ -398,6 +403,11 @@ pub const Highlighter = struct {
     /// list, or OOM poisons the chain -> full reparse (see struct docs).
     fn noteMutation(self: *Highlighter, start: usize, old_end: usize, new_end: usize, inserted: []const u8) void {
         _ = new_end; // derivable: start + inserted.len
+        if (self.current) |current| {
+            shiftTokens(current.tokens, start, old_end, inserted.len);
+            shiftSyntax(current.syntax, start, old_end, inserted.len);
+            self.current_shifted = true;
+        }
         if (self.pending_overflow) return; // chain already unusable
         if (inserted.len > max_inline_text or
             self.pending.items.len == max_request_edits or
@@ -478,19 +488,22 @@ pub const Highlighter = struct {
         while (self.results.pop()) |res| {
             if (res.generation == display_generation) {
                 if (self.current) |old| {
-                    if (old.generation == res.generation) {
+                    if (old.generation == res.generation and !self.current_shifted) {
                         self.freeResult(res);
                         continue;
                     }
                     self.freeResult(old);
                 }
                 self.current = res;
+                self.current_shifted = false;
             } else {
                 self.freeResult(res);
             }
         }
+        // An older result shifted through the edits since still lines up
+        // and keeps painting; an unshifted one would paint the wrong bytes.
         if (self.current) |res| {
-            if (res.generation != display_generation) {
+            if (res.generation != display_generation and !self.current_shifted) {
                 self.freeResult(res);
                 self.current = null;
             }
@@ -502,9 +515,11 @@ pub const Highlighter = struct {
     pub fn tokens(self: *const Highlighter) ?[]const TokenSpan {
         return if (self.current) |res| res.tokens else null;
     }
+    /// Structure decisions (Python indentation) need the exact parse, so a
+    /// shifted result is not offered here.
     pub fn syntax(self: *const Highlighter, generation: u64) []const SyntaxSpan {
         const current = self.current orelse return &.{};
-        return if (current.generation == generation) current.syntax else &.{};
+        return if (current.generation == generation and !self.current_shifted) current.syntax else &.{};
     }
 
     fn freeResult(self: *Highlighter, result: Result) void {
@@ -801,6 +816,50 @@ fn pointAt(bytes: []const u8, offset: usize) ts.TSPoint {
 /// bytes (see `tokenLessThan`: shorter, more specific spans sort later).
 /// Invalid UTF-8 degrades gracefully (continuation bytes add no codepoint);
 /// display lines are valid UTF-8 in practice — the rope enforces it.
+/// Maps a byte offset through one edit that replaced [start, old_end) with
+/// `inserted_len` bytes: before the edit it stays, after it moves by the
+/// length change, inside the removed range it collapses to the edit start.
+/// At the edit point itself, `after` decides which side text inserted there
+/// lands on: span starts move past it, span ends stay before it, so typing
+/// next to a token never paints the new text with the token's colour.
+fn shiftOffset(offset: usize, start: usize, old_end: usize, inserted_len: usize, after: bool) usize {
+    if (offset < start or (offset == start and !after)) return offset;
+    if (offset >= old_end) return offset - (old_end - start) + inserted_len;
+    return start;
+}
+
+fn shiftTokens(spans: []TokenSpan, start: usize, old_end: usize, inserted_len: usize) void {
+    for (spans) |*span| {
+        span.start = shiftOffset(span.start, start, old_end, inserted_len, true);
+        span.end = @max(span.start, shiftOffset(span.end, start, old_end, inserted_len, false));
+    }
+}
+
+fn shiftSyntax(spans: []SyntaxSpan, start: usize, old_end: usize, inserted_len: usize) void {
+    for (spans) |*span| {
+        span.start = shiftOffset(span.start, start, old_end, inserted_len, true);
+        span.end = @max(span.start, shiftOffset(span.end, start, old_end, inserted_len, false));
+    }
+}
+
+test "tokens shift through inserts and deletes instead of vanishing" {
+    var spans = [_]TokenSpan{
+        .{ .start = 0, .end = 3, .kind = .keyword },
+        .{ .start = 4, .end = 9, .kind = .function },
+        .{ .start = 12, .end = 15, .kind = .number },
+    };
+    // Insert 2 bytes at 4 (before the second token).
+    shiftTokens(&spans, 4, 4, 2);
+    try std.testing.expectEqual(@as(usize, 3), spans[0].end);
+    try std.testing.expectEqual(@as(usize, 6), spans[1].start);
+    try std.testing.expectEqual(@as(usize, 14), spans[2].start);
+    // Delete [6, 8): the second token loses its first two bytes.
+    shiftTokens(&spans, 6, 8, 0);
+    try std.testing.expectEqual(@as(usize, 6), spans[1].start);
+    try std.testing.expectEqual(@as(usize, 9), spans[1].end);
+    try std.testing.expectEqual(@as(usize, 12), spans[2].start);
+}
+
 pub fn lineKinds(
     allocator: std.mem.Allocator,
     tokens: []const TokenSpan,

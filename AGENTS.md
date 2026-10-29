@@ -315,7 +315,8 @@ scroll horizontally to keep the caret visible without covering the match count.
 Long file results keep the filename visible after an ellipsized directory prefix
 (`examples/…/hello_world_main.c`); other rows truncate within the picker border.
 Language-server completions open automatically after
-100ms of typing silence (Python waits for Pyright's first analysis result); Ctrl+Space requests one
+100ms of typing silence once two identifier characters are typed, or right after `.`, `::`
+or `->` (member/scope access lists members with nothing typed yet), (Python waits for Pyright's first analysis result); Ctrl+Space requests one
 immediately. Suggestions use the file picker's subsequence fuzzy ranking, with LSP semantic order
 breaking near ties, so `sip` can find `SaveIfPositive` while locals and in-scope symbols stay favored.
 Normal subsequence matches precede bounded ASCII typo/transposition and suffix corrections.
@@ -533,6 +534,14 @@ and `rustfmt` for Rust. Python tooling is auto-provisioned on first Python open;
 a missing or failing formatter never discards the buffer, and the original
 bytes are saved.
 
+Horizontal scroll (2026-10-29): source lines longer than the text area scroll sideways to
+keep the caret visible with four columns of context (`horizontalFollow`, its own spring,
+snapped on document switches); the gutter is drawn outside the text clip, and mouse hit
+tests, hover and carets use the scrolled text origin.
+Highlight continuity (2026-10-29): on each edit the highlighter shifts its current token spans
+through the change (span starts move past inserted text, ends do not) and keeps painting them
+until the reparse for the new generation lands, instead of rendering the document unpainted
+for the frames in between. Structure queries (`syntax()`) still require the exact parse.
 Undo floor (2026-10-29): an opened file's text arrives through one seed transaction, which
 `EditorState.sealHistory` then removes from undo/redo (the generation is kept), so undo can never
 empty a freshly opened file; the same applies to binary-notice buffers.

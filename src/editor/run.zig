@@ -1337,6 +1337,31 @@ test "grammar card fraction rises with each stage and stays short of full" {
     }
 }
 
+/// Horizontal scroll that keeps a caret at `caret_x` (document pixels from
+/// the line start) visible in a text area `width` wide, with four columns
+/// of context on the side it is approaching. Unchanged while the caret is
+/// already comfortably inside, so short moves never scroll.
+fn horizontalFollow(current: f32, caret_x: f32, column_w: f32, width: f32) f32 {
+    if (width <= column_w * 2) return 0;
+    const margin = @min(column_w * 4, width * 0.25);
+    var scroll = @max(0, current);
+    if (caret_x + column_w + margin > scroll + width) scroll = caret_x + column_w + margin - width;
+    if (caret_x - margin < scroll) scroll = @max(0, caret_x - margin);
+    return scroll;
+}
+
+test "horizontal follow scrolls only when the caret nears an edge" {
+    // 10px columns, 400px area: column 20 is visible without scrolling.
+    try testing.expectEqual(@as(f32, 0), horizontalFollow(0, 200, 10, 400));
+    // Column 60 is past the edge: scroll so it sits 4 columns inside.
+    try testing.expectEqual(@as(f32, 250), horizontalFollow(0, 600, 10, 400));
+    // Moving back a little stays put; moving near the left edge scrolls back.
+    try testing.expectEqual(@as(f32, 250), horizontalFollow(250, 500, 10, 400));
+    try testing.expectEqual(@as(f32, 160), horizontalFollow(250, 200, 10, 400));
+    // Line start scrolls fully home.
+    try testing.expectEqual(@as(f32, 0), horizontalFollow(250, 0, 10, 400));
+}
+
 /// Pointer stillness before the hovered word's occurrences light up.
 pub const hover_delay_ns: u64 = 350 * std.time.ns_per_ms;
 /// One step of the install card's eight-dot spinner.
@@ -6217,6 +6242,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var chat_width_px: f32 = 320;
     var cursor_x_spring = spring_mod.Spring.init(0, .{});
     var cursor_y_spring = spring_mod.Spring.init(0, .{});
+    // Horizontal scroll of source text, following the caret past either
+    // edge of the text area (document pixels from the line start).
+    var scroll_x_target_px: f32 = 0;
+    var scroll_x_spring = spring_mod.Spring.init(0, .{});
     // Caret/scroll motion animates within one document only. A different
     // buffer (tab, Explorer, picker, workspace) presents at its targets.
     var presented_document: u64 = presentedDocumentId(active_tab_slot, open_path);
@@ -7034,7 +7063,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 if (close_prompt_open and pointInRect(px, py, closePromptRect(viewport_w_now, @floatFromInt(size[1]), chrome_layout_font_px))) continue;
                 if (!picker.open and documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .find = find.isOpen(), .agent_prompt = agent_prompt_open }) and lsp_completion.visible()) {
-                    const caret = renderedCaretAt(cursor_x_spring.value, cursor_y_spring.value, scroll_spring.value, if (notebook_canvas.enabled) notebook_canvas.textLeft() else doc_left + line_gutter_px, if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else top);
+                    const caret = renderedCaretAt(cursor_x_spring.value, cursor_y_spring.value, scroll_spring.value, if (notebook_canvas.enabled) notebook_canvas.textLeft() else doc_left + line_gutter_px - scroll_x_spring.value, if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else top);
                     if (completionPanelLayout(viewport_w_now, doc_left, top, bottom - terminal_height, lineHeight(layout_font_px), caret, lsp_completion.items.len, lsp_completion.selected, lsp_completion.scroll)) |layout| viewports.completion = .{ .x = layout.rect.x, .y = layout.rect.y, .w = layout.rect.w, .h = layout.rect.h };
                 }
                 if (!notebook_mod.isNotebook(open_path) and !picker.open and !close_prompt_open) if (notebook_result) |*result| {
@@ -8892,7 +8921,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     )) orelse continue;
                     if (line >= current_display.lines.len) continue;
                     const prefix_len = if (native_notebook) notebook_canvas.prefix(line, current_display.lines[line]) else 0;
-                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line][prefix_len..], mouse.x, scale, if (native_notebook) notebook_canvas.textLeft() else doc_left + line_gutter_px);
+                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line][prefix_len..], mouse.x, scale, if (native_notebook) notebook_canvas.textLeft() else doc_left + line_gutter_px - scroll_x_spring.value);
                     const offset = current_display.line_offsets[line] + prefix_len + hit.caret;
                     try h.editor().cursorTo(offset);
                     h.editor().clearSelection();
@@ -8984,7 +9013,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const prefix_len = if (native_notebook) notebook_canvas.prefix(line, current_display.lines[line]) else 0;
                     const current: harness_mod.MousePoint = .{ .x = mouse.x, .y = mouse.y };
                     if (!mouse_drag_moved and !mouseDragThresholdPassed(mouse_press, current)) continue;
-                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line][prefix_len..], mouse.x, scale, if (native_notebook) notebook_canvas.textLeft() else doc_left + line_gutter_px);
+                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), current_display.lines[line][prefix_len..], mouse.x, scale, if (native_notebook) notebook_canvas.textLeft() else doc_left + line_gutter_px - scroll_x_spring.value);
                     const offset = current_display.line_offsets[line] + prefix_len + hit.caret;
                     const anchor = mouseDragAnchor(mouse_anchor_start, mouse_anchor_end, mouse_press, mouse_press_line, current, line);
                     if (offset == anchor) {
@@ -10824,7 +10853,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (point.x * scale >= content_left) {
                 if (documentLineAtTop(point.y * scale, scroll_spring.value, layout_font_px, display.lines.len, content_h_px, content_top_px)) |line| {
                     const text = display.lines[line];
-                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), text, point.x, scale, content_left);
+                    const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), text, point.x, scale, content_left - scroll_x_spring.value);
                     if (wordContaining(text, hit.cell_start)) |word| if (word.end - word.start <= hover_word_buf.len) {
                         under = text[word.start..word.end];
                     };
@@ -10917,6 +10946,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const prefix_cps = try shape.decode(arena, prefix);
         cursor_x_target += try shape.runWidth(&font, prefix_cps, &.{});
         const cursor_y_target = if (notebook_canvas.enabled) notebook_canvas.lineY(display.cursor_line) else @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
+        // Horizontal follow: keep the caret (plus a few columns of context)
+        // inside the text area when a line runs past its right edge.
+        if (notebook_canvas.enabled or document_visual) {
+            scroll_x_target_px = 0;
+        } else {
+            const chat_open = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible, agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or edit_controller.active() or edit_controller.reviewing()));
+            const text_right = @as(f32, @floatFromInt(px_size[0])) - if (chat_open) chat_width_px + 12 else 0;
+            const column_w = (try font.glyph('0')).advance;
+            scroll_x_target_px = horizontalFollow(scroll_x_target_px, cursor_x_target, column_w, text_right - content_left);
+        }
 
         // Document source: while an edit is staged the frame renders its
         // arena-owned preview instead of the harness display list. The
@@ -11552,6 +11591,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             document_x_spring.snap(h.editor().document_scroll_x);
             document_spring.snap(h.editor().document_scroll);
             scroll_spring.snap(scroll_y_target);
+            scroll_x_spring.snap(scroll_x_target_px);
             cursor_x_spring.snap(cursor_x_target);
             cursor_y_spring.snap(cursor_y_target);
         }
@@ -11569,6 +11609,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         cursor_x_spring.retarget(cursor_x_target);
         cursor_y_spring.retarget(cursor_y_target);
         scroll_spring.step(scroll_animation_dt);
+        scroll_x_spring.retarget(scroll_x_target_px);
+        scroll_x_spring.step(scroll_animation_dt);
         cursor_x_spring.step(animation_dt);
         cursor_y_spring.step(animation_dt);
         animator.step(animation_dt);
@@ -11796,6 +11838,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         };
         const state_fingerprint = source_state_fingerprint ^ std.hash.Wyhash.hash(0, std.mem.asBytes(&document_fields)) ^ std.hash.Wyhash.hash(1, std.mem.asBytes(&surface_fields)) ^
             std.hash.Wyhash.hash(2, hover_word_buf[0..hover_word_len]) ^
+            std.hash.Wyhash.hash(4, std.mem.asBytes(&[2]u32{ @bitCast(scroll_x_spring.value), @bitCast(scroll_x_spring.target) })) ^
             (if (grammar_card_shown) std.hash.Wyhash.hash(3, std.mem.asBytes(&[3]u64{
                 grammar_card_stage,
                 @as(u32, @bitCast(grammar_card_spring.value)),
@@ -11947,8 +11990,23 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         else
             null;
         if (notebook_canvas.enabled) try notebook_canvas_mod.draw(notebook_canvas, arena, &batcher, &font, notebook_cache, scroll_spring.value, editor_font_px, if (notebook_session.pending) |pending| pending.index else null, documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .picker = picker.open, .find = find.isOpen(), .remote_prompt = remote_connect_prompt.kind != null, .create_prompt = create_prompt.kind != null, .agent_prompt = agent_prompt_open, .close_prompt = close_prompt_open }));
+        // Source text scrolled sideways starts left of its area; the gutter
+        // is drawn first, outside the text clip, so text never covers it.
+        const text_left = if (notebook_canvas.enabled) content_left else content_left - scroll_x_spring.value;
+        if (line_gutter_px > 0 and !notebook_canvas.enabled) {
+            const digit_w = (try font.glyph('0')).advance;
+            for (visible.first..visible.first + visible.count) |line_index| {
+                // Right-aligned against the gap before the text; the
+                // caret's line reads brighter so it can be found at a glance.
+                var number_buf: [24]u8 = undefined;
+                const number = std.fmt.bufPrint(&number_buf, "{d}", .{line_index + 1}) catch "";
+                const number_x = content_left - 2 * digit_w - @as(f32, @floatFromInt(number.len)) * digit_w;
+                const line_top = content_top_px + @as(f32, @floatFromInt(line_index)) * line_h_px - scroll_spring.value;
+                _ = try drawText(arena, &batcher, &font, number, number_x, line_top + baselineOffset(layout_font_px), if (line_index == display.cursor_line) status_text_color else line_number_color);
+            }
+        }
         batcher.pushScissor(.{
-            .x = if (notebook_canvas.enabled) content_left else 0,
+            .x = if (notebook_canvas.enabled or scroll_x_spring.value > 0) content_left else 0,
             .y = content_top_px,
             // Stop text 12px short of the AI pane so it never runs into the divider.
             .w = if (notebook_canvas.enabled) notebook_canvas.textWidth() else if (notebook_rect) |rect| rect.x else @as(f32, @floatFromInt(px_size[0])) - if (notebook_chat_shown) chat_width_px + 12 else 0,
@@ -11995,15 +12053,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const line = full_line[prefix_len..];
                 const rendered_line_top = content_top_px + (if (notebook_canvas.enabled) notebook_canvas.lineY(line_index) else @as(f32, @floatFromInt(line_index)) * line_h_px) - scroll_spring.value;
                 const baseline = rendered_line_top + baselineOffset(layout_font_px);
-                if (line_gutter_px > 0) {
-                    // Right-aligned against the gap before the text; the
-                    // caret's line reads brighter so it can be found at a glance.
-                    var number_buf: [24]u8 = undefined;
-                    const number = std.fmt.bufPrint(&number_buf, "{d}", .{line_index + 1}) catch "";
-                    const digit_w = (try font.glyph('0')).advance;
-                    const number_x = content_left - 2 * digit_w - @as(f32, @floatFromInt(number.len)) * digit_w;
-                    _ = try drawText(arena, &batcher, &font, number, number_x, baseline, if (line_index == display.cursor_line) status_text_color else line_number_color);
-                }
                 const cps = try shape.decode(arena, line);
                 // Per-codepoint syntax kinds for this line (frame-arena owned).
                 const kinds = try highlight_mod.lineKinds(arena, hl_tokens, line, line_start);
@@ -12029,7 +12078,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     &font,
                     cps,
                     shaped_spans[0..span_count],
-                    content_left,
+                    text_left,
                     baseline,
                 );
                 // Every visible whole-word occurrence of the hovered word.
@@ -12037,8 +12086,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const word = hover_word_buf[0..hover_word_len];
                     var from: usize = 0;
                     while (nextWholeWord(line, word, from)) |at| : (from = at + word.len) {
-                        const x0 = content_left + (shape.runWidth(&font, cps[0..codepointIndexOf(line, at)], &.{}) catch 0);
-                        const x1 = content_left + (shape.runWidth(&font, cps[0..codepointIndexOf(line, at + word.len)], &.{}) catch 0);
+                        const x0 = text_left + (shape.runWidth(&font, cps[0..codepointIndexOf(line, at)], &.{}) catch 0);
+                        const x1 = text_left + (shape.runWidth(&font, cps[0..codepointIndexOf(line, at + word.len)], &.{}) catch 0);
                         if (x1 > x0) batcher.quad(.{ .x = x0, .y = rendered_line_top, .w = x1 - x0, .h = line_h_px }, hover_match_color);
                     }
                 }
@@ -12066,8 +12115,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     if (to > from) {
                         const first_cp = codepointIndexOf(line, from - line_start);
                         const last_cp = codepointIndexOf(line, to - line_start);
-                        const x0 = content_left + (shape.runWidth(&font, cps[0..first_cp], &.{}) catch 0);
-                        var x1 = content_left + (shape.runWidth(&font, cps[0..last_cp], &.{}) catch 0);
+                        const x0 = text_left + (shape.runWidth(&font, cps[0..first_cp], &.{}) catch 0);
+                        var x1 = text_left + (shape.runWidth(&font, cps[0..last_cp], &.{}) catch 0);
                         if (selection.end > line_end_byte) {
                             if (font.glyph(' ')) |space| {
                                 x1 += space.advance;
@@ -12093,8 +12142,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const line_end_byte = line_start + line.len;
                         const first_cp = codepointIndexOf(line, selection.start -| line_start);
                         const last_cp = codepointIndexOf(line, @min(selection.end, line_end_byte) -| line_start);
-                        const x0 = content_left + (shape.runWidth(&font, cps[0..first_cp], &.{}) catch 0);
-                        const x1 = content_left + (shape.runWidth(&font, cps[0..last_cp], &.{}) catch 0);
+                        const x0 = text_left + (shape.runWidth(&font, cps[0..first_cp], &.{}) catch 0);
+                        const x1 = text_left + (shape.runWidth(&font, cps[0..last_cp], &.{}) catch 0);
                         if (x1 > x0) batcher.quad(
                             .{
                                 .x = x0,
@@ -12176,7 +12225,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 else if (placed.len > 0) blk: {
                                     const last = placed[placed.len - 1];
                                     break :blk last.x + (last.glyph.advance - last.glyph.bearing_x) * last.scale_x;
-                                } else content_left;
+                                } else text_left;
                                 batcher.quad(.{ .x = x, .y = rendered_line_top + line_h_px - 3, .w = @max(6, (try font.glyph(' ')).advance), .h = 2 }, severityColor(span.severity));
                                 drew_diag = true;
                                 continue;
@@ -12212,7 +12261,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const scissor = batcher.activeScissor();
                         const pane_right = if (notebook_canvas.enabled) content_left + notebook_canvas.textWidth() else if (notebook_rect) |rect| rect.x else @as(f32, @floatFromInt(px_size[0])) - if (notebook_chat_shown) chat_width_px else 0;
                         const document_right = @min(pane_right, scissor.x + scissor.w);
-                        const source_right = content_left + try shape.runWidth(&font, cps, &.{});
+                        const source_right = text_left + try shape.runWidth(&font, cps, &.{});
                         const em = paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px);
                         if (diagnosticNoteBounds(document_right, source_right, em)) |bounds| {
                             font.setPixelHeight(em * 0.85);
@@ -12288,7 +12337,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const secondary_prefix = if (notebook_canvas.enabled) notebook_canvas.prefix(cursor.line, cursor_line) else 0;
                 if (notebook_canvas.enabled and notebook_canvas.hidden(cursor.line)) continue;
                 const secondary_prefix_cps = try shape.decode(arena, cursor_line[@min(col, secondary_prefix)..col]);
-                const x = content_left + (try shape.runWidth(&font, secondary_prefix_cps, &.{}));
+                const x = text_left + (try shape.runWidth(&font, secondary_prefix_cps, &.{}));
                 const secondary_cursor_width = caretWidth(
                     &font,
                     cursor_line,
@@ -12394,7 +12443,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             cursor_x_spring.value,
             cursor_y_spring.value,
             scroll_spring.value,
-            content_left,
+            text_left,
             content_top_px,
         );
         if (document_has_focus and blink_visible_now) {

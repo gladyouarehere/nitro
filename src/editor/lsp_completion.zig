@@ -305,7 +305,10 @@ pub fn replacement(line: []const u8, line_start: usize, cursor: usize, server: ?
 pub fn shouldAutoRequest(line: []const u8, cursor: usize) bool {
     const at = @min(cursor, line.len);
     if (at == 0) return false;
+    // Member and scope access: `.`, Rust/C++ `::` and C/C++ `->` list the
+    // members with nothing typed after them yet.
     if (line[at - 1] == '.') return true;
+    if (at >= 2 and (std.mem.eql(u8, line[at - 2 .. at], "::") or std.mem.eql(u8, line[at - 2 .. at], "->"))) return true;
     const start = prefixStart(line, at);
     return at - start >= 2;
 }
@@ -321,6 +324,10 @@ test "automatic request threshold and prefix" {
     try std.testing.expect(shouldAutoRequest("pr", 2));
     try std.testing.expect(shouldAutoRequest("value.", 6));
     try std.testing.expect(!shouldAutoRequest("value ", 6));
+    try std.testing.expect(shouldAutoRequest("Color::", 7));
+    try std.testing.expect(shouldAutoRequest("node->", 6));
+    try std.testing.expect(!shouldAutoRequest("a:", 2));
+    try std.testing.expect(!shouldAutoRequest("a -", 3));
     try std.testing.expectEqual(@as(usize, 4), prefixStart("x = pri", 7));
 }
 
