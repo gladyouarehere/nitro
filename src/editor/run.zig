@@ -1320,8 +1320,27 @@ pub const selection_color: [4]u8 = .{ 0x2D, 0x40, 0x5C, 255 };
 /// Background behind every visible occurrence of the hovered word: quieter
 /// than the selection so a real selection still reads first.
 pub const hover_match_color: [4]u8 = .{ 0x2E, 0x35, 0x44, 255 };
+/// The install card's bar target for an installer stage: the middle of that
+/// stage's quarter, so it visibly moves within each step and never shows
+/// complete before the grammar actually lands.
+fn grammarCardFraction(stage: u8) f32 {
+    const count: f32 = @floatFromInt(grammar_tools_mod.stage_count);
+    return @min(0.95, (@as(f32, @floatFromInt(stage)) + 0.5) / (count + 1));
+}
+
+test "grammar card fraction rises with each stage and stays short of full" {
+    var previous: f32 = 0;
+    for (0..grammar_tools_mod.stage_count + 1) |stage| {
+        const fraction = grammarCardFraction(@intCast(stage));
+        try testing.expect(fraction > previous and fraction < 1);
+        previous = fraction;
+    }
+}
+
 /// Pointer stillness before the hovered word's occurrences light up.
 pub const hover_delay_ns: u64 = 350 * std.time.ns_per_ms;
+/// One step of the install card's eight-dot spinner.
+pub const grammar_spinner_step_ns: u64 = 90 * std.time.ns_per_ms;
 pub const status_bar_color: [4]u8 = .{ 0x18, 0x1B, 0x22, 255 };
 pub const status_text_color: [4]u8 = .{ 0x9A, 0xA6, 0xB8, 255 };
 pub const status_modified_color: [4]u8 = .{ 0xE5, 0xC0, 0x7B, 255 };
@@ -3735,6 +3754,7 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
             const notice = try binaryNotice(request.allocator, request.io, path, format);
             defer request.allocator.free(notice);
             try state.insertText(notice);
+            state.sealHistory();
             try state.cursorTo(0);
             const syntax = try createSyntax(request.allocator, request.io, request.extensions, "");
             errdefer syntax.destroy();
@@ -3759,6 +3779,7 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
             };
             defer request.allocator.free(loaded.bytes);
             try state.insertText(loaded.bytes);
+            state.sealHistory();
             try state.cursorTo(0);
             const syntax = try createSyntax(request.allocator, request.io, request.extensions, path);
             errdefer syntax.destroy();
@@ -5984,6 +6005,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // Grammars no distribution packages build in the background on first use.
     var grammar_tooling = try grammar_tools_mod.Runtime.init(allocator, io, options.child_environ);
     defer grammar_tooling.deinit();
+    // The install card stays up while a missing grammar builds; its bar
+    // eases toward the installer's current stage.
+    var grammar_card_shown = false;
+    var grammar_card_stage: u8 = 0;
+    var grammar_card_spring = spring_mod.Spring.init(0, .{ .frequency_hz = 3 });
     var go_tooling_status: go_tools_mod.Status = .idle;
     var python_environment: ?python_env_mod.Environment = null;
     defer if (python_environment) |*environment| environment.deinit();
@@ -6267,6 +6293,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const notice = try binaryNotice(allocator, io, options.file_path.?, format);
         defer allocator.free(notice);
         try h.editor().insertText(notice);
+        h.editor().sealHistory();
         try h.editor().cursorTo(0);
         try h.refreshDisplay();
         highlight.provideFullSource(try allocator.dupe(u8, notice));
@@ -6288,6 +6315,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             allocator.free(loaded.bytes);
             return err;
         };
+        // The file's own text is the floor undo stops at.
+        h.editor().sealHistory();
         // A freshly opened file starts at the top, not after the bytes the
         // seed insert just added. (`insertText` leaves the cursor past what it
         // inserted, which is right for typing and wrong for opening.)
@@ -10640,6 +10669,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // missing one lands, every open buffer of that language reparses
         // with it.
         if (open_path) |path| if (grammar_tools_mod.handles(path)) grammar_tooling.ensure();
+        if (grammar_tooling.progress()) |progress| {
+            grammar_card_shown = true;
+            grammar_card_stage = progress.stage;
+            grammar_card_spring.retarget(grammarCardFraction(progress.stage));
+        } else if (grammar_card_shown) {
+            grammar_card_shown = false;
+            grammar_card_spring.snap(0);
+            status_message = switch (grammar_tooling.status()) {
+                .ready => "Zig language support installed",
+                else => "Zig language support install failed; see ~/.local/share/nitro/tree-sitter/zig-install.log",
+            };
+        }
+        grammar_card_spring.step(animation_dt);
         if (grammar_tooling.takeReload()) {
             if (open_path) |path| if (grammar_tools_mod.handles(path)) {
                 const syntax = try createSyntax(allocator, io, &extensions, path);
@@ -11654,7 +11696,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (terminal.activeTab()) |tab| @bitCast(tab.scroll.spring.value) else 0, if (terminal.activeTab()) |tab| @bitCast(tab.scroll.spring.target) else 0,
         };
         const state_fingerprint = source_state_fingerprint ^ std.hash.Wyhash.hash(0, std.mem.asBytes(&document_fields)) ^ std.hash.Wyhash.hash(1, std.mem.asBytes(&surface_fields)) ^
-            std.hash.Wyhash.hash(2, hover_word_buf[0..hover_word_len]);
+            std.hash.Wyhash.hash(2, hover_word_buf[0..hover_word_len]) ^
+            (if (grammar_card_shown) std.hash.Wyhash.hash(3, std.mem.asBytes(&[3]u64{
+                grammar_card_stage,
+                @as(u32, @bitCast(grammar_card_spring.value)),
+                frame_start / grammar_spinner_step_ns,
+            })) else 0);
 
         // While a streamed edit animates, its per-run scale springs step
         // below the summary's reach; the gate stands down until the
@@ -11678,6 +11725,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
             if (lsp_lifecycle.pending or tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            // The install card's spinner and bar keep animating.
+            if (grammar_card_shown) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             // Wake when a resting pointer's hover delay elapses.
             if (hover_moved and nowNs(io) -| hover_since_ns < hover_delay_ns)
                 platform.idle_wait_ms = @min(platform.idle_wait_ms, (hover_delay_ns - (nowNs(io) -| hover_since_ns)) / std.time.ns_per_ms + 1);
@@ -12946,6 +12995,64 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // clipboard action discoverable without another toolbar row.
             drawToastCopyGlyph(&batcher, rect, chrome_layout_font_px, if (status_copied) tree_style.create_accent else picker_detail_color);
         }
+        // Language-support install card: a spinner, what is happening, the
+        // current step, and a bar easing through the installer's stages.
+        // Work the user is waiting on is centered over the document, unlike
+        // incidental toasts at the side, so it cannot be missed.
+        if (grammar_card_shown and !picker.open and !close_prompt_open) {
+            const title = "Installing Zig language support";
+            var detail_buf: [64]u8 = undefined;
+            const detail = std.fmt.bufPrint(&detail_buf, "{s}  step {d} of {d}", .{
+                (grammar_tools_mod.Progress{ .stage = grammar_card_stage }).label(),
+                @max(1, grammar_card_stage),
+                grammar_tools_mod.stage_count,
+            }) catch "";
+            const line_h = lineHeight(chrome_layout_font_px);
+            const spinner_r = line_h * 0.32;
+            const pad: f32 = 14;
+            const text_w = @max(
+                try shape.runWidth(&font, try shape.decode(arena, title), &.{}),
+                try shape.runWidth(&font, try shape.decode(arena, detail), &.{}),
+            );
+            const area_left = document_left;
+            const area_top = contentTopPxShown(chrome_layout_font_px, metrics_shown);
+            const area_bottom = statusBarTopPx(px_size[1], chrome_layout_font_px);
+            const w = @min(viewport_w - area_left - 16, @max(line_h * 16, pad * 5 + spinner_r * 2 + text_w));
+            const card_h = line_h * 2 + 30;
+            const card: batcher_mod.Rect = .{
+                .x = @max(area_left + 8, area_left + (viewport_w - area_left - w) * 0.5),
+                .y = @max(area_top + 8, area_top + (area_bottom - area_top - card_h) * 0.4),
+                .w = w,
+                .h = card_h,
+            };
+            tree_style.rounded(&batcher, .{ .x = card.x + 3, .y = card.y + 4, .w = card.w, .h = card.h }, .{ 0, 0, 0, 110 });
+            tree_style.rounded(&batcher, card, picker_panel_color);
+            tree_style.outline(&batcher, card, 1, picker_border_color);
+            // Eight dots around a circle; the lit one advances each step and
+            // the trail behind it fades.
+            const center_x = card.x + pad + spinner_r;
+            const center_y = card.y + 8 + line_h * 0.5;
+            const lead: usize = @intCast((frame_start / grammar_spinner_step_ns) % 8);
+            const dot = @max(@as(f32, 3), spinner_r * 0.42);
+            for (0..8) |i| {
+                const angle = @as(f32, @floatFromInt(i)) * std.math.pi / 4.0;
+                const behind = (lead + 8 - i) % 8;
+                const alpha: u8 = @intCast(255 - @min(@as(usize, 215), behind * 30));
+                const accent = tree_style.accent;
+                tree_style.rounded(&batcher, .{
+                    .x = center_x + @cos(angle) * spinner_r - dot * 0.5,
+                    .y = center_y + @sin(angle) * spinner_r - dot * 0.5,
+                    .w = dot,
+                    .h = dot,
+                }, .{ accent[0], accent[1], accent[2], alpha });
+            }
+            const text_x = card.x + pad * 2 + spinner_r * 2;
+            _ = try drawText(arena, &batcher, &font, title, text_x, card.y + 8 + baselineOffset(chrome_layout_font_px), status_text_color);
+            _ = try drawText(arena, &batcher, &font, detail, text_x, card.y + 8 + line_h + baselineOffset(chrome_layout_font_px), picker_detail_color);
+            const bar: batcher_mod.Rect = .{ .x = card.x + pad, .y = card.y + card_h - 12, .w = card.w - pad * 2, .h = 4 };
+            tree_style.rounded(&batcher, bar, picker_border_color);
+            tree_style.rounded(&batcher, .{ .x = bar.x, .y = bar.y, .w = @max(bar.h, bar.w * std.math.clamp(grammar_card_spring.value, 0, 1)), .h = bar.h }, tree_style.accent);
+        }
 
         // -- 9c. overlay picker (M-q files, M-x commands) --------------------
         // A top band that takes its space out of the document area (the
@@ -13327,6 +13434,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 caret_blink and (document_has_focus or terminal.isFocused() or remote_connect_prompt.kind != null),
             );
             if (tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            // The install card's spinner and bar keep animating.
+            if (grammar_card_shown) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             // Wake when a resting pointer's hover delay elapses.
             if (hover_moved and nowNs(io) -| hover_since_ns < hover_delay_ns)
                 platform.idle_wait_ms = @min(platform.idle_wait_ms, (hover_delay_ns - (nowNs(io) -| hover_since_ns)) / std.time.ns_per_ms + 1);

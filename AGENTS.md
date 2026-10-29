@@ -361,8 +361,11 @@ distributions, including shipped servers, formatters, grammars, and evaluator ru
 Zig highlighting uses tree-sitter-zig, which no distribution packages: on Linux the first
 `.zig` open runs the embedded `src/editor/zig_grammar_install.sh` on a worker (pinned release,
 SHA-256 checked, compiled with clang/cc/gcc into `${XDG_DATA_HOME:-~/.local/share}/nitro/tree-sitter`,
-log `zig-install.log` there). The file stays plain meanwhile and every open `.zig` buffer reparses
-with the grammar as soon as it lands; setup installers run the same script.
+log `zig-install.log` there). While a missing grammar builds, a card centered over the document
+shows a spinner, the current step (download, verify, compile, install; the script writes
+`.zig-install-stage`, polled by the worker) and an easing progress bar; a toast reports success
+or failure. Work the user waits on is centered; incidental toasts stay at the top right. Every
+open `.zig` buffer reparses with the grammar as soon as it lands; setup installers run the same script.
 On Linux, opening the first Go file starts a background check/install of Go,
 gofmt and the complete managed Go toolbox. The editor starts gopls as soon as
 it is available, while optional tools finish. Arch/Fedora setup runs the same
@@ -527,6 +530,9 @@ and `rustfmt` for Rust. Python tooling is auto-provisioned on first Python open;
 a missing or failing formatter never discards the buffer, and the original
 bytes are saved.
 
+Undo floor (2026-10-29): an opened file's text arrives through one seed transaction, which
+`EditorState.sealHistory` then removes from undo/redo (the generation is kept), so undo can never
+empty a freshly opened file; the same applies to binary-notice buffers.
 Buffers (2026-09-08): `src/editor/buffers.zig` holds every file the session has
 opened but is not showing — each with its own `EditorState` (text, undo history,
 cursors), highlighter, journal and modified flag. Opening a file swaps those

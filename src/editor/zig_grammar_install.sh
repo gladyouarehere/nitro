@@ -46,14 +46,22 @@ for required in curl sha256sum tar xz install; do
 done
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+mkdir -p "$GRAMMAR_DIR/queries/zig"
+# The editor shows these stages (1 download, 2 verify, 3 compile, 4 install)
+# as a progress card while the first .zig file waits for its grammar.
+readonly STAGE_FILE="$GRAMMAR_DIR/.zig-install-stage"
+stage() { printf '%s\n' "$1" > "$STAGE_FILE"; }
+trap 'rm -rf "$work"; rm -f "$STAGE_FILE"' EXIT
 printf 'Downloading and building tree-sitter-zig %s...\n' "$VERSION"
+stage 1
 curl -fLsS -o "$work/tree-sitter-zig.tar.xz" "$URL"
+stage 2
 printf '%s  %s\n' "$SHA256" "$work/tree-sitter-zig.tar.xz" | sha256sum -c -
 mkdir "$work/src"
 tar -xJf "$work/tree-sitter-zig.tar.xz" -C "$work/src"
+stage 3
 "$compiler" -shared -fPIC -O2 -I "$work/src/src" "$work/src/src/parser.c" -o "$work/libtree-sitter-zig.so"
-mkdir -p "$GRAMMAR_DIR/queries/zig"
+stage 4
 # The editor reads the query first and only then loads the library, so the
 # library lands before the query and the version marker last, each by atomic
 # rename: a concurrent editor never loads a half-written grammar.

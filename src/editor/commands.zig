@@ -87,6 +87,15 @@ pub const History = struct {
         return self.gen;
     }
 
+    /// Forgets every recorded transaction, keeping the buffer and the
+    /// generation counter. The current text becomes the floor undo stops at.
+    pub fn clearUndo(self: *History) void {
+        for (self.undo_stack.items) |entry| self.freeEntry(entry);
+        for (self.redo_stack.items) |entry| self.freeEntry(entry);
+        self.undo_stack.clearRetainingCapacity();
+        self.redo_stack.clearRetainingCapacity();
+    }
+
     pub fn canUndo(self: *const History) bool {
         return self.undo_stack.items.len > 0;
     }

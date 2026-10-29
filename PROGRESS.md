@@ -1,6 +1,8 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Undo no longer empties freshly opened files; Zig install shows a centered progress card
+  (2026-10-29).** 707/709 tests pass.
 - **Double-click word selection and hover occurrence highlighting (2026-10-29):** double-click
   selects the word (Vim visual in modal mode); resting the pointer 350ms on a word lights all its
   whole-word occurrences in view. 705/707 tests pass.
@@ -1400,6 +1402,29 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-29 — Undo floor for opened files; centered language-install progress card
+- Phase: user-requested fixes (no roadmap item)
+- Did: (1) BUG: pressing `u` right after opening a file emptied it, because the file's text is
+  seeded through one ordinary undoable transaction (decision #15). New `History.clearUndo` and
+  `EditorState.sealHistory` drop the undo/redo stacks and seams while keeping the generation;
+  both file-load sites (startup and `openFileInSession`) and both binary-notice seeds call it, so
+  undo stops at the opened text (WAL-recovered text included). (2) The first-open Zig grammar
+  install was silent for ~3s (measured: no frame stall; the grammar reload itself takes 0ms). The
+  installer now writes its stage (1 download, 2 verify, 3 compile, 4 install) to
+  `.zig-install-stage`; the worker polls it; the frame shows a card centered over the document
+  with an 8-dot spinner, title, step text and a 3Hz-spring progress bar, keeps drawing at ~60Hz
+  while it is up (fingerprint + idle wait), and posts a success/failure toast at the end.
+- Changed/deleted: src/editor/commands.zig, src/editor/state.zig, src/editor/run.zig,
+  src/editor/grammar_tools.zig, src/editor/zig_grammar_install.sh, AGENTS.md, PROGRESS.md
+- Verified: `zig build test --summary all` → 22/22 steps, 707/709 (2 skipped), new tests: sealed
+  seed cannot be undone but later edits can; card fraction monotonic below 1. Captures: `--file u.c`
+  + `u u`, M-q open + `u`, and `x` + `u` all show the original three lines (before the fix the first
+  two were empty). Fresh `XDG_DATA_HOME` install: frame 250 shows the centered card ("Compiling
+  grammar… step 3 of 4"), a later frame the "Zig language support installed" toast and
+  highlighting.
+- Notes/deviations: the undo floor applies to file/notice seeds only; external-change adoption
+  stays undoable by design.
 
 ## 2026-10-29 — Hover highlight survives wheel scrolling
 - Phase: user-requested polish (no roadmap item)

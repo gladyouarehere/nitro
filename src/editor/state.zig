@@ -661,6 +661,15 @@ pub const EditorState = struct {
         self.syncCursorCache();
     }
 
+    /// Makes the current text the bottom of undo: an opened file's seed
+    /// insert is how its text arrives, not an edit, so undoing it must never
+    /// empty the buffer. The generation is kept for async consumers.
+    pub fn sealHistory(self: *EditorState) void {
+        self.history.clearUndo();
+        self.undo_seams.clearRetainingCapacity();
+        self.redo_seams.clearRetainingCapacity();
+    }
+
     /// Undoes one transaction and resynchronizes every cursor from its rope
     /// anchor. Anchor gravity makes the restored positions codepoint-safe.
     pub fn undo(self: *EditorState) !bool {
@@ -1151,4 +1160,21 @@ test "multi-cursor vertical movement clamps per cursor and keeps shared intent" 
     try s.moveCursorLine(1); // both restored to the shared goal column 4 where lines allow
     try testing.expectEqual(@as(usize, 46), s.cursorOffset(0));
     try testing.expectEqual(@as(usize, 41), s.cursorOffset(1));
+}
+
+test "a sealed seed cannot be undone, later edits still can" {
+    var s = EditorState.init(std.testing.allocator);
+    defer s.deinit();
+    try s.insertText("file text\n");
+    s.sealHistory();
+    const generation = s.history.generation();
+    try std.testing.expect(!try s.undo());
+    try std.testing.expectEqual(generation, s.history.generation());
+    try s.cursorTo(0);
+    try s.insertText("x");
+    try std.testing.expect(try s.undo());
+    const text = try s.buffer.bytes(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("file text\n", text);
+    try std.testing.expect(!try s.undo());
 }

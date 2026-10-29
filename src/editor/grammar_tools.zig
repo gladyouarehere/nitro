@@ -19,6 +19,13 @@ pub const Runtime = struct {
     /// Set when an install made a grammar that was missing appear; the frame
     /// loop consumes it once to rebuild open buffers' highlighters.
     reload: std.atomic.Value(bool) = .init(false),
+    /// True while a missing grammar is being built (not for the quick
+    /// "already current" check), so the editor shows its progress card.
+    building: std.atomic.Value(bool) = .init(false),
+    /// Installer stage 0..stage_count, polled from its stage file by the
+    /// worker; see zig_grammar_install.sh.
+    stage: std.atomic.Value(u8) = .init(0),
+    stage_path: []u8,
     running: std.atomic.Value(bool) = .init(true),
     worker: ?std.Thread = null,
     process_mutex: std.Io.Mutex = .init,
@@ -38,6 +45,7 @@ pub const Runtime = struct {
             .root = root,
             .query_path = query,
             .log_path = try std.fmt.allocPrint(allocator, "{s}/zig-install.log", .{root}),
+            .stage_path = try std.fmt.allocPrint(allocator, "{s}/.zig-install-stage", .{root}),
         };
     }
 
@@ -52,6 +60,7 @@ pub const Runtime = struct {
         self.allocator.free(self.root);
         self.allocator.free(self.query_path);
         self.allocator.free(self.log_path);
+        self.allocator.free(self.stage_path);
         self.* = undefined;
     }
 
@@ -65,10 +74,17 @@ pub const Runtime = struct {
         if (!supported) return;
         if (self.state.cmpxchgStrong(.idle, .installing, .acq_rel, .acquire) != null) return;
         const missing = std.c.access(self.query_path, 4) != 0; // R_OK
+        self.building.store(missing, .release);
         self.worker = std.Thread.spawn(.{}, workerMain, .{ self, missing }) catch {
             self.state.store(.failed, .release);
             return;
         };
+    }
+
+    /// Whether a missing grammar is being built right now, and how far along.
+    pub fn progress(self: *const Runtime) ?Progress {
+        if (!self.building.load(.acquire) or self.status() != .installing) return null;
+        return .{ .stage = self.stage.load(.acquire) };
     }
 
     /// True once after an install produced a grammar that was missing.
@@ -80,6 +96,7 @@ pub const Runtime = struct {
         const ok = self.install() catch false;
         if (ok and missing) self.reload.store(true, .release);
         self.state.store(if (ok) .ready else .failed, .release);
+        self.building.store(false, .release);
     }
 
     fn install(self: *Runtime) !bool {
@@ -87,6 +104,14 @@ pub const Runtime = struct {
         const log = try std.Io.Dir.cwd().createFile(self.io, self.log_path, .{ .permissions = .fromMode(0o600) });
         defer log.close(self.io);
         return self.runScript(log);
+    }
+
+    /// Worker-thread only: reads the installer's one-number stage file.
+    fn pollStage(self: *Runtime) void {
+        var buf: [8]u8 = undefined;
+        const bytes = std.Io.Dir.cwd().readFile(self.io, self.stage_path, &buf) catch return;
+        const value = std.fmt.parseInt(u8, std.mem.trim(u8, bytes, " \n"), 10) catch return;
+        self.stage.store(@min(value, stage_count), .release);
     }
 
     fn runScript(self: *Runtime, log: std.Io.File) bool {
@@ -126,9 +151,28 @@ pub const Runtime = struct {
                 return reaped > 0 and std.os.linux.W.IFEXITED(status_bits) and std.os.linux.W.EXITSTATUS(status_bits) == 0;
             }
             self.process_mutex.unlock(self.io);
+            self.pollStage();
             var pause: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
             _ = std.c.nanosleep(&pause, null);
         }
+    }
+};
+
+pub const stage_count: u8 = 4;
+
+pub const Progress = struct {
+    /// 0 before the installer reports, then 1 download, 2 verify,
+    /// 3 compile, 4 install.
+    stage: u8,
+
+    pub fn label(self: Progress) []const u8 {
+        return switch (self.stage) {
+            0 => "Preparing…",
+            1 => "Downloading grammar…",
+            2 => "Verifying checksum…",
+            3 => "Compiling grammar…",
+            else => "Installing…",
+        };
     }
 };
 
