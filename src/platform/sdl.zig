@@ -132,6 +132,8 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
             return .search_open;
         },
         c.SDLK_S => {
+            // M-s: picker over the open document's LSP symbols.
+            if (alt and !ctrl) return if (!shift and !repeat and composition_len == 0) .lsp_symbols else null;
             // Ctrl+S: explicit save of a file-backed session. Non-repeating
             // and swallowed by an active IME composition, like Ctrl+E.
             if (!ctrl or repeat or composition_len > 0) return null;
@@ -870,6 +872,8 @@ test "key mapping matrix" {
     try expectMap(c.SDLK_RETURN, ctrl, false, 1, null);
     try expectMap(c.SDLK_F12, none, false, 0, .goto_definition);
     try expectMap(c.SDLK_F12, shift, false, 0, .find_references);
+    try expectMap(c.SDLK_S, c.SDL_KMOD_ALT, false, 0, .lsp_symbols);
+    try expectMap(c.SDLK_S, c.SDL_KMOD_CTRL, false, 0, .save);
     try expectMap(c.SDLK_F12, none, true, 0, null);
     try expectMap(c.SDLK_F12, shift, false, 1, null);
 

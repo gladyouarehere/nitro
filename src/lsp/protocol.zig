@@ -118,6 +118,36 @@ pub const CompletionTextEdit = struct {
         self.* = undefined;
     }
 };
+/// One entry of textDocument/documentSymbol, flattened in document order.
+/// Owns `name` and `container` (the enclosing symbol's name, or empty).
+pub const Symbol = struct {
+    name: []u8,
+    container: []u8,
+    /// LSP SymbolKind (1..26); 0 when the server sent something else.
+    kind: u8,
+    /// Where to jump: the name itself (selectionRange) when available.
+    position: Position,
+    /// Nesting depth in a hierarchical response; 0 for flat ones.
+    depth: u8,
+
+    pub fn deinit(self: *Symbol, gpa: Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.container);
+        self.* = undefined;
+    }
+
+    /// Short lowercase label for an LSP SymbolKind.
+    pub fn kindName(kind: u8) []const u8 {
+        const names = [_][]const u8{
+            "symbol",    "file",     "module",   "namespace", "package",  "class",       "method",
+            "property",  "field",    "ctor",     "enum",      "iface",    "function",    "variable",
+            "constant",  "string",   "number",   "boolean",   "array",    "object",      "key",
+            "null",      "member",   "struct",   "event",     "operator", "type param",
+        };
+        return if (kind < names.len) names[kind] else "symbol";
+    }
+};
+
 /// A definition target in a source document. Owns `uri`.
 pub const Location = struct {
     uri: []u8,
@@ -167,7 +197,7 @@ pub const Definition = union(enum) {
 };
 
 /// Request kinds the client tracks (used for response correlation).
-pub const Kind = enum { initialize, hover, completion, definition, references };
+pub const Kind = enum { initialize, hover, completion, definition, references, symbols };
 
 pub const FailureReason = enum {
     timeout, // our deadline expired before the response arrived
@@ -199,6 +229,7 @@ pub const Payload = union(enum) {
     completion: []CompletionItem,
     definition: Definition,
     references: []Location,
+    symbols: []Symbol,
 
     pub fn deinit(self: *Payload, gpa: Allocator) void {
         switch (self.*) {
@@ -212,6 +243,10 @@ pub const Payload = union(enum) {
             },
             .definition => |*definition| definition.deinit(gpa),
             .references => |items| {
+                for (items) |*item| item.deinit(gpa);
+                gpa.free(items);
+            },
+            .symbols => |items| {
                 for (items) |*item| item.deinit(gpa);
                 gpa.free(items);
             },
@@ -274,6 +309,10 @@ pub const client_capabilities = .{
         },
         .references = .{
             .dynamicRegistration = false,
+        },
+        .documentSymbol = .{
+            .dynamicRegistration = false,
+            .hierarchicalDocumentSymbolSupport = true,
         },
     },
     .window = .{ .workDoneProgress = true },
@@ -645,6 +684,109 @@ pub fn parseReferences(gpa: Allocator, result: std.json.Value) ParseError![]Loca
     }
     return locations;
 }
+/// Parses textDocument/documentSymbol: either hierarchical DocumentSymbol[]
+/// (flattened depth-first, children after their parent) or flat
+/// SymbolInformation[]. Null is an empty result. Entries without a name
+/// are skipped; nesting deeper than 32 levels is not followed.
+pub fn parseSymbols(gpa: Allocator, result: std.json.Value) ParseError![]Symbol {
+    var symbols: std.ArrayList(Symbol) = .empty;
+    errdefer {
+        for (symbols.items) |*symbol| symbol.deinit(gpa);
+        symbols.deinit(gpa);
+    }
+    switch (result) {
+        .null => {},
+        .array => |entries| try appendSymbols(gpa, &symbols, entries.items, "", 0),
+        else => return error.InvalidLsp,
+    }
+    return symbols.toOwnedSlice(gpa);
+}
+
+fn appendSymbols(gpa: Allocator, out: *std.ArrayList(Symbol), entries: []const std.json.Value, parent: []const u8, depth: u8) ParseError!void {
+    for (entries) |entry| {
+        if (entry != .object) continue;
+        const object = entry.object;
+        const name_value = object.get("name") orelse continue;
+        if (name_value != .string) continue;
+        const raw_kind = getInt(object.get("kind")) orelse 0;
+        // DocumentSymbol carries ranges directly; SymbolInformation carries a
+        // location and an optional containerName.
+        const location = object.get("location");
+        const position = if (object.get("selectionRange")) |range|
+            parseRange(range).start
+        else if (object.get("range")) |range|
+            parseRange(range).start
+        else if (location != null and location.? == .object)
+            parseRange(location.?.object.get("range")).start
+        else
+            continue;
+        const container_text: []const u8 = if (object.get("containerName")) |value|
+            (if (value == .string) value.string else parent)
+        else
+            parent;
+        const name = try gpa.dupe(u8, name_value.string);
+        errdefer gpa.free(name);
+        const container = try gpa.dupe(u8, container_text);
+        errdefer gpa.free(container);
+        try out.append(gpa, .{
+            .name = name,
+            .container = container,
+            .kind = if (raw_kind >= 1 and raw_kind <= 26) @intCast(raw_kind) else 0,
+            .position = position,
+            .depth = depth,
+        });
+        if (depth < 32) if (object.get("children")) |children| if (children == .array) {
+            try appendSymbols(gpa, out, children.array.items, name_value.string, depth + 1);
+        };
+    }
+}
+
+test "document symbols flatten hierarchical and flat responses" {
+    const gpa = std.testing.allocator;
+    const hierarchical =
+        \\[{"name":"Spring","kind":23,"range":{"start":{"line":2,"character":0},"end":{"line":40,"character":1}},
+        \\  "selectionRange":{"start":{"line":2,"character":10},"end":{"line":2,"character":16}},
+        \\  "children":[{"name":"init","kind":12,"range":{"start":{"line":5,"character":4},"end":{"line":9,"character":5}},
+        \\    "selectionRange":{"start":{"line":5,"character":11},"end":{"line":5,"character":15}}}]},
+        \\ {"kind":12},
+        \\ {"name":"main","kind":12,"range":{"start":{"line":50,"character":0},"end":{"line":52,"character":1}}}]
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, hierarchical, .{});
+    defer parsed.deinit();
+    const symbols = try parseSymbols(gpa, parsed.value);
+    defer {
+        for (symbols) |*symbol| symbol.deinit(gpa);
+        gpa.free(symbols);
+    }
+    try std.testing.expectEqual(@as(usize, 3), symbols.len);
+    try std.testing.expectEqualStrings("Spring", symbols[0].name);
+    try std.testing.expectEqual(Position{ .line = 2, .character = 10 }, symbols[0].position);
+    try std.testing.expectEqualStrings("init", symbols[1].name);
+    try std.testing.expectEqualStrings("Spring", symbols[1].container);
+    try std.testing.expectEqual(@as(u8, 1), symbols[1].depth);
+    try std.testing.expectEqualStrings("function", Symbol.kindName(symbols[1].kind));
+    try std.testing.expectEqualStrings("main", symbols[2].name);
+    try std.testing.expectEqual(@as(u32, 50), symbols[2].position.line);
+
+    const flat =
+        \\[{"name":"helper","kind":12,"containerName":"util",
+        \\  "location":{"uri":"file:///a.py","range":{"start":{"line":7,"character":4},"end":{"line":7,"character":10}}}}]
+    ;
+    var parsed_flat = try std.json.parseFromSlice(std.json.Value, gpa, flat, .{});
+    defer parsed_flat.deinit();
+    const flat_symbols = try parseSymbols(gpa, parsed_flat.value);
+    defer {
+        for (flat_symbols) |*symbol| symbol.deinit(gpa);
+        gpa.free(flat_symbols);
+    }
+    try std.testing.expectEqual(@as(usize, 1), flat_symbols.len);
+    try std.testing.expectEqualStrings("util", flat_symbols[0].container);
+    try std.testing.expectEqual(Position{ .line = 7, .character = 4 }, flat_symbols[0].position);
+
+    const none = try parseSymbols(gpa, .null);
+    gpa.free(none);
+}
+
 /// Parses a successful response body for `kind`. `result` must be the
 /// response object's "result" member.
 pub fn parseSuccessResponse(gpa: Allocator, kind: Kind, id: i64, doc_version: i64, result: std.json.Value) ParseError!Response {
@@ -657,6 +799,7 @@ pub fn parseSuccessResponse(gpa: Allocator, kind: Kind, id: i64, doc_version: i6
         .completion => .{ .completion = try parseCompletionItems(gpa, result) },
         .definition => .{ .definition = try parseDefinition(gpa, result) },
         .references => .{ .references = try parseReferences(gpa, result) },
+        .symbols => .{ .symbols = try parseSymbols(gpa, result) },
     };
     return .{ .id = id, .kind = kind, .doc_version = doc_version, .payload = payload };
 }

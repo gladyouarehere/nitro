@@ -5075,6 +5075,18 @@ test "owned completion navigation preserves request seam and acceptance is one u
     }
 }
 
+/// Incremental `/`/`?` search: puts the caret on the match for the pattern
+/// typed so far, or back at the search origin when nothing matches or the
+/// search line was left.
+fn followIncrementalSearch(allocator: std.mem.Allocator, h: *harness_mod.Harness, modal: *const modal_mod.Modal) !void {
+    const text = try h.editor().buffer.bytes(allocator);
+    defer allocator.free(text);
+    const target = modal.incrementalTarget(text) orelse @min(modal.search_origin, text.len);
+    if (target == h.editor().cursor) return;
+    try h.editor().cursorTo(target);
+    try h.refreshDisplay();
+}
+
 /// Direct structured edits (Python Enter, formatter/Lua transactions, etc.)
 /// intentionally bypass the harness event queue. Reconcile the render snapshot
 /// once after dispatch so one direct mutation cannot remain invisible until a
@@ -6412,6 +6424,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var references_request_id: i64 = 0;
     var references_request_generation: u64 = 0;
     var reference_locations: []lsp_mod.protocol.Location = &.{};
+    // M-s: the pending documentSymbol request and the byte offsets of the
+    // listed symbols, resolved while the document matched the response.
+    var symbols_request_id: i64 = 0;
+    var symbols_request_generation: u64 = 0;
+    var symbol_offsets: std.ArrayList(usize) = .empty;
+    defer symbol_offsets.deinit(allocator);
     var lsp_completion = lsp_completion_mod.Menu.init(allocator);
     const lsp_completion_idle_ns: u64 = 100 * std.time.ns_per_ms;
     var lsp_completion_due_ns: u64 = 0;
@@ -7553,6 +7571,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                     try h.refreshDisplay();
                                     status_message = "tag definition opened";
                                 },
+                                .symbols => {
+                                    if (entry.id >= symbol_offsets.items.len) continue;
+                                    try h.editor().cursorTo(@min(symbol_offsets.items[entry.id], h.editor().buffer.length()));
+                                    h.editor().clearSelection();
+                                    if (modal.enabled and modal.mode != .insert) modal.mode = .normal;
+                                    follow_cursor = true;
+                                    center_cursor_requested = true;
+                                    try h.refreshDisplay();
+                                },
                                 .references => {
                                     if (entry.id >= reference_locations.len) continue;
                                     if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
@@ -8441,6 +8468,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 effect.open.text = open_buf[0 .. count + 1];
                             }
                             try applyModalEffect(&h, effect, requests);
+                            if (modal.searching()) {
+                                try followIncrementalSearch(allocator, &h, &modal);
+                                follow_cursor = true;
+                            }
                             if (effect == .goto_definition) try events.insert(allocator, event_index + 1, .goto_definition);
                             if (effect == .scroll_center) try events.insert(allocator, event_index + 1, .scroll_center);
                             if (effect == .open and ch == 'O') try h.editor().cursorTo(effect.open.at + effect.open.text.len - 1);
@@ -8478,9 +8509,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         visual_block_anchor = null;
                     },
                     .backspace => {
+                        const was_searching = modal.searching();
                         if (!modal.commandBackspace()) {
                             // Normal-mode backspace is `h`, as in vim.
                             try h.push(.cursor_left);
+                        } else if (was_searching) {
+                            // A shorter pattern re-finds from the origin;
+                            // backspacing out of the search line returns there.
+                            try followIncrementalSearch(allocator, &h, &modal);
+                            follow_cursor = true;
                         }
                     },
                     .newline => {
@@ -9609,6 +9646,33 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     } else {
                         status_message = "no language server for this file";
                     }
+                },
+                .lsp_symbols => {
+                    if (navigation_mode == .tags) {
+                        status_message = "symbols come from the language server; switch to LSP mode";
+                        continue;
+                    }
+                    const client = lsp_client orelse {
+                        status_message = "no language server for this file";
+                        continue;
+                    };
+                    if (lsp_phase != .ready or !client.server_alive) {
+                        status_message = "language server is not ready";
+                        continue;
+                    }
+                    const current_gen = h.editor().history.generation();
+                    if (current_gen != lsp_synced_gen) {
+                        const text = try h.editor().buffer.bytes(allocator);
+                        defer allocator.free(text);
+                        try client.changeDocument(text);
+                        lsp_synced_gen = current_gen;
+                    }
+                    symbols_request_id = client.documentSymbols() catch {
+                        status_message = "symbols request unavailable";
+                        continue;
+                    };
+                    symbols_request_generation = current_gen;
+                    status_message = "listing symbols…";
                 },
                 .find_references => {
                     if (navigation_mode == .tags) {
@@ -11244,6 +11308,33 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             lsp_completion_empty_retries = 0;
                         }
                         lsp_completion_request_id = 0;
+                    } else if (resp.kind == .symbols and
+                        resp.id == symbols_request_id and
+                        symbols_request_generation == gen)
+                    {
+                        symbols_request_id = 0;
+                        const symbols = resp.payload.symbols;
+                        if (symbols.len == 0) {
+                            status_message = "no symbols in this file";
+                            continue;
+                        }
+                        symbol_offsets.clearRetainingCapacity();
+                        try symbol_offsets.ensureTotalCapacity(allocator, symbols.len);
+                        var entry_arena = std.heap.ArenaAllocator.init(allocator);
+                        defer entry_arena.deinit();
+                        var entries: std.ArrayList(picker_mod.Entry) = .empty;
+                        defer entries.deinit(allocator);
+                        for (symbols, 0..) |symbol, index| {
+                            symbol_offsets.appendAssumeCapacity(lsp_mod.position.positionToByte(c.doc, &c.index, symbol.position));
+                            const kind_name = lsp_mod.protocol.Symbol.kindName(symbol.kind);
+                            const detail = if (symbol.container.len != 0)
+                                try std.fmt.allocPrint(entry_arena.allocator(), "{s} in {s} :{d}", .{ kind_name, symbol.container, symbol.position.line + 1 })
+                            else
+                                try std.fmt.allocPrint(entry_arena.allocator(), "{s} :{d}", .{ kind_name, symbol.position.line + 1 });
+                            try entries.append(allocator, .{ .text = symbol.name, .detail = detail, .id = @intCast(index) });
+                        }
+                        try picker.show(.symbols, entries.items);
+                        status_message = "";
                     } else if (resp.kind == .references and
                         resp.id == references_request_id and
                         references_request_generation == gen)
@@ -11372,6 +11463,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     {
                         lsp_completion_request_id = 0;
                         if (manual_completion) status_message = "completion request failed";
+                    } else if (failure.kind == .symbols and failure.id == symbols_request_id) {
+                        status_message = switch (failure.reason) {
+                            .timeout => "symbols request timed out",
+                            .cancelled => "symbols request cancelled",
+                            .server_error => "language server rejected the symbols request",
+                            .no_document, .overloaded => "symbols request unavailable",
+                        };
+                        symbols_request_id = 0;
                     } else if (failure.kind == .references and
                         failure.id == references_request_id and
                         references_request_generation == h.editor().history.generation())
@@ -12517,7 +12616,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
 
             var command_buf: [256]u8 = undefined;
             const command_line: []const u8 = if (modal.mode == .command_line)
-                std.fmt.bufPrint(&command_buf, ":{s}", .{modal.commandText()}) catch ":"
+                std.fmt.bufPrint(&command_buf, "{s}{s}", .{
+                    if (modal.search_direction) |forward| (if (forward) "/" else "?") else ":",
+                    modal.commandText(),
+                }) catch ":"
             else
                 "";
             const basename = if (open_path) |path| std.fs.path.basename(path) else "[scratch]";

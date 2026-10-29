@@ -46,6 +46,8 @@ pub const InputEvent = union(enum) {
     redo,
     goto_definition,
     find_references,
+    /// Meta+S: picker over the open document's LSP symbols.
+    lsp_symbols,
     lsp_status,
     lsp_restart,
     lsp_mode,
@@ -310,6 +312,7 @@ pub const Harness = struct {
             // as non-mutating events.
             .goto_definition,
             .find_references,
+            .lsp_symbols,
             .lsp_status,
             .lsp_restart,
             .lsp_mode,

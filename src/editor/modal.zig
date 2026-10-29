@@ -294,6 +294,10 @@ pub const Modal = struct {
     pending_replace: bool = false,
     replacement: [1]u8 = undefined,
     search_direction: ?bool = null,
+    /// Where the caret was when `/` or `?` opened the search line. Matches
+    /// are found from here as the pattern is typed (incremental search),
+    /// Enter lands on that match and Escape returns here.
+    search_origin: usize = 0,
     last_search: std.ArrayList(u8) = .empty,
     search_forward: bool = true,
     /// The unnamed register, and whether it holds whole lines.
@@ -344,6 +348,7 @@ pub const Modal = struct {
     /// Escape: back to normal mode, dropping any pending state. From insert
     /// mode the cursor steps left, the way vim leaves it.
     pub fn escape(self: *Modal, view: View) Effect {
+        const was_searching = self.mode == .command_line and self.search_direction != null;
         const was_insert = self.mode == .insert;
         const was_visual = self.selecting();
         self.mode = .normal;
@@ -357,6 +362,8 @@ pub const Modal = struct {
         self.pending_replace = false;
         self.search_direction = null;
         self.command.clearRetainingCapacity();
+        // Abandoning a search returns to where it started.
+        if (was_searching) return .{ .move = @min(self.search_origin, view.text.len) };
         if (was_visual) return .select_clear;
         if (was_insert and view.cursor > lineStart(view.text, view.cursor)) {
             return .{ .move = view.cursor - 1 };
@@ -385,6 +392,7 @@ pub const Modal = struct {
         if (self.mode != .command_line) return false;
         if (self.command.items.len == 0) {
             self.mode = .normal;
+            self.search_direction = null;
             return true;
         }
         _ = self.command.pop();
@@ -425,7 +433,9 @@ pub const Modal = struct {
                 try self.last_search.appendSlice(self.allocator, self.command.items);
             }
             self.command.clearRetainingCapacity();
-            return self.search(view, direction);
+            // From the origin, so Enter keeps the match incremental search
+            // already showed instead of stepping past it.
+            return self.search(.{ .text = view.text, .cursor = @min(self.search_origin, view.text.len) }, direction);
         }
         if (try self.substituteEffect(view)) |effect| return self.finishCommand(effect);
         return self.commandSubmit();
@@ -637,6 +647,26 @@ pub const Modal = struct {
         return if (target) |at| .{ .move = at } else .none;
     }
 
+    /// Whether the command line is a `/` or `?` search.
+    pub fn searching(self: *const Modal) bool {
+        return self.mode == .command_line and self.search_direction != null;
+    }
+
+    /// Incremental search: the match nearest the search origin, in the
+    /// search's direction and wrapping, for the pattern typed so far. Null
+    /// when nothing is typed or nothing matches (the caret then rests at
+    /// the origin).
+    pub fn incrementalTarget(self: *const Modal, text: []const u8) ?usize {
+        const ahead = self.search_direction orelse return null;
+        const pattern = self.command.items;
+        if (self.mode != .command_line or pattern.len == 0 or text.len == 0) return null;
+        const origin = @min(self.search_origin, text.len);
+        return if (ahead)
+            std.mem.indexOfPos(u8, text, @min(origin + 1, text.len), pattern) orelse std.mem.indexOf(u8, text, pattern)
+        else
+            std.mem.lastIndexOf(u8, text[0..origin], pattern) orelse std.mem.lastIndexOf(u8, text, pattern);
+    }
+
     /// The `:` line as typed, for the status bar.
     pub fn commandText(self: *const Modal) []const u8 {
         return self.command.items;
@@ -764,6 +794,7 @@ pub const Modal = struct {
             '/', '?' => {
                 self.mode = .command_line;
                 self.search_direction = ch == '/';
+                self.search_origin = cursor;
                 self.command.clearRetainingCapacity();
                 return .none;
             },
@@ -1854,4 +1885,44 @@ test "'<,'> substitutes the selected lines and needs the selection" {
     _ = try press(&modal, text, 0, ":'<,'>s/b/-/");
     const refused = try modal.submit(.{ .text = text, .cursor = 0 });
     try testing.expect(refused == .command_failed);
+}
+
+test "incremental search tracks the typed pattern from its origin" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha beta\nalpine gamma\nbeta alps\n";
+    _ = try press(&modal, text, 2, "/");
+    try testing.expect(modal.searching());
+    try testing.expectEqual(@as(?usize, null), modal.incrementalTarget(text));
+    _ = try press(&modal, text, 2, "a");
+    // Nearest 'a' after the origin (byte 2), not the one under the caret.
+    try testing.expectEqual(@as(?usize, 4), modal.incrementalTarget(text));
+    _ = try press(&modal, text, 4, "lp");
+    try testing.expectEqual(@as(?usize, 11), modal.incrementalTarget(text));
+    _ = try press(&modal, text, 11, "s");
+    try testing.expectEqual(@as(?usize, 29), modal.incrementalTarget(text));
+    try testing.expect(modal.commandBackspace());
+    try testing.expectEqual(@as(?usize, 11), modal.incrementalTarget(text));
+    // Enter lands on the match already shown, even with the caret moved there.
+    try testing.expectEqual(Effect{ .move = 11 }, try modal.submit(.{ .text = text, .cursor = 11 }));
+    try testing.expect(!modal.searching());
+    // n continues from there.
+    try testing.expectEqual(Effect{ .move = 29 }, try press(&modal, text, 11, "n"));
+}
+
+test "escape and backspace abandon an incremental search" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "one two three two\n";
+    _ = try press(&modal, text, 1, "?two");
+    // Backward from byte 1 wraps to the last occurrence.
+    try testing.expectEqual(@as(?usize, 14), modal.incrementalTarget(text));
+    try testing.expectEqual(Effect{ .move = 1 }, modal.escape(.{ .text = text, .cursor = 14 }));
+    try testing.expect(!modal.searching());
+    _ = try press(&modal, text, 1, "/");
+    try testing.expect(modal.commandBackspace());
+    try testing.expect(!modal.searching());
+    try testing.expectEqual(Mode.normal, modal.mode);
 }

@@ -1,6 +1,7 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **M-s LSP symbol picker and incremental `/` search (2026-10-29).** 710/712 tests pass.
 - **Undo no longer empties freshly opened files; Zig install shows a centered progress card
   (2026-10-29).** 707/709 tests pass.
 - **Double-click word selection and hover occurrence highlighting (2026-10-29):** double-click
@@ -1402,6 +1403,31 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-29 — M-s document-symbol picker; incremental / and ? search
+- Phase: user-requested features (no roadmap item)
+- Did: (1) LSP `symbols` request kind: `textDocument/documentSymbol` with
+  `hierarchicalDocumentSymbolSupport`; `protocol.parseSymbols` flattens DocumentSymbol trees
+  (selectionRange start, container = parent) and accepts SymbolInformation lists. M-s and M-x
+  `lsp list symbols` sync the document, request, and show a `.symbols` picker (name; detail
+  "kind in container :line"); byte offsets are resolved when the response arrives, Enter jumps
+  and centers. Fixed `Client.latest_request`, a `[5]` array indexed by request kind, which
+  panicked for the new sixth kind; it is now sized from the enum. (2) Modal search records
+  `search_origin`; `incrementalTarget` finds the nearest match from it as the pattern grows;
+  the runner moves the caret after each search-line key and Backspace; Escape returns
+  `.move = origin`; Enter searches from the origin so it keeps the shown match; backspacing out
+  of an empty search line now also clears `search_direction` and returns to the origin. The
+  status bar shows `/` or `?` instead of `:` for searches.
+- Changed/deleted: src/lsp/protocol.zig, src/lsp/client.zig, src/core/harness.zig,
+  src/platform/sdl.zig, src/editor/palette.zig, src/editor/picker.zig, src/editor/modal.zig,
+  src/editor/run.zig, AGENTS.md, PROGRESS.md
+- Verified: `zig build test --summary all` → 22/22 steps, 710/712 (2 skipped); new tests for
+  symbol parsing (hierarchical, flat, null), M-s/Ctrl+S mapping, incremental search (growth,
+  backspace, Enter keeps match, n continues, Escape/backspace abandon). Real clangd: M-s on a C
+  file listed point/x/y/add/scale/main; `type:scale|enter` put the caret on `scale`. Captures on
+  an 81-line file: `/count17` moves the caret live, Escape returns to line 1, Enter stays.
+- Notes/deviations: no match highlight beyond the caret during incremental search; tags mode
+  reports that symbols need LSP mode.
 
 ## 2026-10-29 — Undo floor for opened files; centered language-install progress card
 - Phase: user-requested fixes (no roadmap item)

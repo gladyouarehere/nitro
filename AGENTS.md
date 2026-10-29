@@ -355,7 +355,10 @@ missing; the editor remains interactive while it runs, and the server starts
 automatically when ready. In M-x, `lsp status` reports startup/readiness,
 `lsp restart` reopens the configured server, F12 / `lsp goto definition` opens
 the current symbol's definition, and Shift+F12 / `lsp find references` opens all
-local-file references in the fuzzy picker. `./install_arch_packages.sh` and
+local-file references in the fuzzy picker. M-s / `lsp list symbols` asks the server for
+the open document's symbols (textDocument/documentSymbol; hierarchical results are flattened
+with their container) and lists them in the fuzzy picker with kind, container and line;
+Enter jumps to the symbol's name and centers it. `./install_arch_packages.sh` and
 `./install_fedora_packages.sh` provide fresh-machine setup for their respective
 distributions, including shipped servers, formatters, grammars, and evaluator runtimes.
 Zig highlighting uses tree-sitter-zig, which no distribution packages: on Linux the first
@@ -621,7 +624,11 @@ with counts that multiply an operator count; `f`/`F`/`t`/`T` with `;`/`,`;
 Added 2026-10-29: Ctrl+D/Ctrl+U (normal/visual) and Meta+./Meta+, (any mode,
 repeatable) move the caret and the view half a screen, so the caret keeps its
 row; they scroll Markdown preview/PDF views directly. `zz` centers the caret
-line. Keyboard line scrolling (holding j/k past the scroll margin) uses a 6Hz
+line. `/` and `?` search incrementally, like nvim: each typed character moves the caret to
+the nearest match from where the search started (wrapping), Backspace re-finds from there,
+Escape (or backspacing out of the line) returns to the start, and Enter stays on the shown
+match; `n`/`N` continue from it. The bottom bar shows the line with its `/` or `?` prefix.
+Keyboard line scrolling (holding j/k past the scroll margin) uses a 6Hz
 spring with the caret's vertical motion matched to it, so held keys glide
 instead of stepping once per key repeat; half pages and `zz` use the caret's 12Hz.
 

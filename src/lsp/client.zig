@@ -600,6 +600,9 @@ pub const Worker = struct {
                 .position = .{ .line = p.line, .character = p.character },
                 .context = .{ .includeDeclaration = true },
             }),
+            .symbols => try protocol.encodeRequest(self.gpa, p.id, "textDocument/documentSymbol", .{
+                .textDocument = .{ .uri = uri },
+            }),
         };
         if (!self.trackPending(.{
             .id = p.id,
@@ -823,7 +826,7 @@ pub const Client = struct {
     request_timeout_ms: i64 = 5_000,
     next_request_id: i64 = 1,
     /// Latest issued request id per kind; ids start at 1 so 0 means none.
-    latest_request: [5]i64 = @splat(0),
+    latest_request: [std.enums.values(Kind).len]i64 = @splat(0),
     server_alive: bool = true,
 
     // Drained results, owned by the client until taken by the caller.
@@ -1253,6 +1256,11 @@ pub const Client = struct {
     /// declaration so a single result remains useful.
     pub fn references(self: *Client, pos: Position) !i64 {
         return self.sendRequest(.references, pos);
+    }
+
+    /// Requests the open document's symbols (textDocument/documentSymbol).
+    pub fn documentSymbols(self: *Client) !i64 {
+        return self.sendRequest(.symbols, .{});
     }
 
     fn sendRequest(self: *Client, kind: Kind, pos: Position) !i64 {
