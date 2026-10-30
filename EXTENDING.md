@@ -23,7 +23,7 @@ rest of the editor comes up with defaults.
 ```lua
 editor.settings.vim = true          -- modal editing on from the first frame
 editor.settings.caret_blink = false -- keep the caret solid; avoids periodic redraws
-editor.settings.line_numbers = true -- gutter default; M-x `toggle line numbers` overrides and is remembered
+editor.settings.line_numbers = true -- default on; M-x `toggle line numbers` overrides and is remembered
 editor.settings.font_size = 18      -- 8..96 (default 20)
 -- Optional custom TTF; the default is the bundled JetBrains Mono Nerd Font.
 editor.settings.font_path = "/absolute/path/to/font.ttf"
@@ -136,7 +136,10 @@ system clipboard text in both modal and non-modal editing. Vim y/yy/Y and yank m
 including visual/block yanks, share this clipboard; deletes/changes also publish their
 unnamed-register text. Vim p/P read the current clipboard rather than a stale internal
 register. Local linewise yanks keep their type; external text ending in a newline pastes
-linewise. Empty clipboard text is a no-op. Ctrl+Alt+V enters visual-block selection.
+linewise. In visual/visual-line mode, p/P replace the highlighted range with the literal
+clipboard text; in visual-block mode, they replace each selected row. Replacement is
+one undo step and keeps the clipboard intact. Empty clipboard text is a no-op.
+Ctrl+Alt+V enters visual-block selection.
 Terminal Ctrl+C remains a shell interrupt; both paste shortcuts work in the focused terminal.
 The compact `Terminal  M-m` tab sits above the terminal divider; click it or press M-m
 to show/hide the terminal. It remains above the status bar when hidden, and shell output

@@ -45,7 +45,7 @@ pub const Runtime = struct {
     /// twice a second forever.
     caret_blink: bool = true,
     /// `editor.settings.line_numbers`: gutter default before any M-x toggle.
-    line_numbers: bool = false,
+    line_numbers: bool = true,
     font_size: ?u32 = null,
     font_path: ?[]const u8 = null,
     vim_configured: bool = false,

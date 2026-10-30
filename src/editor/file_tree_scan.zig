@@ -1,9 +1,11 @@
 //! Lazy tree snapshots: directory IO, sorting, model construction and retired
 //! model destruction all belong to this worker. Only expanded directories are
-//! read. A generation travels with each owned request/result.
+//! read. A generation travels with each owned request/result. The worker checks
+//! directory metadata every 250ms and publishes changed snapshots while idle.
 const std = @import("std");
 const model = @import("file_tree.zig");
 const spsc = @import("../core/spsc.zig");
+const refresh_ns = 250 * std.time.ns_per_ms;
 
 pub const Scanner = struct {
     const Request = struct {
@@ -90,7 +92,8 @@ pub const Scanner = struct {
     }
     fn wake(self: *Scanner) void {
         _ = self.wake_epoch.fetchAdd(1, .release);
-        _ = std.os.linux.futex_3arg(&self.wake_epoch.raw, .{ .cmd = .WAKE, .private = true }, 1);
+        if (@import("builtin").os.tag == .linux)
+            _ = std.os.linux.futex_3arg(&self.wake_epoch.raw, .{ .cmd = .WAKE, .private = true }, 1);
     }
     /// An old snapshot is retired alongside every accepted or stale result;
     /// backpressure leaves results queued instead of freeing on the UI thread.
@@ -136,7 +139,13 @@ pub const Scanner = struct {
         // Always read the root. Expanded descendants are requested explicitly;
         // closed subtrees (including enormous caches) are never traversed.
         try self.readDirectory(&tree, id, req.root, req.root);
-        for (req.expanded.items) |path| try self.readDirectory(&tree, id, req.root, path);
+        for (req.expanded.items) |path| {
+            self.readDirectory(&tree, id, req.root, path) catch |err| switch (err) {
+                // Expanded folders can disappear or become files between scans.
+                error.FileNotFound, error.NotDir => continue,
+                else => return err,
+            };
+        }
         if (self.cancelled()) return error.Cancelled;
         try tree.finishRefresh(id);
         for (req.expanded.items) |path| {
@@ -160,6 +169,11 @@ pub const Scanner = struct {
         }
     }
     fn worker(self: *Scanner) void {
+        var active: ?Request = null;
+        defer if (active) |*req| req.deinit(self.allocator);
+        var observed: u64 = 0;
+        var published: u64 = 0;
+        var next_check: i128 = 0;
         while (!self.stop.load(.acquire)) {
             const epoch = self.wake_epoch.load(.acquire);
             self.drainRetired();
@@ -169,34 +183,117 @@ pub const Scanner = struct {
                 newest = next;
             }
             if (newest) |*req| {
-                defer req.deinit(self.allocator);
+                defer if (newest) |*remaining| remaining.deinit(self.allocator);
+                // Sample before scanning so changes during a scan are retried.
+                const stamp = self.directoryFingerprint(req);
                 var result = Result{ .generation = req.generation };
                 result.tree = self.build(req) catch |err| blk: {
                     if (err == error.Cancelled) continue;
                     break :blk null;
                 };
-                while (true) {
-                    self.drainRetired();
-                    self.results.push(result) catch {
-                        if (self.cancelled()) {
-                            if (result.tree) |*tree| tree.deinit();
-                            break;
-                        }
-                        sleep();
-                        continue;
-                    };
-                    break;
+                if (result.tree) |*tree| {
+                    observed = stamp;
+                    published = treeFingerprint(tree);
+                    if (active) |*old| old.deinit(self.allocator);
+                    active = req.*;
+                    newest = null;
+                } else if (active) |*old| {
+                    // Failed navigation leaves the previous root visible and watched.
+                    old.generation = req.generation;
                 }
-            } else if (!self.stop.load(.acquire)) {
-                _ = std.os.linux.futex_4arg(&self.wake_epoch.raw, .{ .cmd = .WAIT, .private = true }, epoch, null);
+                next_check = std.Io.Timestamp.now(self.io, .awake).nanoseconds + refresh_ns;
+                self.publish(result);
+            } else if (active) |*req| {
+                const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+                if (now < next_check) {
+                    self.wait(epoch, @intCast(next_check - now));
+                    continue;
+                }
+                next_check = now + refresh_ns;
+                const stamp = self.directoryFingerprint(req);
+                if (stamp == observed) continue;
+                var tree = self.build(req) catch continue;
+                const fingerprint = treeFingerprint(&tree);
+                observed = stamp;
+                if (fingerprint == published) {
+                    // Ignored temp files/metadata changes must not wake the GPU.
+                    tree.deinit();
+                    continue;
+                }
+                published = fingerprint;
+                self.publish(.{ .generation = req.generation, .tree = tree });
+            } else {
+                self.wait(epoch, null);
             }
         }
     }
+    fn publish(self: *Scanner, value: Result) void {
+        var result = value;
+        while (true) {
+            self.drainRetired();
+            self.results.push(result) catch {
+                if (self.cancelled()) {
+                    if (result.tree) |*tree| tree.deinit();
+                    return;
+                }
+                sleep();
+                continue;
+            };
+            return;
+        }
+    }
+    fn wait(self: *Scanner, epoch: u32, ns: ?u64) void {
+        if (self.stop.load(.acquire)) return;
+        if (@import("builtin").os.tag == .linux) {
+            var timeout: std.os.linux.timespec = if (ns) |n| .{
+                .sec = @intCast(n / std.time.ns_per_s),
+                .nsec = @intCast(n % std.time.ns_per_s),
+            } else undefined;
+            _ = std.os.linux.futex_4arg(&self.wake_epoch.raw, .{ .cmd = .WAIT, .private = true }, epoch, if (ns != null) &timeout else null);
+        } else {
+            // Bound request/shutdown latency on platforms without Linux futexes.
+            std.Io.sleep(self.io, .fromNanoseconds(@min(ns orelse refresh_ns, 10 * std.time.ns_per_ms)), .awake) catch {};
+        }
+    }
+    fn directoryFingerprint(self: *Scanner, req: *const Request) u64 {
+        var hash = std.hash.Wyhash.init(0);
+        hashDirectory(self.io, req.root, &hash);
+        for (req.expanded.items) |path| hashDirectory(self.io, path, &hash);
+        return hash.final();
+    }
 };
-fn sleep() void {
-    var delay = std.os.linux.timespec{ .sec = 0, .nsec = std.time.ns_per_ms };
-    _ = std.os.linux.nanosleep(&delay, null);
+
+fn hashDirectory(io: std.Io, path: []const u8, hash: *std.hash.Wyhash) void {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch {
+        hash.update("missing");
+        return;
+    };
+    hash.update(std.mem.asBytes(&stat.inode));
+    hash.update(std.mem.asBytes(&stat.mtime.nanoseconds));
+    hash.update(std.mem.asBytes(&stat.ctime.nanoseconds));
 }
+
+fn treeFingerprint(tree: *const model.FileTree) u64 {
+    var hash = std.hash.Wyhash.init(0);
+    hash.update(tree.rootPath().?);
+    var rows = tree.visibleChildren();
+    while (rows.next()) |id| {
+        const node = tree.node(id).?;
+        hash.update(node.path);
+        hash.update(&.{ @backingInt(node.kind), @intFromBool(node.expanded), 0 });
+    }
+    return hash.final();
+}
+
+fn sleep() void {
+    if (@import("builtin").os.tag == .windows) {
+        Sleep(1);
+    } else {
+        const delay: std.c.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+        _ = std.c.nanosleep(&delay, null);
+    }
+}
+extern "kernel32" fn Sleep(milliseconds: std.os.windows.DWORD) callconv(.winapi) void;
 
 fn awaitResult(scanner: *Scanner, tree: *model.FileTree) !bool {
     for (0..5000) |_| {
@@ -271,4 +368,130 @@ test "rapid root changes discard stale results and a failed scan preserves the o
     try t.expect(!try awaitResult(scanner, &tree));
     try t.expectEqualStrings(root, tree.rootPath().?);
     try t.expectEqual(previous_revision, tree.revision);
+}
+
+test "idle tree follows external create rename and delete without a request" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    var tree = model.FileTree.init(t.allocator);
+    defer tree.deinit();
+    const scanner = try Scanner.create(t.allocator, t.io);
+    defer scanner.destroy();
+    try scanner.request(&tree, root);
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expectEqual(@as(usize, 0), tree.visibleChildCount());
+    const generation = scanner.generation;
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "created.txt", .data = "new" });
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expectEqualStrings("created.txt", tree.name(tree.visibleChildAt(0).?).?);
+    try tmp.dir.rename("created.txt", tmp.dir, "renamed.txt", t.io);
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expectEqualStrings("renamed.txt", tree.name(tree.visibleChildAt(0).?).?);
+    try tmp.dir.deleteFile(t.io, "renamed.txt");
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expectEqual(@as(usize, 0), tree.visibleChildCount());
+    try t.expectEqual(generation, scanner.generation);
+}
+
+test "external nested changes retain expansion selection and focus and tolerate removed folders" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "child", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child/keep.txt", .data = "keep" });
+    var path_buf: [4096]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    const child = try std.mem.concat(t.allocator, u8, &.{ root, "/child" });
+    defer t.allocator.free(child);
+    const keep = try std.mem.concat(t.allocator, u8, &.{ child, "/keep.txt" });
+    defer t.allocator.free(keep);
+    var tree = model.FileTree.init(t.allocator);
+    defer tree.deinit();
+    const scanner = try Scanner.create(t.allocator, t.io);
+    defer scanner.destroy();
+    try scanner.request(&tree, root);
+    try t.expect(try awaitResult(scanner, &tree));
+    _ = tree.setExpanded(tree.lookup(child).?, true);
+    try scanner.request(&tree, root);
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expect(tree.selectPath(keep));
+    tree.focused = true;
+    tree.visible = false;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child/new.txt", .data = "new" });
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expectEqual(@as(usize, 3), tree.visibleChildCount());
+    try t.expectEqualStrings(keep, tree.selectedPath().?);
+    try t.expect(tree.node(tree.lookup(child).?).?.expanded);
+    try t.expect(tree.focused);
+    try t.expect(!tree.visible);
+    try tmp.dir.deleteTree(t.io, "child");
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expectEqual(@as(usize, 0), tree.visibleChildCount());
+    // Replacing the formerly expanded directory with a file must also work.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child", .data = "file" });
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expectEqual(model.Kind.file, tree.node(tree.lookup(child).?).?.kind);
+}
+
+test "unchanged rows and collapsed subtrees do not publish idle refreshes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "closed", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "keep.txt", .data = "keep" });
+    var path_buf: [4096]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    var tree = model.FileTree.init(t.allocator);
+    defer tree.deinit();
+    const scanner = try Scanner.create(t.allocator, t.io);
+    defer scanner.destroy();
+    try scanner.request(&tree, root);
+    try t.expect(try awaitResult(scanner, &tree));
+    const revision = tree.revision;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "closed/hidden.txt", .data = "hidden" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "keep.txt", .data = "updated contents" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".nitro-temp", .data = "ignored" });
+    for (0..700) |_| {
+        try t.expect(scanner.poll(&tree) == null);
+        sleep();
+    }
+    try t.expectEqual(revision, tree.revision);
+    try t.expectEqual(@as(usize, 2), tree.visibleChildCount());
+    // Expanding later must see the file created while the directory was closed.
+    _ = tree.setExpanded(tree.visibleChildAt(0).?, true);
+    try scanner.request(&tree, root);
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expectEqual(@as(usize, 3), tree.visibleChildCount());
+}
+
+test "directory watching follows navigation and survives a failed root request" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "child", .default_dir);
+    var path_buf: [4096]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    const child = try std.mem.concat(t.allocator, u8, &.{ root, "/child" });
+    defer t.allocator.free(child);
+    var tree = model.FileTree.init(t.allocator);
+    defer tree.deinit();
+    const scanner = try Scanner.create(t.allocator, t.io);
+    defer scanner.destroy();
+    try scanner.request(&tree, root);
+    try t.expect(try awaitResult(scanner, &tree));
+    try scanner.request(&tree, child);
+    try t.expect(try awaitResult(scanner, &tree));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child/new.txt", .data = "new" });
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expectEqualStrings(child, tree.rootPath().?);
+    try scanner.request(&tree, "/definitely/not/a/nitro-tree-directory");
+    try t.expect(!try awaitResult(scanner, &tree));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "child/second.txt", .data = "second" });
+    try t.expect(try awaitResult(scanner, &tree));
+    try t.expectEqualStrings(child, tree.rootPath().?);
+    try t.expectEqual(@as(usize, 2), tree.visibleChildCount());
 }
