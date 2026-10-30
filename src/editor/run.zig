@@ -4925,6 +4925,33 @@ fn terminalShown(pane_tree: *const panes_mod.PaneTree, terminal: *const terminal
     return terminal.isVisible() and (!pane_tree.isFullscreen() or terminal.focused);
 }
 
+const terminal_output_inset_px: f32 = 12;
+
+fn terminalOutputHeight(height: f32) f32 {
+    return @max(0, height - terminal_output_inset_px);
+}
+
+fn terminalToggleFontPx(chrome_px: u32) u32 {
+    return @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(chrome_px)) * 0.78))));
+}
+
+/// Fullscreen hides other surfaces, and a tab at the terminal's top edge
+/// would cover the performance strip there. M-f leaves the mode.
+fn terminalToggleShown(pane_tree: *const panes_mod.PaneTree) bool {
+    return !pane_tree.isFullscreen();
+}
+
+/// A tab attached to the terminal edge, or the status bar when collapsed.
+/// It overlays only its own small rectangle instead of reserving a header row.
+fn terminalToggleRect(size: [2]u32, chrome_px: u32, terminal_height: f32) batcher_mod.Rect {
+    const font_px = terminalToggleFontPx(chrome_px);
+    const width: f32 = @floatFromInt(size[0]);
+    const edge = statusBarTopPx(size[1], chrome_px) - terminal_height;
+    const w = @min(@max(0, width - 16), @as(f32, @floatFromInt(font_px)) * 10 + 20);
+    const h = lineHeight(font_px) + 4;
+    return .{ .x = @max(0, width - w - 8), .y = @max(0, edge - h), .w = w, .h = h };
+}
+
 fn chatShown(pane_tree: *const panes_mod.PaneTree, saved_visible: bool, agent_visible: bool) bool {
     return !pane_tree.isFullscreen() and (saved_visible or agent_visible);
 }
@@ -7035,6 +7062,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 continue;
             }
+            // The attached terminal tab owns clicks before the divider's
+            // buffered drag target. Use the same command as M-m for focus,
+            // process startup, and workspace visibility.
+            if (event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_LEFT and
+                !picker.open and !close_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null and !agent_prompt_open)
+            {
+                const mouse = event.mouse_button_down;
+                const scale = windowScale(&platform);
+                const height = if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0;
+                if (terminalToggleShown(pane_tree) and pointInRect(mouse.x * scale, mouse.y * scale, terminalToggleRect(event_size, chrome_layout_font_px, height)))
+                    event = .terminal_toggle;
+            }
             // Dividers own pointer gestures before terminal/prompt routing.
             // Resizing leaves keyboard focus and the current selection alone.
             if ((event == .mouse_button_down or event == .mouse_motion) and
@@ -7141,7 +7180,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         new_wheel_motion = new_wheel_motion or tab.scroll.spring.atRest();
                         const row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px));
                         // This viewport follows the newest output at distance zero.
-                        tab.scroll.wheel(-wheel.y, row_h, @as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, terminal_height - 8);
+                        tab.scroll.wheel(-wheel.y, row_h, @as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, terminalOutputHeight(terminal_height));
                     },
                     .chat => {
                         new_wheel_motion = new_wheel_motion or workspace_slots[active_workspace].chat_scroll.spring.atRest();
@@ -11646,7 +11685,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         workspace_slots[active_workspace].chat_scroll.step(scroll_animation_dt);
         if (terminalShown(pane_tree, &terminal)) if (terminal.activeTab()) |tab| {
             const row_h = lineHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .terminal, initial_font_px));
-            tab.scroll.clamp(@as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, @max(0, terminal_height_px - row_h - 12));
+            tab.scroll.clamp(@as(f32, @floatFromInt(tab.scrollbackLineCount())) * row_h, terminalOutputHeight(terminal_height_px));
             tab.scroll.step(scroll_animation_dt);
         };
         const document_now = presentedDocumentId(active_tab_slot, open_path);
@@ -13093,11 +13132,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             batcher.quad(.{ .x = 0, .y = y, .w = viewport_w, .h = 8 }, tree_style.border);
             tree_style.rounded(&batcher, .{ .x = @max(0, (viewport_w - 36) * 0.5), .y = y, .w = @min(36, viewport_w), .h = 8 }, tree_style.muted);
             const terminal_line_h = lineHeight(terminal_layout_font_px);
-            const hint = "M-m toggle";
-            const hint_width = try shape.runWidth(&font, try shape.decode(arena, hint), &.{});
-            _ = try drawText(arena, &batcher, &font, hint, @max(@as(f32, 8), viewport_w - hint_width - 12), y + 6 + baselineOffset(terminal_layout_font_px), tree_style.muted);
-            const terminal_output_y = y + terminal_line_h + 12;
-            const terminal_output_h = @max(@as(f32, 0), terminal_h - terminal_line_h - 12);
+            const terminal_output_y = y + terminal_output_inset_px;
+            const terminal_output_h = terminalOutputHeight(terminal_h);
             const terminal_rows = if (terminal_line_h > 0)
                 @as(usize, @intFromFloat(@floor(terminal_output_h / terminal_line_h)))
             else
@@ -13158,6 +13194,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     batcher.popScissor();
                 }
             }
+        }
+
+        // The compact toggle stays attached to the divider when open and to
+        // the status bar when closed, without shifting editor or shell text.
+        if (terminalToggleShown(pane_tree)) {
+            const rect = terminalToggleRect(px_size, chrome_layout_font_px, terminal_h);
+            const toggle_font_px = terminalToggleFontPx(chrome_layout_font_px);
+            tree_style.rounded(&batcher, rect, tree_style.border);
+            tree_style.rounded(&batcher, .{ .x = rect.x + 1, .y = rect.y + 1, .w = rect.w - 2, .h = rect.h - 1 }, tree_style.surface);
+            // Square off the bottom corners so the tab meets the edge.
+            batcher.quad(.{ .x = rect.x + 1, .y = rect.y + rect.h - 6, .w = @max(0, rect.w - 2), .h = 6 }, tree_style.surface);
+            batcher.pushScissor(rect);
+            font.setPixelHeight(@floatFromInt(toggle_font_px));
+            const label = if (terminalShown(pane_tree, &terminal)) "▾ Terminal  M-m" else "▴ Terminal  M-m";
+            _ = try drawText(arena, &batcher, &font, label, rect.x + 8, rect.y + 2 + baselineOffset(toggle_font_px), tree_style.muted);
+            batcher.popScissor();
         }
 
         // Terminal rendering temporarily uses its own text metrics. Restore
@@ -14082,6 +14134,25 @@ test "content geometry reserves the overlay and floors row capacity" {
     try testing.expectEqual(@as(usize, 21), linesOnScreen(800, 20));
     try testing.expectEqual(@as(usize, 1), linesOnScreen(127, 20));
     try testing.expectEqual(@as(usize, 1), linesOnScreen(0, 20));
+}
+
+test "terminal toggle tab hugs the divider or status bar without a header row" {
+    try testing.expectEqual(@as(u32, 16), terminalToggleFontPx(20));
+    const hidden = terminalToggleRect(.{ 1000, 800 }, 20, 0);
+    // Collapsed: the tab's bottom edge is the status bar top.
+    try testing.expectEqual(statusBarTopPx(800, 20), hidden.y + hidden.h);
+    try testing.expectEqual(@as(f32, 992), hidden.x + hidden.w);
+    // Open: the same tab rises with the divider and keeps its right edge.
+    const shown = terminalToggleRect(.{ 1000, 800 }, 20, 184);
+    try testing.expectEqual(hidden.y - 184, shown.y);
+    try testing.expectEqual(hidden.x, shown.x);
+    // A tall terminal never pushes it off the window top.
+    try testing.expectEqual(@as(f32, 0), terminalToggleRect(.{ 1000, 800 }, 20, 1200).y);
+    // Narrow windows keep it inside the viewport.
+    try testing.expectEqual(@as(f32, 8), terminalToggleRect(.{ 120, 800 }, 20, 0).x);
+    // Shell text starts 12px below the divider and never uses a reserved row.
+    try testing.expectEqual(@as(f32, 172), terminalOutputHeight(184));
+    try testing.expectEqual(@as(f32, 0), terminalOutputHeight(12));
 }
 
 test "visibleLineRange intersects animated scroll with the content viewport" {
@@ -15448,7 +15519,6 @@ test "new wheel motion cannot consume an idle interval before its first frame" {
     try testing.expectApproxEqAbs(@as(f32, 1.0 / 60.0), scrollAnimationDeltaSeconds(0.25, true, 60), 0.000001);
     try testing.expectEqual(@as(f32, 0.25), scrollAnimationDeltaSeconds(0.25, false, 240));
 }
-
 
 test "clampScroll chooses a bounded target row with margin" {
     const los: usize = 28;

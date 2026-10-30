@@ -138,7 +138,9 @@ unnamed-register text. Vim p/P read the current clipboard rather than a stale in
 register. Local linewise yanks keep their type; external text ending in a newline pastes
 linewise. Empty clipboard text is a no-op. Ctrl+Alt+V enters visual-block selection.
 Terminal Ctrl+C remains a shell interrupt; both paste shortcuts work in the focused terminal.
-The terminal's top-right `M-m toggle` hint identifies its show/hide shortcut; shell output starts below it.
+The compact `Terminal  M-m` tab sits above the terminal divider; click it or press M-m
+to show/hide the terminal. It remains above the status bar when hidden, and shell output
+starts directly below the divider.
 
 ```lua
 editor.bind("Ctrl+Alt+W", "wrap in quotes")

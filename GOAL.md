@@ -314,7 +314,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       focus/caret handoff, shell line-editing chords, global editor shortcuts, and
       lifecycle teardown outside the frame path (2026-09-10; key routing revised —
       see PROGRESS.md; Windows transport added 2026-09-13;
-      top-right `M-m toggle` hint added 2026-10-26)
+      compact clickable `Terminal  M-m` tab attached above the divider, retained
+      above the status bar while hidden, without a reserved output row (2026-10-30))
 - [x] Contextual AI surfaces: current-line inline requests (`Ctrl-K`), right chat
       pane (`Ctrl-L`), bounded generation-tagged project context, streamed chunks,
       stale-request rejection, and transaction-only inline application (2026-09-09)
