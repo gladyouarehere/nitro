@@ -193,7 +193,13 @@ Tab and indentation commands insert literal tab characters. Changing `tab_width`
 changes their displayed width, not file contents. Python converts existing leading
 space indentation to tabs in a separate undoable transaction when editing starts;
 save-time Python formatting also emits tab indentation. Spaces inside strings are
-preserved. Python's parser indentation rules are independent of the display width.
+preserved. Python's parser indentation rules are independent of the display width. C/C++
+Enter and Vim `o`/`O` preserve the current line's exact whitespace; opening a
+brace block adds one tab. Save and `format buffer` use clang-format with literal
+tabs for indentation and `IndentWidth`/`TabWidth` set to the active language's
+`tab_width` (global fallback: 4). These three indentation options override
+`.clang-format`; its other options, including brace style and wrapping, remain
+inherited. This keeps typing and formatting at the same visible width.
 
 A language entry says which files it claims, which language server runs for
 them, and which grammar highlights them. Later declarations win, so redeclaring

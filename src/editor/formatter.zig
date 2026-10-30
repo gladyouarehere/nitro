@@ -44,10 +44,24 @@ pub fn run(
     source: []const u8,
     environ_map: ?*const std.process.Environ.Map,
 ) !Result {
+    return runWithTabWidth(allocator, io, path, source, environ_map, 4);
+}
+
+/// Formatting and editing share literal tabs and the configured display width.
+/// Other clang-format options continue to inherit the project's style file.
+pub fn runWithTabWidth(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    source: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+    tab_width: u8,
+) !Result {
     // Whole-file Python formatters may rewrite structural percent markers and
     // trailing cell newlines. Explicit notebook save preserves these bytes.
     if (hasExtension(path, &.{ ".py", ".pyi", ".ipynb" }) and
         @import("notebook_lsp.zig").needsProjection(path, source)) return Error.UnsupportedLanguage;
+    var style_storage: [160]u8 = undefined;
     var args: [4][]const u8 = undefined;
     var candidates: [2]Candidate = undefined;
     var count: usize = 0;
@@ -59,7 +73,9 @@ pub fn run(
     if (hasExtension(path, &.{ ".c", ".h", ".cc", ".cpp", ".cxx", ".c++", ".hpp", ".hh", ".hxx", ".h++", ".cppm", ".ixx", ".ipp", ".tpp", ".inl" })) {
         args[0] = "--assume-filename";
         args[1] = path;
-        candidates[0] = .{ .program = "clang-format", .name = "clang-format", .args = args[0..2] };
+        const width = std.math.clamp(tab_width, 1, 16);
+        args[2] = try std.fmt.bufPrint(&style_storage, "--style={{BasedOnStyle: InheritParentConfig, UseTab: ForIndentation, IndentWidth: {d}, TabWidth: {d}}}", .{ width, width });
+        candidates[0] = .{ .program = "clang-format", .name = "clang-format", .args = args[0..3] };
         count = 1;
     } else if (hasExtension(path, &.{ ".py", ".pyi" })) {
         args[0] = "format";
@@ -154,4 +170,33 @@ test "formatter selection recognizes C Python and Rust paths" {
 test "whole-file format cannot rewrite notebook cells or preservation capsule" {
     try std.testing.expectError(Error.UnsupportedLanguage, run(std.testing.allocator, std.testing.io, "cells.py", "# %%\nx = 1\n", null));
     try std.testing.expectError(Error.UnsupportedLanguage, run(std.testing.allocator, std.testing.io, "cells.ipynb", "# %% nitro-cell=0\nx = 1\n# nitro-notebook-v1: capsule\n", null));
+}
+
+test "C formatting keeps typed tabs and configured widths while inheriting project style" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const path = try std.fs.path.join(t.allocator, &.{ root, "main.cpp" });
+    defer t.allocator.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".clang-format", .data = "BasedOnStyle: LLVM\nIndentWidth: 2\nUseTab: Never\nBreakBeforeBraces: Allman\nAllowShortFunctionsOnASingleLine: None\n" });
+    for ([_]u8{ 2, 4, 8 }) |width| {
+        var formatted = runWithTabWidth(t.allocator, t.io, path, "int main() {\n\treturn 0;\n}\n", null, width) catch |err| switch (err) {
+            error.FormatterNotFound => return error.SkipZigTest,
+            else => return err,
+        };
+        defer formatted.deinit(t.allocator);
+        try t.expectEqualStrings("int main()\n{\n\treturn 0;\n}\n", formatted.bytes);
+        var twice = try runWithTabWidth(t.allocator, t.io, path, formatted.bytes, null, width);
+        defer twice.deinit(t.allocator);
+        try t.expectEqualStrings(formatted.bytes, twice.bytes);
+        // AccessModifierOffset remains project-owned (-2 for LLVM), so its
+        // alignment exposes the actual configured width, beyond just UseTab.
+        var member = try runWithTabWidth(t.allocator, t.io, path, "class Thing { public: int value; };\n", null, width);
+        defer member.deinit(t.allocator);
+        const expected = try std.fmt.allocPrint(t.allocator, "class Thing\n{{\n{s}public:\n\tint value;\n}};\n", .{("      ")[0 .. width - 2]});
+        defer t.allocator.free(expected);
+        try t.expectEqualStrings(expected, member.bytes);
+    }
 }

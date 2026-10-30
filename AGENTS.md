@@ -535,7 +535,11 @@ directory never executes code. Language packages live in `src/extensions/`;
 `src/extensions/c/highlights.scm` the C highlight query the core used to embed.
 Format on save: explicit saves and scripted batch-driver saves run
 `clang-format` for C/C++, `ruff format` (falling back to `black`) for Python,
-and `rustfmt` for Rust. Python tooling is auto-provisioned on first Python open;
+and `rustfmt` for Rust. C/C++ uses literal tab indentation at the language/global
+`tab_width`, overriding clang-format's `UseTab`, `IndentWidth`, and `TabWidth`
+while inheriting other project options. C/C++ Enter and Vim `o`/`O` preserve the
+exact existing prefix; an unmatched opening brace adds one tab, ignoring literals
+and comments. Python tooling is auto-provisioned on first Python open;
 a missing or failing formatter never discards the buffer, and the original
 bytes are saved.
 
@@ -839,7 +843,7 @@ nitro/
 │   │                  #   python_env.zig + python_tools.zig + python_modules.zig (worker-cached import candidates),
 │   │                  #   go_tools.zig + go_tools_install.sh (shared setup/first-open Go toolbox),
 │   │                  #   grammar_tools.zig + zig_grammar_install.sh (shared setup/first-open Zig grammar),
-│   │                  #   python_indent.zig (literal/logical-statement context), formatter.zig, document.zig + markdown_view.zig
+│   │                  #   python_indent.zig (literal/logical-statement context), c_indent.zig (C-family newline context), formatter.zig, document.zig + markdown_view.zig
 │   │                  #   notebook.zig + notebook_cli.zig (loss-preserving percent codec/export), notebook_lsp.zig,
 │   │                  #   notebook_session.zig + notebook_kernel.zig/.py + notebook_view.zig + notebook_png.c (kernel and native output cache),
 │   │                  #   notebook_canvas.zig (bounded cell geometry, inline output, copy controls and spring presentation),

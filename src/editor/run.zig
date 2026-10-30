@@ -1420,6 +1420,7 @@ const top_tab_text_inset_px: f32 = 10;
 /// Clicks this far below the tab row still select a tab.
 const top_tab_hit_slop_px: f32 = 6;
 const python_indent = @import("python_indent.zig");
+const c_indent = @import("c_indent.zig");
 
 fn topTabCellPx(font_px: u32) f32 {
     return @as(f32, @floatFromInt(font_px)) * 0.62;
@@ -1481,76 +1482,6 @@ fn pythonStructuredNewline(text: []const u8, cursor: usize, out: []u8, syntax: [
     return pythonOpenBelowText(text, cursor, out);
 }
 
-/// Only unmatched code braces on this line add a level. Scan lexical context
-/// from the start so multiline comments/raw strings cannot masquerade as code.
-/// Ordinary lines without an opening brace take only a line-local scan.
-fn cLineOpensBlock(text: []const u8, cursor: usize) bool {
-    const start = modal_mod.lineStart(text, cursor);
-    const end = modal_mod.lineEnd(text, cursor);
-    if (std.mem.indexOfScalar(u8, text[start..end], '{') == null) return false;
-    var depth: usize = 0;
-    var i: usize = 0;
-    while (i < end) {
-        const ch = text[i];
-        if (ch == '/' and i + 1 < end) {
-            if (text[i + 1] == '/') {
-                i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse end;
-                continue;
-            }
-            if (text[i + 1] == '*') {
-                i = if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |close| close + 2 else end;
-                continue;
-            }
-        }
-        if (ch == 'R' and i + 1 < end and text[i + 1] == '"') {
-            // C++ raw-string delimiters contain at most sixteen bytes.
-            const delimiter_start = i + 2;
-            const delimiter_end = std.mem.indexOfScalarPos(u8, text, delimiter_start, '(') orelse end;
-            if (delimiter_end < end and delimiter_end - delimiter_start <= 16) {
-                const delimiter = text[delimiter_start..delimiter_end];
-                i = delimiter_end + 1;
-                while (i < end) : (i += 1) {
-                    if (text[i] == ')' and std.mem.startsWith(u8, text[i + 1 ..], delimiter) and
-                        i + 1 + delimiter.len < text.len and text[i + 1 + delimiter.len] == '"')
-                    {
-                        i += delimiter.len + 2;
-                        break;
-                    }
-                }
-                continue;
-            }
-        }
-        if (ch == '\'' or ch == '"') {
-            i += 1;
-            while (i < end) {
-                const quoted = text[i];
-                i += 1;
-                if (quoted == '\\') {
-                    i = @min(i + 1, end);
-                } else if (quoted == ch or quoted == '\n') break;
-            }
-            continue;
-        }
-        if (std.ascii.isAlphanumeric(ch) or ch == '_') {
-            const number = std.ascii.isDigit(ch);
-            i += 1;
-            while (i < end and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_' or
-                (number and (text[i] == '\'' or text[i] == '.')))) : (i += 1)
-            {
-                // Leave the R for the raw-string branch, including u8R/uR/LR.
-                if (text[i] == 'R' and i + 1 < end and text[i + 1] == '"') break;
-            }
-            continue;
-        }
-        if (i >= start) {
-            if (ch == '{') depth += 1;
-            if (ch == '}') depth -|= 1;
-        }
-        i += 1;
-    }
-    return depth != 0;
-}
-
 /// Enrich the language-neutral modal open effect before its single transaction.
 /// Returned bytes borrow the caller's fixed-capacity buffer.
 fn modalOpenText(text: []const u8, cursor: usize, above: bool, language: ?[]const u8, syntax: []const highlight_mod.SyntaxSpan, out: []u8) []const u8 {
@@ -1558,11 +1489,11 @@ fn modalOpenText(text: []const u8, cursor: usize, above: bool, language: ?[]cons
     if (!above and language != null and std.mem.eql(u8, language.?, "python")) {
         return pythonStructuredNewline(text, modal_mod.lineEnd(text, cursor), out, syntax);
     }
+    if (language != null and (std.mem.eql(u8, language.?, "c") or std.mem.eql(u8, language.?, "cpp"))) {
+        return c_indent.openText(text, modal_mod.lineEnd(text, cursor), above, out);
+    }
     const p = python_indent.prefix(text, cursor);
-    var count = (p.columns + 3) / 4;
-    if (!above and language != null and
-        (std.mem.eql(u8, language.?, "c") or std.mem.eql(u8, language.?, "cpp")) and cLineOpensBlock(text, cursor)) count += 1;
-    count = @min(count, out.len - 1);
+    const count = @min((p.columns + 3) / 4, out.len - 1);
     if (above) {
         @memset(out[0..count], '\t');
         out[count] = '\n';
@@ -3738,12 +3669,13 @@ fn formatBeforeSave(
     h: *harness_mod.Harness,
     path: []const u8,
     child_environ: ?*const std.process.Environ.Map,
+    extensions: *const extensions_mod.Runtime,
 ) FormatSaveOutcome {
     if (notebook_mod.isNotebook(path)) return .unsupported;
     const current = h.editor().buffer.bytes(allocator) catch return .failed;
     defer allocator.free(current);
     if (notebook_mod.capsuleStart(current) != null) return .unsupported;
-    var result = formatter_mod.run(allocator, io, path, current, child_environ) catch |err| switch (err) {
+    var result = formatter_mod.runWithTabWidth(allocator, io, path, current, child_environ, if (extensions.language(path)) |language| language.tab_width else extensions.tab_width) catch |err| switch (err) {
         error.UnsupportedLanguage => return .unsupported,
         error.FormatterNotFound => return .unavailable,
         else => return .failed,
@@ -9930,6 +9862,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             }
                         }
                     }
+                    if (active_language != null and
+                        (std.mem.eql(u8, active_language.?.name, "c") or std.mem.eql(u8, active_language.?.name, "cpp")) and
+                        h.editor().cursors.items.len == 1 and h.editor().selectionRange() == null)
+                    {
+                        const leading = c_indent.prefix(text, h.editor().cursor);
+                        if (h.editor().cursor < leading.end) {
+                            const ops = [_]commands_mod.EditOp{.{ .insert = .{ .at = leading.start, .text = "\n" } }};
+                            try h.editor().applyTransaction(.{ .ops = &ops, .label = "newline" }, .{ .undo_cursor = h.editor().cursor, .redo_cursor = leading.end + 1 });
+                            try h.editor().cursorTo(leading.end + 1);
+                        } else {
+                            var newline_buf: [257]u8 = undefined;
+                            try h.editor().insertText(c_indent.openText(text, h.editor().cursor, false, &newline_buf));
+                        }
+                        continue;
+                    }
                     try h.editor().newline();
                 },
                 .completion_accept => {
@@ -10027,7 +9974,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         if (read_only) {
                             status_message = "this document is read-only";
                         } else {
-                            status_message = switch (formatBeforeSave(allocator, io, &h, path, options.child_environ)) {
+                            status_message = switch (formatBeforeSave(allocator, io, &h, path, options.child_environ, &extensions)) {
                                 .formatted => "buffer formatted — Ctrl+S saves",
                                 .unchanged => "buffer already formatted",
                                 .unsupported => "no formatter configured for this file type",
@@ -10679,7 +10626,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         quit_requested = quit_requested or quit_command;
         quit_command = false;
         if (do_save and journal != null) {
-            if (open_path) |path| switch (formatBeforeSave(allocator, io, &h, path, options.child_environ)) {
+            if (open_path) |path| switch (formatBeforeSave(allocator, io, &h, path, options.child_environ, &extensions)) {
                 .formatted => status_message = "formatted before save",
                 .unavailable => status_message = missingFormatterMessage(path),
                 .failed => status_message = failedFormatterMessage(path),
@@ -13873,7 +13820,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     if (journal) |j| {
         if (options.max_frames != null and explicit_saves == 0) {
             if (open_path) |path| {
-                _ = formatBeforeSave(allocator, io, &h, path, options.child_environ);
+                _ = formatBeforeSave(allocator, io, &h, path, options.child_environ, &extensions);
             }
             try j.flush();
         } else if (unsaved) {
@@ -16399,7 +16346,7 @@ test "modal open below indents C and C++ blocks at any cursor column" {
         for (0..modal_mod.lineEnd(text, 0)) |cursor| {
             try testing.expectEqualStrings("\n\t", modalOpenText(text, cursor, false, language, &.{}, &out));
         }
-        try testing.expectEqualStrings("\n\t\t", modalOpenText("    if (ready) {\n    }", 5, false, language, &.{}, &out));
+        try testing.expectEqualStrings("\n    \t", modalOpenText("    if (ready) {\n    }", 5, false, language, &.{}, &out));
         try testing.expectEqualStrings("\n\t\t", modalOpenText("\t} else {\n\t}", 2, false, language, &.{}, &out));
         try testing.expectEqualStrings("\n\t", modalOpenText("int main() {", 0, false, language, &.{}, &out));
         try testing.expectEqualStrings("\n\t", modalOpenText("int main()\n{\n}", 11, false, language, &.{}, &out));
