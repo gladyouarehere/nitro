@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Terminal toggle is a floating tab; shell output starts below the divider (2026-10-31).**
+  The reserved full-width `M-m toggle` row is gone: a compact `Terminal  M-m` tab hugs the
+  terminal divider (or the status bar while collapsed) and toggles from a click. 733/763 tests
+  pass (30 environment/platform skips).
 - **Visual-mode `p`/`P` replaces the selection from the real clipboard (2026-10-30):** character,
   line and block selections are replaced in one undo step with the copied text (previously the
   internal register was duplicated beside the selection), and the clipboard stays intact for repeat
@@ -1426,6 +1430,38 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-31 — Terminal toggle becomes a tab attached to the divider
+- Phase: user-requested polish (no roadmap item)
+- Did: removed the full-width reserved `M-m toggle` header row above shell output. A compact
+  `Terminal  M-m` tab (78% of the chrome font) is drawn against the terminal divider, or against
+  the status bar while the terminal is collapsed, and a left click on it runs the same
+  `terminal_toggle` command path as M-m (picker/close/create/remote/agent prompts still own
+  their clicks first). Shell text now starts 12px below the divider instead of one text row
+  plus 12px; wheel and caret clamp limits share `terminalOutputHeight`. The tab is not drawn or
+  hit-tested while fullscreen owns the pane tree (there it covered the performance strip).
+- Changed/deleted: `src/editor/run.zig` (`terminalToggleRect`, `terminalToggleFontPx`,
+  `terminalToggleShown`, `terminalOutputHeight`, click routing before divider dragging, draw
+  block, one geometry test), `GOAL.md`, `EXTENDING.md`, `PROGRESS.md`. No files deleted,
+  dependencies added, or build commands changed.
+- Verified: `zig build test -Dsystem-install=false --summary all --cache-dir /tmp/nitro-terminal-testcache2`
+  on the merged tree: 733/763 tests pass (30 environment/platform skips), 699/729 editor tests
+  plus 34/34 sidecar, including the new toggle-geometry test. `zig build -Doptimize=fast
+  -Dsystem-install=false --summary all` succeeds (22/22 steps).
+- Verified: `python3 /tmp/nitro-terminal-evidence/verify.py` drives real offscreen SDL/Vulkan
+  `run --no-session --no-ui-state --window 1000x800 --frames 220 --script …` and renders 13
+  scenarios: open, hidden, click-open, click-close, click-reopen, resize, fullscreen,
+  fullscreen-close, fullscreen-reopen, zoom, shared-zoom, scrolled, picker-blocks-click. Pixel
+  assertions confirm the tab border at (830,554) above the divider (y=582) when open and
+  (830,738) above the status bar when collapsed, the terminal panel fill under every
+  show-state, no tab in fullscreen, and that the first shell ink moved from y=624 to y=601
+  (divider 582) now that no row is reserved. Captures inspected: `/tmp/nitro-terminal-evidence/`.
+- Notes/deviations: work isolated in `/tmp/nitro-terminal-toggle`, branch
+  `fix/terminal-toggle-tab`, merged `main` through `5aa55a6b` before verification and then into
+  `main`. M-m itself is unchanged (`toggleVisibility`); fullscreen hides the tab and M-f
+  leaves that mode. The tab is an overlay, so while collapsed it covers the bottom-right ~180×28
+  drawable pixels of whatever is beneath it (document or AI pane) by design; it carries no
+  pointer capture. Implemented 2026-10-30, verified and merged after midnight UTC.
 
 ## 2026-10-30 — Visual-mode paste replaces the selection from the clipboard
 - Phase: 4 — Goal: Vim modal editing (visual-mode paste)

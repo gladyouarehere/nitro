@@ -142,8 +142,8 @@ one undo step and keeps the clipboard intact. Empty clipboard text is a no-op.
 Ctrl+Alt+V enters visual-block selection.
 Terminal Ctrl+C remains a shell interrupt; both paste shortcuts work in the focused terminal.
 The compact `Terminal  M-m` tab sits above the terminal divider; click it or press M-m
-to show/hide the terminal. It remains above the status bar when hidden, and shell output
-starts directly below the divider.
+to show/hide the terminal. It remains above the status bar when hidden, is not drawn in
+pane fullscreen, and shell output starts directly below the divider.
 
 ```lua
 editor.bind("Ctrl+Alt+W", "wrap in quotes")
