@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Explorer follows external filesystem changes (2026-10-30):** the scan worker
+  checks the root and expanded directories every 250ms, refreshing new, renamed,
+  and removed files/folders without input. Unchanged snapshots stay idle; selection,
+  focus and expansion survive refreshes. Linux/Windows fast builds, the full suite,
+  and actual idle/expanded-folder Vulkan captures pass. Worktree
+  `/tmp/nitro-explorer-auto-refresh`, branch `fix/explorer-auto-refresh`.
 - **Jumps land centered with a fading line highlight; double-click detection no longer
   depends on the platform click count (2026-10-29).** 714/716 tests pass (the log entry below says 715/717 in error).
 - **No colour flicker while typing, horizontal scroll, `::`/`->` completion (2026-10-29).**
@@ -1407,6 +1413,17 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-30 — Refresh Explorer after external filesystem changes
+- Phase: 6.1 — Goal: VS Code-style file tree model and sidebar toggle
+- Did: retain the active directory request on the scan worker and check root/expanded-directory inode, modification and change timestamps every 250ms. Rescan on changes and publish through the existing generation-tagged queue before layout/idle checks. Keep closed subtrees lazy; suppress identical snapshots after ignored temp-file/metadata activity. Preserve selection, focus and visibility; tolerate vanished/replaced expanded folders and retain the previous watched root after failed navigation. Add portable worker waits without introducing UI polling, allocation, or disk IO.
+- Changed/deleted: `src/editor/file_tree_scan.zig`, `PROGRESS.md`. Four regression tests added; temporary focused-test harness removed. No dependencies or development commands changed. This repairs an existing checked roadmap item; no goal status changed.
+- Verified: a temporary `src/refresh_tests.zig` importing the scanner, run with `zig test src/refresh_tests.zig -lc --global-cache-dir /tmp/nitro-zig-global --test-filter 'idle tree follows'`, fails on the original scanner with `TestScanTimeout`; the fixed scanner passes all 14 focused/imported tests. Coverage includes external creation/rename/deletion, nested creation, removed/replaced expanded folders, retained selection/focus/visibility, closed subtrees, unchanged snapshots, navigation, and failed-root recovery.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false`; `zig build test --summary all`; `zig build -Dtarget=x86_64-windows -Doptimize=fast -Dsystem-install=false --prefix /tmp/nitro-explorer-refresh-windows`; `zig fmt --check src/editor/file_tree_scan.zig`; `git diff --check` succeed. After integrating upstream `6737d77a`, the suite reports 686/716 tests passed, 30 environment/platform skips; sidecar checks cached from the preceding successful run. Installer checks and five launcher tests pass.
+- Verified: `python3 /tmp/nitro-explorer-idle-check.py` launches actual offscreen Vulkan with an isolated Lua config disabling caret blink, `--no-session --no-ui-state --window 1000x800`, no frame cap or scripted input. After 1.5s idle, external writes 600ms apart appear in the GPU capture: three presentations total, 261 idle/skipped builds, zero inputs. Capture index calibrated against startup; SIGINT closes normally. Evidence: `/tmp/nitro-explorer-idle-v7rd7say/idle.png`.
+- Verified: `python3 /tmp/nitro-explorer-gpu-checks.py` runs 6500 offscreen frames with `--script 'wait:30|click:18,270'`, then externally creates `expanded/external-nested.txt`, renames the root file, and creates a folder. OCR assertions and visual inspection confirm every change while expansion remains open. Frame p50/p99 0.70/3.15ms; input-process-to-submit p99 0.79ms (two inputs). Evidence: `/tmp/nitro-explorer-checks-070hwwxy/nested.png`.
+- Verified: the same GPU script runs existing/fixed binaries on the same empty fixture with `--frames 400 --type` (208 ASCII characters): frame p50/p99 0.88/5.15ms versus 0.68/3.87ms; input-process-to-submit p99 2.56ms versus 3.85ms, 120 samples each. Other compiler jobs were active, and the existing binary differs by upstream changes, so these are smoke measurements, not an isolated performance comparison. Photons remain unmeasured. The production change stays on the worker; the existing frame handoff is unchanged.
+- Notes/deviations: requested work isolated in `/tmp/nitro-explorer-auto-refresh`, branch `fix/explorer-auto-refresh`; fetched and incorporated newer upstream main before final verification. Preserve concurrent unrelated main-checkout edits during integration. Initial offscreen scripted waits completed before the planned external write; corrected to an ordinary idle launch, then calibrated captures for startup-frame variation. Built locally; installed binaries unchanged. Windows runtime not exercised.
 
 ## 2026-10-29 — Centered, highlighted jump landings; robust double-click
 - Phase: user-requested polish (no roadmap item)
