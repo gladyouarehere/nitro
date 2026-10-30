@@ -340,9 +340,12 @@ caret is inside its prefix; suite colons add one tab. Escape dismisses;
 Ctrl+F opens the non-modal find bar; typing highlights literal matches and
 shows the current/total count, Enter advances with wraparound, Up moves to the
 previous match, and Escape or Ctrl+F closes it while keeping the current match selected.
-M-x `toggle line numbers` shows a document gutter (remembered in `ui.json`;
-`editor.settings.line_numbers` sets the default). Buffer tabs accept clicks in the
-gaps between them, the top padding, and 6px below the tab row.
+C/C++ normal-mode `o` adds one tab after an unmatched opening brace, ignoring
+braces in comments and literals; opening the line and its indent is one undo step.
+Line numbers default to on. M-x `toggle line numbers` changes the document gutter
+(remembered in `ui.json`; `editor.settings.line_numbers` sets the default).
+Buffer tabs accept clicks in the gaps between them, the top padding, and 6px
+below the tab row.
 M-c opens a project-wide text search in the same picker window (native Zig scan —
 no external grep): rows show a dim directory, blue filename and amber line number in an
 aligned column, then the matched source with each query occurrence highlighted; they stream in while the search runs,

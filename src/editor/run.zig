@@ -1481,6 +1481,98 @@ fn pythonStructuredNewline(text: []const u8, cursor: usize, out: []u8, syntax: [
     return pythonOpenBelowText(text, cursor, out);
 }
 
+/// Only unmatched code braces on this line add a level. Scan lexical context
+/// from the start so multiline comments/raw strings cannot masquerade as code.
+/// Ordinary lines without an opening brace take only a line-local scan.
+fn cLineOpensBlock(text: []const u8, cursor: usize) bool {
+    const start = modal_mod.lineStart(text, cursor);
+    const end = modal_mod.lineEnd(text, cursor);
+    if (std.mem.indexOfScalar(u8, text[start..end], '{') == null) return false;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < end) {
+        const ch = text[i];
+        if (ch == '/' and i + 1 < end) {
+            if (text[i + 1] == '/') {
+                i = std.mem.indexOfScalarPos(u8, text, i + 2, '\n') orelse end;
+                continue;
+            }
+            if (text[i + 1] == '*') {
+                i = if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |close| close + 2 else end;
+                continue;
+            }
+        }
+        if (ch == 'R' and i + 1 < end and text[i + 1] == '"') {
+            // C++ raw-string delimiters contain at most sixteen bytes.
+            const delimiter_start = i + 2;
+            const delimiter_end = std.mem.indexOfScalarPos(u8, text, delimiter_start, '(') orelse end;
+            if (delimiter_end < end and delimiter_end - delimiter_start <= 16) {
+                const delimiter = text[delimiter_start..delimiter_end];
+                i = delimiter_end + 1;
+                while (i < end) : (i += 1) {
+                    if (text[i] == ')' and std.mem.startsWith(u8, text[i + 1 ..], delimiter) and
+                        i + 1 + delimiter.len < text.len and text[i + 1 + delimiter.len] == '"')
+                    {
+                        i += delimiter.len + 2;
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        if (ch == '\'' or ch == '"') {
+            i += 1;
+            while (i < end) {
+                const quoted = text[i];
+                i += 1;
+                if (quoted == '\\') {
+                    i = @min(i + 1, end);
+                } else if (quoted == ch or quoted == '\n') break;
+            }
+            continue;
+        }
+        if (std.ascii.isAlphanumeric(ch) or ch == '_') {
+            const number = std.ascii.isDigit(ch);
+            i += 1;
+            while (i < end and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_' or
+                (number and (text[i] == '\'' or text[i] == '.')))) : (i += 1)
+            {
+                // Leave the R for the raw-string branch, including u8R/uR/LR.
+                if (text[i] == 'R' and i + 1 < end and text[i + 1] == '"') break;
+            }
+            continue;
+        }
+        if (i >= start) {
+            if (ch == '{') depth += 1;
+            if (ch == '}') depth -|= 1;
+        }
+        i += 1;
+    }
+    return depth != 0;
+}
+
+/// Enrich the language-neutral modal open effect before its single transaction.
+/// Returned bytes borrow the caller's fixed-capacity buffer.
+fn modalOpenText(text: []const u8, cursor: usize, above: bool, language: ?[]const u8, syntax: []const highlight_mod.SyntaxSpan, out: []u8) []const u8 {
+    if (out.len == 0) return out;
+    if (!above and language != null and std.mem.eql(u8, language.?, "python")) {
+        return pythonStructuredNewline(text, modal_mod.lineEnd(text, cursor), out, syntax);
+    }
+    const p = python_indent.prefix(text, cursor);
+    var count = (p.columns + 3) / 4;
+    if (!above and language != null and
+        (std.mem.eql(u8, language.?, "c") or std.mem.eql(u8, language.?, "cpp")) and cLineOpensBlock(text, cursor)) count += 1;
+    count = @min(count, out.len - 1);
+    if (above) {
+        @memset(out[0..count], '\t');
+        out[count] = '\n';
+    } else {
+        out[0] = '\n';
+        @memset(out[1..][0..count], '\t');
+    }
+    return out[0 .. count + 1];
+}
+
 fn normalizePythonIndentation(editor: *state_mod.EditorState) !void {
     const text = try editor.buffer.bytes(editor.allocator);
     defer editor.allocator.free(text);
@@ -8525,27 +8617,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 },
                                 ch,
                             );
-                            // `o` is language-neutral in the modal state
-                            // machine. For Python, enrich its newline with
-                            // the same indentation Enter uses before applying
-                            // the one open-line transaction.
                             var open_buf: [257]u8 = undefined;
-                            if (effect == .open and open_path != null and isPythonPath(open_path.?) and
-                                effect.open.at == modal_mod.lineEnd(text, h.editor().cursor) and
-                                std.mem.eql(u8, effect.open.text, "\n"))
-                            {
-                                effect.open.text = pythonStructuredNewline(text, effect.open.at, &open_buf, highlight.syntax(h.editor().history.generation()));
-                            } else if (effect == .open and std.mem.eql(u8, effect.open.text, "\n")) {
-                                const p = python_indent.prefix(text, h.editor().cursor);
-                                const count = @min((p.columns + 3) / 4, open_buf.len - 1);
-                                if (ch == 'O') {
-                                    @memset(open_buf[0..count], '\t');
-                                    open_buf[count] = '\n';
-                                } else {
-                                    open_buf[0] = '\n';
-                                    @memset(open_buf[1..][0..count], '\t');
-                                }
-                                effect.open.text = open_buf[0 .. count + 1];
+                            if (effect == .open and std.mem.eql(u8, effect.open.text, "\n")) {
+                                const language = if (open_path) |path| extensions.language(path) else null;
+                                const language_name = if (open_path != null and isPythonPath(open_path.?)) "python" else if (language) |lang| lang.name else null;
+                                effect.open.text = modalOpenText(text, h.editor().cursor, ch == 'O', language_name, highlight.syntax(h.editor().history.generation()), &open_buf);
                             }
                             try applyModalEffect(&h, effect, requests);
                             if (modal.searching()) {
@@ -15449,7 +15525,6 @@ test "new wheel motion cannot consume an idle interval before its first frame" {
     try testing.expectEqual(@as(f32, 0.25), scrollAnimationDeltaSeconds(0.25, false, 240));
 }
 
-
 test "clampScroll chooses a bounded target row with margin" {
     const los: usize = 28;
     // Cursor above the view: choose a target with the requested top margin.
@@ -16316,6 +16391,100 @@ test "Python normal-mode open below carries block indentation" {
     var out: [257]u8 = undefined;
     try testing.expectEqualStrings("\n\t", pythonOpenBelowText("if ready:", 9, &out));
     try testing.expectEqualStrings("\n\t\t", pythonOpenBelowText("    def run():\n", 14, &out));
+}
+
+test "modal open below indents C and C++ blocks at any cursor column" {
+    var out: [257]u8 = undefined;
+    for ([_][]const u8{ "c", "cpp" }) |language| {
+        const text = "int main() {\n}\n";
+        for (0..modal_mod.lineEnd(text, 0)) |cursor| {
+            try testing.expectEqualStrings("\n\t", modalOpenText(text, cursor, false, language, &.{}, &out));
+        }
+        try testing.expectEqualStrings("\n\t\t", modalOpenText("    if (ready) {\n    }", 5, false, language, &.{}, &out));
+        try testing.expectEqualStrings("\n\t\t", modalOpenText("\t} else {\n\t}", 2, false, language, &.{}, &out));
+        try testing.expectEqualStrings("\n\t", modalOpenText("int main() {", 0, false, language, &.{}, &out));
+        try testing.expectEqualStrings("\n\t", modalOpenText("int main()\n{\n}", 11, false, language, &.{}, &out));
+        try testing.expectEqualStrings("\n\t", modalOpenText("\treturn 0;\n}", 2, false, language, &.{}, &out));
+        try testing.expectEqualStrings("\n", modalOpenText("}\n", 0, false, language, &.{}, &out));
+        try testing.expectEqualStrings("\n", modalOpenText("int main() {}", 0, false, language, &.{}, &out));
+        try testing.expectEqualStrings("\n", modalOpenText("", 0, false, language, &.{}, &out));
+        try testing.expectEqualStrings("\n", modalOpenText(text, 0, true, language, &.{}, &out));
+        try testing.expectEqualStrings("\t\n", modalOpenText("\tif (ready) {", 1, true, language, &.{}, &out));
+    }
+    // Other languages keep their existing open-line behavior.
+    try testing.expectEqualStrings("\n", modalOpenText("a {", 0, false, null, &.{}, &out));
+    try testing.expectEqualStrings("\n", modalOpenText("a {", 0, false, "markdown", &.{}, &out));
+    try testing.expectEqualStrings("\n\t", modalOpenText("if ready:", 0, false, "python", &.{}, &out));
+    try testing.expectEqualStrings("\t\n", modalOpenText("\tif ready:", 1, true, "python", &.{}, &out));
+    var tiny: [1]u8 = undefined;
+    try testing.expectEqualStrings("\n", modalOpenText("int main() {", 0, false, "c", &.{}, &tiny));
+    try testing.expectEqualStrings("", modalOpenText("int main() {", 0, false, "c", &.{}, tiny[0..0]));
+}
+
+test "C open below ignores comment and literal braces without stale syntax" {
+    var out: [257]u8 = undefined;
+    for ([_][]const u8{
+        "// {",
+        "/* { */",
+        "/* comment\n{",
+        "const char *s = \"{\";",
+        "char c = '{';",
+        "const char *s = \"\\\"{\";",
+        "auto s = R\"tag({ \" {\n{ )tag\";",
+        "auto s = u8R\"tag(\"{\")tag\";",
+        "int values[] = {1, 2};",
+    }) |text| {
+        try testing.expectEqualStrings("\n", modalOpenText(text, text.len, false, "cpp", &.{}, &out));
+    }
+    for ([_][]const u8{
+        "int main() { // }",
+        "int main() { /* } */",
+        "/* { */ int main() {",
+        "/* comment\n} */ int main() {",
+        "if (value > 1'000) {",
+        "if (c == u8'{') {",
+        "if (s == R\"tag({)tag\") {",
+    }) |text| {
+        try testing.expectEqualStrings("\n\t", modalOpenText(text, text.len, false, "cpp", &.{}, &out));
+    }
+}
+
+test "C modal open places the caret inside braces and undoes in one step" {
+    const text = "int main() {\n}\n";
+    var h = harness_mod.Harness.init(testing.allocator);
+    defer h.deinit();
+    try h.editor().insertText(text);
+    try h.editor().cursorTo(0);
+    var modal = modal_mod.Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    var effect = try modal.key(.{ .text = text, .cursor = 0 }, 'o');
+    var out: [257]u8 = undefined;
+    effect.open.text = modalOpenText(text, 0, false, "c", &.{}, &out);
+    var save = false;
+    var quit = false;
+    var confirm_discard: ?u64 = null;
+    var status_message: []const u8 = "";
+    var clipboard: platform_mod.Platform = undefined;
+    try applyModalEffect(&h, effect, .{
+        .save = &save,
+        .quit = &quit,
+        .confirm_discard = &confirm_discard,
+        .status_message = &status_message,
+        .clipboard = &clipboard,
+        .modal = &modal,
+    });
+    try h.refreshDisplay();
+    try testing.expectEqualStrings("\t", h.display().lines[1]);
+    try testing.expectEqualStrings("}", h.display().lines[2]);
+    try testing.expectEqual(@as(usize, 14), h.editor().cursor);
+    try testing.expectEqual(modal_mod.Mode.insert, modal.mode);
+    try testing.expect(try h.editor().undo());
+    const restored = try h.editor().buffer.bytes(testing.allocator);
+    defer testing.allocator.free(restored);
+    try testing.expectEqualStrings(text, restored);
+    try testing.expect(try h.editor().redo());
+    try testing.expectEqual(@as(usize, 14), h.editor().cursor);
 }
 
 test "formatter feedback names missing tools and toast uses available width" {

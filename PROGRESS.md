@@ -1,6 +1,13 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **C/C++ Vim `o` indents inside braces; line numbers default on (2026-10-30):**
+  opening below `int main() {` inserts an indented line before `}`, in one
+  undoable transaction. Comments and literals do not open blocks. Existing
+  line-number toggles/configuration remain authoritative. Integrated current
+  upstream main, passed 689/719 editor tests (30 skips), and verified thirteen
+  real offscreen editor scenarios. Optimized build installed under `~/.local`;
+  restart existing Nitro windows.
 - **Explorer follows external filesystem changes (2026-10-30):** the scan worker
   checks the root and expanded directories every 250ms, refreshing new, renamed,
   and removed files/folders without input. Unchanged snapshots stay idle; selection,
@@ -1413,6 +1420,16 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-30 — Indent C/C++ Vim open lines and enable line numbers by default
+- Phase: 6 — Goal: C/C++ Vim brace indentation and default source line numbers
+- Did: enrich normal-mode `o` with one additional literal tab after an unmatched opening code brace on the current line, regardless of the caret's column. Lexical context excludes comments, escaped character/string literals and C++ raw strings, including multiline/prefixed forms; balanced initializer/function braces do not add indentation. Retained Python suite handling, `O`, existing indentation and single-transaction undo/redo. Changed the existing line-number default to true, retaining explicit configuration and remembered M-x choices.
+- Changed/deleted: `src/editor/run.zig`, `src/editor/extensions.zig`, `AGENTS.md`, `EXTENDING.md`, `GOAL.md`, `PROGRESS.md`. No files deleted, dependencies added, or build commands changed.
+- Verified: `env ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-global-cache zig build test -Dsystem-install=false --summary all` succeeds: 689/719 editor tests pass, 30 platform/environment skips; unchanged sidecar checks are cached after their earlier 34/34 passing run. Installer checks and five launcher tests pass. `env ZIG_GLOBAL_CACHE_DIR=/tmp/nitro-zig-global-cache zig build --prefix /tmp/nitro-brace-indent/integrated-debug -Dsystem-install=false --summary all` and `zig build -Doptimize=fast -Dsystem-install=false --summary all` both pass all 22 build steps. `zig fmt --check src/editor/run.zig src/editor/extensions.zig` and `git diff --check` pass.
+- Verified: `python3 /tmp/nitro-brace-indent/verify.py after /home/user/nitro/zig-out/bin/nitro` passes thirteen actual offscreen Vulkan checks with isolated XDG/UI fixtures and disabled formatting: C/C++ main bodies, nested blocks, undo/redo, comment braces, `O`, default/explicit/remembered line numbers, persisted M-x toggle, 1,200-line scrolling, mouse placement and fractional zoom. Saved main-body bytes are exactly `int main() {\n\treturn 0;\n}\n`; a click followed by insertion produces `abXcdef\n`. Inspected GPU captures of the default gutter and scrolled numbering. The pre-fix executable saves the same main body without its tab.
+- Verified: `python3 /tmp/nitro-brace-indent/verify.py paired-integrated /home/user/nitro/zig-out/bin/nitro` runs three pairs per workload, 120 measured inputs each. Typing input-process-to-submit p99 with the gutter off is 3.91/2.20/3.75ms; default-on is 2.12/2.13/1.83ms. Repeated `gg`, `o`, Escape uses the same binary/grammar with a generic language to exercise the prior copied-indent path: 2.13/2.40/1.86ms versus C brace handling at 2.73/3.11/2.09ms. These are offscreen input-to-submit observations under concurrent host compilation, not physical input-to-photon evidence or a speed-up claim. The new indentation helper uses only fixed-capacity stack storage; frame rendering is unchanged.
+- Verified: `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar /home/user/.local` succeeds. `git fetch origin main` confirms the integrated parent is current upstream.
+- Notes/deviations: fast-forwarded main from `9a11e31a` to `6737d77a`, preserving twelve completed upstream commits that arrived during this session, including the existing line-number gutter/toggle. Reused that implementation rather than adding a second gutter. Initial sandbox tests could not bind local sockets; the authorized host run passes. Corrected an initial disposable UI fixture to provide all nine workspace entries before asserting mouse coordinates. Cancelled an obsolete pre-integration build so it could not overwrite the final executable. Automatic approval review rejected an optional note to the separate indentation-consistency task because sharing project details across tasks lacked explicit authorization; no note was sent or retried, and project work continued locally. User-requested fixes take priority over gated hinting work; Windows and physical-pointer presentation were not rerun.
 
 ## 2026-10-30 — Refresh Explorer after external filesystem changes
 - Phase: 6.1 — Goal: VS Code-style file tree model and sidebar toggle

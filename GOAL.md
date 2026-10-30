@@ -255,6 +255,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [x] Stable buffer tab positions across file switches; Tab inserts spaces to the next four-column
       stop when no ghost is visible, and Python Enter/normal-mode `o` preserve leading whitespace
       plus one block level after `:` (2026-09-10)
+- [x] C/C++ Vim `o` indents inside brace blocks, with one-step undo and literal/comment handling (2026-10-30).
+- [x] Source line numbers enabled by default, retaining the remembered gutter toggle (2026-10-30).
 - [x] Spawn a language server when a file is opened into a session that started without one; a
       running server is re-pointed when the new file uses the same server command and replaced when
       it does not (2026-09-08)
