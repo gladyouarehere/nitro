@@ -88,7 +88,8 @@ pub const Effect = union(enum) {
     /// Drop the selection.
     select_clear,
     /// Operate on the independent ranges of a visual block. The ranges and
-    /// register text are borrowed and consumed synchronously by the runner.
+    /// text are borrowed and consumed synchronously by the runner. Paste
+    /// replaces each range with text without publishing the removed bytes.
     block_operator: struct { ranges: []const Range, operator: u8, text: []const u8 },
     /// Copy the selected text to the editor's unnamed register and system
     /// clipboard, leaving the document unchanged.
@@ -343,6 +344,13 @@ pub const Modal = struct {
 
     pub fn selecting(self: *const Modal) bool {
         return self.mode == .visual or self.mode == .visual_line or self.mode == .visual_block;
+    }
+
+    /// Read the clipboard only when p/P is a paste command, including visual
+    /// replacement. Pending commands may consume the same letter as data.
+    pub fn readsClipboard(self: *const Modal, ch: u8) bool {
+        return self.enabled and (self.mode == .normal or self.selecting()) and (ch == 'p' or ch == 'P') and
+            !self.pending_replace and self.pending_find == null and self.pending_object == null and !self.pending_g;
     }
 
     /// Escape: back to normal mode, dropping any pending state. From insert
@@ -985,6 +993,21 @@ pub const Modal = struct {
             'p', 'P' => {
                 const paste = view.clipboard_text orelse self.register.items;
                 if (paste.len == 0) return .none;
+                if (self.selecting()) {
+                    _ = self.takeCount(1);
+                    if (self.mode == .visual_block) {
+                        const ranges = self.blockRanges(view);
+                        self.mode = .normal;
+                        if (ranges.len == 0) return .select_clear;
+                        return .{ .block_operator = .{ .ranges = ranges, .operator = 'p', .text = paste } };
+                    }
+                    const range = selectionSpan(view, self.mode == .visual_line);
+                    self.mode = .normal;
+                    return if (range) |selected|
+                        .{ .replace = .{ .range = selected, .text = paste } }
+                    else
+                        .select_clear;
+                }
                 const linewise = if (std.mem.eql(u8, paste, self.register.items))
                     self.register_linewise
                 else
@@ -1373,6 +1396,100 @@ test "clipboard paste overrides stale registers and preserves linewise yanks" {
     const last = try modal.key(.{ .text = text, .cursor = 1, .clipboard_text = "last" }, 'p');
     try testing.expectEqual(@as(usize, 6), last.insert.at);
     try testing.expectEqualStrings("last", last.insert.text);
+}
+
+test "visual p and P replace the highlighted span with clipboard text" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "alpha beta\ngamma\n";
+    _ = try press(&modal, text, 0, "yy");
+
+    for ([_]Mode{ .visual, .visual_line }) |mode| {
+        for ([_]u8{ 'p', 'P' }) |ch| {
+            for ([_]bool{ false, true }) |reversed| {
+                modal.mode = mode;
+                const view: View = .{
+                    .text = text,
+                    .cursor = if (reversed) 0 else 4,
+                    .anchor = if (reversed) 4 else 0,
+                    .clipboard_text = "λ\nreplacement\n",
+                };
+                const highlighted = modal.highlightRange(view).?;
+                const effect = try modal.key(view, ch);
+                try testing.expect(effect == .replace);
+                try testing.expectEqual(highlighted, effect.replace.range);
+                try testing.expectEqualStrings(view.clipboard_text.?, effect.replace.text);
+                try testing.expectEqual(Mode.normal, modal.mode);
+                // Consuming the selection must not replace the paste source.
+                try testing.expectEqualStrings("alpha beta\n", modal.register.items);
+            }
+        }
+    }
+}
+
+test "visual paste handles one codepoint and empty or unavailable clipboard" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    const text = "aλz\n";
+    _ = try press(&modal, text, 0, "yl");
+    modal.mode = .visual;
+    var view: View = .{ .text = text, .cursor = 1, .anchor = 1, .clipboard_text = "" };
+    try testing.expectEqual(Effect.none, try modal.key(view, 'p'));
+    try testing.expectEqual(Mode.visual, modal.mode);
+    view.clipboard_text = null;
+    const fallback = try modal.key(view, 'p');
+    try testing.expect(fallback == .replace);
+    try testing.expectEqual(Effect.Range{ .start = 1, .end = 3 }, fallback.replace.range);
+    try testing.expectEqualStrings("a", fallback.replace.text);
+    modal.mode = .visual;
+    view.anchor = null;
+    view.clipboard_text = "external";
+    try testing.expectEqual(Effect.select_clear, try modal.key(view, 'p'));
+    try testing.expectEqual(Mode.normal, modal.mode);
+}
+
+test "clipboard reads follow paste commands rather than pending command letters" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    for ([_]Mode{ .normal, .visual, .visual_line, .visual_block }) |mode| {
+        modal.mode = mode;
+        try testing.expect(modal.readsClipboard('p'));
+        try testing.expect(modal.readsClipboard('P'));
+        try testing.expect(!modal.readsClipboard('y'));
+    }
+    modal.mode = .insert;
+    try testing.expect(!modal.readsClipboard('p'));
+    modal.mode = .command_line;
+    try testing.expect(!modal.readsClipboard('p'));
+    modal.mode = .normal;
+    for ([_][]const u8{ "r", "f", "F", "t", "T", "di", "g" }) |pending| {
+        _ = modal.escape(.{ .text = "alpha", .cursor = 0 });
+        _ = try press(&modal, "alpha", 0, pending);
+        try testing.expect(!modal.readsClipboard('p'));
+    }
+}
+
+test "visual block paste replaces each selected range without changing the source" {
+    var modal = Modal.init(testing.allocator);
+    defer modal.deinit();
+    modal.enabled = true;
+    for ([_]u8{ 'p', 'P' }) |ch| {
+        modal.mode = .visual_block;
+        const effect = try modal.key(.{
+            .text = "abcd\nefgh\n",
+            .cursor = 7,
+            .block_anchor = .{ .line = 0, .column = 1 },
+            .clipboard_text = "λ",
+        }, ch);
+        try testing.expect(effect == .block_operator);
+        try testing.expectEqual(@as(u8, 'p'), effect.block_operator.operator);
+        try testing.expectEqualSlices(Effect.Range, &.{ .{ .start = 1, .end = 3 }, .{ .start = 6, .end = 8 } }, effect.block_operator.ranges);
+        try testing.expectEqualStrings("λ", effect.block_operator.text);
+        try testing.expectEqual(Mode.normal, modal.mode);
+    }
 }
 
 test "insert entries put the cursor where vim puts it" {

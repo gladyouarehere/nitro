@@ -3475,7 +3475,7 @@ pub fn applyModalEffect(
         .select_clear => editor.clearSelection(),
         .block_operator => |block| {
             if (block.ranges.len == 0) return;
-            if (!requests.clipboard.setClipboardText(block.text)) requests.status_message.* = "Could not copy to clipboard";
+            if (block.operator != 'p' and !requests.clipboard.setClipboardText(block.text)) requests.status_message.* = "Could not copy to clipboard";
             if (block.operator == 'y') {
                 editor.clearSelection();
                 try editor.cursorTo(block.ranges[0].start);
@@ -3488,6 +3488,7 @@ pub fn applyModalEffect(
                     const range = block.ranges[index];
                     if (range.end > range.start) {
                         try ops.append(h.allocator, .{ .delete = .{ .start = range.start, .end = range.end } });
+                        if (block.operator == 'p') try ops.append(h.allocator, .{ .insert = .{ .at = range.start, .text = block.text } });
                     }
                 }
                 if (ops.items.len != 0) {
@@ -8600,9 +8601,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         for (bytes) |ch| {
                             const text = try h.editor().buffer.bytes(allocator);
                             defer allocator.free(text);
-                            const reads_clipboard = modal.mode == .normal and (ch == 'p' or ch == 'P') and
-                                !modal.pending_replace and modal.pending_find == null and modal.pending_object == null and !modal.pending_g;
-                            const paste = if (reads_clipboard) platform.getClipboardText() catch {
+                            const paste = if (modal.readsClipboard(ch)) platform.getClipboardText() catch {
                                 status_message = "Could not read clipboard";
                                 continue;
                             } else null;
@@ -16716,6 +16715,62 @@ test "repeated direct Enter edits refresh before a later letter" {
     try h.push(.{ .insert_text = "x" });
     _ = try h.run();
     try testing.expectEqualStrings("x", h.display().lines[4]);
+}
+
+test "visual clipboard replacement is one undoable transaction" {
+    const source = "abcd\nefgh\n";
+    for ([_]modal_mod.Mode{ .visual, .visual_line, .visual_block }) |mode| {
+        var h = harness_mod.Harness.init(testing.allocator);
+        defer h.deinit();
+        try h.editor().insertText(source);
+        const cursor: usize = if (mode == .visual_block) 7 else 2;
+        try h.editor().cursorTo(cursor);
+        h.editor().setSelectionAnchor(1);
+        var modal = modal_mod.Modal.init(testing.allocator);
+        defer modal.deinit();
+        modal.enabled = true;
+        modal.mode = mode;
+        const effect = try modal.key(.{
+            .text = source,
+            .cursor = cursor,
+            .anchor = 1,
+            .block_anchor = .{ .line = 0, .column = 1 },
+            .clipboard_text = "λ",
+        }, 'p');
+        var save = false;
+        var quit = false;
+        var confirm: ?u64 = null;
+        var status: []const u8 = "";
+        // Replacement must not publish deleted text to the clipboard. No SDL
+        // platform is needed for this command-layer/undo integration check.
+        var clipboard: platform_mod.Platform = undefined;
+        try applyModalEffect(&h, effect, .{
+            .save = &save,
+            .quit = &quit,
+            .confirm_discard = &confirm,
+            .status_message = &status,
+            .clipboard = &clipboard,
+            .modal = &modal,
+        });
+        const expected = switch (mode) {
+            .visual => "aλd\nefgh\n",
+            .visual_line => "λefgh\n",
+            .visual_block => "aλd\neλh\n",
+            else => unreachable,
+        };
+        const replaced = try h.editor().buffer.bytes(testing.allocator);
+        defer testing.allocator.free(replaced);
+        try testing.expectEqualStrings(expected, replaced);
+        try testing.expect(h.editor().selection_anchor == null);
+        try testing.expect(try h.editor().undo());
+        const undone = try h.editor().buffer.bytes(testing.allocator);
+        defer testing.allocator.free(undone);
+        try testing.expectEqualStrings(source, undone);
+        try testing.expect(try h.editor().redo());
+        const redone = try h.editor().buffer.bytes(testing.allocator);
+        defer testing.allocator.free(redone);
+        try testing.expectEqualStrings(expected, redone);
+    }
 }
 
 test "repeated folder toggles invalidate idle frames even when selection does not move" {

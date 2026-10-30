@@ -286,7 +286,9 @@ Clipboard: Ctrl+V and Ctrl+Shift+V paste literal system clipboard text, includin
 and insert modes; Ctrl+C and Ctrl+Shift+C copy the current selection. Vim y/yy/Y and all
 yank motions publish to the system clipboard, as do Vim deletes/changes that fill the unnamed
 register. Vim p/P read the current system clipboard, retaining local linewise-yank semantics;
-external text ending in a newline is treated as linewise. An empty clipboard pastes nothing.
+external text ending in a newline is treated as linewise. In visual/visual-line mode p/P replace the
+highlighted range with that text instead (one undo step; each selected row for a block selection) and
+leave the clipboard intact. An empty clipboard pastes nothing.
 Ctrl+Alt+V opens Vim visual-block selection. In a focused terminal, Ctrl+C remains interrupt,
 both paste shortcuts send clipboard text to the shell, and Ctrl+Shift+C does not copy a hidden
 document selection.

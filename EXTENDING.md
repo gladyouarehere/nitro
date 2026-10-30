@@ -136,7 +136,10 @@ system clipboard text in both modal and non-modal editing. Vim y/yy/Y and yank m
 including visual/block yanks, share this clipboard; deletes/changes also publish their
 unnamed-register text. Vim p/P read the current clipboard rather than a stale internal
 register. Local linewise yanks keep their type; external text ending in a newline pastes
-linewise. Empty clipboard text is a no-op. Ctrl+Alt+V enters visual-block selection.
+linewise. In visual/visual-line mode, p/P replace the highlighted range with the literal
+clipboard text; in visual-block mode, they replace each selected row. Replacement is
+one undo step and keeps the clipboard intact. Empty clipboard text is a no-op.
+Ctrl+Alt+V enters visual-block selection.
 Terminal Ctrl+C remains a shell interrupt; both paste shortcuts work in the focused terminal.
 The terminal's top-right `M-m toggle` hint identifies its show/hide shortcut; shell output starts below it.
 

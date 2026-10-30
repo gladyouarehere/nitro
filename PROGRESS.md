@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Visual-mode `p`/`P` replaces the selection from the real clipboard (2026-10-30):** character,
+  line and block selections are replaced in one undo step with the copied text (previously the
+  internal register was duplicated beside the selection), and the clipboard stays intact for repeat
+  pastes. 694/724 tests pass (30 skips); seven rendered offscreen cases (forward, backward, line,
+  block, undo, redo, repeat) pass, and the pre-fix binary reproduces the bug. Worktree
+  `/tmp/nitro-visual-paste`, branch `fix/visual-clipboard-paste`, merged into `main`.
 - **C/C++ Vim `o` indents inside braces; line numbers default on (2026-10-30):**
   opening below `int main() {` inserts an indented line before `}`, in one
   undoable transaction. Comments and literals do not open blocks. Existing
@@ -1420,6 +1426,14 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-30 — Visual-mode paste replaces the selection from the clipboard
+- Phase: 4 — Goal: Vim modal editing (visual-mode paste)
+- Did: visual `p`/`P` (`v`, `V`, Ctrl+Alt+V block) now replace the highlighted range with the literal system clipboard instead of duplicating the internal register beside the selection. Added `Modal.readsClipboard` so the runner reads the clipboard for normal *and* visual paste commands while pending commands (`r`, `f`/`t`, text objects, `g`) still consume the same letters as data. Replacement is one transaction (one undo step), and paste no longer publishes the removed bytes to the clipboard, so repeated pastes use the same copied text. Block paste now inserts the pasted text per selected row.
+- Changed/deleted: `src/editor/modal.zig` (visual `p`/`P` effects, `readsClipboard`, four tests), `src/editor/run.zig` (clipboard read via `readsClipboard`, block-paste insert, no clipboard write on paste, one undo/redo integration test), `AGENTS.md`, `EXTENDING.md`, `PROGRESS.md`. No files deleted, no dependencies or commands changed.
+- Verified: `zig build test -Dsystem-install=false` passes: 694/724 tests (30 environment/platform skips, 0 failures), including the new visual-paste, block-paste, `readsClipboard` and one-transaction undo/redo cases; installer and launcher checks pass. `zig build -Doptimize=fast -Dsystem-install=false` succeeds.
+- Verified: `python3 /tmp/nitro-visual-paste-evidence/offscreen-check.py zig-out/bin/nitro final-check` drives real offscreen SDL/Vulkan `run --no-session --no-ui-state --window 1000x800 --frames 160 --file … --script …` and passes seven rendered cases: forward `v…p`, reversed `P`, whole-line `V`, visual-block, undo, redo and repeated paste (clipboard filled through Explorer's Copy Absolute Path; Vim register seeded separately). The same script on the pre-fix `main` binary reproduced the report: `v4lp` produced `stalestale TARGET tail` instead of the copied path.
+- Notes/deviations: work isolated in `/tmp/nitro-visual-paste`, branch `fix/visual-clipboard-paste`, fast-forwarded onto `main` `88e08032` before final verification; merged into `main` and pushed. Visual paste ignores a count and leaves the caret at the start of the replaced range rather than vim's end-of-paste; drag-select + Ctrl+V already replaced correctly and is unchanged.
 
 ## 2026-10-30 — Indent C/C++ Vim open lines and enable line numbers by default
 - Phase: 6 — Goal: C/C++ Vim brace indentation and default source line numbers
