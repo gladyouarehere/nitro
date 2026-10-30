@@ -21,6 +21,15 @@ pub fn lineEnd(text: []const u8, cursor: usize) usize {
     return std.mem.indexOfScalarPos(u8, text, @min(cursor, text.len), '\n') orelse text.len;
 }
 
+/// Whitespace-only line: its own column is not indentation the user chose.
+pub fn blankLine(text: []const u8, cursor: usize) bool {
+    const start = prefix(text, cursor).start;
+    for (text[start..lineEnd(text, start)]) |ch| {
+        if (ch != ' ' and ch != '\t' and ch != '\r') return false;
+    }
+    return true;
+}
+
 fn suiteKeyword(word: []const u8) bool {
     for ([_][]const u8{ "def", "class", "if", "elif", "else", "for", "while", "try", "except", "finally", "with", "match", "case" }) |keyword| {
         if (std.mem.eql(u8, word, keyword)) return true;
@@ -31,6 +40,20 @@ fn suiteKeyword(word: []const u8) bool {
 pub fn columns(text: []const u8, cursor: usize) usize {
     const at = @min(cursor, text.len);
     const leading = prefix(text, at);
+    if (blankLine(text, at)) {
+        // Literal contents are data, not code structure: keep the line's own
+        // whitespace there. Otherwise an empty line continues the previous
+        // non-blank statement instead of copying its (often outer) column.
+        if (inLiteral(text, leading.start)) return leading.columns;
+        var start = leading.start;
+        while (start > 0) {
+            const end = start - 1;
+            const previous = if (std.mem.lastIndexOfScalar(u8, text[0..end], '\n')) |newline| newline + 1 else 0;
+            if (!blankLine(text, previous)) return columns(text, end);
+            start = previous;
+        }
+        return 0;
+    }
     // Enter anywhere in a line's prefix preserves its entire indentation.
     if (at <= leading.end) return leading.columns;
     var i: usize = 0;
@@ -293,4 +316,15 @@ test "Python logical statements ignore caret prefix, comments and literal colons
     try t.expectEqual(@as(usize, 4), columns("def f(\n    x: int,\n) -> int:", 100));
     try t.expectEqual(@as(usize, 0), columns("value = (\n    1,\n)", 100));
     try t.expectEqual(@as(usize, 4), columns("    x = '''hello:\n    world:", 100));
+}
+
+test "blank Python lines continue the previous statement" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 4), columns("if x:\n\n", 6));
+    try t.expectEqual(@as(usize, 4), columns("def f():\n    a = 1\n\n", 19));
+    try t.expectEqual(@as(usize, 4), columns("value = [\n\n", 10));
+    try t.expectEqual(@as(usize, 0), columns("\n", 0));
+    try t.expectEqual(@as(usize, 0), columns("x = 1\n", 6));
+    // Literal contents are data: a blank line inside one keeps its column.
+    try t.expectEqual(@as(usize, 0), columns("value = '''\n\n'''", 12));
 }

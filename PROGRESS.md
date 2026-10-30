@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Empty lines indent into their block (2026-10-31).** `o`/`O`/Enter on a blank C/C++
+  line continues the innermost enclosing block's first code line instead of the outer
+  column the empty line carries; Python and the other-language path continue the
+  previous non-blank statement. 701/731 tests pass (30 environment/platform skips).
 - **Terminal toggle is a floating tab; shell output starts below the divider (2026-10-31).**
   The reserved full-width `M-m toggle` row is gone: a compact `Terminal  M-m` tab hugs the
   terminal divider (or the status bar while collapsed) and toggles from a click. 733/763 tests
@@ -1436,6 +1440,32 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-10-31 — Blank lines continue their block when opened
+- Phase: user-reported bug fix (no roadmap item)
+- Did: pressing `o`/`O` (and Enter) on an empty C/C++ line now indents into the
+  enclosing block instead of copying that line's own — often outer — column. The
+  indent comes from the innermost unmatched `{`'s first code line (fallback: brace
+  prefix + one literal tab for an empty block), so tab- and space-indented files keep
+  their style, and continuation or `#endif` lines above the empty line cannot bias it.
+  Python and the generic other-language `o` path continue the previous non-blank
+  statement from an empty line; a Python suite colon still adds one level.
+- Changed/deleted: `src/editor/c_indent.zig` (blank-line block indent, shared brace
+  scanner, tests), `src/editor/python_indent.zig` (`blankLine`, blank-line `columns`,
+  tests), `src/editor/run.zig` (generic blank-line continuation plus C/Python/generic
+  tests), `AGENTS.md`, `PROGRESS.md`. No files deleted, dependencies added, or build
+  commands changed.
+- Verified: `zig build test --summary all`: 701/731 tests pass (30 environment/platform
+  skips), 22/22 build steps. `zig build -Dsystem-install=false` succeeds.
+- Verified: real scripted `run --frames 160 --file` smokes on /tmp fixtures. C: `o` on
+  the empty line inside `int main(void) {` inserts `\tint y = 7;`; `o` on the empty line
+  after an inner `}` inserts `\tint z = 3;`. Python: `o` on the empty line after
+  `    pass` inserts `\tvalue = 1`. Rust: `o` on an empty line inserts `\tlet y = 1;`.
+  A throwaway pre-fix unit repro produced `"\n"` where `"\n\t"` was expected.
+- Notes/deviations: the C rule intentionally ignores the empty line's own whitespace
+  (a blank line at the outer column still opens at the block's indent); a blank line
+  outside any block keeps its own whitespace. Window routing for the smokes used
+  pid-scoped `hyprctl` dispatch, not the global nitro rule.
 
 ## 2026-10-31 — Terminal toggle becomes a tab attached to the divider
 - Phase: user-requested polish (no roadmap item)

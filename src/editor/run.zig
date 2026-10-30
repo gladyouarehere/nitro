@@ -1493,7 +1493,10 @@ fn modalOpenText(text: []const u8, cursor: usize, above: bool, language: ?[]cons
         return c_indent.openText(text, modal_mod.lineEnd(text, cursor), above, out);
     }
     const p = python_indent.prefix(text, cursor);
-    const count = @min((p.columns + 3) / 4, out.len - 1);
+    // A blank line has no indentation of its own: continue the previous
+    // statement's level instead of the outer column it happens to carry.
+    const columns = if (python_indent.blankLine(text, cursor)) python_indent.columns(text, cursor) else p.columns;
+    const count = @min((columns + 3) / 4, out.len - 1);
     if (above) {
         @memset(out[0..count], '\t');
         out[count] = '\n';
@@ -16408,6 +16411,9 @@ test "Python normal-mode open below carries block indentation" {
     var out: [257]u8 = undefined;
     try testing.expectEqualStrings("\n\t", pythonOpenBelowText("if ready:", 9, &out));
     try testing.expectEqualStrings("\n\t\t", pythonOpenBelowText("    def run():\n", 14, &out));
+    // A blank line continues the suite or statement above it.
+    try testing.expectEqualStrings("\n\t", pythonOpenBelowText("if ready:\n\n", 10, &out));
+    try testing.expectEqualStrings("\n\t", pythonOpenBelowText("def f():\n    a = 1\n\n", 19, &out));
 }
 
 test "modal open below indents C and C++ blocks at any cursor column" {
@@ -16427,10 +16433,17 @@ test "modal open below indents C and C++ blocks at any cursor column" {
         try testing.expectEqualStrings("\n", modalOpenText("", 0, false, language, &.{}, &out));
         try testing.expectEqualStrings("\n", modalOpenText(text, 0, true, language, &.{}, &out));
         try testing.expectEqualStrings("\t\n", modalOpenText("\tif (ready) {", 1, true, language, &.{}, &out));
+        // A blank line continues its block, even when it carries the outer
+        // indentation instead of the block's.
+        try testing.expectEqualStrings("\n\t", modalOpenText("int main() {\n\n}\n", 13, false, language, &.{}, &out));
+        try testing.expectEqualStrings("\t\n", modalOpenText("int main() {\n\n}\n", 13, true, language, &.{}, &out));
+        try testing.expectEqualStrings("\n\t\t", modalOpenText("int main() {\n\tif (x) {\n\n\t}\n}", 23, false, language, &.{}, &out));
     }
-    // Other languages keep their existing open-line behavior.
+    // Other real lines keep their existing open-line behavior; a blank line
+    // continues the line above it.
     try testing.expectEqualStrings("\n", modalOpenText("a {", 0, false, null, &.{}, &out));
     try testing.expectEqualStrings("\n", modalOpenText("a {", 0, false, "markdown", &.{}, &out));
+    try testing.expectEqualStrings("\n\t", modalOpenText("  a\n\n", 4, false, "markdown", &.{}, &out));
     try testing.expectEqualStrings("\n\t", modalOpenText("if ready:", 0, false, "python", &.{}, &out));
     try testing.expectEqualStrings("\t\n", modalOpenText("\tif ready:", 1, true, "python", &.{}, &out));
     var tiny: [1]u8 = undefined;

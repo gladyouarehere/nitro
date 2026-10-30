@@ -338,12 +338,16 @@ Ctrl+Space request. When no LSP suggestion is visible, Tab accepts AI ghost text
 present and otherwise inserts a literal tab. `editor.settings.tab_width` sets its display width (1..16, default 4),
 and a language's `tab_width` overrides it. Python Enter and normal-mode `o` use
 logical statement structure, preserving the complete indentation even when the
-caret is inside its prefix; suite colons add one tab. Escape dismisses;
+caret is inside its prefix; suite colons add one tab, and an empty line continues
+the previous non-blank statement instead of its own column. Escape dismisses;
 Ctrl+F opens the non-modal find bar; typing highlights literal matches and
 shows the current/total count, Enter advances with wraparound, Up moves to the
 previous match, and Escape or Ctrl+F closes it while keeping the current match selected.
 C/C++ normal-mode `o` adds one tab after an unmatched opening brace, ignoring
-braces in comments and literals; opening the line and its indent is one undo step.
+braces in comments and literals; an empty line continues its enclosing block's
+first code line instead of the outer column the line happens to carry. Other
+languages' `o` on an empty line continues the previous statement's indentation.
+Opening the line and its indent is one undo step.
 Line numbers default to on. M-x `toggle line numbers` changes the document gutter
 (remembered in `ui.json`; `editor.settings.line_numbers` sets the default).
 Buffer tabs accept clicks in the gaps between them, the top padding, and 6px
@@ -539,7 +543,8 @@ and `rustfmt` for Rust. C/C++ uses literal tab indentation at the language/globa
 `tab_width`, overriding clang-format's `UseTab`, `IndentWidth`, and `TabWidth`
 while inheriting other project options. C/C++ Enter and Vim `o`/`O` preserve the
 exact existing prefix; an unmatched opening brace adds one tab, ignoring literals
-and comments. Python tooling is auto-provisioned on first Python open;
+and comments, and a blank line continues the enclosing block's indentation
+instead of its own column. Python tooling is auto-provisioned on first Python open;
 a missing or failing formatter never discards the buffer, and the original
 bytes are saved.
 
