@@ -1,67 +1,67 @@
 # nitro
 
 A Linux-first, GPU-owned, AI-native code editor. Zig + SDL3 on top of raw Vulkan
-(D3D12 on Windows) — every pixel, every text glyph and every animation is ours.
+(D3D12 on Windows). Every pixel, every glyph and every animation is ours.
 
 > **Status: pre-alpha.** This is the editor I built for myself. It works, I use it
-> daily, and every feature below has been exercised by hand — but there are no
+> daily, and every feature below has been exercised by hand, but there are no
 > releases, no stability promises, and no API or config compatibility yet.
 
 ## Why this exists
 
 Editors are slow, and the two dominant answers to that are both unsatisfying.
 
-Emacs is infinitely extensible and structurably fast, then gets in its own way:
-single-threaded, synchronous UI, redisplay that hasn't been rethought in decades,
-and a plugin ecosystem where the UI thread is a shared resource.
+Emacs is infinitely extensible and genuinely fast at its core, then gets in its
+own way: single-threaded, synchronous UI, a redisplay engine nobody has
+rethought in decades, and a plugin ecosystem where the UI thread is a shared
+resource.
 
-VS Code and Cursor are fast *enough* by hiding a browser and a DOM in a native
-window. That works until it doesn't: keystroke → IPC → extension host → DOM →
-composite, and the AI layer sits on top of that same indirection. Cursor's
+VS Code and Cursor are fast enough by hiding a browser and a DOM inside a native
+window. That works until it doesn't: keystroke, IPC, extension host, DOM,
+composite. The AI layer then sits on top of that same indirection. Cursor's
 streaming edits are impressive, but they are still text arriving one HTTP chunk
 at a time into a renderer that has to reflow.
 
-Nitro throws out the indirection instead of optimizing around it:
+Nitro removes the indirection instead of optimizing around it:
 
 - **The GPU is ours.** Raw Vulkan 1.3, zero descriptor sets (bindless by device
   address), one vertex buffer per frame from a per-frame arena.
-- **The buffer is a rope.** Persistent sum-tree snapshots make undo, multi-cursor,
-  and — the point — speculative AI edits O(1) staged branches of the buffer.
+- **The buffer is a rope.** Persistent sum-tree snapshots make undo, multi-cursor
+  and, the important one, speculative AI edits O(1) staged branches of the buffer.
 - **AI is in the edit model, not bolted on.** Tokens stream into the buffer with
-  typewriter inserts and collapsing deletions; agent edits land as per-hunk
-  accept/reject with no reflow and no cursor jump.
-- **Latency is a contract, not a slogan.** p99 input-to-photon < 5ms, measured
+  typewriter inserts and collapsing deletions. Agent edits land as per-hunk
+  accept or reject with no reflow and no cursor jump.
+- **Latency is a contract, not a slogan.** p99 input-to-photon under 5ms, measured
   in-app by a live overlay. No allocations and no blocking syscalls on the frame
-  path; all IO lives on workers behind lock-free rings.
+  path. All IO lives on workers behind lock-free rings.
 
 The result is a native editor that feels like a game engine, not like a web app
 in a trench coat.
 
 ## What it does today
 
-**Editing** — Vim-style modal editing (motions, operators, text objects, registers,
-visual/block, `:w`/`:q`), multi-cursor, selections, undo/redo, explicit-save crash
-safety via write-ahead journal, external-change adoption that never loses your
-undo history.
+**Editing.** Vim-style modal editing (motions, operators, text objects, registers,
+visual and block mode, `:w`/`:q`), multi-cursor, selections, undo and redo,
+explicit-save crash safety through a write-ahead journal, and external-change
+adoption that never loses your undo history.
 
-**Navigation** — fuzzy file picker (`M-q`), command palette (`M-x`), buffer picker
-(`M-w`), project-wide search (`M-c`), head/next occurrence (`M-[`/`M-]`), `ctags`
-index with LSP-independent definitions, 3D codebase graph (`nitro graph`).
+**Navigation.** Fuzzy file picker (`M-q`), command palette (`M-x`), buffer picker
+(`M-w`), project-wide search (`M-c`), previous and next occurrence (`M-[`/`M-]`),
+a `ctags` index for definitions without an LSP, and a 3D codebase graph
+(`nitro graph`).
 
-**Language intelligence** — hand-rolled LSP client: diagnostics, hover,
-completion, definitions, references, symbols. Ships with clangd, Pyright, gopls,
-ZLS, plus tree-sitter highlighting for C/C++, Python, Zig, Scheme, Clojure,
-Markdown and friends. Missing servers and grammars install themselves on first
-open.
+**Language intelligence.** Hand-rolled LSP client with diagnostics, hover,
+completion, definitions, references and document symbols, plus tree-sitter
+highlighting. Missing servers and grammars install themselves on first open.
 
-**AI** — a crash-isolated Zig sidecar speaks JSON-lines over stdio to OpenAI,
-Anthropic, OpenRouter, or a local llama.cpp server. Browser OAuth login, ghost-text
-completions, streamed edits with per-hunk review (`Alt+Up`/`Alt+Down`, `Alt+Enter`,
-`Alt+Backspace`), and a scrubable edit timeline. An extension host written in Lua,
-with no code loaded from project directories.
+**AI.** A crash-isolated Zig sidecar speaks JSON-lines over stdio to OpenAI,
+Anthropic, OpenRouter or a local llama.cpp server. Browser OAuth login, ghost-text
+completions, streamed edits with per-hunk review (`Alt+Up`/`Alt+Down`,
+`Alt+Enter`, `Alt+Backspace`) and a scrubable edit timeline. An extension host
+written in Lua, and it never loads code from the project you open.
 
-**Surfaces** — file tree, binary splits, nine workspaces, real PTY terminals
-(ConPTY on Windows), native Python notebook canvas with a live Jupyter kernel,
+**Surfaces.** File tree, binary splits, nine workspaces, real PTY terminals
+(ConPTY on Windows), a native Python notebook canvas with a live Jupyter kernel,
 Markdown preview, PDF viewing, HDR output on Wayland, and analytic outline text
 that stays crisp at any zoom.
 
@@ -69,36 +69,65 @@ that stays crisp at any zoom.
 
 | Path | Number |
 |---|---|
-| Typing, p99 input→submit | 0.82 ms after frame pacing |
-| C file with clangd + tree-sitter, frame p99 | 1.40 ms |
+| Typing, p99 input to submit | 0.82 ms after frame pacing |
+| C file with clangd and tree-sitter, frame p99 | 1.40 ms |
 | 154-byte multiline AI stream, frame p99 | 0.34 ms |
-| Idle CPU, blink settled | 1.2% of one core (no redraws at all) |
+| Idle CPU, blink settled | 1.2% of one core, no redraws at all |
+
+## Languages
+
+Files are matched by extension. A language gets its language server, its
+tree-sitter grammar, or both. When a grammar is unavailable the file stays
+editable as plain text and every server feature still works.
+
+| Language | Extensions | Language server | Highlighting |
+|---|---|---|---|
+| C | `.c` `.h` | clangd | built in |
+| C++ | `.C` `.H` `.cc` `.cpp` `.cxx` `.c++` `.hpp` `.hh` `.hxx` `.h++` `.cppm` `.ixx` `.ipp` `.tpp` `.inl` | clangd | built in |
+| Zig | `.zig` | ZLS | tree-sitter, compiled on first open |
+| Rust | `.rs` | rust-analyzer | tree-sitter |
+| Go | `.go` | gopls | plain text |
+| Python | `.py` `.pyi` `.ipynb` | Pyright | built in |
+| JavaScript, JSX | `.js` `.mjs` `.cjs` `.jsx` | typescript-language-server | tree-sitter |
+| TypeScript, TSX | `.ts` `.mts` `.cts` `.tsx` | typescript-language-server | plain text |
+| JSON, JSONC | `.json` `.jsonc` | vscode-json-language-server | plain text |
+| HTML | `.html` `.htm` | vscode-html-language-server | plain text |
+| CSS, SCSS, Less | `.css` `.scss` `.less` | vscode-css-language-server | plain text |
+| YAML | `.yml` `.yaml` | yaml-language-server | plain text |
+| Shell | `.sh` `.bash` | bash-language-server | tree-sitter |
+| Lua | `.lua` | lua-language-server | tree-sitter |
+| Markdown | `.md` `.markdown` | none, native preview | tree-sitter |
+| Scheme | `.scm` `.ss` `.sls` | none, Chez evaluator | built in |
+| Clojure, Babashka | `.bb` `.clj` `.cljs` `.cljc` | none, Babashka evaluator | built in |
+
+Any other language can be added from `~/.config/nitro/init.lua` with an extension
+list, a server argv and a tree-sitter grammar path. See `EXTENDING.md`.
 
 ## Building
 
-Requires Zig **0.17.0**. Linux needs X11/wayland client headers plus a Vulkan
-loader and driver at runtime; the SDL3, Lua, tree-sitter, MD4C and font sources
-are vendored and pinned.
+Requires Zig **0.17.0**. Linux needs X11 and Wayland client headers, plus a
+Vulkan loader and driver at runtime. The SDL3, Lua, tree-sitter, MD4C and font
+sources are vendored and pinned.
 
 ```sh
-# Arch / Fedora / Debian: installs toolchain deps and language tooling
+# Arch, Fedora or Debian: installs toolchain deps and language tooling
 ./install_arch_packages.sh     # or install_fedora_packages.sh, install_debian_packages.sh
 
-zig build                      # builds; native Linux also installs to /usr/local
+zig build                          # builds; native Linux also installs to /usr/local
 zig build -Dsystem-install=false   # local artifacts in zig-out/bin only
-zig build test                 # unit tests
-./zig-out/bin/nitro .          # open a directory
+zig build test                     # unit tests
+./zig-out/bin/nitro .              # open a directory
 ```
 
-Windows x64 (`build_windows.ps1` downloads the pinned Zig, verifies its SHA-256,
-and builds the editor plus the SDL3.dll it needs):
+Windows x64 uses `build_windows.ps1`, which downloads the pinned Zig, verifies
+its SHA-256, and builds the editor plus the `SDL3.dll` it needs:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_windows.ps1
 .\zig-out\bin\nitro.exe
 ```
 
-Deterministic, self-terminating runs are part of the workflow — they capture a
+Deterministic, self-terminating runs are part of the workflow. They capture a
 real frame, so claims are checkable:
 
 ```sh
@@ -108,29 +137,20 @@ real frame, so claims are checkable:
 
 ## Pre-alpha caveats
 
-- Linux is the target; Windows builds and is verified there, **macOS is not
-  implemented**.
+- Linux is the target. Windows builds and is verified there. macOS is not
+  implemented.
 - UI preferences and directory sessions may change format between commits.
   Nothing is guaranteed to survive an upgrade yet.
 - AI features need your own provider credentials (`nitro login openrouter`, or
   `--ai-provider`/`--ai-model`/`--ai-base-url` for a local server).
-- One maintainer. Issues may sit; patches are welcome and reviewed.
-- Extensions load only from `~/.config/nitro/` — never from the project you open.
+- One maintainer. Issues may sit. Patches are welcome and reviewed.
+- Extensions load only from `~/.config/nitro/`, never from the project you open.
 
-## How this was built
-
-AI-assisted implementation, human-directed design. The architecture, the settled
-decisions in `GOAL.md`, the performance contract and every acceptance check are
-mine; AI wrote a large share of the code against them. Every feature in this
-README has been run by hand, and `PROGRESS.md` keeps the receipts — including the
-assumptions that turned out wrong and the measurements that corrected them. If
-you want to judge the project, judge it by `zig build test` and the capture
-commands above.
-
-## Docs, license
+## Docs and license
 
 `GOAL.md` (vision, decisions, roadmap) · `PROGRESS.md` (measured work log) ·
 `EXTENDING.md` (settings, commands, keys, languages) · `vendor/VENDOR.md` (pinned
 dependencies).
 
-MIT — see `LICENSE`. Third-party components and their notices: `THIRD_PARTY.md`.
+MIT, see `LICENSE`. Third-party components and their notices are in
+`THIRD_PARTY.md`.
