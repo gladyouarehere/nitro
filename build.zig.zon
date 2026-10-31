@@ -8,6 +8,7 @@
         "build.zig",
         "build.zig.zon",
         "LICENSE",
+        "README.md",
         "THIRD_PARTY.md",
         "src",
         "sidecar",

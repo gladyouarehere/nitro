@@ -593,6 +593,21 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-10-31 — Public README
+- Phase: n/a — Goal: publication readiness
+- Did: wrote the first `README.md`: pre-alpha status up front, why the editor
+  exists (Emacs redisplay vs VS Code/Cursor's browser+DOM indirection), what it
+  does today, four measured performance numbers taken from existing logs, build
+  commands for all supported hosts, pre-alpha caveats, and a straight
+  AI-assistance disclosure pointing readers at `zig build test` and the capture
+  commands instead of asking them to take the claims on faith.
+- Changed/deleted: added `README.md`; modified `build.zig.zon` (README in `.paths`).
+- Verified: `zig build --list-steps` parses the manifest and build graph. Every
+  number and feature claim in the README was checked against `GOAL.md`/`PROGRESS.md`;
+  no new benchmarks were run.
+- Notes/deviations: still open before announcing — CI, and clearing the internal
+  notes at the repo root (`HANDOFF.md`, `BUGS`, `tasks.md`, `.tasks`).
+
 ## 2026-10-31 — MIT license and third-party notices
 - Phase: n/a — Goal: publication readiness
 - Did: chose MIT for the editor (permissive, no use restrictions) and made the
