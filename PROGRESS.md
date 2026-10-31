@@ -593,6 +593,23 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-10-31 — MIT license and third-party notices
+- Phase: n/a — Goal: publication readiness
+- Did: chose MIT for the editor (permissive, no use restrictions) and made the
+  declaration real: root `LICENSE`, SPDX id in the Zig package manifest, and a
+  complete third-party inventory including the three vendored trees that shipped
+  no license file (Lua, tree-sitter runtime, Vulkan-Headers).
+- Changed/deleted: added `LICENSE`, `THIRD_PARTY.md`, `vendor/lua54/LICENSE`,
+  `vendor/tree-sitter/LICENSE`, `vendor/Vulkan-Headers/LICENSE.md`; modified
+  `build.zig.zon` (`.license = "MIT"`, `LICENSE`/`THIRD_PARTY.md` in `.paths`).
+- Verified: `zig build --list-steps` parses the manifest and build graph (57s).
+  Every vendored license claim in `THIRD_PARTY.md` was read from the shipped
+  file, not assumed; Khronos headers are `Apache-2.0 OR MIT` and Nitro elects MIT,
+  Clojure grammar is CC0-1.0, all others MIT/zlib/OFL.
+- Notes/deviations: no source or behavior changed. `README.md` and CI are still
+  missing before a public announcement; `HANDOFF.md`, `BUGS`, `tasks.md`, `.tasks`
+  are internal working notes to resolve or drop at publish time.
+
 ## 2026-10-26 — ctags navigation on large real projects
 - Phase: 6 — Goal: ctags definition index (bug fix)
 - Did: `ctags -R` in `~/esp-idf` gave no navigation, for five reasons: (1) only `-n` numeric
