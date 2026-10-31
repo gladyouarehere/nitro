@@ -245,7 +245,7 @@ Markdown, and Rust use distro tree-sitter grammars and version-matched queries.
 The normal Arch/CachyOS provisioner installs the complete shipped language set:
 
 ```sh
-./install_arch_packages.sh
+./install_arch_dependencies.sh
 ```
 
 Missing grammar packages are non-fatal: the language server still runs and the

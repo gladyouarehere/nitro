@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# install_arch_packages.sh — provision an Arch / CachyOS machine to build and
+# install_arch_dependencies.sh — provision an Arch / CachyOS machine to build and
 # run nitro. Idempotent: safe to re-run.
 #
 # Package set is derived from what the build and the binary actually consume
@@ -32,14 +32,14 @@
 # installs the pinned one.
 #
 # Usage:
-#   ./install_arch_packages.sh              # editor + all language tooling
-#   ./install_arch_packages.sh --check      # report only, install nothing
-#   ./install_arch_packages.sh --with-zig   # also install pinned zig 0.17.0
-#   ./install_arch_packages.sh --with-ime   # also install fcitx5 (CJK/IME work)
-#   ./install_arch_packages.sh --with-lsp   # compatibility no-op; now the default
-#   ./install_arch_packages.sh --with-languages # compatibility no-op; now the default
-#   ./install_arch_packages.sh --no-driver  # skip GPU driver detection
-#   ./install_arch_packages.sh --yes        # non-interactive pacman
+#   ./install_arch_dependencies.sh              # editor + all language tooling
+#   ./install_arch_dependencies.sh --check      # report only, install nothing
+#   ./install_arch_dependencies.sh --with-zig   # also install pinned zig 0.17.0
+#   ./install_arch_dependencies.sh --with-ime   # also install fcitx5 (CJK/IME work)
+#   ./install_arch_dependencies.sh --with-lsp   # compatibility no-op; now the default
+#   ./install_arch_dependencies.sh --with-languages # compatibility no-op; now the default
+#   ./install_arch_dependencies.sh --no-driver  # skip GPU driver detection
+#   ./install_arch_dependencies.sh --yes        # non-interactive pacman
 
 set -euo pipefail
 

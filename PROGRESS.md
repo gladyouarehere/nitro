@@ -593,6 +593,20 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-10-31 — Installers say what they install
+- Phase: n/a — Goal: publication readiness
+- Did: renamed the three provisioning scripts from `install_<distro>_packages.sh`
+  to `install_<distro>_dependencies.sh`, since they install toolchain deps,
+  language servers, formatters and tooling rather than only distro packages.
+- Changed/deleted: `install_arch_dependencies.sh`, `install_fedora_dependencies.sh`,
+  `install_debian_dependencies.sh` (git mv); updated every reference in `AGENTS.md`,
+  `DEPENDENCIES.md`, `EXTENDING.md`, `HANDOFF.md` and `README.md`. Older
+  `PROGRESS.md` entries keep the old names, per the append-only rule.
+- Verified: `bash -n` on all three; `./install_arch_dependencies.sh --check`
+  correctly reports "pacman not found" on this Debian host;
+  `./install_debian_dependencies.sh --check` runs the full report.
+- Notes/deviations: no behavior changed, only paths and their help text.
+
 ## 2026-10-31 — Public README
 - Phase: n/a — Goal: publication readiness
 - Did: wrote the first `README.md`: pre-alpha status up front, why the editor

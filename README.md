@@ -7,6 +7,38 @@ A Linux-first, GPU-owned, AI-native code editor. Zig + SDL3 on top of raw Vulkan
 > daily, and every feature below has been exercised by hand, but there are no
 > releases, no stability promises, and no API or config compatibility yet.
 
+## Building
+
+Requires Zig **0.17.0**. Linux needs X11 and Wayland client headers, plus a
+Vulkan loader and driver at runtime. The SDL3, Lua, tree-sitter, MD4C and font
+sources are vendored and pinned.
+
+```sh
+# Arch, Fedora or Debian: installs toolchain deps and language tooling
+./install_arch_dependencies.sh     # or install_fedora_dependencies.sh, install_debian_dependencies.sh
+
+zig build                          # builds; native Linux also installs to /usr/local
+zig build -Dsystem-install=false   # local artifacts in zig-out/bin only
+zig build test                     # unit tests
+./zig-out/bin/nitro .              # open a directory
+```
+
+Windows x64 uses `build_windows.ps1`, which downloads the pinned Zig, verifies
+its SHA-256, and builds the editor plus the `SDL3.dll` it needs:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_windows.ps1
+.\zig-out\bin\nitro.exe
+```
+
+Deterministic, self-terminating runs are part of the workflow. They capture a
+real frame, so claims are checkable:
+
+```sh
+./zig-out/bin/nitro run --frames 300 --type "hello" --capture out.png
+./zig-out/bin/nitro run --frames 1600 --file foo.c --edit "…" --edit-all --edit-decisions ar
+```
+
 ## Why this exists
 
 Editors are slow, and the two dominant answers to that are both unsatisfying.
@@ -102,38 +134,6 @@ editable as plain text and every server feature still works.
 
 Any other language can be added from `~/.config/nitro/init.lua` with an extension
 list, a server argv and a tree-sitter grammar path. See `EXTENDING.md`.
-
-## Building
-
-Requires Zig **0.17.0**. Linux needs X11 and Wayland client headers, plus a
-Vulkan loader and driver at runtime. The SDL3, Lua, tree-sitter, MD4C and font
-sources are vendored and pinned.
-
-```sh
-# Arch, Fedora or Debian: installs toolchain deps and language tooling
-./install_arch_packages.sh     # or install_fedora_packages.sh, install_debian_packages.sh
-
-zig build                          # builds; native Linux also installs to /usr/local
-zig build -Dsystem-install=false   # local artifacts in zig-out/bin only
-zig build test                     # unit tests
-./zig-out/bin/nitro .              # open a directory
-```
-
-Windows x64 uses `build_windows.ps1`, which downloads the pinned Zig, verifies
-its SHA-256, and builds the editor plus the `SDL3.dll` it needs:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\build_windows.ps1
-.\zig-out\bin\nitro.exe
-```
-
-Deterministic, self-terminating runs are part of the workflow. They capture a
-real frame, so claims are checkable:
-
-```sh
-./zig-out/bin/nitro run --frames 300 --type "hello" --capture out.png
-./zig-out/bin/nitro run --frames 1600 --file foo.c --edit "…" --edit-all --edit-decisions ar
-```
 
 ## Pre-alpha caveats
 

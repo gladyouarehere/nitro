@@ -61,21 +61,21 @@ every layer owned by us. Full context: **GOAL.md** (what to build, why, decision
 Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without installing):
 
 ```sh
-./install_arch_packages.sh              # editor, every shipped language tool, and auto-detected GPU ICD
-./install_arch_packages.sh --check      # report prerequisite state only
-./install_arch_packages.sh --with-zig   # also install pinned zig 0.17.0 (sha256-verified tarball)
-./install_arch_packages.sh --with-ime   # also install fcitx5, for IME/CJK verification (risk #9)
+./install_arch_dependencies.sh              # editor, every shipped language tool, and auto-detected GPU ICD
+./install_arch_dependencies.sh --check      # report prerequisite state only
+./install_arch_dependencies.sh --with-zig   # also install pinned zig 0.17.0 (sha256-verified tarball)
+./install_arch_dependencies.sh --with-ime   # also install fcitx5, for IME/CJK verification (risk #9)
 # --with-lsp and --with-languages remain accepted as compatibility no-ops
 ```
 
 Provision Fedora x86_64 using the existing Zig 0.17.0 on PATH:
 
 ```sh
-./install_fedora_packages.sh           # DNF packages + all managed language tooling; never installs Zig
-./install_fedora_packages.sh --check   # report only; no installs or downloads
-./install_fedora_packages.sh --yes     # accept DNF's install prompt
-./install_fedora_packages.sh --with-ime # also install fcitx5 and GTK/Qt integrations
-./install_fedora_packages.sh --no-driver # retain the existing Vulkan driver packages
+./install_fedora_dependencies.sh           # DNF packages + all managed language tooling; never installs Zig
+./install_fedora_dependencies.sh --check   # report only; no installs or downloads
+./install_fedora_dependencies.sh --yes     # accept DNF's install prompt
+./install_fedora_dependencies.sh --with-ime # also install fcitx5 and GTK/Qt integrations
+./install_fedora_dependencies.sh --no-driver # retain the existing Vulkan driver packages
 ```
 
 Run the Fedora script as your normal user; only the DNF step uses sudo.
@@ -88,11 +88,11 @@ XDG data directory alongside a checksum-verified Lua server and Markdown grammar
 Provision Debian x86_64 using the existing Zig 0.17.0 on PATH:
 
 ```sh
-./install_debian_packages.sh           # APT packages + all managed language tooling; never installs Zig
-./install_debian_packages.sh --check   # report only; no installs or downloads
-./install_debian_packages.sh --yes     # accept APT's install prompt
-./install_debian_packages.sh --with-ime # also install fcitx5 and GTK/Qt integrations
-./install_debian_packages.sh --no-driver # retain the existing Vulkan driver packages
+./install_debian_dependencies.sh           # APT packages + all managed language tooling; never installs Zig
+./install_debian_dependencies.sh --check   # report only; no installs or downloads
+./install_debian_dependencies.sh --yes     # accept APT's install prompt
+./install_debian_dependencies.sh --with-ime # also install fcitx5 and GTK/Qt integrations
+./install_debian_dependencies.sh --no-driver # retain the existing Vulkan driver packages
 ```
 
 Run the Debian script as your normal user; only the APT step uses sudo.
@@ -386,8 +386,8 @@ the current symbol's definition, and Shift+F12 / `lsp find references` opens all
 local-file references in the fuzzy picker. M-s / `lsp list symbols` asks the server for
 the open document's symbols (textDocument/documentSymbol; hierarchical results are flattened
 with their container) and lists them in the fuzzy picker with kind, container and line;
-Enter jumps to the symbol's name and centers it. `./install_arch_packages.sh` and
-`./install_fedora_packages.sh` provide fresh-machine setup for their respective
+Enter jumps to the symbol's name and centers it. `./install_arch_dependencies.sh` and
+`./install_fedora_dependencies.sh` provide fresh-machine setup for their respective
 distributions, including shipped servers, formatters, grammars, and evaluator runtimes.
 Zig highlighting uses tree-sitter-zig, which no distribution packages: on Linux the first
 `.zig` open runs the embedded `src/editor/zig_grammar_install.sh` on a worker (pinned release,
@@ -847,9 +847,9 @@ nitro/
 ├── GOAL.md            # spec + roadmap
 ├── PROGRESS.md        # work log
 ├── DEPENDENCIES.md    # measured host deps + linker recipe
-├── install_arch_packages.sh  # provision an Arch host (pacman deps + pinned zig)
-├── install_fedora_packages.sh # provision Fedora (DNF deps + managed tools; existing Zig)
-├── install_debian_packages.sh # provision Debian (APT deps + managed tools; existing Zig)
+├── install_arch_dependencies.sh # provision an Arch host (pacman deps + pinned zig)
+├── install_fedora_dependencies.sh # provision Fedora (DNF deps + managed tools; existing Zig)
+├── install_debian_dependencies.sh # provision Debian (APT deps + managed tools; existing Zig)
 ├── build_windows.ps1  # checksum-verified Zig bootstrap + dependency-free Windows build
 ├── tools/             # install-system.sh, nitro-launcher.sh, installer/lifecycle tests, nitro.desktop; visual/language verification tools; debian/ and fedora/ provisioning helpers
 ├── examples/          # experiment_lab.ipynb: native data inspection and persistent experimental comparisons

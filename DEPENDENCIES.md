@@ -75,7 +75,7 @@ The official Linux x86_64 archive is
 `https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz`, with
 SHA-256 `1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026`
 (from the official [download index](https://ziglang.org/download/index.json)).
-`install_arch_packages.sh --with-zig` verifies that digest before extraction.
+`install_arch_dependencies.sh --with-zig` verifies that digest before extraction.
 
 Zig 0.17 translates C headers through explicit `build.zig` steps, importing the
 generated modules instead of `@cImport`. Installation uses maker-resolved lazy
@@ -149,7 +149,7 @@ is installed with the complete language tool set but is not consumed by Python.
 
 ## Shipped language tooling
 
-Fedora x86_64 uses `./install_fedora_packages.sh` with the existing Zig 0.17.0
+Fedora x86_64 uses `./install_fedora_dependencies.sh` with the existing Zig 0.17.0
 on PATH. It installs development headers for X11, Wayland, XKB, and D-Bus;
 udev, io_uring, and EGL/GLES headers required by the vendored SDL build;
 the Vulkan loader, Mesa drivers, validation layers and tools; DejaVu fonts;
@@ -174,7 +174,7 @@ repository is enabled. For proprietary NVIDIA drivers, follow
 [RPM Fusion's NVIDIA setup](https://rpmfusion.org/Howto/NVIDIA); the provisioner
 preserves existing driver installations and otherwise installs Mesa/NVK.
 
-`./install_arch_packages.sh` installs language support as part of its default
+`./install_arch_dependencies.sh` installs language support as part of its default
 contract, rather than behind opt-in flags. Distro packages provide `clangd` and
 `clang-format`, Ruff and Black, `rust-analyzer` and `rustfmt`, `gopls`,
 `lua-language-server`, ShellCheck, Node/npm, and the dynamic tree-sitter grammar
@@ -250,20 +250,20 @@ package-manager coupling for these compiled dependencies.
 
 ## Resolution commands
 
-`./install_arch_packages.sh` is the executable form of this document — it
+`./install_arch_dependencies.sh` is the executable form of this document — it
 installs the measured package set, auto-detects the GPU's Vulkan ICD from
 display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
 `--check` reports without installing.
 
 ```sh
-./install_arch_packages.sh              # editor + all shipped language tooling + GPU ICD
-./install_arch_packages.sh --check      # report only
-./install_arch_packages.sh --with-zig   # + pinned, sha256-verified zig 0.17.0
-./install_arch_packages.sh --with-ime   # + fcitx5 (risk #9 IME verification)
-./install_fedora_packages.sh           # Fedora packages + all language tools; existing Zig
-./install_fedora_packages.sh --check   # report only; no installs or downloads
-./install_fedora_packages.sh --yes     # accept DNF's package prompt
-./install_fedora_packages.sh --with-ime # + Fedora fcitx5 integrations
+./install_arch_dependencies.sh              # editor + all shipped language tooling + GPU ICD
+./install_arch_dependencies.sh --check      # report only
+./install_arch_dependencies.sh --with-zig   # + pinned, sha256-verified zig 0.17.0
+./install_arch_dependencies.sh --with-ime   # + fcitx5 (risk #9 IME verification)
+./install_fedora_dependencies.sh           # Fedora packages + all language tools; existing Zig
+./install_fedora_dependencies.sh --check   # report only; no installs or downloads
+./install_fedora_dependencies.sh --yes     # accept DNF's package prompt
+./install_fedora_dependencies.sh --with-ime # + Fedora fcitx5 integrations
 ```
 
 Package set and the reason each one is needed:

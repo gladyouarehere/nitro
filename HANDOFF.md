@@ -59,7 +59,7 @@ deleted once superseded.
   .spv blobs; regen command in AGENTS.md).
 
 ## Residual verifications (host gaps — install, then rerun)
-1. `./install_arch_packages.sh --with-ime` → enable an IME in the session → type CJK into nitro →
+1. `./install_arch_dependencies.sh --with-ime` → enable an IME in the session → type CJK into nitro →
    watch SDL_EVENT_TEXT_EDITING composition + commit (risk #9). Plumbing is in; a live daemon is
    needed. `fcitx5` 5.1.21 is installed but no daemon has been configured/run.
 2. ~~Fault-inject device loss (RenderDoc / driver reset) to exercise the recreate path (risk #5).~~
@@ -73,7 +73,7 @@ Closed: ~~validation layers~~ **DONE (2026-09-04)**: `vulkan-validation-layers`
 0 errors, 0 warnings.
 
 ## New machine? Run this first
-`./install_arch_packages.sh --with-zig` provisions an Arch/CachyOS host: measured pacman set, GPU ICD
+`./install_arch_dependencies.sh --with-zig` provisions an Arch/CachyOS host: measured pacman set, GPU ICD
 auto-detected from sysfs PCI display-class vendor IDs, plus the SHA-256-pinned zig 0.16.0 tarball
 (zig is not an Arch package here). `--check` reports without installing. Per-package rationale lives
 in DEPENDENCIES.md → "Resolution commands". Note `ttf-dejavu` is a hard runtime dependency:

@@ -35,7 +35,7 @@ readonly -a PKGS_IME=(fcitx5 fcitx5-configtool fcitx5-gtk fcitx5-qt)
 
 usage() {
   cat <<'EOF'
-Usage: ./install_fedora_packages.sh [OPTIONS]
+Usage: ./install_fedora_dependencies.sh [OPTIONS]
   --check           Report prerequisites without installing or downloading
   --yes, -y         Accept DNF's package installation prompt
   --with-ime        Also install fcitx5 and its GTK/Qt integrations

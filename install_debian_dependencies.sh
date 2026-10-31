@@ -27,7 +27,7 @@ readonly -a PKGS_IME=(fcitx5 fcitx5-config-qt fcitx5-frontend-gtk3 fcitx5-fronte
 
 usage() {
   cat <<'EOF'
-Usage: ./install_debian_packages.sh [OPTIONS]
+Usage: ./install_debian_dependencies.sh [OPTIONS]
   --check           Report prerequisites without installing or downloading
   --yes, -y         Accept APT's package installation prompt
   --with-ime        Also install fcitx5 and its GTK/Qt integrations
