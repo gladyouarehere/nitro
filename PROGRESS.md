@@ -1441,6 +1441,29 @@
 
 ## Log
 
+## 2026-10-31 — Debian provisioning script
+- Phase: host setup (no roadmap item)
+- Did: added `install_debian_packages.sh`, mirroring the Fedora provisioner with
+  APT package names, Debian's Mesa/NVIDIA Vulkan handling, all managed language
+  tooling, and the same verification probes. Added
+  `tools/debian/install-language-support.sh`, which compiles checksum-pinned
+  upstream bash/javascript/lua/rust/markdown grammars into the managed
+  tree-sitter directory and installs the pinned Lua language server, since
+  Debian packages no reusable grammar libraries. Debian 13 lacks `ruff`, so the
+  script relies on the editor's first-Python-open provisioning and packaged
+  `black`.
+- Changed/deleted: `install_debian_packages.sh`, `tools/debian/install-language-support.sh`,
+  `AGENTS.md` (commands and repo layout), `PROGRESS.md`. Nothing deleted.
+- Verified: `bash -n` and `shellcheck` clean on both scripts.
+  `XDG_DATA_HOME=/tmp/nitro-debian-test tools/debian/install-language-support.sh`
+  downloaded and built all five grammars; `nm -D` shows each exported
+  `tree_sitter_<name>` symbol; its `--check` reports every managed item present.
+  `./install_debian_packages.sh --check` on this Debian 13 host reports packages,
+  Zig 0.17.0, and prerequisites without installing anything (exit 1 only because
+  packages are genuinely not installed on this host).
+- Notes/deviations: did not run the installer's privileged APT path against this
+  host; only `--check` and the fully exercised language helper were run.
+
 ## 2026-10-31 — Blank lines continue their block when opened
 - Phase: user-reported bug fix (no roadmap item)
 - Did: pressing `o`/`O` (and Enter) on an empty C/C++ line now indents into the

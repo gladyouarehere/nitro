@@ -85,6 +85,24 @@ use the [RPM Fusion NVIDIA instructions](https://rpmfusion.org/Howto/NVIDIA)
 when needed. Fedora's packaged grammar sources are compiled into the user's
 XDG data directory alongside a checksum-verified Lua server and Markdown grammar.
 
+Provision Debian x86_64 using the existing Zig 0.17.0 on PATH:
+
+```sh
+./install_debian_packages.sh           # APT packages + all managed language tooling; never installs Zig
+./install_debian_packages.sh --check   # report only; no installs or downloads
+./install_debian_packages.sh --yes     # accept APT's install prompt
+./install_debian_packages.sh --with-ime # also install fcitx5 and GTK/Qt integrations
+./install_debian_packages.sh --no-driver # retain the existing Vulkan driver packages
+```
+
+Run the Debian script as your normal user; only the APT step uses sudo.
+It includes Mesa Vulkan drivers and retains an existing proprietary NVIDIA
+installation. Debian packages no reusable grammar libraries, so pinned
+upstream parser sources are compiled into the user's XDG data directory
+alongside a checksum-verified Lua server. Debian does not package `ruff`; the
+editor provisions it (and Pyright) on the first Python open, and formatting
+falls back to the packaged `black`.
+
 ```sh
 zig build                        # local editor + sidecar; native Linux also installs to /usr/local (sudo if needed)
 zig build -Doptimize=fast # release; same native Linux system installation
@@ -831,8 +849,9 @@ nitro/
 ├── DEPENDENCIES.md    # measured host deps + linker recipe
 ├── install_arch_packages.sh  # provision an Arch host (pacman deps + pinned zig)
 ├── install_fedora_packages.sh # provision Fedora (DNF deps + managed tools; existing Zig)
+├── install_debian_packages.sh # provision Debian (APT deps + managed tools; existing Zig)
 ├── build_windows.ps1  # checksum-verified Zig bootstrap + dependency-free Windows build
-├── tools/             # install-system.sh, nitro-launcher.sh, installer/lifecycle tests, nitro.desktop; visual/language verification tools
+├── tools/             # install-system.sh, nitro-launcher.sh, installer/lifecycle tests, nitro.desktop; visual/language verification tools; debian/ and fedora/ provisioning helpers
 ├── examples/          # experiment_lab.ipynb: native data inspection and persistent experimental comparisons
 ├── vendor/            # hash-pinned: Vulkan-Headers, SDL3 Windows devel/runtime, stb, Lua, tree-sitter + grammars
 ├── src/
