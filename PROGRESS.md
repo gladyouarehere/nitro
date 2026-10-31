@@ -1487,6 +1487,31 @@
 
 ## Log
 
+## 2026-10-31 — Debian ReleaseFast build fix (dbus headers, host glibc pin)
+- Phase: n/a — Goal: host build portability
+- Did: `zig build -Doptimize=ReleaseFast` on Debian 13 failed with 35
+  `dbus/dbus-arch-deps.h: file not found` errors from SDL3's vendored D-Bus
+  sources because `build.zig` only added Arch's `/usr/lib/dbus-1.0/include` and
+  Fedora's `/usr/lib64/dbus-1.0/include`; Debian/Ubuntu keep that arch-dependent
+  header in a multiarch directory. The build now also adds every existing
+  `/usr/lib/*linux-gnu*/dbus-1.0/include` (Zig 0.17 `std.Io.Dir` iteration).
+  The default target's glibc pin now follows the build host's detected glibc
+  instead of a hardcoded 2.43: a 2.43 target produced binaries requiring
+  `GLIBC_2.43` from host libm, which Debian 13 (glibc 2.41) cannot load.
+  Explicit `-Dtarget` still wins.
+- Changed/deleted: `build.zig`, `DEPENDENCIES.md`, `PROGRESS.md`. Nothing deleted.
+- Verified: `zig build -Doptimize=ReleaseFast -Dsystem-install=false` — succeeds
+  (was 35 errors). `./zig-out/bin/nitro version` prints `nitro 0.0.0` (the
+  pre-fix binary died with `libm.so.6: version 'GLIBC_2.43' not found`);
+  `readelf --version-info zig-out/bin/nitro` tops out at `GLIBC_2.38` and
+  `ldd` lists only libc + libm. A 60-frame scripted run at 1280x800
+  (`--capture /tmp/nitro-buildfix.png`) selected the Wayland SDL driver,
+  accepted a Vulkan device, rendered, and wrote a valid 1280x800 PNG.
+- Notes/deviations: this host has no `hyprctl`, so the smoke window opened on
+  the current workspace rather than routed workspace 10. A default-prefix
+  `ReleaseFast` build still runs the sudo system-install step; the compile fix
+  is independent of it.
+
 ## 2026-10-31 — Debian provisioning script
 - Phase: host setup (no roadmap item)
 - Did: added `install_debian_packages.sh`, mirroring the Fedora provisioner with

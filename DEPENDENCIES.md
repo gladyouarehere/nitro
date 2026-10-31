@@ -268,9 +268,11 @@ display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
 
 Package set and the reason each one is needed:
 
-Editor build requirements: **zig 0.17.0** and the X11
+Editor build requirements: **zig 0.17.0**, the X11
 header packages (`libx11`, `libxext`, `libxcursor`, `libxi`, `libxfixes`,
-`libxrandr`, `libxss`). SDL3, Lua, tree-sitter and stb sources are vendored and
+`libxrandr`, `libxss`), and dbus headers (`libdbus-1-dev` on Debian/Ubuntu,
+`dbus-devel` on Fedora, the `dbus` package on Arch; only its headers are used,
+`libdbus-1.so.3` stays dlopened). SDL3, Lua, tree-sitter and stb sources are vendored and
 compiled from `vendor/`. The full provisioner also installs Clang and Make to
 build its pinned Chez runtime.
 
@@ -303,10 +305,14 @@ Native `linkLibC` fails on this host: Zig 0.16.0's self-hosted ELF linker dies o
 VERIFIED workaround: cross-target `-target x86_64-linux-gnu.6.1` so Zig substitutes its own glibc
 stubs (the warning "providing instead 2.43.0" is expected) — a test binary linking real
 `libSDL3.so.0` + `libvulkan` built exit 0 and ran successfully (transcript).
-RESOLVED (2026-09-04): build.zig pins the default target to glibc 2.43
+RESOLVED (2026-09-04): build.zig pins the default target's glibc
 (`std.Target.Query.glibc_version`) so Zig substitutes its bundled glibc for
 host crt files; `-Dtarget` override still wins. The editor links SDL3 +
 Vulkan + stb and runs (see PROGRESS.md 2026-09-04 platform entry).
+REVISED (2026-10-31): the pin follows the build host's detected glibc version
+instead of a hardcoded 2.43 — a 2.43 target produced binaries requiring
+`GLIBC_2.43` from host libm, unrunnable on Debian 13's glibc 2.41 (see
+PROGRESS.md).
 
 **Historical host ABI note (2026-09-09, Zig 0.16.0):** this machine has glibc 2.44 while
 Zig 0.16.0's bundled target stubs stop at glibc 2.43. `build.zig` therefore

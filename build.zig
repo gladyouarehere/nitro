@@ -24,17 +24,22 @@ const lua_core_sources = [_][]const u8{
 };
 
 pub fn build(b: *std.Build) void {
-    // Linux pins glibc 2.43 so Zig substitutes its bundled glibc for this
-    // host's GCC-16 crt files. Windows uses Zig's bundled MinGW import
-    // libraries, so a native build needs neither Visual Studio nor a Windows
-    // SDK installation. Explicit -Dtarget/-Dcpu options still win.
+    // Linux pins the host's own glibc so Zig substitutes its bundled glibc for
+    // the host's GCC-16 crt files without requiring symbols the host lacks.
+    // Windows uses Zig's bundled MinGW import libraries, so a native build
+    // needs neither Visual Studio nor a Windows SDK installation. Explicit
+    // -Dtarget/-Dcpu options still win.
+    const host = b.graph.host.result;
     const default_target: std.Target.Query = if (builtin.os.tag == .windows)
         .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu }
     else
         .{
             .os_tag = .linux,
             .abi = .gnu,
-            .glibc_version = .{ .major = 2, .minor = 43, .patch = 0 },
+            .glibc_version = if (builtin.os.tag == .linux and host.abi == .gnu and host.os.version_range.linux.glibc.major >= 2)
+                host.os.version_range.linux.glibc
+            else
+                std.SemanticVersion{ .major = 2, .minor = 43, .patch = 0 },
         };
     const target = b.standardTargetOptions(.{ .default_target = default_target });
     const optimize = b.standardOptimizeOption(.{});
@@ -151,8 +156,22 @@ fn coreModule(
         mod.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
         mod.addSystemIncludePath(.{ .cwd_relative = "/usr/include" });
         mod.addSystemIncludePath(.{ .cwd_relative = "/usr/include/dbus-1.0" });
-        mod.addSystemIncludePath(.{ .cwd_relative = "/usr/lib/dbus-1.0/include" });
-        mod.addSystemIncludePath(.{ .cwd_relative = "/usr/lib64/dbus-1.0/include" });
+        // dbus keeps its arch-dependent header beside that architecture's
+        // libraries: /usr/lib on Arch, /usr/lib64 on Fedora, and a multiarch
+        // directory such as /usr/lib/x86_64-linux-gnu on Debian/Ubuntu.
+        for ([_][]const u8{ "/usr/lib/dbus-1.0/include", "/usr/lib64/dbus-1.0/include" }) |dir|
+            mod.addSystemIncludePath(.{ .cwd_relative = dir });
+        const io = b.graph.io;
+        if (std.Io.Dir.openDirAbsolute(io, "/usr/lib", .{ .iterate = true })) |lib| {
+            defer lib.close(io);
+            var it = lib.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind != .directory or std.mem.indexOf(u8, entry.name, "linux-gnu") == null) continue;
+                const dbus = std.fmt.allocPrint(b.allocator, "/usr/lib/{s}/dbus-1.0/include", .{entry.name}) catch continue;
+                std.Io.Dir.accessAbsolute(io, dbus, .{}) catch continue;
+                mod.addSystemIncludePath(.{ .cwd_relative = dbus });
+            }
+        } else |_| {}
         mod.addIncludePath(b.path("vendor/Vulkan-Headers/include"));
     }
 
