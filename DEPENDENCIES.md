@@ -152,51 +152,52 @@ incidental and not consumed. Python support uses the pinned
 `src/extensions/python/highlights.scm`; the Arch `tree-sitter-python` package
 is installed with the complete language tool set but is not consumed by Python.
 
-## Shipped language tooling
+## Language tooling (installed on first use)
 
-Fedora x86_64 uses `./install_fedora_dependencies.sh` with the existing Zig 0.17.0
-on PATH. It installs development headers for X11, Wayland, XKB, and D-Bus;
-udev, io_uring, and EGL/GLES headers required by the vendored SDL build;
-the Vulkan loader, Mesa drivers, validation layers and tools; DejaVu fonts;
-Poppler utilities; and the Fedora server/formatter packages. Node and npm are
-requested by executable file provides, so DNF chooses the distribution's
-default versioned Node packages. `clang-tools-extra` supplies clangd;
-`black`, `ShellCheck`, `gopls`, `rustfmt`, and `rust-analyzer` use Fedora's names.
-The script also installs ctags, file, xdg-utils, and the SSH client.
+The distro provisioners install only the generic prerequisites for managed
+language support: a C compiler and make (grammar and Chez builds), curl with
+tar/xz (pinned archives), Node/npm (the language-server bundle), and ctags
+(tags navigation). They never download servers, grammars, toolchains, or
+evaluator runtimes. Fedora keeps its default versioned Node/npm file provides;
+Debian and Arch use their packaged Node/npm. For proprietary NVIDIA drivers,
+follow [RPM Fusion's NVIDIA setup](https://rpmfusion.org/Howto/NVIDIA) on
+Fedora; each provisioner preserves existing driver installations.
 
-Fedora's `rust-tree-sitter-{bash,javascript,lua,rust}-devel` RPMs contain C
-parser sources and matching highlight queries, rather than shared grammars.
-`tools/fedora/install-language-support.sh` compiles those into
-`${XDG_DATA_HOME:-~/.local/share}/nitro/tree-sitter/`, which the shipped language
-catalog checks before the Arch system paths. Version markers rebuild a grammar
-when its source RPM changes. The helper adds upstream Markdown grammar 0.5.3
-(SHA-256 `22e40c51810e64c6bf073f0147f3abc167473206789e6dcbed4ba198ff3ca119`)
-and Lua language server 3.19.1
-(SHA-256 `e9235d2d72ef55bc41cf8c99cda2ed64777682024b4bb81f5dea425060c5cbb8`).
-Both archives were downloaded and verified on 2026-10-05. The existing managed
-npm/ZLS and Babashka/Chez installers are shared with Arch. No third-party RPM
-repository is enabled. For proprietary NVIDIA drivers, follow
-[RPM Fusion's NVIDIA setup](https://rpmfusion.org/Howto/NVIDIA); the provisioner
-preserves existing driver installations and otherwise installs Mesa/NVK.
+Opening the first file of a language runs
+`src/editor/language_support_install.sh --check LANG` on a worker. A missing,
+automatically installable result opens the centered **Yes / No / Never** prompt;
+**Yes** runs `--install LANG`, **No** skips this session, and **Never** appends
+the language to `${XDG_DATA_HOME:-~/.local/share}/nitro/language-support/declined`.
+`M-x install language support` installs the current file's language, or opens a
+language picker when no typed file is open. Scripted `--frames` runs never show
+the automatic prompt.
 
-`./install_arch_dependencies.sh` installs language support as part of its default
-contract, rather than behind opt-in flags. Distro packages provide `clangd` and
-`clang-format`, Ruff and Black, `rust-analyzer` and `rustfmt`, `gopls`,
-`lua-language-server`, ShellCheck, Node/npm, and the dynamic tree-sitter grammar
-packages used by the shipped language table. The pinned npm lock installs
-Pyright, TypeScript/JavaScript, JSON, HTML, CSS, YAML, and Bash servers under
-`~/.local/share/nitro/lsp`.
-ZLS 0.17.0 is installed there from the official Linux x86_64 release archive
-(SHA-256 `dfa4514e1868803fdf2ae56832c88b9d400094d70ea6bb136b57bcc91af10258`)
-to match the pinned Zig 0.17.0 toolchain.
+Managed paths and pins (all under `${XDG_DATA_HOME:-~/.local/share}/nitro`):
 
-Babashka 1.13.220 is installed from its official static release archive
-(SHA-256 `eb3edd128276f0b6fbdefcb18dc7d42652a95ea409a81b34f08e36b8ac3cbc3c`).
-Chez Scheme 10.4.1 is built from its official source release with X11/curses
-disabled (SHA-256
-`2e74952db7bc177f0c3602e2217a341ba677d733eec4cd7726418c3a4e1ef308`).
-Both live under `~/.local/share/nitro/languages`; evaluator clients and raw REPL
-tabs resolve this managed location before `PATH`.
+- `lsp/`: npm-installed Pyright 1.1.413, TypeScript/JavaScript 5.9.3 +
+  typescript-language-server 6.0.0, vscode-langservers-extracted 4.10.0,
+  yaml-language-server 1.24.0, bash-language-server 5.6.0, plus ZLS 0.17.0
+  (SHA-256 `dfa4514e1868803fdf2ae56832c88b9d400094d70ea6bb136b57bcc91af10258`)
+  and lua-language-server 3.19.1
+  (SHA-256 `e9235d2d72ef55bc41cf8c99cda2ed64777682024b4bb81f5dea425060c5cbb8`).
+- `tree-sitter/`: version-marked managed grammars for Bash 0.25.1, JavaScript
+  0.25.0, Lua 0.5.0, Rust 0.24.2, Markdown 0.5.3, and Zig 1.1.2. System grammar
+  packages are still accepted when their library and query files exist.
+- `languages/`: Babashka 1.13.220
+  (SHA-256 `eb3edd128276f0b6fbdefcb18dc7d42652a95ea409a81b34f08e36b8ac3cbc3c`)
+  and Chez Scheme 10.4.1 built from source with X11/curses disabled
+  (SHA-256 `2e74952db7bc177f0c3602e2217a341ba677d733eec4cd7726418c3a4e1ef308`).
+  Evaluator clients and raw REPL tabs resolve this managed directory before
+  `PATH`.
+- `go/`: the pinned Go toolchain and gopls/toolbox installed by the existing Go
+  worker after the first-Go-file prompt.
+
+C/C++ support is deliberately system-owned: the prompt reports that `clangd`
+and `clang-format` must come from the distribution instead of inventing an
+unmanaged download path. Rust uses an existing `rust-analyzer`, or
+`rustup component add rust-analyzer` when rustup is present. Failure logs live
+beside the installed tooling (`install.log`, `go/install.log`,
+`tree-sitter/zig-install.log`).
 
 ## stb_truetype
 
@@ -261,14 +262,16 @@ display-class PCI vendor IDs in sysfs, and verifies every prerequisite.
 `--check` reports without installing.
 
 ```sh
-./install_arch_dependencies.sh              # editor + all shipped language tooling + GPU ICD
+./install_arch_dependencies.sh              # editor prerequisites + GPU ICD; no language tooling
 ./install_arch_dependencies.sh --check      # report only
 ./install_arch_dependencies.sh --with-zig   # + pinned, sha256-verified zig 0.17.0
 ./install_arch_dependencies.sh --with-ime   # + fcitx5 (risk #9 IME verification)
-./install_fedora_dependencies.sh           # Fedora packages + all language tools; existing Zig
+./install_fedora_dependencies.sh           # Fedora editor prerequisites; existing Zig; no language tools
 ./install_fedora_dependencies.sh --check   # report only; no installs or downloads
 ./install_fedora_dependencies.sh --yes     # accept DNF's package prompt
 ./install_fedora_dependencies.sh --with-ime # + Fedora fcitx5 integrations
+./install_debian_dependencies.sh           # Debian editor prerequisites; existing Zig; no language tools
+./install_debian_dependencies.sh --check   # report only; no installs or downloads
 ```
 
 Package set and the reason each one is needed:
@@ -278,8 +281,8 @@ header packages (`libx11`, `libxext`, `libxcursor`, `libxi`, `libxfixes`,
 `libxrandr`, `libxss`), and dbus headers (`libdbus-1-dev` on Debian/Ubuntu,
 `dbus-devel` on Fedora, the `dbus` package on Arch; only its headers are used,
 `libdbus-1.so.3` stays dlopened). SDL3, Lua, tree-sitter and stb sources are vendored and
-compiled from `vendor/`. The full provisioner also installs Clang and Make to
-build its pinned Chez runtime.
+compiled from `vendor/`. The provisioners also install Clang and Make because
+the on-demand language installers build pinned grammars and Chez from source.
 
 Runtime requirements (the machine's, not shippable): the Vulkan loader
 (`libvulkan.so.1` — dlopened at startup, also pulled in by any GPU driver

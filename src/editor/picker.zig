@@ -24,7 +24,7 @@ const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
 const spsc = @import("../core/spsc.zig");
 
-pub const Kind = enum { files, buffers, commands, workspaces, shell_commands, search, references, tags, symbols };
+pub const Kind = enum { files, buffers, commands, workspaces, shell_commands, search, references, tags, symbols, languages };
 
 pub const Entry = struct {
     /// Matched and displayed.

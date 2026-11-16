@@ -241,25 +241,35 @@ supported; unknown captures stay plain text.
 
 Twenty languages ship configured (`nitro extensions` lists them). C, Python,
 Scheme, and Clojure highlighting is built in. Bash, JavaScript/JSX, Lua,
-Markdown, and Rust use distro tree-sitter grammars and version-matched queries.
-The normal Arch/CachyOS provisioner installs the complete shipped language set:
+Markdown, and Rust use managed tree-sitter grammars built with the language;
+system grammar packages are accepted when present.
+The provisioner installs only generic build/install prerequisites (a C compiler,
+make, curl, tar/xz, Node/npm). The first open of a language runs a check on a
+worker and presents a centered **Yes / No / Never** prompt:
 
-```sh
-./install_arch_dependencies.sh
+```text
+Install Python support ?   [ Yes ] [ No ] [ Never ]
 ```
 
-Missing grammar packages are non-fatal: the language server still runs and the
-file remains editable as plain text.
+**Yes** installs just that language into `$XDG_DATA_HOME/nitro`; **No** skips it
+for this session; **Never** is remembered in
+`nitro/language-support/declined` and stops asking across sessions. The same
+install is available on demand through `M-x install language support`: with a
+typed file open it installs that file's language; with no typed file it opens a
+fuzzy picker over every language in the shipped catalog. Scripted `--frames`
+runs never show the automatic prompt, so captures stay deterministic.
 
-A missing server is not an error: the editor says which one it wanted and keeps
-editing without it.
+A missing grammar is non-fatal: the language server still runs and the file
+remains editable as plain text. A missing server is not an error either: the
+editor names which one it wanted and keeps editing without it.
 
 ## Language servers
 
 nitro looks for a server in `~/.local/share/nitro/lsp/node_modules/.bin` first,
-then on `PATH`. The normal provisioner installs the pinned Node-based set
-(Python, TypeScript, JavaScript, JSON, HTML, CSS/SCSS/Less, YAML, Bash) and the
-distro-backed servers and formatters. To reinstall only the Node bundle:
+then on `PATH`. Accepting a first-open prompt installs the pinned Node-based set
+(Python, TypeScript, JavaScript, JSON, HTML, CSS/SCSS/Less, YAML, Bash) or the
+distro-backed pieces the language needs. To install the whole Node bundle
+manually:
 
 ```sh
 ./tools/lsp/install.sh
@@ -269,8 +279,8 @@ Compiler-backed servers come from your distribution: `clang` (C/C++), `zls`,
 `rust-analyzer`, `gopls`, `lua-language-server`, and `shellcheck` for bash
 diagnostics.
 
-On Linux, the first Go file automatically checks and installs the Go toolbox
-on a worker. Arch and Fedora setup run the same installer. Missing Go itself
+On Linux, the first Go file offers to install the Go toolbox; **Yes** starts the
+same worker installer. Arch and Fedora setup no longer install it. Missing Go itself
 is installed from a SHA-256-verified official archive; an existing toolchain
 and existing commands are retained. Go includes `gofmt`, `go doc`, `go test`,
 `go vet`, profiling/coverage and compiler/linker tools. The additional bundle
@@ -301,10 +311,10 @@ For manual installation or an offline availability check:
 ./tools/go/install.sh --check
 ```
 
-Babashka and Chez Scheme are installed as hash-verified releases under
-`~/.local/share/nitro/languages`; Nitro resolves that managed directory before
-`PATH`, including for raw REPL terminal tabs. Reinstall only those runtimes with
-`./tools/languages/install.sh`.
+Babashka and Chez Scheme are installed on first Scheme/Clojure use (after the
+prompt) as hash-verified releases under `~/.local/share/nitro/languages`; Nitro
+resolves that managed directory before `PATH`, including for raw REPL terminal
+tabs. Reinstall only those runtimes with `./tools/languages/install.sh`.
 
 Every configured server is checked against a real fixture — spawn, initialize,
 open, a real diagnostic or hover, then teardown — by:

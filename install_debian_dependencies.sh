@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Provision Debian to build and run Nitro, including all shipped language tools.
-# Zig is already supplied by the user; this script never installs or replaces it.
+# Provision Debian to build and run Nitro. Language support is not installed
+# here: Nitro checks a language on first open, asks once, and installs only what
+# the user accepts into $XDG_DATA_HOME/nitro (or via M-x "install language
+# support"). Zig is supplied by the user; this script never installs/replaces it.
 # SDL3, Lua, Vulkan headers, and the built-in tree-sitter grammars are vendored.
 set -euo pipefail
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-readonly SCRIPT_DIR
 readonly ZIG_VERSION='0.17.0'
 readonly -a PKGS_CORE=(
   libc6-dev pkg-config
@@ -16,13 +16,13 @@ readonly -a PKGS_CORE=(
   libvulkan1 fonts-dejavu-core poppler-utils file xdg-utils openssh-client
 )
 readonly -a PKGS_DEV=(binutils glslang-tools vulkan-validationlayers vulkan-tools)
+# Generic prerequisites for the first-open installers: a C compiler and make
+# build managed grammars and Chez; curl/tar/xz fetch pinned archives; Node/npm
+# install the language-server bundle. ctags powers tags navigation, not LSP.
 readonly -a PKGS_TOOLS=(
-  clang clangd clang-format make curl tar xz-utils gzip python3
-  nodejs npm black shellcheck
-  golang-go gopls rustc cargo rustfmt rust-analyzer universal-ctags
+  clang make curl tar xz-utils gzip python3
+  nodejs npm universal-ctags
 )
-# Debian does not package ruff; the editor provisions it (with Pyright) on the
-# first Python open, and formatting falls back to the packaged black.
 readonly -a PKGS_IME=(fcitx5 fcitx5-config-qt fcitx5-frontend-gtk3 fcitx5-frontend-qt6)
 
 usage() {
@@ -32,13 +32,13 @@ Usage: ./install_debian_dependencies.sh [OPTIONS]
   --yes, -y         Accept APT's package installation prompt
   --with-ime        Also install fcitx5 and its GTK/Qt integrations
   --no-driver       Keep the existing Vulkan driver packages
-  --with-lsp        Compatibility flag; language tooling is always included
-  --with-languages  Compatibility flag; language tooling is always included
+  --with-lsp        Compatibility flag; language support installs on first open
+  --with-languages  Compatibility flag; language support installs on first open
   --help, -h        Show this help
 
 Run as your normal user; only APT uses sudo. Requires Zig 0.17.0 on PATH.
-Managed servers, grammars, Babashka, and Chez use $XDG_DATA_HOME/nitro
-(default ~/.local/share/nitro). Zig is never installed or replaced.
+Managed language support uses $XDG_DATA_HOME/nitro (default ~/.local/share/nitro).
+Zig is never installed or replaced.
 EOF
 }
 info() { printf '==> %s\n' "$*"; }
@@ -129,14 +129,6 @@ else
   info 'all Debian packages already present'
 fi
 
-language_args=()
-if (( check_only )); then language_args+=(--check); fi
-# Keep this order: npm ci recreates node_modules, so the Debian helper installs
-# its Lua server launcher afterwards.
-for installer in tools/lsp/install.sh tools/languages/install.sh tools/go/install.sh tools/debian/install-language-support.sh; do
-  if ! "$SCRIPT_DIR/$installer" "${language_args[@]}"; then fail=1; fi
-done
-
 probe() {
   local label=$1 out
   shift
@@ -170,7 +162,7 @@ probe 'Vulkan ICD' vulkan_icds
 probe 'validation layer' test -r /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json
 probe 'glslangValidator' glslangValidator --version
 probe 'binutils RE tools' sh -c 'nm --version | head -1; objdump --version | head -1; readelf --version | head -1'
-for tool in clang clangd clang-format node npm black shellcheck go gopls cargo rustfmt rust-analyzer ctags pdfinfo pdftoppm file nm objdump readelf strip; do
+for tool in clang make curl node npm ctags pdfinfo pdftoppm file nm objdump readelf strip; do
   probe "$tool" command -v "$tool"
 done
 

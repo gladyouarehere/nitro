@@ -19,25 +19,22 @@
 # SDL3, Lua 5.4, tree-sitter and stb_truetype are vendored in vendor/ and
 # compiled by zig; they are not system packages any more.
 #
-# Language servers, formatters, evaluator runtimes, and the dynamic grammars
-# used by the shipped language table are part of the default editor install.
-# The editor's C/C++/Python/Scheme/Clojure grammars remain vendored; the system
-# tree-sitter packages provide version-matched grammars and highlight queries
-# for the other shipped syntax entries.
-# The base-devel meta-package is not required. Clang and Make are explicit
-# because the managed Chez runtime is built from its pinned source release;
-# distro language packages may pull their own compiler/runtime dependencies.
+# Language support (servers, formatters, evaluator runtimes and managed
+# grammars) is deliberately NOT installed here. Nitro checks a language on its
+# first open, asks once, and installs only what the user accepts into
+# $XDG_DATA_HOME/nitro. M-x "install language support" does the same on demand.
+# Clang and Make stay because managed grammar and Chez builds need a compiler.
 #
 # Zig is not an Arch package here; it is an upstream tarball. --with-zig
 # installs the pinned one.
 #
 # Usage:
-#   ./install_arch_dependencies.sh              # editor + all language tooling
+#   ./install_arch_dependencies.sh              # editor prerequisites only
 #   ./install_arch_dependencies.sh --check      # report only, install nothing
 #   ./install_arch_dependencies.sh --with-zig   # also install pinned zig 0.17.0
 #   ./install_arch_dependencies.sh --with-ime   # also install fcitx5 (CJK/IME work)
-#   ./install_arch_dependencies.sh --with-lsp   # compatibility no-op; now the default
-#   ./install_arch_dependencies.sh --with-languages # compatibility no-op; now the default
+#   ./install_arch_dependencies.sh --with-lsp   # compatibility no-op; first-open install
+#   ./install_arch_dependencies.sh --with-languages # compatibility no-op; first-open install
 #   ./install_arch_dependencies.sh --no-driver  # skip GPU driver detection
 #   ./install_arch_dependencies.sh --yes        # non-interactive pacman
 
@@ -49,7 +46,6 @@ readonly ZIG_URL="https://ziglang.org/download/${ZIG_VERSION}/${ZIG_ARCHIVE}"
 # Official Zig 0.17.0 archive digest from https://ziglang.org/download/index.json.
 readonly ZIG_SHA256='1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026'
 readonly ZIG_PREFIX="${ZIG_PREFIX:-$HOME/langs}"
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 readonly FONT_PATH='/usr/share/fonts/TTF/DejaVuSans.ttf'
 # Required to build and run. SDL3 itself is vendored, but compiling its X11
@@ -73,35 +69,20 @@ readonly -a PKGS_DEV=(
   vulkan-tools
 )
 
-# Language servers and formatters nitro configures that come from the distro.
-# The npm-based servers and Zig-compatible ZLS are pinned by tools/lsp/install.sh
-# and installed below. shellcheck is what bash-language-server uses for diagnostics.
-readonly -a PKGS_LSP=(
+# Language support installs on first use (or from M-x "install language
+# support") into $XDG_DATA_HOME/nitro; the editor never downloads toolchains
+# during setup. These are the generic tools those installers need: curl/tar/xz
+# for pinned archives, node/npm for the language-server bundle, and clang/make
+# for grammar and Chez builds. Project language support is never a build
+# dependency of the editor itself.
+readonly -a PKGS_LANGUAGE_PREREQS=(
   clang
   curl
   make
   nodejs
   npm
-  python-black
-  ruff
-  shellcheck
-  go
-  gopls
-  rust
-  rust-analyzer
-  lua-language-server
-)
-
-# System tree-sitter grammars and their version-matched highlight
-# queries. C stays vendored; these packages enable the shipped dynamic
-# highlighting entries without growing the editor binary.
-readonly -a PKGS_LANGUAGES=(
-  tree-sitter-bash
-  tree-sitter-javascript
-  tree-sitter-lua
-  tree-sitter-markdown
-  tree-sitter-python
-  tree-sitter-rust
+  tar
+  xz
 )
 
 # Optional: risk #9 / IME composition verification.
@@ -138,7 +119,7 @@ warn()  { printf '\033[1;33m==> warning:\033[0m %s\n' "$*" >&2; }
 die()   { printf '\033[1;31m==> error:\033[0m %s\n' "$*" >&2; exit 1; }
 
 if (( legacy_language_flag )); then
-  warn '--with-lsp/--with-languages are compatibility no-ops; all shipped language tooling is installed by default'
+  warn '--with-lsp/--with-languages are compatibility no-ops; language support installs on first open'
 fi
 
 command -v pacman >/dev/null || die 'pacman not found — this script targets Arch-based systems.'
@@ -164,7 +145,7 @@ detect_drivers() {
 }
 
 # --- assemble the package list ----------------------------------------------
-pkgs=("${PKGS_CORE[@]}" "${PKGS_DEV[@]}" "${PKGS_LSP[@]}" "${PKGS_LANGUAGES[@]}")
+pkgs=("${PKGS_CORE[@]}" "${PKGS_DEV[@]}" "${PKGS_LANGUAGE_PREREQS[@]}")
 
 if (( want_driver )); then
   mapfile -t drivers < <(detect_drivers)
@@ -243,31 +224,9 @@ else
   warn "re-run with --with-zig to install the pinned tarball into $ZIG_PREFIX"
 fi
 
-# --- language tool bundles --------------------------------------------------
-# npm servers and non-repository evaluator runtimes are installed into Nitro's
-# XDG data directory. The editor resolves these managed paths directly; users
-# do not need to edit PATH.
-if (( check_only )); then
-  info 'checking managed language tooling'
-else
-  info 'installing managed language tooling'
-fi
-language_fail=0
-language_args=()
-(( check_only )) && language_args+=(--check)
-if ! "$SCRIPT_DIR/tools/lsp/install.sh" "${language_args[@]}"; then
-  language_fail=1
-fi
-if ! "$SCRIPT_DIR/tools/languages/install.sh" "${language_args[@]}"; then
-  language_fail=1
-fi
-if ! "$SCRIPT_DIR/tools/go/install.sh" "${language_args[@]}"; then
-  language_fail=1
-fi
-
 # --- verification ------------------------------------------------------------
 info 'verifying the build prerequisites'
-fail=$(( package_fail || language_fail ))
+fail=$package_fail
 probe() { # label, command...
   local label=$1; shift
   if out=$("$@" 2>/dev/null); then
@@ -280,6 +239,7 @@ probe() { # label, command...
 
 probe 'glslangValidator'  sh -c 'glslangValidator --version | head -1'
 probe 'binutils RE tools' sh -c 'nm --version | head -1; objdump --version | head -1; readelf --version | head -1'
+probe 'language installer essentials' sh -ec 'clang --version | head -1; node --version; npm --version; curl --version | head -1; make --version | head -1'
 probe 'default font'      sh -c "test -r '$FONT_PATH' && echo '$FONT_PATH'"
 probe 'Vulkan loader'     sh -c 'ldconfig -p | grep -m1 "libvulkan.so.1"'
 probe 'vulkan ICD'        sh -c 'ls /usr/share/vulkan/icd.d/*.json 2>/dev/null | tr "\n" " "'

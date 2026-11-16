@@ -67,17 +67,18 @@ viewers, simulations and games use it instead of forking the editor loop. See **
 Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without installing):
 
 ```sh
-./install_arch_dependencies.sh              # editor, every shipped language tool, and auto-detected GPU ICD
+./install_arch_dependencies.sh              # editor build prerequisites + auto-detected GPU ICD; no language tools
 ./install_arch_dependencies.sh --check      # report prerequisite state only
 ./install_arch_dependencies.sh --with-zig   # also install pinned zig 0.17.0 (sha256-verified tarball)
 ./install_arch_dependencies.sh --with-ime   # also install fcitx5, for IME/CJK verification (risk #9)
-# --with-lsp and --with-languages remain accepted as compatibility no-ops
+# --with-lsp and --with-languages remain accepted as compatibility no-ops;
+# language support installs on first open after one Yes/No/Never prompt
 ```
 
 Provision Fedora x86_64 using the existing Zig 0.17.0 on PATH:
 
 ```sh
-./install_fedora_dependencies.sh           # DNF packages + all managed language tooling; never installs Zig
+./install_fedora_dependencies.sh           # DNF editor prerequisites; never installs Zig or language tools
 ./install_fedora_dependencies.sh --check   # report only; no installs or downloads
 ./install_fedora_dependencies.sh --yes     # accept DNF's install prompt
 ./install_fedora_dependencies.sh --with-ime # also install fcitx5 and GTK/Qt integrations
@@ -88,13 +89,13 @@ Run the Fedora script as your normal user; only the DNF step uses sudo.
 It includes Mesa Vulkan drivers and retains an existing proprietary NVIDIA
 installation. Proprietary NVIDIA kernel setup remains distribution-specific:
 use the [RPM Fusion NVIDIA instructions](https://rpmfusion.org/Howto/NVIDIA)
-when needed. Fedora's packaged grammar sources are compiled into the user's
-XDG data directory alongside a checksum-verified Lua server and Markdown grammar.
+when needed. Language support is checked on the first file of a language and
+installed only after the user accepts; nothing is downloaded during setup.
 
 Provision Debian x86_64 using the existing Zig 0.17.0 on PATH:
 
 ```sh
-./install_debian_dependencies.sh           # APT packages + all managed language tooling; never installs Zig
+./install_debian_dependencies.sh           # APT editor prerequisites; never installs Zig or language tools
 ./install_debian_dependencies.sh --check   # report only; no installs or downloads
 ./install_debian_dependencies.sh --yes     # accept APT's install prompt
 ./install_debian_dependencies.sh --with-ime # also install fcitx5 and GTK/Qt integrations
@@ -103,11 +104,10 @@ Provision Debian x86_64 using the existing Zig 0.17.0 on PATH:
 
 Run the Debian script as your normal user; only the APT step uses sudo.
 It includes Mesa Vulkan drivers and retains an existing proprietary NVIDIA
-installation. Debian packages no reusable grammar libraries, so pinned
-upstream parser sources are compiled into the user's XDG data directory
-alongside a checksum-verified Lua server. Debian does not package `ruff`; the
-editor provisions it (and Pyright) on the first Python open, and formatting
-falls back to the packaged `black`.
+installation. Language support (servers, grammars, Ruff/Pyright, evaluator
+runtimes) is checked on the first file of a language and installed only after
+the user accepts. Debian's missing `ruff` no longer matters at setup time: the
+Python prompt installs Ruff (with Pyright) on demand.
 
 ```sh
 zig build                        # local editor + sidecar; native Linux also installs to /usr/local (sudo if needed)
@@ -173,11 +173,10 @@ nitro examples/experiment_lab.ipynb              # saved experiment comparisons 
 ./zig-out/bin/nitro login openrouter|chatgpt|claude    # browser OAuth; stores a mode-0600 credential in ~/.config/nitro/auth.json
 ./zig-out/bin/nitro logout openrouter|chatgpt|claude   # remove one browser-login credential
 ./zig-out/bin/nitro auth                              # show browser-login status without exposing tokens
-./tools/lsp/install.sh                           # install pinned npm servers and Zig-compatible ZLS into ~/.local/share/nitro/lsp
-./tools/languages/install.sh                     # install pinned Babashka + Chez into ~/.local/share/nitro/languages, and the
-                                                 #   checksum-pinned tree-sitter-zig grammar into ~/.local/share/nitro/tree-sitter
-                                                 #   (the editor also builds that grammar itself on the first .zig open)
-./tools/go/install.sh                            # install Go/gofmt + 24 Go tools; also runs on first Go open (Linux)
+./tools/lsp/install.sh                           # manual bulk install of pinned npm servers and ZLS into ~/.local/share/nitro/lsp
+                                                 #   (the editor installs only the accepted language on first open)
+./tools/languages/install.sh                     # manual bulk install of pinned Babashka + Chez and the tree-sitter-zig grammar
+./tools/go/install.sh                            # manual install of Go/gofmt + 24 Go tools (first Go open prompts first)
 ./tools/go/install.sh --check                    # report Go toolbox availability; no writes or downloads
 python3 tools/go/test-install.py                 # offline Go installer checks (isolated fixtures)
 ./tools/lsp/test.sh [--download] [--strict]      # every configured server against a fixture; SKIP for ones not installed
@@ -391,30 +390,33 @@ next whole-word occurrence of the word under the cursor, wrapping; while an AI
 timeline is visible the same chords scrub the timeline instead.
 For `.py` and `.pyi`, syntax highlighting uses the vendored Python grammar and
 the managed Pyright server. The first Python file opened in a Nitro session
-starts a background provisioning pass for Pyright, Ruff, and Black when they are
-missing; the editor remains interactive while it runs, and the server starts
-automatically when ready. In M-x, `lsp status` reports startup/readiness,
+runs the language-support check; **Yes** on its prompt provisions Pyright, Ruff,
+and Black on a worker. The editor remains interactive while it runs, and the
+server starts automatically when ready. In M-x, `lsp status` reports startup/readiness,
 `lsp restart` reopens the configured server, F12 / `lsp goto definition` opens
 the current symbol's definition, and Shift+F12 / `lsp find references` opens all
 local-file references in the fuzzy picker. M-s / `lsp list symbols` asks the server for
 the open document's symbols (textDocument/documentSymbol; hierarchical results are flattened
 with their container) and lists them in the fuzzy picker with kind, container and line;
-Enter jumps to the symbol's name and centers it. `./install_arch_dependencies.sh` and
-`./install_fedora_dependencies.sh` provide fresh-machine setup for their respective
-distributions, including shipped servers, formatters, grammars, and evaluator runtimes.
+Enter jumps to the symbol's name and centers it. `./install_arch_dependencies.sh`,
+`./install_fedora_dependencies.sh`, and `./install_debian_dependencies.sh` provide
+editor prerequisites only; language support installs from the first-open
+**Yes / No / Never** prompt or M-x `install language support`. **Never** persists
+in `nitro/language-support/declined`, and scripted `--frames` runs never prompt.
 Zig highlighting uses tree-sitter-zig, which no distribution packages: on Linux the first
-`.zig` open runs the embedded `src/editor/zig_grammar_install.sh` on a worker (pinned release,
+`.zig` open prompts once, then **Yes** runs the embedded `src/editor/zig_grammar_install.sh` on a worker (pinned release,
 SHA-256 checked, compiled with clang/cc/gcc into `${XDG_DATA_HOME:-~/.local/share}/nitro/tree-sitter`,
 log `zig-install.log` there). While a missing grammar builds, a card centered over the document
 shows a spinner, the current step (download, verify, compile, install; the script writes
 `.zig-install-stage`, polled by the worker) and an easing progress bar; a toast reports success
 or failure. Work the user waits on is centered; incidental toasts stay at the top right. Every
 open `.zig` buffer reparses with the grammar as soon as it lands; setup installers run the same script.
-On Linux, opening the first Go file starts a background check/install of Go,
-gofmt and the complete managed Go toolbox. The editor starts gopls as soon as
-it is available, while optional tools finish. Arch/Fedora setup runs the same
-installer. Existing commands are retained; missing tools are exposed through
-`~/.local/bin` and resolved directly for LSP, including a managed Go compiler.
+On Linux, opening the first Go file prompts once; **Yes** starts the background
+check/install of Go, gofmt and the complete managed Go toolbox. The editor
+starts gopls as soon as it is available, while optional tools finish. Setup
+scripts no longer install Go. Existing commands are retained; missing tools are
+exposed through `~/.local/bin` and resolved directly for LSP, including a
+managed Go compiler.
 Failed setup leaves editing available; M-x `lsp restart` retries, with details
 in `${XDG_DATA_HOME:-~/.local/share}/nitro/go/install.log`. See `EXTENDING.md`.
 An installed `ctags` provides an LSP-independent definition index. In M-x,
@@ -575,7 +577,7 @@ and `rustfmt` for Rust. C/C++ uses literal tab indentation at the language/globa
 while inheriting other project options. C/C++ Enter and Vim `o`/`O` preserve the
 exact existing prefix; an unmatched opening brace adds one tab, ignoring literals
 and comments, and a blank line continues the enclosing block's indentation
-instead of its own column. Python tooling is auto-provisioned on first Python open;
+instead of its own column. Python tooling is provisioned on first Python open after the prompt;
 a missing or failing formatter never discards the buffer, and the original
 bytes are saved.
 
@@ -890,10 +892,10 @@ nitro/
 ├── DEPENDENCIES.md    # measured host deps + linker recipe
 ├── REVERSE_ENGINEERING.md # reverse-engineering prototype + live agent control contract
 ├── install_arch_dependencies.sh # provision an Arch host (pacman deps + pinned zig)
-├── install_fedora_dependencies.sh # provision Fedora (DNF deps + managed tools; existing Zig)
-├── install_debian_dependencies.sh # provision Debian (APT deps + managed tools; existing Zig)
+├── install_fedora_dependencies.sh # provision Fedora (DNF editor deps; existing Zig)
+├── install_debian_dependencies.sh # provision Debian (APT editor deps; existing Zig)
 ├── build_windows.ps1  # checksum-verified Zig bootstrap + dependency-free Windows build
-├── tools/             # install-system.sh, nitro-launcher.sh, installer/lifecycle tests, nitro.desktop; visual/language verification tools; reverse/ C/C++ fixture builder; debian/ and fedora/ provisioning helpers
+├── tools/             # install-system.sh, nitro-launcher.sh, installer/lifecycle tests, nitro.desktop; visual/language verification tools; reverse/ C/C++ fixture builder; manual bulk language installers
 ├── examples/          # experiment_lab.ipynb: native data inspection and persistent experimental comparisons
 ├── vendor/            # hash-pinned: Vulkan-Headers, SDL3 Windows devel/runtime, stb, Lua, tree-sitter + grammars
 ├── src/

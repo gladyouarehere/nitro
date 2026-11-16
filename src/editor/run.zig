@@ -174,6 +174,7 @@ const python_env_mod = @import("python_env.zig");
 const python_tools_mod = @import("python_tools.zig");
 const go_tools_mod = @import("go_tools.zig");
 const grammar_tools_mod = @import("grammar_tools.zig");
+const language_support_mod = @import("language_support.zig");
 const python_modules_mod = @import("python_modules.zig");
 const python_indent_mod = @import("python_indent.zig");
 const remote_workspace_mod = @import("remote_workspace.zig");
@@ -2139,6 +2140,59 @@ pub fn pickerRowAt(panel: PickerRect, font_px: u32, py: f32) ?usize {
     if (py < list_top) return null;
     return @intFromFloat(@floor((py - list_top) / lineHeight(font_px)));
 }
+/// The first-open language prompt has a third answer: "Never", which is
+/// persisted so this language stops asking across sessions.
+pub const LanguagePromptChoice = enum { yes, no, never };
+
+pub fn languagePromptChoiceAt(rect: ClosePromptRect, font_px: u32, px: f32, py: f32) ?LanguagePromptChoice {
+    const button_y = rect.y + 2 * picker_pad_px + 2 * lineHeight(font_px);
+    if (py < button_y or py > button_y + lineHeight(font_px)) return null;
+    if (px < rect.x or px > rect.x + rect.w) return null;
+    const third = rect.w / 3;
+    if (px < rect.x + third) return .yes;
+    if (px < rect.x + 2 * third) return .no;
+    return .never;
+}
+
+/// Human-facing name for a catalog id. The installer uses the exact id.
+pub fn languageDisplayName(name: []const u8, buf: []u8) []const u8 {
+    const pairs = [_]struct { id: []const u8, label: []const u8 }{
+        .{ .id = "c", .label = "C" },
+        .{ .id = "cpp", .label = "C++" },
+        .{ .id = "python", .label = "Python" },
+        .{ .id = "typescript", .label = "TypeScript" },
+        .{ .id = "typescriptreact", .label = "TypeScript React" },
+        .{ .id = "javascript", .label = "JavaScript" },
+        .{ .id = "javascriptreact", .label = "JavaScript React" },
+        .{ .id = "json", .label = "JSON" },
+        .{ .id = "jsonc", .label = "JSONC" },
+        .{ .id = "html", .label = "HTML" },
+        .{ .id = "css", .label = "CSS" },
+        .{ .id = "scss", .label = "SCSS" },
+        .{ .id = "less", .label = "Less" },
+        .{ .id = "yaml", .label = "YAML" },
+        .{ .id = "shellscript", .label = "Shell" },
+        .{ .id = "zig", .label = "Zig" },
+        .{ .id = "rust", .label = "Rust" },
+        .{ .id = "go", .label = "Go" },
+        .{ .id = "lua", .label = "Lua" },
+        .{ .id = "markdown", .label = "Markdown" },
+        .{ .id = "scheme", .label = "Scheme" },
+        .{ .id = "clojure", .label = "Clojure" },
+    };
+    for (pairs) |pair| {
+        if (std.mem.eql(u8, name, pair.id)) {
+            const take = @min(pair.label.len, buf.len);
+            @memcpy(buf[0..take], pair.label[0..take]);
+            return buf[0..take];
+        }
+    }
+    const take = @min(name.len, buf.len);
+    @memcpy(buf[0..take], name[0..take]);
+    if (take != 0) buf[0] = std.ascii.toUpper(buf[0]);
+    return buf[0..take];
+}
+
 pub const ClosePromptChoice = enum { yes, no };
 /// Which decision the Yes/No prompt is making: quitting the session, or
 /// killing the current buffer (Meta+Shift+K).
@@ -2602,6 +2656,11 @@ pub const FrameStateSummary = struct {
     close_prompt_open: bool = false,
     close_prompt_choice: ClosePromptChoice = .yes,
     close_prompt_kind: ClosePromptKind = .quit,
+    language_prompt_open: bool = false,
+    language_prompt_choice: LanguagePromptChoice = .yes,
+    language_prompt_name: []const u8 = "",
+    language_install_active: bool = false,
+    language_install_name: []const u8 = "",
     pane_count: usize = 1,
     pane_active_id: u64 = 1,
     pane_active_kind: panes_mod.PaneKind = .editor,
@@ -2814,6 +2873,11 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.close_prompt_open);
     hashStateField(&h, @backingInt(s.close_prompt_choice));
     hashStateField(&h, @backingInt(s.close_prompt_kind));
+    hashStateField(&h, s.language_prompt_open);
+    hashStateField(&h, @backingInt(s.language_prompt_choice));
+    hashStateBytes(&h, s.language_prompt_name);
+    hashStateField(&h, s.language_install_active);
+    hashStateBytes(&h, s.language_install_name);
     hashStateField(&h, s.pane_count);
     hashStateField(&h, s.pane_active_id);
     hashStateField(&h, @backingInt(s.pane_active_kind));
@@ -3563,7 +3627,6 @@ pub const OpenRequest = struct {
     active_preview: ?*bool = null,
     project_root: []const u8 = ".",
     python_environment: ?*const python_env_mod.Environment = null,
-    python_tools: ?*python_tools_mod.Runtime = null,
     go_tools: ?*go_tools_mod.Runtime = null,
     status_message: ?*[]const u8 = null,
 };
@@ -3768,20 +3831,6 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     const cwd = directory[0..directory_len];
     const path = try std.fs.path.resolve(request.allocator, &.{ cwd, request.path });
     defer request.allocator.free(path);
-    if (usesGoTools(request.extensions, path)) {
-        if (request.go_tools) |tools| tools.ensure();
-    }
-    if (isPythonPath(path)) {
-        if (request.python_tools) |tools| {
-            tools.ensure();
-            if (request.status_message) |status| {
-                switch (tools.status()) {
-                    .failed => status.* = "Python tools install failed — need uv, npm, and network",
-                    .idle, .checking, .installing, .ready => {},
-                }
-            }
-        }
-    }
     if (request.buffer_index == null) if (request.open_path.*) |current| {
         const canonical = try std.fs.path.resolve(request.allocator, &.{ cwd, current });
         defer request.allocator.free(canonical);
@@ -3943,12 +3992,6 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
     }
 
     const language = request.extensions.language(path);
-    const python_tools_pending = isPythonPath(path) and
-        request.python_tools != null and
-        request.python_tools.?.status() != .ready;
-    const go_tools_pending = usesGoTools(request.extensions, path) and
-        request.go_tools != null and request.go_tools.?.serverPath() == null;
-    const tools_pending = python_tools_pending or go_tools_pending;
     reuse: {
         // Re-point a server that already speaks this file's language instead of
         // paying for a fresh index: switching between two C files should not
@@ -3974,12 +4017,12 @@ pub fn openFileInSession(request: OpenRequest) !OpenOutcome {
         return .opened;
     }
     if (request.lsp.*) |client| try releaseLanguageServer(request, client);
-    request.lsp.* = if (scratch or tools_pending)
+    request.lsp.* = if (scratch)
         null
     else
         startLanguageServer(request.allocator, request.io, request.extensions, path, request.project_root, request.python_environment, request.lsp_lifecycle, request.go_tools);
     request.lsp_language.* = if (language) |lang| lang.name else null;
-    request.lsp_phase.* = if (request.lsp.* == null and !tools_pending and
+    request.lsp_phase.* = if (request.lsp.* == null and
         (request.lsp_lifecycle == null or !request.lsp_lifecycle.?.pending)) .failed else .initializing;
 
     return .opened;
@@ -4244,6 +4287,8 @@ fn startLanguageServer(
     };
     var derived_program: ?[]u8 = null;
     defer if (derived_program) |program| allocator.free(program);
+    var discovered_go: ?[:0]u8 = null;
+    defer if (discovered_go) |program| allocator.free(program);
     var argv_len = language.server.len;
     if (selected) |command| argv_len = 1 + command.args.len;
     var argv = allocator.alloc([]const u8, argv_len) catch {
@@ -4297,6 +4342,15 @@ fn startLanguageServer(
         if (tools.serverPath()) |program| {
             argv[0] = program;
             client.path_prefix = allocator.dupe(u8, std.fs.path.dirname(program).?) catch {
+                deinitClient(client, allocator);
+                return null;
+            };
+        } else if (go_tools_mod.findServer(allocator) catch null) |program| {
+            // The managed gopls may exist before this session's Go worker has
+            // run; use it without starting an install.
+            discovered_go = program;
+            argv[0] = program;
+            client.path_prefix = allocator.dupe(u8, std.fs.path.dirname(program) orelse "") catch {
                 deinitClient(client, allocator);
                 return null;
             };
@@ -5046,6 +5100,7 @@ pub const FocusState = struct {
     create_prompt: bool = false,
     agent_prompt: bool = false,
     close_prompt: bool = false,
+    language_prompt: bool = false,
 };
 
 /// One predicate shared by caret, IME, completion and idle scheduling. Input
@@ -5061,7 +5116,8 @@ pub fn documentFocused(state: FocusState) bool {
         !state.remote_prompt and
         !state.create_prompt and
         !state.agent_prompt and
-        !state.close_prompt;
+        !state.close_prompt and
+        !state.language_prompt;
 }
 
 fn completionResponseCurrent(response_id: i64, request_id: i64, request_generation: u64, request_cursor: usize, generation: u64, cursor: usize, owned: bool) bool {
@@ -6115,6 +6171,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // Grammars no distribution packages build in the background on first use.
     var grammar_tooling = try grammar_tools_mod.Runtime.init(allocator, io, options.child_environ);
     defer grammar_tooling.deinit();
+    // One worker coordinates first-open language checks and installs; Python,
+    // Go and the Zig grammar keep their dedicated workers.
+    var language_support = try language_support_mod.Runtime.init(
+        allocator,
+        io,
+        options.child_environ,
+        &python_tooling,
+        &go_tooling,
+        &grammar_tooling,
+    );
+    defer language_support.deinit();
     // The install card stays up while a missing grammar builds; its bar
     // eases toward the installer's current stage.
     var grammar_card_shown = false;
@@ -6400,6 +6467,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var close_prompt_open = false;
     var close_prompt_choice: ClosePromptChoice = .yes;
     var close_prompt_kind: ClosePromptKind = .quit;
+    var language_prompt_open = false;
+    var language_prompt_choice: LanguagePromptChoice = .yes;
+    var language_prompt_name_buf: [64]u8 = undefined;
+    var language_prompt_name_len: usize = 0;
+    var language_status_buf: [160]u8 = undefined;
+    var language_display_buf: [32]u8 = undefined;
     var close_save_then_quit = false;
     // Buffer kill (Meta+Shift+K) with unsaved work: Yes saves and closes
     // after the save lands, No closes immediately through a forced
@@ -6903,7 +6976,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const clipboard_paste = event == .clipboard_paste;
             var clipboard_text: ?[:0]u8 = null;
             defer if (clipboard_text) |text| platform_mod.c.SDL_free(text.ptr);
-            if (clipboard_paste and !close_prompt_open and !tree_context.opened) {
+            if (clipboard_paste and !close_prompt_open and !language_prompt_open and !tree_context.opened) {
                 clipboard_text = platform.getClipboardText() catch {
                     status_message = "Could not read clipboard";
                     continue;
@@ -6924,7 +6997,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .tree = file_tree.focused,
                     .find = find.isOpen(),
                     .agent_prompt = agent_prompt_open,
-                }) and !picker.open and !close_prompt_open and modal.mode != .command_line;
+                    .language_prompt = language_prompt_open,
+                }) and !picker.open and !close_prompt_open and !language_prompt_open and modal.mode != .command_line;
                 if (!python_document) event = .newline;
             }
             syncToastLifecycle(&status_message, &status_seen, &status_deadline_ns, &status_select_drag, &status_copied, &status_selection_start, &status_selection_end, frame_start);
@@ -6946,6 +7020,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .create_prompt = create_prompt.kind != null,
                     .agent_prompt = agent_prompt_open,
                     .close_prompt = close_prompt_open,
+                    .language_prompt = language_prompt_open,
                 });
                 if (!owns_completion or completion_tab_before != active_tab_slot or
                     completion_workspace_before != active_workspace or completion_pane_before != pane_tree.activeId())
@@ -7038,7 +7113,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
             if (event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_RIGHT) {
                 tree_context.close();
-                if (treeShown(pane_tree, &file_tree) and !picker.open and !close_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null and !agent_prompt_open) {
+                if (treeShown(pane_tree, &file_tree) and !picker.open and !close_prompt_open and !language_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null and !agent_prompt_open) {
                     const scale = windowScale(&platform);
                     const px = event.mouse_button_down.x * scale;
                     const py = event.mouse_button_down.y * scale;
@@ -7074,7 +7149,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // buffered drag target. Use the same command as M-m for focus,
             // process startup, and workspace visibility.
             if (event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_LEFT and
-                !picker.open and !close_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null and !agent_prompt_open)
+                !picker.open and !close_prompt_open and !language_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null and !agent_prompt_open)
             {
                 const mouse = event.mouse_button_down;
                 const scale = windowScale(&platform);
@@ -7085,7 +7160,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // Dividers own pointer gestures before terminal/prompt routing.
             // Resizing leaves keyboard focus and the current selection alone.
             if ((event == .mouse_button_down or event == .mouse_motion) and
-                !pane_tree.isFullscreen() and !picker.open and !close_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null)
+                !pane_tree.isFullscreen() and !picker.open and !close_prompt_open and !language_prompt_open and create_prompt.kind == null and remote_connect_prompt.kind == null)
             {
                 const size = event_size;
                 const width: f32 = @floatFromInt(size[0]);
@@ -7156,12 +7231,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const rect = pickerPanelRect(viewport_w_now, doc_left, chrome_layout_font_px, contentTopPxShown(chrome_layout_font_px, metrics_shown), picker.window().count);
                     viewports.picker = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h };
                 }
-                if (close_prompt_open and pointInRect(px, py, closePromptRect(viewport_w_now, @floatFromInt(size[1]), chrome_layout_font_px))) continue;
-                if (!picker.open and documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .find = find.isOpen(), .agent_prompt = agent_prompt_open }) and lsp_completion.visible()) {
+                if ((close_prompt_open or language_prompt_open) and pointInRect(px, py, closePromptRect(viewport_w_now, @floatFromInt(size[1]), chrome_layout_font_px))) continue;
+                if (!picker.open and documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .find = find.isOpen(), .agent_prompt = agent_prompt_open, .language_prompt = language_prompt_open }) and lsp_completion.visible()) {
                     const caret = renderedCaretAt(cursor_x_spring.value, cursor_y_spring.value, scroll_spring.value, if (notebook_canvas.enabled) notebook_canvas.textLeft() else doc_left + line_gutter_px - scroll_x_spring.value, if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else top);
                     if (completionPanelLayout(viewport_w_now, doc_left, top, bottom - terminal_height, lineHeight(layout_font_px), caret, lsp_completion.items.len, lsp_completion.selected, lsp_completion.scroll)) |layout| viewports.completion = .{ .x = layout.rect.x, .y = layout.rect.y, .w = layout.rect.w, .h = layout.rect.h };
                 }
-                if (!notebook_mod.isNotebook(open_path) and !picker.open and !close_prompt_open) if (notebook_result) |*result| {
+                if (!notebook_mod.isNotebook(open_path) and !picker.open and !close_prompt_open and !language_prompt_open) if (notebook_result) |*result| {
                     if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == h.editor().history.generation() and
                         (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
                     {
@@ -7502,7 +7577,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .next_slot = &next_tab_slot,
                                         .project_root = project_root,
                                         .python_environment = if (python_environment) |*environment| environment else null,
-                                        .python_tools = &python_tooling,
                                         .go_tools = &go_tooling,
                                         .status_message = &status_message,
                                     });
@@ -7581,7 +7655,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .next_slot = &next_tab_slot,
                                         .project_root = project_root,
                                         .python_environment = if (python_environment) |*environment| environment else null,
-                                        .python_tools = &python_tooling,
                                         .go_tools = &go_tooling,
                                         .status_message = &status_message,
                                     });
@@ -7664,7 +7737,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .next_slot = &next_tab_slot,
                                         .project_root = project_root,
                                         .python_environment = if (python_environment) |*environment| environment else null,
-                                        .python_tools = &python_tooling,
                                         .go_tools = &go_tooling,
                                         .status_message = &status_message,
                                     });
@@ -7753,7 +7825,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         .next_slot = &next_tab_slot,
                                         .project_root = project_root,
                                         .python_environment = if (python_environment) |*environment| environment else null,
-                                        .python_tools = &python_tooling,
                                         .go_tools = &go_tooling,
                                         .status_message = &status_message,
                                     });
@@ -7788,6 +7859,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                             status_message = "reference opened";
                                         },
                                         .failed => status_message = "reference file could not be opened",
+                                    }
+                                },
+                                .languages => {
+                                    if (entry.id >= extensions.languages.items.len) continue;
+                                    const language = extensions.languages.items[entry.id];
+                                    if (language_support.install(language.name, true)) {
+                                        status_message = std.fmt.bufPrint(&language_status_buf, "installing {s} language support", .{
+                                            languageDisplayName(language.name, &language_display_buf),
+                                        }) catch "installing language support";
+                                    } else {
+                                        status_message = "a language support install is already running";
                                     }
                                 },
                                 .commands => {
@@ -7851,6 +7933,68 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     search_seen.clearRetainingCapacity();
                     try search_seen.appendSlice(allocator, picker.query.items);
                     search_scan.search(picker.query.items);
+                }
+                continue;
+            }
+            if (language_prompt_open) {
+                switch (event) {
+                    .insert_text => |text| for (text) |ch| switch (ch) {
+                        'y', 'Y' => language_prompt_choice = .yes,
+                        'n', 'N' => language_prompt_choice = .no,
+                        'd', 'D', 'x', 'X' => language_prompt_choice = .never,
+                        else => {},
+                    },
+                    .cursor_left, .cursor_up => language_prompt_choice = switch (language_prompt_choice) {
+                        .yes => .never,
+                        .no => .yes,
+                        .never => .no,
+                    },
+                    .cursor_right, .cursor_down => language_prompt_choice = switch (language_prompt_choice) {
+                        .yes => .no,
+                        .no => .never,
+                        .never => .yes,
+                    },
+                    .completion_dismiss => {
+                        language_prompt_open = false;
+                        language_support.decline(language_prompt_name_buf[0..language_prompt_name_len], false);
+                        status_message = "language support skipped";
+                    },
+                    .newline => {
+                        language_prompt_open = false;
+                        const name = language_prompt_name_buf[0..language_prompt_name_len];
+                        if (language_prompt_choice == .yes) {
+                            if (!language_support.install(name, true)) {
+                                status_message = "a language support install is already running";
+                                continue;
+                            }
+                            status_message = std.fmt.bufPrint(&language_status_buf, "installing {s} language support", .{
+                                languageDisplayName(name, &language_display_buf),
+                            }) catch "installing language support";
+                        } else {
+                            language_support.decline(name, language_prompt_choice == .never);
+                            status_message = if (language_prompt_choice == .never)
+                                "language support disabled for this language"
+                            else
+                                "language support skipped";
+                        }
+                    },
+                    .mouse_button_down => |mouse| {
+                        if (mouse.button == platform_mod.c.SDL_BUTTON_LEFT) {
+                            const scale = windowScale(&platform);
+                            const px = mouse.x * scale;
+                            const py = mouse.y * scale;
+                            const rect = closePromptRect(
+                                @floatFromInt(platform.pixelSize()[0]),
+                                @floatFromInt(platform.pixelSize()[1]),
+                                chrome_layout_font_px,
+                            );
+                            if (languagePromptChoiceAt(rect, chrome_layout_font_px, px, py)) |choice| {
+                                language_prompt_choice = choice;
+                                try events.append(allocator, .newline);
+                            }
+                        }
+                    },
+                    else => {},
                 }
                 continue;
             }
@@ -8685,12 +8829,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const scale = windowScale(&platform);
                     const px = mouse.x * scale;
                     const py = mouse.y * scale;
-                    if (!picker.open and !close_prompt_open and py >= statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px)) {
+                    if (!picker.open and !close_prompt_open and !language_prompt_open and py >= statusBarTopPx(platform.pixelSize()[1], chrome_layout_font_px)) {
                         if (workspaceChipAt(px, workspace_chip_step, workspace_slots.len)) |slot|
                             try events.insert(allocator, event_index + 1, .{ .workspace_switch = slot });
                         continue;
                     }
-                    if (status_message.len != 0 and !picker.open and !close_prompt_open) {
+                    if (status_message.len != 0 and !picker.open and !close_prompt_open and !language_prompt_open) {
                         const viewport_w_now: f32 = @floatFromInt(platform.pixelSize()[0]);
                         const estimated_text_width = @as(f32, @floatFromInt(status_message.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62;
                         const rect = toastRect(viewport_w_now, chrome_layout_font_px, estimated_text_width, contentTopPxShown(chrome_layout_font_px, metrics_shown));
@@ -9396,7 +9540,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .next_slot = &next_tab_slot,
                             .project_root = project_root,
                             .python_environment = if (python_environment) |*environment| environment else null,
-                            .python_tools = &python_tooling,
                             .go_tools = &go_tooling,
                             .status_message = &status_message,
                         }, active_tab_slot, try workspaceFallbackIndex(allocator, io, &extensions, &buffers, &workspace_buffers, &next_tab_slot, active_workspace), &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
@@ -9669,6 +9812,39 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         lsp_restart_requested = true;
                         status_message = "LSP mode — tags navigation disabled";
                     }
+                },
+                .install_language_support => {
+                    if (open_path) |path| {
+                        const language = extensions.language(path) orelse {
+                            status_message = "no language support is configured for this file type";
+                            continue;
+                        };
+                        if (language_support.isReady(language.name)) {
+                            status_message = std.fmt.bufPrint(&language_status_buf, "{s} language support is already installed", .{
+                                languageDisplayName(language.name, &language_display_buf),
+                            }) catch "language support is already installed";
+                        } else if (language_support.install(language.name, true)) {
+                            status_message = std.fmt.bufPrint(&language_status_buf, "installing {s} language support", .{
+                                languageDisplayName(language.name, &language_display_buf),
+                            }) catch "installing language support";
+                        } else {
+                            status_message = "a language support install is already running";
+                        }
+                        continue;
+                    }
+                    const entries = try allocator.alloc(picker_mod.Entry, extensions.languages.items.len);
+                    defer allocator.free(entries);
+                    const labels = try allocator.alloc([64]u8, extensions.languages.items.len);
+                    defer allocator.free(labels);
+                    for (extensions.languages.items, 0..) |language, i| {
+                        entries[i] = .{
+                            .text = languageDisplayName(language.name, &labels[i]),
+                            .detail = if (language.server.len > 0) language.server[0] else "evaluator",
+                            .id = @intCast(i),
+                        };
+                    }
+                    try picker.show(.languages, entries);
+                    status_message = "choose a language to install support for";
                 },
                 .tags_generate, .tags_reload => {
                     const command = std.meta.activeTag(event);
@@ -10726,7 +10902,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .next_slot = &next_tab_slot,
                             .project_root = project_root,
                             .python_environment = if (python_environment) |*environment| environment else null,
-                            .python_tools = &python_tooling,
                             .go_tools = &go_tooling,
                             .status_message = &status_message,
                         }, active_tab_slot, try workspaceFallbackIndex(allocator, io, &extensions, &buffers, &workspace_buffers, &next_tab_slot, active_workspace), &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
@@ -10856,10 +11031,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
 
         // -- 3.1 highlight worker feed ---------------------------------------
-        // A managed grammar (Zig) installs itself on first use; once a
-        // missing one lands, every open buffer of that language reparses
-        // with it.
-        if (open_path) |path| if (grammar_tools_mod.handles(path)) grammar_tooling.ensure();
+        // The first-open prompt (or "install language support") starts the
+        // managed Zig grammar; once it lands, every open Zig buffer reparses.
         if (grammar_tooling.progress()) |progress| {
             grammar_card_shown = true;
             grammar_card_stage = progress.stage;
@@ -10887,6 +11060,57 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 buffer.highlight.destroy();
                 buffer.highlight = syntax;
             };
+        }
+        // -- 3.2 lazy language support --------------------------------------
+        // The check runs only in an interactive session: scripted runs and
+        // golden captures must not change shape with what is installed on the
+        // host. "install language support" remains available to them.
+        if (options.max_frames == null and !language_prompt_open) {
+            if (open_path) |path| if (extensions.language(path)) |language| {
+                language_support.observe(language.name);
+            };
+        }
+        if (language_support.poll()) |support| {
+            const installed = support.status == .ready;
+            if (installed) {
+                status_message = std.fmt.bufPrint(&language_status_buf, "{s} language support installed", .{
+                    languageDisplayName(support.language, &language_display_buf),
+                }) catch "language support installed";
+                // A grammar that just appeared must repaint open buffers of
+                // that language; the LSP may also need a fresh start.
+                if (open_path) |path| if (extensions.language(path)) |language| if (std.mem.eql(u8, language.name, support.language)) {
+                    const syntax = try createSyntax(allocator, io, &extensions, path);
+                    highlight.destroy();
+                    highlight = syntax;
+                    highlight.observe(h.editor());
+                    highlight.provideFullSource(try h.editor().buffer.bytes(allocator));
+                    lsp_restart_requested = true;
+                };
+                for (buffers.items.items) |*buffer| if (buffer.path) |path| if (extensions.language(path)) |language| if (std.mem.eql(u8, language.name, support.language)) {
+                    const syntax = try createSyntax(allocator, io, &extensions, path);
+                    syntax.provideFullSource(try buffer.state.buffer.bytes(allocator));
+                    buffer.highlight.destroy();
+                    buffer.highlight = syntax;
+                };
+            } else if (support.explicit and support.status != .missing) {
+                if (support.message.len != 0 and support.message.len <= language_status_buf.len) {
+                    @memcpy(language_status_buf[0..support.message.len], support.message);
+                    status_message = language_status_buf[0..support.message.len];
+                } else {
+                    status_message = "language support install failed";
+                }
+            }
+        }
+        if (options.max_frames == null and !language_prompt_open and !close_prompt_open and
+            !picker.open and create_prompt.kind == null and remote_connect_prompt.kind == null and
+            !agent_prompt_open)
+        {
+            if (language_support.takePrompt()) |name| {
+                language_prompt_choice = .yes;
+                language_prompt_name_len = @min(name.len, language_prompt_name_buf.len);
+                @memcpy(language_prompt_name_buf[0..language_prompt_name_len], name[0..language_prompt_name_len]);
+                language_prompt_open = true;
+            }
         }
         // Mutations this frame (queued events and any stream commit) were
         // observed by the highlighter; ship them to the parse worker. The
@@ -11279,6 +11503,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .create_prompt = create_prompt.kind != null,
                     .agent_prompt = agent_prompt_open,
                     .close_prompt = close_prompt_open,
+                    .language_prompt = language_prompt_open,
                 });
                 if (!completion_owned) {
                     lsp_completion.clear();
@@ -11564,7 +11789,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .next_slot = &next_tab_slot,
                             .project_root = project_root,
                             .python_environment = if (python_environment) |*environment| environment else null,
-                            .python_tools = &python_tooling,
                             .go_tools = &go_tooling,
                             .status_message = &status_message,
                         });
@@ -11672,13 +11896,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .create_prompt = create_prompt.kind != null,
             .agent_prompt = agent_prompt_open,
             .close_prompt = close_prompt_open,
+            .language_prompt = language_prompt_open,
         });
         // A find ends when the tree loses keyboard focus.
         if (!file_tree.focused or !treeShown(pane_tree, &file_tree)) tree_find_len = 0;
         const sidebar_running = treeShown(pane_tree, &file_tree) and file_tree.focused and
             !terminal.isFocused() and !picker.open and !find.isOpen() and
             remote_connect_prompt.kind == null and create_prompt.kind == null and
-            !agent_prompt_open and !close_prompt_open;
+            !agent_prompt_open and !close_prompt_open and !language_prompt_open;
 
         const tree_row_h = tree_style.rowHeight(paneLayoutFontPx(&workspace_slots[active_workspace], .file_tree, initial_font_px));
         const scroll_animation_dt = scrollAnimationDeltaSeconds(animation_dt, new_wheel_motion, vsync_hz);
@@ -11780,7 +12005,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 if (result.ok) file_tree.revision +%= 1;
             } else status_message = if (result.ok) "Folder opened" else "Could not open folder — check your file manager or terminal installation";
         }
-        if (!treeShown(pane_tree, &file_tree) or picker.open or close_prompt_open or create_prompt.kind != null or remote_connect_prompt.kind != null) tree_context.close();
+        if (!treeShown(pane_tree, &file_tree) or picker.open or close_prompt_open or language_prompt_open or create_prompt.kind != null or remote_connect_prompt.kind != null) tree_context.close();
         const workspace_snapshot = agent_workspace.snapshot();
         const workspace_selected_sequence = if (workspace_snapshot.selected_entry) |entry| entry.sequence else 0;
         var state_scan_status_buf: [64]u8 = undefined;
@@ -11867,6 +12092,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .close_prompt_open = close_prompt_open,
             .close_prompt_choice = close_prompt_choice,
             .close_prompt_kind = close_prompt_kind,
+            .language_prompt_open = language_prompt_open,
+            .language_prompt_choice = language_prompt_choice,
+            .language_prompt_name = language_prompt_name_buf[0..language_prompt_name_len],
+            .language_install_active = language_support.installing(),
+            .language_install_name = language_support.activeLanguage() orelse "",
             .pane_count = pane_tree.paneCount(),
             .pane_active_id = pane_tree.activeId(),
             .pane_active_kind = pane_tree.activeKind(),
@@ -11953,6 +12183,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 grammar_card_stage,
                 @as(u32, @bitCast(grammar_card_spring.value)),
                 frame_start / grammar_spinner_step_ns,
+            })) else 0) ^
+            (if (language_support.installing()) std.hash.Wyhash.hash(6, std.mem.asBytes(&[1]u64{
+                frame_start / grammar_spinner_step_ns,
             })) else 0);
 
         // While a streamed edit animates, its per-run scale springs step
@@ -11979,7 +12212,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (lsp_lifecycle.pending or tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             // The install card's spinner and bar and a jump's fading
             // highlight keep animating.
-            if (grammar_card_shown or jump_flash_ns != 0) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            if (grammar_card_shown or language_support.installing() or jump_flash_ns != 0) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             // Wake when a resting pointer's hover delay elapses.
             if (hover_moved and nowNs(io) -| hover_since_ns < hover_delay_ns)
                 platform.idle_wait_ms = @min(platform.idle_wait_ms, (hover_delay_ns - (nowNs(io) -| hover_since_ns)) / std.time.ns_per_ms + 1);
@@ -12100,7 +12333,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 null
         else
             null;
-        if (notebook_canvas.enabled) try notebook_canvas_mod.draw(notebook_canvas, arena, &batcher, &font, notebook_cache, scroll_spring.value, editor_font_px, if (notebook_session.pending) |pending| pending.index else null, documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .picker = picker.open, .find = find.isOpen(), .remote_prompt = remote_connect_prompt.kind != null, .create_prompt = create_prompt.kind != null, .agent_prompt = agent_prompt_open, .close_prompt = close_prompt_open }));
+        if (notebook_canvas.enabled) try notebook_canvas_mod.draw(notebook_canvas, arena, &batcher, &font, notebook_cache, scroll_spring.value, editor_font_px, if (notebook_session.pending) |pending| pending.index else null, documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .picker = picker.open, .find = find.isOpen(), .remote_prompt = remote_connect_prompt.kind != null, .create_prompt = create_prompt.kind != null, .agent_prompt = agent_prompt_open, .close_prompt = close_prompt_open, .language_prompt = language_prompt_open }));
         // Source text scrolled sideways starts left of its area; the gutter
         // is drawn first, outside the text clip, so text never covers it.
         const text_left = if (notebook_canvas.enabled) content_left else content_left - scroll_x_spring.value;
@@ -13234,7 +13467,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
             batcher.popScissor();
         }
-        if (status_message.len != 0 and !picker.open and !close_prompt_open) {
+        if (status_message.len != 0 and !picker.open and !close_prompt_open and !language_prompt_open) {
             const toast_cps = try shape.decode(arena, status_message);
             const toast_text_width = try shape.runWidth(&font, toast_cps, &.{});
             const rect = toastRect(viewport_w, chrome_layout_font_px, toast_text_width, contentTopPxShown(chrome_layout_font_px, metrics_shown));
@@ -13280,14 +13513,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // current step, and a bar easing through the installer's stages.
         // Work the user is waiting on is centered over the document, unlike
         // incidental toasts at the side, so it cannot be missed.
-        if (grammar_card_shown and !picker.open and !close_prompt_open) {
-            const title = "Installing Zig language support";
+        if ((grammar_card_shown or language_support.installing()) and !picker.open and !close_prompt_open and !language_prompt_open) {
+            const language_active = language_support.installing() and !grammar_card_shown;
+            var language_title_buf: [128]u8 = undefined;
+            const title = if (language_active)
+                std.fmt.bufPrint(&language_title_buf, "Installing {s} language support", .{
+                    languageDisplayName(language_support.activeLanguage() orelse "", &language_display_buf),
+                }) catch "Installing language support"
+            else
+                "Installing Zig language support";
             var detail_buf: [64]u8 = undefined;
-            const detail = std.fmt.bufPrint(&detail_buf, "{s}  step {d} of {d}", .{
-                (grammar_tools_mod.Progress{ .stage = grammar_card_stage }).label(),
-                @max(1, grammar_card_stage),
-                grammar_tools_mod.stage_count,
-            }) catch "";
+            const detail = if (language_active)
+                "working in the background"
+            else
+                std.fmt.bufPrint(&detail_buf, "{s}  step {d} of {d}", .{
+                    (grammar_tools_mod.Progress{ .stage = grammar_card_stage }).label(),
+                    @max(1, grammar_card_stage),
+                    grammar_tools_mod.stage_count,
+                }) catch "";
             const line_h = lineHeight(chrome_layout_font_px);
             const spinner_r = line_h * 0.32;
             const pad: f32 = 14;
@@ -13330,9 +13573,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const text_x = card.x + pad * 2 + spinner_r * 2;
             _ = try drawText(arena, &batcher, &font, title, text_x, card.y + 8 + baselineOffset(chrome_layout_font_px), status_text_color);
             _ = try drawText(arena, &batcher, &font, detail, text_x, card.y + 8 + line_h + baselineOffset(chrome_layout_font_px), picker_detail_color);
-            const bar: batcher_mod.Rect = .{ .x = card.x + pad, .y = card.y + card_h - 12, .w = card.w - pad * 2, .h = 4 };
-            tree_style.rounded(&batcher, bar, picker_border_color);
-            tree_style.rounded(&batcher, .{ .x = bar.x, .y = bar.y, .w = @max(bar.h, bar.w * std.math.clamp(grammar_card_spring.value, 0, 1)), .h = bar.h }, tree_style.accent);
+            if (!language_active) {
+                const bar: batcher_mod.Rect = .{ .x = card.x + pad, .y = card.y + card_h - 12, .w = card.w - pad * 2, .h = 4 };
+                tree_style.rounded(&batcher, bar, picker_border_color);
+                tree_style.rounded(&batcher, .{ .x = bar.x, .y = bar.y, .w = @max(bar.h, bar.w * std.math.clamp(grammar_card_spring.value, 0, 1)), .h = bar.h }, tree_style.accent);
+            }
         }
 
         // -- 9c. overlay picker (M-q files, M-x commands) --------------------
@@ -13507,6 +13752,59 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             _ = try drawText(arena, &batcher, &font, "Enter create", input_x, input_y + line_h + baselineOffset(chrome_layout_font_px), picker_detail_color);
             _ = try drawText(arena, &batcher, &font, "Esc cancel", input_x, input_y + 2 * line_h + baselineOffset(chrome_layout_font_px), picker_detail_color);
             batcher.popScissor();
+        }
+        if (language_prompt_open) {
+            const prompt = closePromptRect(
+                @floatFromInt(px_size[0]),
+                @floatFromInt(px_size[1]),
+                chrome_layout_font_px,
+            );
+            const line_h = chrome_line_h_px;
+            batcher.quad(
+                .{ .x = prompt.x - 2, .y = prompt.y - 2, .w = prompt.w + 4, .h = prompt.h + 4 },
+                picker_border_color,
+            );
+            batcher.quad(
+                .{ .x = prompt.x, .y = prompt.y, .w = prompt.w, .h = prompt.h },
+                picker_panel_color,
+            );
+            var title_buf: [128]u8 = undefined;
+            const title = std.fmt.bufPrint(&title_buf, "Install {s} support ?", .{
+                languageDisplayName(language_prompt_name_buf[0..language_prompt_name_len], &language_display_buf),
+            }) catch "Install language support ?";
+            _ = try drawText(
+                arena,
+                &batcher,
+                &font,
+                title,
+                prompt.x + picker_pad_px,
+                prompt.y + picker_pad_px + baselineOffset(chrome_layout_font_px),
+                cursor_color,
+            );
+            _ = try drawText(
+                arena,
+                &batcher,
+                &font,
+                "Everything installs into ~/.local/share/nitro.",
+                prompt.x + picker_pad_px,
+                prompt.y + picker_pad_px + line_h + baselineOffset(chrome_layout_font_px),
+                picker_detail_color,
+            );
+            const button_y = prompt.y + 2 * picker_pad_px + 2 * line_h;
+            const button_w = (prompt.w - 4 * picker_pad_px) / 3;
+            const labels = [_][]const u8{ "Yes", "No", "Never ask" };
+            const choices = [_]LanguagePromptChoice{ .yes, .no, .never };
+            for (labels, choices, 0..) |label, choice, i| {
+                const x = prompt.x + picker_pad_px + @as(f32, @floatFromInt(i)) * (button_w + picker_pad_px);
+                if (language_prompt_choice == choice) {
+                    batcher.quad(
+                        .{ .x = x - 2, .y = button_y - 1, .w = button_w + 4, .h = line_h + 2 },
+                        picker_selected_color,
+                    );
+                }
+                _ = try drawText(arena, &batcher, &font, label, x, button_y + baselineOffset(chrome_layout_font_px), if (language_prompt_choice == choice) cursor_color else text_color);
+            }
+            _ = try drawText(arena, &batcher, &font, "y/n/d or ←/→", prompt.x + picker_pad_px, prompt.y + prompt.h - picker_pad_px, picker_detail_color);
         }
         if (close_prompt_open) {
             const prompt = closePromptRect(
@@ -13717,7 +14015,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (tree_refresh_active or document_worker.busy or notebook_worker.busy or notebook_session.busy()) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             // The install card's spinner and bar and a jump's fading
             // highlight keep animating.
-            if (grammar_card_shown or jump_flash_ns != 0) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
+            if (grammar_card_shown or language_support.installing() or jump_flash_ns != 0) platform.idle_wait_ms = @min(platform.idle_wait_ms, 16);
             // Wake when a resting pointer's hover delay elapses.
             if (hover_moved and nowNs(io) -| hover_since_ns < hover_delay_ns)
                 platform.idle_wait_ms = @min(platform.idle_wait_ms, (hover_delay_ns - (nowNs(io) -| hover_since_ns)) / std.time.ns_per_ms + 1);
@@ -15699,6 +15997,22 @@ test "close protocol exits clean, warns once per generation, discards on repeat"
     try testing.expectEqual(.warn, closeDecision(true, 7, 8));
     try testing.expectEqual(.exit, closeDecision(false, 7, 8));
 }
+test "language prompt splits its button row into yes, no and never" {
+    const rect = closePromptRect(800, 600, 20);
+    const y = rect.y + 2 * picker_pad_px + 2 * lineHeight(20) + 1;
+    try testing.expectEqual(LanguagePromptChoice.yes, languagePromptChoiceAt(rect, 20, rect.x + rect.w / 6, y).?);
+    try testing.expectEqual(LanguagePromptChoice.no, languagePromptChoiceAt(rect, 20, rect.x + rect.w / 2, y).?);
+    try testing.expectEqual(LanguagePromptChoice.never, languagePromptChoiceAt(rect, 20, rect.x + rect.w * 5 / 6, y).?);
+    try testing.expectEqual(@as(?LanguagePromptChoice, null), languagePromptChoiceAt(rect, 20, rect.x, rect.y));
+}
+
+test "language prompt labels use the catalog spelling" {
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("C++", languageDisplayName("cpp", &buf));
+    try testing.expectEqualStrings("TypeScript React", languageDisplayName("typescriptreact", &buf));
+    try testing.expectEqualStrings("Custom", languageDisplayName("custom", &buf));
+}
+
 test "close prompt defaults to save and supports keyboard and mouse choices" {
     const rect = closePromptRect(800, 600, 20);
     try testing.expectEqual(ClosePromptChoice.yes, closePromptChoiceAt(rect, 20, rect.x + 20, rect.y + 2 * picker_pad_px + 2 * lineHeight(20) + 1).?);
