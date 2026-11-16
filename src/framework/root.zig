@@ -47,6 +47,8 @@ pub const Image = ui.batcher.Image;
 pub const Mesh = ui.mesh.Mesh;
 pub const MeshBuilder = ui.mesh.Builder;
 pub const Spring = ui.spring.Spring;
+pub const Split = ui.split.Split;
+pub const SplitAxis = ui.split.Axis;
 pub const anim = ui.anim;
 
 pub const text = @import("../text/root.zig");

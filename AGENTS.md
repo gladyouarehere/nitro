@@ -882,7 +882,11 @@ Rules for a new program:
    `shape.decode` + `shape.layoutRun` (see `demo.zig`). The per-frame arena is `app.arena`.
 3. Give it a `run(allocator, io, options)` entry point and dispatch it from `main.zig`; keep
    program state outside the framework unless two programs share it.
-4. `zig build test` covers it: `src/tests.zig` imports the framework root.
+4. Panes that reserve screen space declare a `ui.split.Split` (axis, minimums, automatic
+   share, `resizable`, gap). Draw from `parts()` and route pointer gestures through
+   `beginDrag`/`dragTo`/`endDrag`; a new pane gets mouse resizing from that declaration
+   instead of a bespoke divider drag in the program loop.
+5. `zig build test` covers it: `src/tests.zig` imports the framework root.
 
 ## Repo layout
 
@@ -910,7 +914,7 @@ nitro/
 │   ├── gpu/           # comptime renderer seam; raw Vulkan + GLSL/SPIR-V on Linux, raw D3D12 + HLSL/DXIL on Windows
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
 │   ├── text/          # stb_truetype outline extraction, identity shaper, line layout, default_font.zig (bundled TTF)
-│   ├── ui/            # solid + analytic-glyph + document-image batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
+│   ├── ui/            # solid + analytic-glyph + document-image batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig, split.zig (mouse-resizable pane splits)
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
 │   │                  #   keymap.zig (SDL keys → harness events) + input.zig (window-event adapter),
 │   │                  #   graph.zig (3D codebase view), modal.zig (vim), ui_preferences.zig (worker-persisted appearance), fuzzy.zig + picker.zig (M-q / M-x), palette.zig, tags.zig,

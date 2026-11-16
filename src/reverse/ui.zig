@@ -3,12 +3,13 @@
 //! This is intentionally a separate view loop, not a mode bolted into the
 //! editor's 17k-line runner: it reuses the same platform, renderer, picker
 //! model, outline font and batcher, and leaves ordinary editing untouched.
-//! The project menu, symbol sidebar and assembly pane are a fixed split for
-//! the prototype; `REVERSE_ENGINEERING.md` records what a real pane tree
-//! merge would need.
+//! The symbol sidebar, assembly pane and C pane declare resizable splits in
+//! `PaneLayout`; `REVERSE_ENGINEERING.md` records what a real pane tree merge
+//! would need.
 const std = @import("std");
 const platform_mod = @import("../platform/sdl.zig");
 const batcher_mod = @import("../ui/batcher.zig");
+const split_mod = @import("../ui/split.zig");
 const capture_mod = @import("../gpu/capture.zig");
 const outline_mod = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
@@ -222,6 +223,10 @@ const Session = struct {
     control: ?*control.Server = null,
     quit: bool = false,
     pointer: [2]f32 = .{ 0, 0 },
+    /// Pane geometry and the draggable splits that own it.
+    layout: PaneLayout = .{},
+    hovered_divider: ?Divider = null,
+    dragging_divider: ?Divider = null,
     hover: Hover = .{},
     hover_since_ns: u64 = 0,
     wheel_rows: f32 = 0,
@@ -930,7 +935,7 @@ const Session = struct {
         return .{
             .x = 4,
             .y = height - statusHeight(self.options.font_px) - row_h - 4,
-            .w = sidebarWidth(width) - 8,
+            .w = self.layout.sidebarWidth(width, height, self.options.font_px) - 8,
             .h = row_h,
         };
     }
@@ -1281,7 +1286,7 @@ const Session = struct {
     }
 
     fn sidebarRowAt(self: *const Session, width: f32, height: f32, px: f32, py: f32) ?usize {
-        if (px >= sidebarWidth(width)) return null;
+        if (px >= self.layout.sidebarWidth(width, height, self.options.font_px)) return null;
         const row_h = lineHeight(self.options.font_px);
         const reserve = statusHeight(self.options.font_px) + if (self.libraries_open) 8 else row_h + 4;
         return sidebarRowForY(sidebarRowsTop(self.options.font_px), row_h, height - reserve, self.row_scroll, self.rows.items.len, py);
@@ -1511,15 +1516,26 @@ const Session = struct {
                 const px = mouse.x * scale;
                 const py = mouse.y * scale;
                 self.pointer = .{ px, py };
+                if (self.dragging_divider) |divider| {
+                    self.layout.dragTo(divider, self.options.font_px, width, height, px, py);
+                    return;
+                }
+                self.hovered_divider = if (self.mode == .project)
+                    self.layout.dividerAt(self.options.font_px, width, height, px, py)
+                else
+                    null;
                 switch (self.mode) {
                     .menu => {
                         self.hover.menu_row = self.menuRowAt(height, px, py);
                     },
                     .project => {
                         const previous = self.hover.sidebar_row;
-                        self.hover.sidebar_row = self.sidebarRowAt(width, height, px, py);
+                        self.hover.sidebar_row = if (self.hovered_divider == null)
+                            self.sidebarRowAt(width, height, px, py)
+                        else
+                            null;
                         if (self.hover.sidebar_row != previous) self.hover_since_ns = nowNs(self.io);
-                        self.hover.over_sidebar = px < sidebarWidth(width);
+                        self.hover.over_sidebar = px < self.layout.sidebarWidth(width, height, self.options.font_px);
                         const pinned = self.pinnedLibrariesRect(width, height);
                         self.hover.pinned_libraries = !self.libraries_open and px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h;
                         self.refreshDecompHover(width, height);
@@ -1529,6 +1545,14 @@ const Session = struct {
             .mouse_button_down => |mouse| {
                 const px = mouse.x * scale;
                 const py = mouse.y * scale;
+                // Dividers own pointer gestures before rows, tabs or panes.
+                if (mouse.button == platform_mod.c.SDL_BUTTON_LEFT and self.mode == .project) {
+                    if (self.layout.beginDrag(self.options.font_px, width, height, px, py)) |divider| {
+                        self.dragging_divider = divider;
+                        self.hovered_divider = divider;
+                        return;
+                    }
+                }
                 switch (self.mode) {
                     .menu => {
                         if (self.menuRowAt(height, px, py)) |row| {
@@ -1545,7 +1569,7 @@ const Session = struct {
                         }
                     },
                     .project => {
-                        if (px < sidebarWidth(width)) {
+                        if (px < self.layout.sidebarWidth(width, height, self.options.font_px)) {
                             self.content_focus = .assembly;
                             if (sidebarTabAt(self.options.font_px, px, py)) |tab| {
                                 self.switchTab(tab);
@@ -1558,7 +1582,7 @@ const Session = struct {
                         } else if (self.sidebarRowAt(width, height, px, py)) |row| {
                             self.activateRow(row);
                         } else {
-                            const split = contentSplit(self.options.font_px, width, height);
+                            const split = self.layout.contentSplit(self.options.font_px, width, height);
                             if (pointerInDecomp(split, px, py)) {
                                 self.content_focus = .decompilation;
                                 if (self.project) |*project| {
@@ -1581,6 +1605,19 @@ const Session = struct {
                     },
                 }
             },
+            .mouse_button_up => {
+                if (self.dragging_divider) |divider| {
+                    self.layout.endDrag(divider);
+                    self.dragging_divider = null;
+                    self.hovered_divider = self.layout.dividerAt(
+                        self.options.font_px,
+                        width,
+                        height,
+                        self.pointer[0],
+                        self.pointer[1],
+                    );
+                }
+            },
             .mouse_wheel => |wheel| {
                 if (wheel.y == 0) return;
                 const px = wheel.mouse_x * scale;
@@ -1599,8 +1636,8 @@ const Session = struct {
                         }
                     },
                     .project => {
-                        const over_sidebar = px < sidebarWidth(width);
-                        const split = contentSplit(self.options.font_px, width, height);
+                        const over_sidebar = px < self.layout.sidebarWidth(width, height, self.options.font_px);
+                        const split = self.layout.contentSplit(self.options.font_px, width, height);
                         const over_decomp = pointerInDecomp(split, px, wheel.mouse_y * scale);
                         if (over_sidebar) {
                             // The pointer did not move, but the row under it did.
@@ -1646,11 +1683,11 @@ const Session = struct {
     }
 
     fn pointerOverDecompPane(self: *const Session, width: f32, height: f32) bool {
-        return pointerInDecomp(contentSplit(self.options.font_px, width, height), self.pointer[0], self.pointer[1]);
+        return pointerInDecomp(self.layout.contentSplit(self.options.font_px, width, height), self.pointer[0], self.pointer[1]);
     }
 
     fn refreshDecompHover(self: *Session, width: f32, height: f32) void {
-        const split = contentSplit(self.options.font_px, width, height);
+        const split = self.layout.contentSplit(self.options.font_px, width, height);
         const project = if (self.project) |*value| value else {
             self.decomp_hover_line = null;
             self.hover_asm_addresses.clearRetainingCapacity();
@@ -2069,8 +2106,8 @@ fn drawableScale(platform: *const platform_mod.Window) f32 {
     return if (std.math.isFinite(scale) and scale > 0) scale else 1;
 }
 
-fn sidebarWidth(width: f32) f32 {
-    return std.math.clamp(width * 0.30, 320, 520);
+fn sidebarBounds(width: f32, height: f32, font_px: u32) batcher_mod.Rect {
+    return .{ .x = 0, .y = 0, .w = width, .h = @max(0, height - statusHeight(font_px)) };
 }
 
 fn statusHeight(font_px: u32) f32 {
@@ -2099,11 +2136,11 @@ fn sidebarHeaderBaseline(font_px: u32) f32 {
 fn sidebarSearchTop(font_px: u32) f32 {
     return sidebarHeaderBaseline(font_px) + lineHeight(font_px) * 0.55;
 }
-fn sidebarSearchRect(font_px: u32, width: f32) batcher_mod.Rect {
+fn sidebarSearchRect(font_px: u32, sidebar_w: f32) batcher_mod.Rect {
     return .{
         .x = 10,
         .y = sidebarSearchTop(font_px),
-        .w = @max(0, sidebarWidth(width) - 20),
+        .w = @max(0, sidebar_w - 20),
         .h = lineHeight(font_px) + 4,
     };
 }
@@ -2166,42 +2203,133 @@ pub const ContentSplit = struct {
     placement: DecompPlacement,
 };
 
-pub fn contentSplit(font_px: u32, width: f32, height: f32) ContentSplit {
-    const left = sidebarWidth(width) + 28;
-    const right = width - 28;
-    const bottom = height - statusHeight(font_px) - 8;
-    const placement = decompPlacement(width, height);
-    if (placement == .right) {
-        const gap: f32 = 20;
-        const wanted = std.math.clamp((right - left) * 0.42, 300, 760);
-        const decomp_w = @min(wanted, @max(0, right - left - 220));
-        const asm_w = @max(0, right - left - gap - decomp_w);
+const Divider = enum { sidebar, content };
+
+/// Every pane declares a `split_mod.Split`: minimum extents, automatic share
+/// and whether it exposes a pointer handle. A new pane is one field here (plus
+/// its draw function), never another bespoke divider-drag handler.
+const PaneLayout = struct {
+    sidebar: split_mod.Split = .{
+        .axis = .columns,
+        .fraction = 0.30,
+        .limits = .{ .min_first = 220, .min_second = 360, .auto_min = 320, .auto_max = 520 },
+        .resizable = true,
+        // Rows stay clickable to the last character; the 28px gutter is free.
+        .hit_first = 4,
+        .hit_second = 14,
+    },
+    decomp_right: split_mod.Split = .{
+        .axis = .columns,
+        .sized = .second,
+        .fraction = 0.42,
+        .limits = .{ .min_first = 220, .min_second = 260, .auto_min = 300, .auto_max = 760, .gap = 20 },
+        .resizable = true,
+        .hit_first = 9,
+        .hit_second = 9,
+    },
+    decomp_bottom: split_mod.Split = .{
+        .axis = .rows,
+        .sized = .second,
+        .fraction = 0.46,
+        .limits = .{ .min_first = 120, .min_second = 120, .auto_min = 180, .auto_max = 520, .gap = 16 },
+        .resizable = true,
+        .hit_first = 8,
+        .hit_second = 8,
+    },
+
+    fn sidebarWidth(self: *const PaneLayout, width: f32, height: f32, font_px: u32) f32 {
+        return self.sidebar.parts(sidebarBounds(width, height, font_px)).first.w;
+    }
+
+    fn contentBounds(self: *const PaneLayout, width: f32, height: f32, font_px: u32) batcher_mod.Rect {
+        const left = self.sidebarWidth(width, height, font_px) + 28;
         return .{
-            .asm_x = left,
-            .asm_w = asm_w,
-            .asm_bottom = bottom,
-            .decomp_x = left + asm_w + gap,
-            .decomp_y = 0,
-            .decomp_w = decomp_w,
-            .decomp_h = bottom,
-            .placement = .right,
+            .x = left,
+            .y = 0,
+            .w = @max(0, width - 28 - left),
+            .h = @max(0, height - statusHeight(font_px) - 8),
         };
     }
-    const gap: f32 = 16;
-    const wanted = std.math.clamp((bottom - asmRowsTop(font_px)) * 0.46, 180, 520);
-    const decomp_h = @min(wanted, @max(0, bottom - 120));
-    const decomp_y = bottom - decomp_h;
-    return .{
-        .asm_x = left,
-        .asm_w = right - left,
-        .asm_bottom = @max(asmRowsTop(font_px), decomp_y - gap),
-        .decomp_x = left,
-        .decomp_y = decomp_y,
-        .decomp_w = right - left,
-        .decomp_h = decomp_h,
-        .placement = .bottom,
-    };
-}
+
+    fn contentSplit(self: *const PaneLayout, font_px: u32, width: f32, height: f32) ContentSplit {
+        const bounds = self.contentBounds(width, height, font_px);
+        const placement = decompPlacement(width, height);
+        if (placement == .right) {
+            const parts = self.decomp_right.parts(bounds);
+            return .{
+                .asm_x = parts.first.x,
+                .asm_w = parts.first.w,
+                .asm_bottom = bounds.y + bounds.h,
+                .decomp_x = parts.second.x,
+                .decomp_y = 0,
+                .decomp_w = parts.second.w,
+                .decomp_h = bounds.h,
+                .placement = .right,
+            };
+        }
+        const parts = self.decomp_bottom.parts(bounds);
+        return .{
+            .asm_x = parts.first.x,
+            .asm_w = parts.first.w,
+            .asm_bottom = @max(asmRowsTop(font_px), parts.first.y + parts.first.h),
+            .decomp_x = parts.second.x,
+            .decomp_y = parts.second.y,
+            .decomp_w = parts.second.w,
+            .decomp_h = parts.second.h,
+            .placement = .bottom,
+        };
+    }
+
+    fn dividerAt(self: *const PaneLayout, font_px: u32, width: f32, height: f32, px: f32, py: f32) ?Divider {
+        if (self.sidebar.hit(sidebarBounds(width, height, font_px), px, py)) return .sidebar;
+        const content = if (decompPlacement(width, height) == .right) &self.decomp_right else &self.decomp_bottom;
+        if (content.hit(self.contentBounds(width, height, font_px), px, py)) return .content;
+        return null;
+    }
+
+    fn beginDrag(self: *PaneLayout, font_px: u32, width: f32, height: f32, px: f32, py: f32) ?Divider {
+        const divider = self.dividerAt(font_px, width, height, px, py) orelse return null;
+        switch (divider) {
+            .sidebar => _ = self.sidebar.beginDrag(sidebarBounds(width, height, font_px), px, py),
+            .content => {
+                const content = if (decompPlacement(width, height) == .right) &self.decomp_right else &self.decomp_bottom;
+                _ = content.beginDrag(self.contentBounds(width, height, font_px), px, py);
+            },
+        }
+        return divider;
+    }
+
+    fn dragTo(self: *PaneLayout, divider: Divider, font_px: u32, width: f32, height: f32, px: f32, py: f32) void {
+        switch (divider) {
+            .sidebar => self.sidebar.dragTo(sidebarBounds(width, height, font_px), px, py),
+            .content => {
+                const content = if (decompPlacement(width, height) == .right) &self.decomp_right else &self.decomp_bottom;
+                content.dragTo(self.contentBounds(width, height, font_px), px, py);
+            },
+        }
+    }
+
+    fn endDrag(self: *PaneLayout, divider: Divider) void {
+        switch (divider) {
+            .sidebar => self.sidebar.endDrag(),
+            // Placement can change mid-session; clearing both is harmless.
+            .content => {
+                self.decomp_right.endDrag();
+                self.decomp_bottom.endDrag();
+            },
+        }
+    }
+
+    fn dividerRect(self: *const PaneLayout, divider: Divider, font_px: u32, width: f32, height: f32) batcher_mod.Rect {
+        return switch (divider) {
+            .sidebar => self.sidebar.parts(sidebarBounds(width, height, font_px)).divider,
+            .content => if (decompPlacement(width, height) == .right)
+                self.decomp_right.parts(self.contentBounds(width, height, font_px)).divider
+            else
+                self.decomp_bottom.parts(self.contentBounds(width, height, font_px)).divider,
+        };
+    }
+};
 
 fn decompVisibleRows(font_px: u32, split: ContentSplit) usize {
     const top = split.decomp_y + asmRowsTop(font_px);
@@ -2291,6 +2419,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
     // preferences. Interactive launches restore the last RE zoom.
     const base_font_px = options.font_px;
     var startup_font_px = base_font_px;
+    var saved_preferences = preferences.Preferences{};
     var preferences_path: ?[]u8 = null;
     defer if (preferences_path) |path| allocator.free(path);
     if (options.max_frames == null) {
@@ -2299,11 +2428,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
             break :blk null;
         };
         if (preferences_path) |path| {
-            const saved = preferences.load(allocator, io, path) catch |err| blk: {
+            saved_preferences = preferences.load(allocator, io, path) catch |err| blk: {
                 std.debug.print("nitro re: ignoring unreadable UI preferences: {s}\n", .{@errorName(err)});
                 break :blk preferences.Preferences{};
             };
-            startup_font_px = scaledFontPx(base_font_px, saved.font_scale);
+            startup_font_px = scaledFontPx(base_font_px, saved_preferences.font_scale);
         }
     }
     var app = try framework_mod.App.init(allocator, .{
@@ -2320,6 +2449,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
     var session = try Session.init(allocator, io, session_options);
     defer session.deinit();
     session.base_font_px = base_font_px;
+    if (saved_preferences.sidebar_width > 0) session.layout.sidebar.manual = saved_preferences.sidebar_width;
+    if (saved_preferences.decomp_right_width > 0) session.layout.decomp_right.manual = saved_preferences.decomp_right_width;
+    if (saved_preferences.decomp_bottom_height > 0) session.layout.decomp_bottom.manual = saved_preferences.decomp_bottom_height;
     if (options.project) |path| {
         session.openBinary(path) catch |err| session.setStatusFmt(true, "could not open project: {s}", .{@errorName(err)});
     }
@@ -2382,6 +2514,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
     if (preferences_path) |path| {
         preferences.save(allocator, io, path, .{
             .font_scale = fontScale(session.options.font_px, base_font_px),
+            .sidebar_width = session.layout.sidebar.manual orelse 0,
+            .decomp_right_width = session.layout.decomp_right.manual orelse 0,
+            .decomp_bottom_height = session.layout.decomp_bottom.manual orelse 0,
         }) catch |err| std.debug.print("nitro re: UI preferences not saved: {s}\n", .{@errorName(err)});
     }
     if (session.project) |*project| {
@@ -2486,7 +2621,7 @@ fn drawProject(
         return;
     }
     const project = if (session.project) |*value| value else unreachable;
-    const sidebar_w = sidebarWidth(width);
+    const sidebar_w = session.layout.sidebarWidth(width, height, session.options.font_px);
     const status_h = statusHeight(session.options.font_px);
     const row_h = lineHeight(session.options.font_px);
     batcher.quad(.{ .x = 0, .y = 0, .w = sidebar_w, .h = height - status_h }, sidebar_color);
@@ -2511,7 +2646,7 @@ fn drawProject(
 
     // Typing always edits this field while a project is open, so it is the
     // only focus target in the sidebar and needs no focus state.
-    const search = sidebarSearchRect(session.options.font_px, width);
+    const search = sidebarSearchRect(session.options.font_px, sidebar_w);
     batcher.quad(search, panel_color);
     batcher.quad(.{ .x = search.x, .y = search.y, .w = search.w, .h = 1 }, border_color);
     batcher.quad(.{ .x = search.x, .y = search.y + search.h - 1, .w = search.w, .h = 1 }, border_color);
@@ -2605,9 +2740,21 @@ fn drawProject(
         batcher.popScissor();
     }
 
-    const split = contentSplit(session.options.font_px, width, height);
+    const split = session.layout.contentSplit(session.options.font_px, width, height);
     try drawAssemblyPane(session, arena, batcher, font, project, split);
     try drawDecompilerPane(session, arena, batcher, font, project, split);
+    drawDividerHighlight(session, batcher, width, height);
+}
+
+/// A 3px accent stripe marks the divider under the pointer or being dragged;
+/// the resting 1px pane border stays quiet.
+fn drawDividerHighlight(session: *const Session, batcher: *batcher_mod.Batcher, width: f32, height: f32) void {
+    const divider = session.dragging_divider orelse session.hovered_divider orelse return;
+    const line = session.layout.dividerRect(divider, session.options.font_px, width, height);
+    if (line.w <= 1)
+        batcher.quad(.{ .x = line.x - 1, .y = line.y, .w = 3, .h = line.h }, accent_color)
+    else
+        batcher.quad(.{ .x = line.x, .y = line.y - 1, .w = line.w, .h = 3 }, accent_color);
 }
 
 fn drawAssemblyPane(
@@ -3119,14 +3266,26 @@ test "decompiler split follows landscape width and nested rows indent" {
     try testing.expectEqual(DecompPlacement.bottom, decompPlacement(760, 1400));
     try testing.expectEqual(DecompPlacement.bottom, decompPlacement(960, 700));
 
-    const right = contentSplit(16, 1280, 800);
+    const layout = PaneLayout{};
+    const right = layout.contentSplit(16, 1280, 800);
     try testing.expectEqual(DecompPlacement.right, right.placement);
     try testing.expect(right.decomp_x > right.asm_x + right.asm_w);
     try testing.expect(right.decomp_x + right.decomp_w <= 1280 - 28 + 0.01);
-    const bottom = contentSplit(16, 760, 1400);
+    const bottom = layout.contentSplit(16, 760, 1400);
     try testing.expectEqual(DecompPlacement.bottom, bottom.placement);
     try testing.expect(bottom.decomp_y > bottom.asm_bottom);
     try testing.expect(bottom.decomp_y + bottom.decomp_h <= 1400);
+
+    // Both panes expose a divider; dragging the sidebar edge resizes it.
+    const sidebar_divider = layout.sidebar.parts(sidebarBounds(1280, 800, 16)).divider;
+    try testing.expectEqual(@as(?Divider, .sidebar), layout.dividerAt(16, 1280, 800, sidebar_divider.x + 2, 100));
+    try testing.expectEqual(@as(?Divider, .content), layout.dividerAt(16, 1280, 800, right.decomp_x - 10, 100));
+    var resized = PaneLayout{};
+    try testing.expectEqual(@as(?Divider, .sidebar), resized.beginDrag(16, 1280, 800, sidebar_divider.x + 2, 100));
+    resized.dragTo(.sidebar, 16, 1280, 800, 500, 100);
+    try testing.expectEqual(@as(f32, 498), resized.sidebarWidth(1280, 800, 16));
+    resized.endDrag(.sidebar);
+    try testing.expectEqual(@as(?f32, null), resized.sidebar.drag_offset);
 
     try testing.expect(rowIndentX(0, 16) < rowIndentX(1, 16));
     try testing.expect(rowIndentX(1, 16) < rowIndentX(2, 16));
@@ -3406,7 +3565,7 @@ test "decompiler hover links assembly and renames apply from the C pane" {
     session.project.?.setDecompilation(main_address, decompilation);
     decompilation = .{};
 
-    const split = contentSplit(16, 1280, 800);
+    const split = session.layout.contentSplit(16, 1280, 800);
     try testing.expectEqual(DecompPlacement.right, split.placement);
     const rows_top = split.decomp_y + asmRowsTop(16);
     session.pointer = .{ split.decomp_x + 20, rows_top + asmLineHeight(16) * 3 + 2 };

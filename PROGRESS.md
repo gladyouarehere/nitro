@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Mouse-resizable RE panes (2026-11-16).** Every pane in the reverse-engineering
+  surface declares a `ui.split.Split` (minimums, automatic share, `resizable`);
+  the symbol/strings sidebar's right edge and the C pane's assembly-side divider
+  drag with a 3px accent handle. Manual sizes restore from the global
+  `~/.config/nitro/re/ui.json`. `zig build test --summary all` is green
+  (23/23 steps); a real Vulkan capture verified the live pane layout.
 - **RE symbol re-click is a no-op (2026-11-16).** Selecting the function that is already
   open no longer clears and refetches identical assembly/decompilation panes, so the surface
   stops flickering; a failed decompile still retries, and jump history gains no duplicate.
@@ -1820,6 +1826,32 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — Mouse-resizable reverse-engineering panes
+- Phase: 7 — Goal: Programs on the same stack (RE surface)
+- Did: Replaced the fixed RE sidebar/content split with declarative
+  `ui.split.Split` panes. The sidebar's right edge and the decompiler pane's
+  assembly-side divider are mouse-draggable, with hover/drag accent feedback
+  and clamping to both panes' minimum sizes. Manual sizes persist in the global
+  RE `ui.json`; `0` keeps the automatic share. Added `src/ui/split.zig` as the
+  program-layer primitive so future panes declare resizing instead of copying
+  the gesture.
+- Changed/deleted: `src/ui/split.zig` (new), `src/ui/root.zig`,
+  `src/framework/root.zig`, `src/reverse/ui.zig`, `src/reverse/preferences.zig`,
+  `AGENTS.md`, `REVERSE_ENGINEERING.md`.
+- Verified: `zig build -Dsystem-install=false`; a clean-cache
+  `zig build test --summary all --cache-dir /tmp/nitro-test-cache`
+  (23/23 steps, 849/851 tests, 2 skips); real Vulkan capture of
+  `nitro re --project .zig-cache/re-fixtures/demo_debug --frames 900 --capture
+  /tmp/re-panes.png --window 1280x800` (2560x1600, sidebar/assembly/C panes
+  laid out correctly). Unit tests cover automatic layout, hard-minimum
+  clamping, row gaps, tiny windows, and non-resizable handles.
+- Notes/deviations: Scripted `--frames` runs keep the deterministic automatic
+  pane sizes (preferences are interactive-only). Sizes are absolute drawable
+  pixels, clamped on every layout, so a window smaller than both hard minimums
+  still produces valid rectangles. Native Wayland pointer injection is not
+  available on this host; the drag math is verified by the layout unit test,
+  and the runtime capture verifies the live window.
 
 ## 2026-11-16 — RE decompiler colors, cross references and definition jumps
 

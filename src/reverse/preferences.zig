@@ -9,10 +9,18 @@ pub const max_bytes: usize = 16 * 1024;
 pub const Preferences = struct {
     version: u32 = version,
     font_scale: f32 = 1,
+    /// Zero keeps the pane's automatic size.
+    sidebar_width: f32 = 0,
+    decomp_right_width: f32 = 0,
+    decomp_bottom_height: f32 = 0,
 };
 
 fn validScale(scale: f32) bool {
     return std.math.isFinite(scale) and scale > 0 and scale <= 1024;
+}
+
+fn validExtent(extent: f32) bool {
+    return std.math.isFinite(extent) and extent >= 0 and extent <= 100_000;
 }
 
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Preferences {
@@ -20,7 +28,11 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Preferences {
     const parsed = try std.json.parseFromSlice(Preferences, allocator, bytes, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (parsed.value.version != version) return error.UnsupportedPreferencesVersion;
-    if (!validScale(parsed.value.font_scale)) return error.InvalidPreferences;
+    if (!validScale(parsed.value.font_scale) or
+        !validExtent(parsed.value.sidebar_width) or
+        !validExtent(parsed.value.decomp_right_width) or
+        !validExtent(parsed.value.decomp_bottom_height))
+        return error.InvalidPreferences;
     return parsed.value;
 }
 
@@ -42,7 +54,11 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Prefere
 /// Temporary file plus same-directory rename: a crash never leaves a torn
 /// preferences file behind.
 pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, preferences: Preferences) !void {
-    if (!validScale(preferences.font_scale)) return error.InvalidPreferences;
+    if (!validScale(preferences.font_scale) or
+        !validExtent(preferences.sidebar_width) or
+        !validExtent(preferences.decomp_right_width) or
+        !validExtent(preferences.decomp_bottom_height))
+        return error.InvalidPreferences;
     const bytes = try std.json.Stringify.valueAlloc(allocator, preferences, .{ .whitespace = .indent_2 });
     defer allocator.free(bytes);
     const cwd = std.Io.Dir.cwd();
@@ -74,14 +90,24 @@ test "preferences round-trip through an atomic global file" {
     defer testing.allocator.free(path);
 
     try testing.expectEqual(@as(f32, 1), (try load(testing.allocator, testing.io, path)).font_scale);
-    try save(testing.allocator, testing.io, path, .{ .font_scale = 1.5 });
-    try testing.expectEqual(@as(f32, 1.5), (try load(testing.allocator, testing.io, path)).font_scale);
+    try save(testing.allocator, testing.io, path, .{
+        .font_scale = 1.5,
+        .sidebar_width = 420,
+        .decomp_right_width = 540,
+    });
+    const saved = try load(testing.allocator, testing.io, path);
+    try testing.expectEqual(@as(f32, 1.5), saved.font_scale);
+    try testing.expectEqual(@as(f32, 420), saved.sidebar_width);
+    try testing.expectEqual(@as(f32, 540), saved.decomp_right_width);
+    try testing.expectEqual(@as(f32, 0), saved.decomp_bottom_height);
 }
 
 test "invalid and future preferences are rejected" {
     try testing.expectError(error.UnsupportedPreferencesVersion, decode(testing.allocator, "{\"version\":2}"));
     try testing.expectError(error.InvalidPreferences, decode(testing.allocator, "{\"font_scale\":0}"));
     try testing.expectError(error.InvalidPreferences, decode(testing.allocator, "{\"font_scale\":-1}"));
+    try testing.expectError(error.InvalidPreferences, decode(testing.allocator, "{\"sidebar_width\":-4}"));
+    try testing.expectError(error.InvalidPreferences, decode(testing.allocator, "{\"decomp_bottom_height\":1e9}"));
     var oversized: [max_bytes + 1]u8 = @splat(' ');
     try testing.expectError(error.PreferencesTooLarge, decode(testing.allocator, &oversized));
 }

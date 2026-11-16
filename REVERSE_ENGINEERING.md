@@ -141,6 +141,20 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   `libcore_r2ghidra.so` and `r2ghidra_sleigh/`. Missing r2/r2ghidra is reported
   in the pane and through `status.decompiler_error`, never as a blank pane.
 
+### Pane layout
+
+- The sidebar's right edge and the C pane's assembly-side divider (left when the
+  C pane is beside, top when it is below) are mouse-draggable. Hovering or
+  dragging lights a 3px accent stripe; each split clamps to both panes'
+  minimum extents.
+- Pane sizes are stored in `~/.config/nitro/re/ui.json` (`0` means the automatic
+  share), so a resize survives the next interactive launch. Scripted
+  `--frames` runs keep the deterministic automatic layout.
+- `PaneLayout` in `src/reverse/ui.zig` declares every pane as a
+  `ui.split.Split`; a new pane (a strings view, a hex pane) is one field with
+  its minimums and `resizable` flag plus its draw function. It must not add a
+  second divider-drag implementation.
+
 ### Zoom
 
 - `Ctrl+=` / `Ctrl+-` / `Ctrl+0` scale the whole surface (menu, sidebar, assembly,
@@ -303,10 +317,13 @@ RE surface keeps the editor's C-o/C-u/M-o/M-u and M-q semantics. It also reuses
 `core/spsc.zig`, and the bundled/default font path. `nitro re` is therefore the
 second program on the framework after `nitro demo`.
 
-The RE surface uses a fixed sidebar/assembly split for the prototype, not the editor's
+The RE surface lays its panes out with `ui/split.zig` splits, not the editor's
 `panes.PaneTree`. That is deliberate: adding new pane payload kinds would touch the
-17k-line editor runner and its session schema for a two-pane screen. The next merge can
-promote these fixed regions to pane leaves once the interaction set is stable.
+17k-line editor runner and its session schema for a two-pane screen. Every RE pane
+declares its split constraints (minimums, automatic share, `resizable`) in one place, so
+mouse resizing is a property of the pane rather than a copy of the editor's divider
+gesture. The next merge can promote these splits to pane-tree leaves once the
+interaction set is stable.
 
 ## Limits and next steps
 
