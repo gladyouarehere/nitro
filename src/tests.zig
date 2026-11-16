@@ -19,4 +19,5 @@ test {
     _ = @import("ai/client.zig");
     _ = @import("scheme/root.zig");
     _ = @import("clojure/root.zig");
+    _ = @import("reverse/root.zig");
 }

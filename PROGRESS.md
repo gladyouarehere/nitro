@@ -1,6 +1,14 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Reverse-engineering prototype (2026-11-16).** `nitro re` (and this branch's bare
+  `nitro`) opens a project menu over `~/.config/nitro/re/projects`, analyzes an executable
+  or library with binutils on a worker, lists application functions with a pinned
+  collapsible linked-libraries group, shows targeted disassembly, keeps C-o/C-u/M-o/M-u
+  jump history, and accepts live JSON-lines agent commands (open/status/symbols/goto/rename)
+  over a 0600 Unix socket. 713/744 tests pass (31 skips); real Vulkan captures confirm menu,
+  symbol list, assembly, persisted rename, and lazy libc disassembly. Branch
+  `feature/reverse-engineering`; details in `REVERSE_ENGINEERING.md`.
 - **Empty lines indent into their block (2026-10-31).** `o`/`O`/Enter on a blank C/C++
   line continues the innermost enclosing block's first code line instead of the outer
   column the empty line carries; Python and the other-language path continue the
@@ -592,6 +600,40 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — Reverse-engineering prototype
+
+- Phase: prototype — IDA/Ghidra/Binary Ninja-style surface (no roadmap checkbox)
+- Did: added `src/reverse/` with a project menu, keyboard+mouse fuzzy picker (saved
+  projects and a background-scanned binary picker), worker-owned binutils analysis
+  (`nm`/`objdump` header fallback/`readelf -d`+`ldconfig -p`/`nm -D`), targeted per-symbol objdump
+  disassembly, function sidebar with a pinned collapsible linked-libraries group,
+  assembly pane, jump history on C-o/C-u/M-o/M-u, rename persistence, a JSON-lines
+  Unix control socket with synchronous apply-before-reply commands, and `nitro re`
+  CLI wrappers. Bare `nitro` starts the RE menu on this branch; `nitro run` keeps
+  the editor. Documented the surface, protocol, limits, and verification in
+  `REVERSE_ENGINEERING.md` and linked it from `AGENTS.md`.
+- Changed/deleted: added `REVERSE_ENGINEERING.md`, `src/reverse/{root,model,projects,analysis,control,ui,cli}.zig`;
+  wired dispatch/usage in `src/main.zig`; added `Platform.logicalSize()` in
+  `src/platform/sdl.zig`; added reverse tests to `src/tests.zig`; updated
+  `AGENTS.md` docs table, commands, and repo layout; no editor paths or session
+  schema changed.
+- Verified: `zig build -Dsystem-install=false -Doptimize=Debug` and
+  `zig build test -Dsystem-install=false --summary all` (713 pass, 31 skips).
+  Real Wayland/Vulkan captures under the documented Hyprland rule:
+  `nitro re --project ./zig-out/bin/nitro --frames 180 --capture /tmp/re-final.png
+  --capture-frame 150 --window 1280x800` exits 0, writes 2560x1600 PNG, reports
+  17,970 app symbols and 3 libraries. Live socket checks: rename `main` →
+  `agent_main` persisted and re-applied on restart; `goto printf` returned a libc
+  target and disassembled it; `open` switched a running menu window to a project;
+  control socket mode measured 0600 and the path is removed on exit.
+- Notes/deviations: plain `nitro` defaulting to RE is branch-local and must be
+  reviewed before merging; `nitro run` is the editor launch. The RE view uses a
+  fixed split rather than adding reverse pane kinds to the editor's `PaneTree`.
+  Binutils is the analysis backend for the prototype; Ghidra/rizin/Binary Ninja
+  plug in behind `analysis.zig` later. No decompiler, xrefs, data symbols, ASLR
+  relocation, or history persistence yet. Analysis runs off the frame thread with
+  bounded symbol/library caps; instruction text is fetched per selection.
 
 ## 2026-10-31 — Installers say what they install
 - Phase: n/a — Goal: publication readiness

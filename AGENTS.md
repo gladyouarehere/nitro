@@ -12,6 +12,7 @@ every layer owned by us. Full context: **GOAL.md** (what to build, why, decision
 | `PROGRESS.md` | Living log: everything done/changed/deleted, newest first. Append-only.               |
 | `AGENTS.md`   | This file. Entry point + workflow rules.                                              |
 | `EXTENDING.md`| User-facing extension API: settings, commands, keys, events, languages.               |
+| `REVERSE_ENGINEERING.md` | Prototype RE surface, project/menu model, symbol and assembly view, jump keys, live agent socket and CLI. |
 
 ## Rules for every agent session
 
@@ -111,7 +112,12 @@ zig build -Dsystem-install=false # local artifacts only
 zig build --prefix /tmp/nitro-stage # custom prefixes disable automatic system installation
 zig build test-install           # installer + terminal lifecycle checks (Python 3, disposable prefixes; no sudo)
 zig build test                   # unit tests (use --summary all — silent on success); retains zig-out/bin
-nitro                                           # detached editor; returns immediately
+nitro                                           # branch default: detached reverse-engineering project menu
+nitro run                                       # detached editor; returns immediately
+nitro re                                        # same reverse-engineering project menu
+nitro re --project PATH                         # open a binary in the RE surface
+nitro re projects|status|symbols [FILTER]|goto SYMBOL|rename SYMBOL NAME|open PATH|ctl JSON
+                                                # JSON-lines control of the running RE window (live updates)
 nitro .                                         # detached editor in the caller's current directory
 nitro myproject/src                             # open that directory as the startup workspace
 nitro myproject/src/main.c                       # open main.c; Explorer starts in src; Back opens myproject
@@ -847,6 +853,7 @@ nitro/
 ├── GOAL.md            # spec + roadmap
 ├── PROGRESS.md        # work log
 ├── DEPENDENCIES.md    # measured host deps + linker recipe
+├── REVERSE_ENGINEERING.md # reverse-engineering prototype + live agent control contract
 ├── install_arch_dependencies.sh # provision an Arch host (pacman deps + pinned zig)
 ├── install_fedora_dependencies.sh # provision Fedora (DNF deps + managed tools; existing Zig)
 ├── install_debian_dependencies.sh # provision Debian (APT deps + managed tools; existing Zig)
@@ -855,7 +862,7 @@ nitro/
 ├── examples/          # experiment_lab.ipynb: native data inspection and persistent experimental comparisons
 ├── vendor/            # hash-pinned: Vulkan-Headers, SDL3 Windows devel/runtime, stb, Lua, tree-sitter + grammars
 ├── src/
-│   ├── main.zig       # dispatch: default=editor, run, stream, ghost, replay, version
+│   ├── main.zig       # dispatch: default=reverse (branch), run, re, stream, ghost, replay, version
 │   ├── core/          # headless harness: input queue → editor core → display list; SPSC primitive; math.zig (Vec3/Mat4/Camera)
 │   ├── gpu/           # comptime renderer seam; raw Vulkan + GLSL/SPIR-V on Linux, raw D3D12 + HLSL/DXIL on Windows
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
@@ -877,6 +884,8 @@ nitro/
 │   │                  #   re-points a live client at another file: didClose, new uri/language, didOpen
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client
 │   ├── clojure/       # stateful Babashka/Clojure evaluator script and worker-thread client
+│   ├── reverse/       # RE project menu, symbol/assembly view, jump history, binutils worker,
+│   │                  #   project registry, and the JSON-lines agent control socket
 │   └── ai/            # sidecar protocol + editor-side sidecar client (Phase 4)
 └── sidecar/           # AI sidecar binary (Phase 4)
 ```

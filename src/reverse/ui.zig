@@ -1,0 +1,1585 @@
+//! reverse/ui — the reverse-engineering surface and its project menu.
+//!
+//! This is intentionally a separate view loop, not a mode bolted into the
+//! editor's 17k-line runner: it reuses the same platform, renderer, picker
+//! model, outline font and batcher, and leaves ordinary editing untouched.
+//! The project menu, symbol sidebar and assembly pane are a fixed split for
+//! the prototype; `REVERSE_ENGINEERING.md` records what a real pane tree
+//! merge would need.
+const std = @import("std");
+const platform_mod = @import("../platform/sdl.zig");
+const renderer_mod = @import("../gpu/root.zig");
+const batcher_mod = @import("../ui/batcher.zig");
+const capture_mod = @import("../gpu/capture.zig");
+const outline_mod = @import("../text/outline.zig");
+const shape = @import("../text/shape.zig");
+const harness_mod = @import("../core/harness.zig");
+const picker_mod = @import("../editor/picker.zig");
+const model = @import("model.zig");
+const analysis = @import("analysis.zig");
+const projects = @import("projects.zig");
+const control = @import("control.zig");
+
+pub const Options = struct {
+    max_frames: ?u64 = null,
+    capture_path: ?[]const u8 = null,
+    capture_frame: ?u64 = null,
+    /// Binary to open immediately; null shows the default project menu.
+    project: ?[]const u8 = null,
+    font_path: ?[]const u8 = null,
+    font_px: u32 = 16,
+    window_size: ?[2]u32 = null,
+    /// Overrides `NITRO_RE_SOCKET` / the XDG runtime default.
+    control_path: ?[]const u8 = null,
+};
+
+pub const Stats = struct {
+    frames: u64 = 0,
+    symbols: usize = 0,
+    libraries: usize = 0,
+    captured_frame: i64 = -1,
+    project: bool = false,
+};
+
+pub fn formatStatsLine(buf: []u8, stats: Stats) []const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "nitro re: mode={s} symbols={d} libraries={d} frames={d} captured_frame={d}",
+        .{ if (stats.project) "project" else "menu", stats.symbols, stats.libraries, stats.frames, stats.captured_frame },
+    ) catch buf[0..0];
+}
+
+const background: [4]u8 = .{ 0x10, 0x13, 0x19, 255 };
+const sidebar_color: [4]u8 = .{ 0x14, 0x18, 0x20, 255 };
+const panel_color: [4]u8 = .{ 0x17, 0x1c, 0x25, 255 };
+const border_color: [4]u8 = .{ 0x2b, 0x34, 0x42, 255 };
+const text_color: [4]u8 = .{ 0xd8, 0xde, 0xe8, 255 };
+const muted_color: [4]u8 = .{ 0x7d, 0x88, 0x96, 255 };
+const accent_color: [4]u8 = .{ 0x7a, 0xb8, 0xf0, 255 };
+const selected_color: [4]u8 = .{ 0x25, 0x33, 0x49, 255 };
+const hover_color: [4]u8 = .{ 0x1d, 0x24, 0x2f, 255 };
+const error_color: [4]u8 = .{ 0xf0, 0x7a, 0x7a, 255 };
+const address_color: [4]u8 = .{ 0x8f, 0xad, 0x7a, 255 };
+const library_color: [4]u8 = .{ 0xd8, 0xb0, 0x78, 255 };
+
+const line_height_scale: f32 = 1.45;
+const baseline_scale: f32 = 1.12;
+
+fn lineHeight(font_px: u32) f32 {
+    return @round(@as(f32, @floatFromInt(font_px)) * line_height_scale);
+}
+fn baselineOffset(font_px: u32) f32 {
+    return @round(@as(f32, @floatFromInt(font_px)) * baseline_scale);
+}
+
+const Mode = enum { menu, project };
+const PickerMode = enum { none, project, file };
+const RowKind = enum { app_symbol, libraries_header, library, library_symbol };
+const Row = struct {
+    kind: RowKind,
+    name: []const u8,
+    address: u64 = 0,
+    library: ?usize = null,
+    expanded: bool = false,
+};
+
+const max_status_bytes: usize = 512;
+const picker_action_id: u32 = std.math.maxInt(u32);
+
+const Session = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: Options,
+    mode: Mode = .menu,
+    cwd: [:0]u8,
+    entries: []projects.Entry = &.{},
+    menu_selected: usize = 0,
+    menu_scroll: usize = 0,
+    picker: picker_mod.Picker,
+    picker_mode: PickerMode = .none,
+    file_scan: ?*picker_mod.FileScan = null,
+    project: ?model.Project = null,
+    meta_path: ?[]u8 = null,
+    analysis: *analysis.Worker,
+    generation: u64 = 0,
+    analyzing: bool = false,
+    disasm_token: u64 = 0,
+    rows: std.ArrayList(Row) = .empty,
+    row_scroll: usize = 0,
+    cursor_row: usize = 0,
+    sidebar_visible: usize = 20,
+    menu_visible: usize = 12,
+    libraries_open: bool = false,
+    asm_scroll: usize = 0,
+    history: model.History,
+    status: [max_status_bytes]u8 = undefined,
+    status_len: usize = 0,
+    status_error: bool = false,
+    control: ?*control.Server = null,
+    quit: bool = false,
+    pointer: [2]f32 = .{ 0, 0 },
+    hover: Hover = .{},
+    wheel_rows: f32 = 0,
+    selection_address: u64 = 0,
+    selection_library: ?usize = null,
+
+    const Hover = struct {
+        menu_row: ?usize = null,
+        picker_row: ?usize = null,
+        sidebar_row: ?usize = null,
+        over_sidebar: bool = false,
+        pinned_libraries: bool = false,
+    };
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !Session {
+        const cwd = try std.process.currentPathAlloc(io, allocator);
+        var picker = picker_mod.Picker.init(allocator);
+        const worker = analysis.Worker.create(allocator, io) catch |err| {
+            picker.deinit();
+            allocator.free(cwd);
+            return err;
+        };
+        var session = Session{
+            .allocator = allocator,
+            .io = io,
+            .options = options,
+            .cwd = cwd,
+            .picker = picker,
+            .analysis = worker,
+            .history = model.History.init(allocator),
+        };
+        errdefer session.deinit();
+        session.reloadProjects() catch {};
+        const socket_path = if (options.control_path) |path|
+            try allocator.dupe(u8, path)
+        else
+            try projects.defaultSocketPath(allocator);
+        defer allocator.free(socket_path);
+        session.control = control.Server.create(allocator, io, socket_path) catch |err| blk: {
+            session.setStatusFmt(true, "control socket unavailable: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        return session;
+    }
+
+    fn deinit(self: *Session) void {
+        if (self.file_scan) |scan| scan.destroy();
+        self.picker.deinit();
+        projects.freeEntries(self.allocator, self.entries);
+        self.rows.deinit(self.allocator);
+        self.history.deinit();
+        if (self.project) |*project| project.deinit();
+        if (self.meta_path) |path| self.allocator.free(path);
+        if (self.control) |server| server.destroy();
+        self.analysis.destroy();
+        self.allocator.free(self.cwd);
+    }
+
+    fn reloadProjects(self: *Session) !void {
+        const next = projects.list(self.allocator, self.io) catch |err| {
+            self.setStatusFmt(true, "could not read projects: {s}", .{@errorName(err)});
+            return;
+        };
+        projects.freeEntries(self.allocator, self.entries);
+        self.entries = next;
+        if (self.menu_selected > self.entries.len) self.menu_selected = self.entries.len;
+    }
+
+    fn setStatus(self: *Session, is_error: bool, text: []const u8) void {
+        const len = @min(text.len, self.status.len);
+        @memcpy(self.status[0..len], text[0..len]);
+        self.status_len = len;
+        self.status_error = is_error;
+    }
+
+    fn setStatusFmt(self: *Session, is_error: bool, comptime fmt: []const u8, args: anytype) void {
+        var buf: [max_status_bytes]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        self.setStatus(is_error, text);
+    }
+
+    fn statusText(self: *const Session) []const u8 {
+        return self.status[0..self.status_len];
+    }
+
+    fn openBinary(self: *Session, raw_path: []const u8) !void {
+        if (raw_path.len == 0) return error.EmptyPath;
+        const absolute = try std.fs.path.resolve(self.allocator, &.{ self.cwd, raw_path });
+        defer self.allocator.free(absolute);
+        const stat = std.Io.Dir.cwd().statFile(self.io, absolute, .{}) catch |err| {
+            self.setStatusFmt(true, "cannot open {s}: {s}", .{ raw_path, @errorName(err) });
+            return;
+        };
+        if (stat.kind != .file) {
+            self.setStatus(true, "choose a file, not a directory");
+            return;
+        }
+        if (self.project) |*old| old.deinit();
+        self.project = null;
+        if (self.meta_path) |path| {
+            self.allocator.free(path);
+            self.meta_path = null;
+        }
+        self.rows.clearRetainingCapacity();
+        self.row_scroll = 0;
+        self.cursor_row = 0;
+        self.asm_scroll = 0;
+        self.selection_address = 0;
+        self.selection_library = null;
+        self.history.clear();
+        self.analyzing = false;
+
+        var project = try model.Project.init(self.allocator, absolute);
+        errdefer project.deinit();
+        var matched_entry: ?usize = null;
+        for (self.entries, 0..) |entry, index| {
+            if (std.mem.eql(u8, entry.binary, absolute)) {
+                matched_entry = index;
+                break;
+            }
+        }
+        if (matched_entry) |index| {
+            for (self.entries[index].renames) |rename| project.putRename(rename.raw, rename.name) catch {};
+        }
+        const meta_path = if (matched_entry) |index|
+            try self.allocator.dupe(u8, self.entries[index].json_path)
+        else
+            try projects.jsonPathFor(self.allocator, absolute);
+        self.generation +%= 1;
+        self.analysis.analyze(self.generation, absolute) catch |err| {
+            self.allocator.free(meta_path);
+            project.deinit();
+            return err;
+        };
+        self.meta_path = meta_path;
+        self.project = project;
+        self.mode = .project;
+        self.analyzing = true;
+        self.setStatusFmt(false, "analyzing {s}…", .{std.fs.path.basename(absolute)});
+        self.closePicker();
+        if (matched_entry == null) self.persistMeta();
+    }
+
+    fn persistMeta(self: *Session) void {
+        const path = self.meta_path orelse return;
+        if (self.project) |*project| {
+            var renames: std.ArrayList(projects.Rename) = .empty;
+            defer renames.deinit(self.allocator);
+            var it = project.renames.iterator();
+            while (it.next()) |entry| {
+                renames.append(self.allocator, .{ .raw = entry.key_ptr.*, .name = entry.value_ptr.* }) catch return;
+            }
+            const meta = projects.Meta{ .name = project.display_name, .binary = project.binary_path, .renames = renames.items };
+            const bytes = projects.encode(self.allocator, meta) catch return;
+            defer self.allocator.free(bytes);
+            self.analysis.save(path, bytes) catch {};
+        }
+    }
+
+    fn pollAnalysis(self: *Session) void {
+        while (self.analysis.poll()) |event| switch (event) {
+            .analysis => |value| {
+                var result = value;
+                if (result.generation != self.generation) {
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                self.analyzing = false;
+                if (result.err) |message| {
+                    self.setStatus(true, message);
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                if (self.project) |*project| {
+                    if (result.app_symbols.len == 0 and result.libraries.len == 0) {
+                        result.deinit(self.allocator);
+                        self.setStatus(true, "no symbols found (stripped binary?)");
+                        continue;
+                    }
+                    project.adopt(result.app_symbols, result.libraries);
+                    result.app_symbols = &.{};
+                    result.libraries = &.{};
+                    self.rebuildRows();
+                    self.selectInitialSymbol();
+                    self.setStatusFmt(false, "{d} functions, {d} linked libraries", .{ project.app_symbols.len, project.libraries.len });
+                }
+                result.deinit(self.allocator);
+            },
+            .disassembly => |value| {
+                var result = value;
+                if (result.token != self.disasm_token) {
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                if (result.err) |message| {
+                    self.setStatus(true, message);
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                if (self.project) |*project| {
+                    project.setAssembly(result.label, result.address, result.lines) catch {
+                        result.deinit(self.allocator);
+                        continue;
+                    };
+                    result.lines = &.{};
+                    self.asm_scroll = 0;
+                    self.setStatusFmt(false, "{s}  {d} instructions", .{ result.label, project.assembly.len });
+                }
+                result.deinit(self.allocator);
+            },
+        };
+    }
+
+    fn rebuildRows(self: *Session) void {
+        if (self.project == null) {
+            self.rows.clearRetainingCapacity();
+            return;
+        }
+        // Remember what the cursor pointed at; toggling a library or applying
+        // a rename must not throw the user back to the top of the list.
+        const previous: ?Row = if (self.cursor_row < self.rows.items.len) self.rows.items[self.cursor_row] else null;
+        self.rows.clearRetainingCapacity();
+        const project = if (self.project) |*value| value else return;
+        for (project.app_symbols) |*symbol| {
+            self.rows.append(self.allocator, .{
+                .kind = .app_symbol,
+                .name = symbol.display_name,
+                .address = symbol.address,
+            }) catch return;
+        }
+        self.rows.append(self.allocator, .{
+            .kind = .libraries_header,
+            .name = "Linked libraries",
+            .expanded = self.libraries_open,
+        }) catch return;
+        if (self.libraries_open) {
+            for (project.libraries, 0..) |*library, index| {
+                self.rows.append(self.allocator, .{
+                    .kind = .library,
+                    .name = library.name,
+                    .library = index,
+                    .expanded = library.expanded,
+                }) catch return;
+                if (!library.expanded) continue;
+                for (library.symbols) |*symbol| {
+                    self.rows.append(self.allocator, .{
+                        .kind = .library_symbol,
+                        .name = symbol.display_name,
+                        .address = symbol.address,
+                        .library = index,
+                    }) catch return;
+                }
+            }
+        }
+        self.cursor_row = if (previous) |old| self.findRowLike(old) orelse 0 else 0;
+        self.clampScroll();
+    }
+
+    fn findRowLike(self: *const Session, want: Row) ?usize {
+        for (self.rows.items, 0..) |row, index| {
+            if (row.kind != want.kind) continue;
+            if (want.library != row.library) continue;
+            if (want.kind == .library_symbol or want.kind == .app_symbol) {
+                if (row.address == want.address) return index;
+            } else {
+                return index;
+            }
+        }
+        return null;
+    }
+
+    fn selectInitialSymbol(self: *Session) void {
+        const project = if (self.project) |*value| value else return;
+        var target: ?model.Target = null;
+        if (project.findSymbol("main")) |main| {
+            if (main.library_index == null) target = main;
+        }
+        if (target == null) {
+            if (project.app_symbols.len > 0)
+                target = model.targetOf(&project.app_symbols[0], null)
+            else if (project.libraries.len > 0 and project.libraries[0].symbols.len > 0)
+                target = model.targetOf(&project.libraries[0].symbols[0], 0);
+        }
+        if (target) |value| self.jumpTo(value, true);
+    }
+
+    fn jumpTo(self: *Session, target: model.Target, record: bool) void {
+        if (self.project == null) return;
+        self.selection_address = target.address;
+        self.selection_library = target.library_index;
+        if (self.findRowFor(target)) |index| self.setCursorRow(index);
+        self.asm_scroll = 0;
+        self.disasm_token +%= 1;
+        if (self.project) |*project| {
+            self.analysis.disassemble(
+                self.disasm_token,
+                project.assemblyPath(target),
+                target.display_name,
+                target.address,
+                target.size,
+                target.library_index,
+            ) catch {
+                self.setStatus(true, "could not queue disassembly");
+                return;
+            };
+        }
+        self.setStatusFmt(false, "loading {s}…", .{target.display_name});
+        if (record) self.history.record(target) catch {};
+    }
+
+    fn findRowFor(self: *const Session, target: model.Target) ?usize {
+        for (self.rows.items, 0..) |row, index| {
+            if (row.library != target.library_index) continue;
+            if (row.kind != .app_symbol and row.kind != .library_symbol) continue;
+            if (row.address == target.address) return index;
+        }
+        return null;
+    }
+
+    fn setCursorRow(self: *Session, index: usize) void {
+        if (self.rows.items.len == 0) {
+            self.cursor_row = 0;
+            return;
+        }
+        self.cursor_row = @min(index, self.rows.items.len - 1);
+        self.ensureCursorVisible();
+    }
+
+    fn moveCursor(self: *Session, delta: isize) void {
+        if (self.rows.items.len == 0) return;
+        if (delta < 0) {
+            const step: usize = @intCast(-delta);
+            self.cursor_row = if (self.cursor_row > step) self.cursor_row - step else 0;
+        } else {
+            self.cursor_row = @min(self.cursor_row + @as(usize, @intCast(delta)), self.rows.items.len - 1);
+        }
+        self.ensureCursorVisible();
+    }
+
+    fn visibleSidebarRows(self: *Session, height: f32) usize {
+        const row_h = lineHeight(self.options.font_px);
+        const usable = @max(0.0, height - 68 - statusHeight(self.options.font_px) - row_h - 4);
+        return @max(1, @as(usize, @intFromFloat(@floor(usable / row_h))));
+    }
+
+    fn ensureCursorVisible(self: *Session) void {
+        const visible = @max(self.sidebar_visible, 1);
+        if (self.cursor_row < self.row_scroll) self.row_scroll = self.cursor_row;
+        if (self.cursor_row >= self.row_scroll + visible) self.row_scroll = self.cursor_row - visible + 1;
+    }
+
+    fn clampScroll(self: *Session) void {
+        if (self.rows.items.len == 0) {
+            self.row_scroll = 0;
+            self.cursor_row = 0;
+        } else {
+            self.cursor_row = @min(self.cursor_row, self.rows.items.len - 1);
+            self.row_scroll = @min(self.row_scroll, self.rows.items.len - @max(self.sidebar_visible, 1));
+        }
+    }
+
+    fn activateRow(self: *Session, index: usize) void {
+        if (index >= self.rows.items.len) return;
+        const row = self.rows.items[index];
+        self.cursor_row = index;
+        switch (row.kind) {
+            .libraries_header => self.toggleLibraries(),
+            .library => {
+                if (row.library) |library_index| {
+                    if (self.project) |*project| {
+                        if (library_index < project.libraries.len)
+                            project.libraries[library_index].expanded = !project.libraries[library_index].expanded;
+                    }
+                    self.rebuildRows();
+                }
+            },
+            .app_symbol, .library_symbol => {
+                if (self.project) |*project| {
+                    if (project.targetByLocation(row.address, row.library)) |target|
+                        self.jumpTo(target, true);
+                }
+            },
+        }
+    }
+
+    fn historyBack(self: *Session) void {
+        const jump = self.history.previous() orelse {
+            self.setStatus(false, "start of jump history");
+            return;
+        };
+        self.jumpToHistory(jump);
+    }
+
+    fn historyForward(self: *Session) void {
+        const jump = self.history.next() orelse {
+            self.setStatus(false, "end of jump history");
+            return;
+        };
+        self.jumpToHistory(jump);
+    }
+
+    fn jumpToHistory(self: *Session, jump: model.Jump) void {
+        if (self.project) |*project| {
+            if (project.targetByLocation(jump.address, jump.library_index)) |target| {
+                self.jumpTo(target, false);
+                return;
+            }
+        }
+        self.setStatus(true, "that jump is no longer in the analysed binary");
+    }
+
+    fn toggleLibraries(self: *Session) void {
+        self.libraries_open = !self.libraries_open;
+        self.rebuildRows();
+        for (self.rows.items, 0..) |row, index| {
+            if (row.kind == .libraries_header) {
+                self.cursor_row = index;
+                self.row_scroll = index;
+                break;
+            }
+        }
+        self.ensureCursorVisible();
+    }
+
+    fn librariesHeaderIndex(self: *const Session) ?usize {
+        for (self.rows.items, 0..) |row, index| {
+            if (row.kind == .libraries_header) return index;
+        }
+        return null;
+    }
+
+    fn pinnedLibrariesRect(self: *const Session, width: f32, height: f32) batcher_mod.Rect {
+        const row_h = lineHeight(self.options.font_px);
+        return .{
+            .x = 4,
+            .y = height - statusHeight(self.options.font_px) - row_h - 4,
+            .w = sidebarWidth(width) - 8,
+            .h = row_h,
+        };
+    }
+
+    fn closePicker(self: *Session) void {
+        self.picker.hide();
+        self.picker_mode = .none;
+        if (self.file_scan) |scan| {
+            scan.destroy();
+            self.file_scan = null;
+        }
+    }
+
+    fn openProjectPicker(self: *Session) void {
+        self.closePicker();
+        var entries: std.ArrayList(picker_mod.Entry) = .empty;
+        defer entries.deinit(self.allocator);
+        entries.append(self.allocator, .{
+            .text = "+  Open / new project",
+            .detail = "choose a binary",
+            .id = picker_action_id,
+        }) catch return;
+        for (self.entries, 0..) |entry, index| {
+            entries.append(self.allocator, .{
+                .text = entry.name,
+                .detail = entry.binary,
+                .id = @intCast(index),
+            }) catch return;
+        }
+        self.picker.show(.commands, entries.items) catch return;
+        self.picker_mode = .project;
+    }
+
+    fn switchToFilePicker(self: *Session) void {
+        self.closePicker();
+        self.picker.show(.files, &.{}) catch return;
+        self.picker_mode = .file;
+        const scan = picker_mod.FileScan.create(self.allocator, self.io, self.cwd, true) catch {
+            self.setStatus(true, "could not start a file scan");
+            return;
+        };
+        self.file_scan = scan;
+    }
+
+    fn pollFileScan(self: *Session) void {
+        if (self.picker_mode != .file) return;
+        const scan = self.file_scan orelse return;
+        const chunk = (scan.poll() catch return) orelse return;
+        var entries: std.ArrayList(picker_mod.Entry) = .empty;
+        defer entries.deinit(self.allocator);
+        for (chunk) |path| entries.append(self.allocator, .{ .text = path, .detail = "" }) catch return;
+        self.picker.appendEntries(entries.items) catch {};
+    }
+
+    fn acceptPicker(self: *Session) void {
+        switch (self.picker_mode) {
+            .none => return,
+            .project => {
+                const entry = self.picker.selectedEntry() orelse return;
+                if (entry.id == picker_action_id) {
+                    self.switchToFilePicker();
+                    return;
+                }
+                const index: usize = entry.id;
+                if (index >= self.entries.len) return;
+                const binary = self.entries[index].binary;
+                self.closePicker();
+                self.openBinary(binary) catch |err| self.setStatusFmt(true, "could not open: {s}", .{@errorName(err)});
+            },
+            .file => {
+                const chosen = self.picker.selectedEntry();
+                const path = if (chosen) |entry| entry.text else if (self.picker.query.items.len != 0)
+                    self.picker.query.items
+                else
+                    return;
+                self.closePicker();
+                self.openBinary(path) catch |err| self.setStatusFmt(true, "could not open: {s}", .{@errorName(err)});
+            },
+        }
+    }
+
+    fn handleControl(self: *Session, line: []const u8) []u8 {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{ .allocate = .alloc_always }) catch {
+            return self.errorReply("invalid JSON");
+        };
+        defer parsed.deinit();
+        const root = switch (parsed.value) {
+            .object => |object| object,
+            else => return self.errorReply("command must be a JSON object"),
+        };
+        const cmd_value = root.get("cmd") orelse return self.errorReply("missing cmd");
+        const command = switch (cmd_value) {
+            .string => |text| text,
+            else => return self.errorReply("cmd must be a string"),
+        };
+        if (std.mem.eql(u8, command, "status")) return self.statusReply();
+        if (std.mem.eql(u8, command, "open")) {
+            const path = jsonString(root.get("path")) orelse return self.errorReply("open requires path");
+            self.openBinary(path) catch |err| return self.errorReplyNamed(@errorName(err));
+            return self.replyJson(.{
+                .ok = true,
+                .opened = path,
+                .analyzing = self.analyzing,
+            });
+        }
+        if (std.mem.eql(u8, command, "symbols")) {
+            const filter = jsonString(root.get("filter")) orelse "";
+            return self.symbolsReply(filter);
+        }
+        if (std.mem.eql(u8, command, "libraries")) {
+            return self.librariesReply();
+        }
+        if (std.mem.eql(u8, command, "goto")) {
+            const query = jsonString(root.get("symbol")) orelse jsonString(root.get("address")) orelse
+                return self.errorReply("goto requires symbol or address");
+            if (self.project) |*project| {
+                if (project.findSymbol(query)) |target| {
+                    self.jumpTo(target, true);
+                    return self.replyJson(.{
+                        .ok = true,
+                        .name = target.display_name,
+                        .address = target.address,
+                        .library = if (target.library_index) |index| project.libraries[index].name else null,
+                    });
+                }
+                return self.errorReply("symbol not found");
+            }
+            return self.errorReply("no project is open");
+        }
+        if (std.mem.eql(u8, command, "rename")) {
+            const symbol = jsonString(root.get("symbol")) orelse return self.errorReply("rename requires symbol");
+            const name = jsonString(root.get("name")) orelse return self.errorReply("rename requires name");
+            if (self.project) |*project| {
+                const found = project.findSymbol(symbol) orelse return self.errorReply("symbol not found");
+                const address = found.address;
+                const library_index = found.library_index;
+                const old_copy = self.allocator.dupe(u8, found.display_name) catch return self.errorReply("out of memory");
+                defer self.allocator.free(old_copy);
+                const old = old_copy;
+                if (!(project.rename(symbol, name) catch false)) return self.errorReply("rename rejected");
+                self.rebuildRows();
+                if (project.assembly_address == address and project.assembly_label.len != 0) {
+                    if (project.targetByLocation(address, library_index)) |current| {
+                        project.relabelAssembly(current.display_name) catch {};
+                    }
+                }
+                self.persistMeta();
+                self.setStatusFmt(false, "renamed {s} → {s}", .{ old, name });
+                return self.replyJson(.{ .ok = true, .symbol = old, .name = name });
+            }
+            return self.errorReply("no project is open");
+        }
+        return self.errorReply("unknown command");
+    }
+
+    fn replyJson(self: *Session, value: anytype) []u8 {
+        return std.json.Stringify.valueAlloc(self.allocator, value, .{}) catch self.fallbackErrorReply();
+    }
+
+    fn errorReply(self: *Session, message: []const u8) []u8 {
+        return self.replyJson(.{ .ok = false, .@"error" = message });
+    }
+
+    fn errorReplyNamed(self: *Session, message: []const u8) []u8 {
+        return self.errorReply(message);
+    }
+
+    fn fallbackErrorReply(self: *Session) []u8 {
+        return self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"out of memory\"}") catch &.{};
+    }
+
+    fn statusReply(self: *Session) []u8 {
+        var selected: ?SymbolDto = null;
+        var project_dto: ?ProjectDto = null;
+        var symbol_count: usize = 0;
+        var library_count: usize = 0;
+        if (self.project) |*project| {
+            symbol_count = project.app_symbols.len;
+            library_count = project.libraries.len;
+            project_dto = .{ .name = project.display_name, .binary = project.binary_path };
+            if (project.targetByLocation(self.selection_address, self.selection_library)) |target|
+                selected = symbolDto(project, target);
+        }
+        return self.replyJson(.{
+            .ok = true,
+            .mode = if (self.mode == .project) "project" else "menu",
+            .project = project_dto,
+            .analyzing = self.analyzing,
+            .symbols = symbol_count,
+            .libraries = library_count,
+            .selected = selected,
+        });
+    }
+
+    fn librariesReply(self: *Session) []u8 {
+        const project = if (self.project) |*value| value else return self.errorReply("no project is open");
+        const LibraryDto = struct { name: []const u8, path: []const u8, symbols: usize };
+        var list: std.ArrayList(LibraryDto) = .empty;
+        defer list.deinit(self.allocator);
+        for (project.libraries) |library| {
+            list.append(self.allocator, .{
+                .name = library.name,
+                .path = library.path,
+                .symbols = library.symbols.len,
+            }) catch return self.errorReply("out of memory");
+        }
+        return self.replyJson(.{ .ok = true, .libraries = list.items });
+    }
+
+    fn symbolsReply(self: *Session, filter: []const u8) []u8 {
+        if (self.project == null) return self.errorReply("no project is open");
+        var list: std.ArrayList(SymbolDto) = .empty;
+        defer list.deinit(self.allocator);
+        const project = if (self.project) |*value| value else return self.errorReply("no project is open");
+        for (project.app_symbols) |*symbol| {
+            if (filter.len != 0 and !model.containsIgnoreCase(symbol.display_name, filter) and !model.containsIgnoreCase(symbol.raw_name, filter)) continue;
+            list.append(self.allocator, .{
+                .name = symbol.display_name,
+                .raw = symbol.raw_name,
+                .address = symbol.address,
+                .library = null,
+            }) catch return self.errorReply("out of memory");
+            if (list.items.len >= 200) break;
+        }
+        if (list.items.len < 200) {
+            outer: for (project.libraries) |*library| {
+                for (library.symbols) |*symbol| {
+                    if (filter.len != 0 and !model.containsIgnoreCase(symbol.display_name, filter) and !model.containsIgnoreCase(symbol.raw_name, filter)) continue;
+                    list.append(self.allocator, .{
+                        .name = symbol.display_name,
+                        .raw = symbol.raw_name,
+                        .address = symbol.address,
+                        .library = library.name,
+                    }) catch return self.errorReply("out of memory");
+                    if (list.items.len >= 200) break :outer;
+                }
+            }
+        }
+        return self.replyJson(.{ .ok = true, .symbols = list.items });
+    }
+
+    fn pointerOverPicker(self: *const Session, width: f32, height: f32, px: f32, py: f32) ?usize {
+        if (!self.picker.open) return null;
+        const rect = pickerRect(self, width, height);
+        if (px < rect.x or px > rect.x + rect.w or py < rect.y or py > rect.y + rect.h) return null;
+        const line_h = lineHeight(self.options.font_px);
+        const list_top = rect.y + pickerPad() + line_h;
+        if (py < list_top) return null;
+        const row: usize = @intFromFloat(@floor((py - list_top) / line_h));
+        if (row >= self.picker.window().count) return null;
+        return self.picker.window().first + row;
+    }
+
+    fn menuRowAt(self: *const Session, height: f32, px: f32, py: f32) ?usize {
+        const line_h = lineHeight(self.options.font_px);
+        const row_h = line_h + 8;
+        const top = menuRowsTop();
+        const status = statusHeight(self.options.font_px);
+        if (px < 36 or py < top or py > height - status) return null;
+        if (py < top + row_h) return 0;
+        const list_top = top + row_h + line_h * 0.7 + line_h + 4;
+        if (py < list_top) return null;
+        const index: usize = @intFromFloat(@floor((py - list_top) / row_h));
+        const entry_index = self.menu_scroll + index;
+        if (entry_index >= self.entries.len) return null;
+        return entry_index + 1;
+    }
+
+    fn sidebarRowAt(self: *const Session, width: f32, height: f32, px: f32, py: f32) ?usize {
+        const sidebar_w = sidebarWidth(width);
+        if (px >= sidebar_w) return null;
+        const row_h = lineHeight(self.options.font_px);
+        const top = 64;
+        const bottom = height - statusHeight(self.options.font_px) - lineHeight(self.options.font_px) - 4;
+        if (py < top or py > bottom) return null;
+        const index: usize = @intFromFloat(@floor((py - top) / row_h));
+        const row = self.row_scroll + index;
+        if (row >= self.rows.items.len) return null;
+        return row;
+    }
+
+    fn handleEvent(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Platform) void {
+        if (self.picker.open) {
+            self.handlePickerEvent(event, platform);
+            return;
+        }
+        switch (jumpActionFor(event)) {
+            .none => {},
+            .back => {
+                self.historyBack();
+                return;
+            },
+            .forward => {
+                self.historyForward();
+                return;
+            },
+        }
+        switch (event) {
+            .insert_text => |text| {
+                if (self.mode == .menu and text.len != 0 and (text[0] == 'n' or text[0] == 'o')) {
+                    self.openProjectPicker();
+                }
+            },
+            .completion_dismiss => {
+                if (self.mode == .project) {
+                    self.mode = .menu;
+                    self.reloadProjects() catch {};
+                    self.setStatus(false, "");
+                } else self.quit = true;
+            },
+            .picker_files => self.openProjectPicker(),
+            .cursor_up => {
+                if (self.mode == .menu) {
+                    self.menu_selected = if (self.menu_selected > 0) self.menu_selected - 1 else 0;
+                    self.ensureMenuVisible();
+                } else self.moveCursor(-1);
+            },
+            .cursor_down => {
+                if (self.mode == .menu) {
+                    self.menu_selected = @min(self.menu_selected + 1, self.entries.len);
+                    self.ensureMenuVisible();
+                } else self.moveCursor(1);
+            },
+            .newline => {
+                if (self.mode == .menu) {
+                    if (self.menu_selected == 0) {
+                        self.openProjectPicker();
+                    } else if (self.menu_selected - 1 < self.entries.len) {
+                        const binary = self.entries[self.menu_selected - 1].binary;
+                        self.openBinary(binary) catch |err| self.setStatusFmt(true, "could not open: {s}", .{@errorName(err)});
+                    }
+                } else self.activateRow(self.cursor_row);
+            },
+            .cursor_left => {
+                if (self.mode == .project and self.cursor_row < self.rows.items.len) {
+                    const row = self.rows.items[self.cursor_row];
+                    if (row.kind == .libraries_header and self.libraries_open) {
+                        self.toggleLibraries();
+                    } else if (row.kind == .library and row.expanded) {
+                        self.activateRow(self.cursor_row);
+                    }
+                }
+            },
+            .cursor_right => {
+                if (self.mode == .project and self.cursor_row < self.rows.items.len) {
+                    const row = self.rows.items[self.cursor_row];
+                    if (row.kind == .libraries_header and !self.libraries_open) {
+                        self.toggleLibraries();
+                    } else if (row.kind == .library and !row.expanded) {
+                        self.activateRow(self.cursor_row);
+                    }
+                }
+            },
+            .cursor_home => if (self.mode == .project) {
+                self.asm_scroll = 0;
+            },
+            .cursor_end => if (self.mode == .project) {
+                if (self.project) |*project| self.asm_scroll = project.assembly.len;
+            },
+            .scroll_half_page_up => self.asm_scroll -|= 8,
+            .scroll_half_page_down => if (self.project) |*project| {
+                self.asm_scroll = @min(self.asm_scroll + 8, project.assembly.len);
+            },
+            .terminal_control => |byte| switch (byte) {
+                15 => self.historyBack(),
+                21 => self.historyForward(),
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn ensureMenuVisible(self: *Session) void {
+        // The action row is always visible at the top; project rows scroll.
+        const visible = @max(self.menu_visible, 1);
+        if (self.menu_selected == 0) {
+            self.menu_scroll = 0;
+        } else if (self.menu_selected - 1 < self.menu_scroll) {
+            self.menu_scroll = self.menu_selected - 1;
+        } else if (self.menu_selected - 1 >= self.menu_scroll + visible) {
+            self.menu_scroll = self.menu_selected - visible;
+        }
+    }
+
+    fn handlePickerEvent(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Platform) void {
+        switch (event) {
+            .insert_text => |text| self.picker.insertText(text) catch {},
+            .backspace => self.picker.backspace() catch {},
+            .cursor_up, .picker_files => self.picker.move(-1),
+            .cursor_down => self.picker.move(1),
+            .terminal_control => |byte| switch (byte) {
+                16 => self.picker.move(-1),
+                14 => self.picker.move(1),
+                else => {},
+            },
+            .newline => self.acceptPicker(),
+            .completion_dismiss => {
+                self.closePicker();
+                self.setStatus(false, "");
+            },
+            .mouse_motion => |mouse| {
+                const scale = drawableScale(platform);
+                const px = mouse.x * scale;
+                const py = mouse.y * scale;
+                const pixels = platform.pixelSize();
+                self.pointer = .{ px, py };
+                self.hover.picker_row = self.pointerOverPicker(@floatFromInt(pixels[0]), @floatFromInt(pixels[1]), px, py);
+                self.picker.hovered = self.hover.picker_row;
+            },
+            .mouse_button_down => |mouse| {
+                const scale = drawableScale(platform);
+                const px = mouse.x * scale;
+                const py = mouse.y * scale;
+                const pixels = platform.pixelSize();
+                const width: f32 = @floatFromInt(pixels[0]);
+                const height: f32 = @floatFromInt(pixels[1]);
+                if (self.pointerOverPicker(width, height, px, py)) |ranked_index| {
+                    const already = self.picker.selected == ranked_index;
+                    self.picker.selected = ranked_index;
+                    const entry = self.picker.selectedEntry() orelse return;
+                    if (mouse.clicks >= 2 or already or entry.id == picker_action_id) self.acceptPicker();
+                }
+            },
+            .mouse_wheel => |wheel| {
+                if (wheel.y == 0) return;
+                const pixels = platform.pixelSize();
+                if (self.pointerOverPicker(@floatFromInt(pixels[0]), @floatFromInt(pixels[1]), wheel.mouse_x * drawableScale(platform), wheel.mouse_y * drawableScale(platform)) == null) return;
+                const count = self.picker.ranked.items.len;
+                const max_scroll = count -| picker_mod.Picker.max_visible;
+                const delta: isize = @intFromFloat(-wheel.y * 3.0);
+                if (delta < 0) {
+                    const step: usize = @intCast(-delta);
+                    self.picker.scroll = if (self.picker.scroll > step) self.picker.scroll - step else 0;
+                } else {
+                    self.picker.scroll = @min(self.picker.scroll + @as(usize, @intCast(delta)), max_scroll);
+                }
+                self.picker.hovered = null;
+            },
+            else => {},
+        }
+    }
+
+    fn handleMouse(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Platform, width: f32, height: f32) void {
+        const scale = drawableScale(platform);
+        switch (event) {
+            .mouse_motion => |mouse| {
+                const px = mouse.x * scale;
+                const py = mouse.y * scale;
+                self.pointer = .{ px, py };
+                switch (self.mode) {
+                    .menu => {
+                        self.hover.menu_row = self.menuRowAt(height, px, py);
+                    },
+                    .project => {
+                        self.hover.sidebar_row = self.sidebarRowAt(width, height, px, py);
+                        self.hover.over_sidebar = px < sidebarWidth(width);
+                        const pinned = self.pinnedLibrariesRect(width, height);
+                        self.hover.pinned_libraries = px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h;
+                    },
+                }
+            },
+            .mouse_button_down => |mouse| {
+                const px = mouse.x * scale;
+                const py = mouse.y * scale;
+                switch (self.mode) {
+                    .menu => {
+                        if (self.menuRowAt(height, px, py)) |row| {
+                            self.menu_selected = row;
+                            if (row == 0) {
+                                self.openProjectPicker();
+                            } else {
+                                const index = row - 1;
+                                if (index < self.entries.len) {
+                                    const binary = self.entries[index].binary;
+                                    self.openBinary(binary) catch |err| self.setStatusFmt(true, "could not open: {s}", .{@errorName(err)});
+                                }
+                            }
+                        }
+                    },
+                    .project => {
+                        const pinned = self.pinnedLibrariesRect(width, height);
+                        if (px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h) {
+                            self.toggleLibraries();
+                        } else if (self.sidebarRowAt(width, height, px, py)) |row| {
+                            self.activateRow(row);
+                        }
+                    },
+                }
+            },
+            .mouse_wheel => |wheel| {
+                if (wheel.y == 0) return;
+                const px = wheel.mouse_x * scale;
+                self.wheel_rows += -wheel.y * 3.0;
+                const whole: isize = @intFromFloat(@trunc(self.wheel_rows));
+                if (whole == 0) return;
+                self.wheel_rows -= @floatFromInt(whole);
+                switch (self.mode) {
+                    .menu => {
+                        const max_scroll = self.entries.len -| 12;
+                        if (whole < 0) {
+                            const step: usize = @intCast(-whole);
+                            self.menu_scroll = if (self.menu_scroll > step) self.menu_scroll - step else 0;
+                        } else {
+                            self.menu_scroll = @min(self.menu_scroll + @as(usize, @intCast(whole)), max_scroll);
+                        }
+                    },
+                    .project => {
+                        const over_sidebar = px < sidebarWidth(width);
+                        if (over_sidebar) {
+                            const visible = self.visibleSidebarRows(height);
+                            const max_scroll = self.rows.items.len -| visible;
+                            if (whole < 0) {
+                                const step: usize = @intCast(-whole);
+                                self.row_scroll = if (self.row_scroll > step) self.row_scroll - step else 0;
+                            } else {
+                                self.row_scroll = @min(self.row_scroll + @as(usize, @intCast(whole)), max_scroll);
+                            }
+                        } else {
+                            const line_h = asmLineHeight(self.options.font_px);
+                            const visible = @max(1, @as(usize, @intFromFloat(@floor(@max(0.0, height - 96 - statusHeight(self.options.font_px)) / line_h))));
+                            const count = if (self.project) |*project| project.assembly.len else 0;
+                            const max_scroll = count -| visible;
+                            if (whole < 0) {
+                                const step: usize = @intCast(-whole);
+                                self.asm_scroll = if (self.asm_scroll > step) self.asm_scroll - step else 0;
+                            } else {
+                                self.asm_scroll = @min(self.asm_scroll + @as(usize, @intCast(whole)), max_scroll);
+                            }
+                        }
+                    },
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn pollControl(self: *Session) void {
+        const server = self.control orelse return;
+        while (server.poll()) |command| {
+            const reply = self.handleControl(command.line);
+            self.allocator.free(command.line);
+            server.reply(command.id, reply);
+        }
+    }
+};
+
+const JumpAction = enum { none, back, forward };
+
+/// C-o/C-u and M-o/M-u in this surface. The editor's key table already turns
+/// those chords into these events; RE only assigns jump-history meaning.
+fn jumpActionFor(event: harness_mod.InputEvent) JumpAction {
+    return switch (event) {
+        .terminal_control => |byte| if (byte == 15) .back else if (byte == 21) .forward else .none,
+        .buffer_history_previous => .back,
+        .run_last_shell_command => .forward,
+        else => .none,
+    };
+}
+
+fn drawableScale(platform: *const platform_mod.Platform) f32 {
+    const pixels = platform.pixelSize();
+    const logical = platform.logicalSize();
+    if (logical[0] == 0) return 1;
+    const scale = @as(f32, @floatFromInt(pixels[0])) / @as(f32, @floatFromInt(logical[0]));
+    return if (std.math.isFinite(scale) and scale > 0) scale else 1;
+}
+
+fn sidebarWidth(width: f32) f32 {
+    return std.math.clamp(width * 0.30, 320, 520);
+}
+
+fn statusHeight(font_px: u32) f32 {
+    return lineHeight(font_px) + 6;
+}
+
+fn pickerPad() f32 {
+    return 10;
+}
+
+fn menuRowsTop() f32 {
+    return 138;
+}
+
+fn asmLineHeight(font_px: u32) f32 {
+    return @round(@as(f32, @floatFromInt(font_px)) * 1.35);
+}
+
+fn pickerRect(session: *const Session, width: f32, height: f32) batcher_mod.Rect {
+    const line_h = lineHeight(session.options.font_px);
+    const rows = session.picker.window().count;
+    const panel_w = @min(width - 96, @max(620.0, width * 0.56));
+    const panel_h = 2 * pickerPad() + line_h * (1 + @as(f32, @floatFromInt(rows)));
+    return .{
+        .x = @round((width - panel_w) * 0.5),
+        .y = @max(24, @round((height - panel_h) * 0.42)),
+        .w = panel_w,
+        .h = panel_h,
+    };
+}
+
+fn jsonString(value: ?std.json.Value) ?[]const u8 {
+    const v = value orelse return null;
+    return switch (v) {
+        .string => |text| text,
+        else => null,
+    };
+}
+
+const SymbolDto = struct {
+    name: []const u8,
+    raw: []const u8,
+    address: u64,
+    library: ?[]const u8 = null,
+};
+
+const ProjectDto = struct { name: []const u8, binary: []const u8 };
+
+fn symbolDto(project: *const model.Project, target: model.Target) SymbolDto {
+    return .{
+        .name = target.display_name,
+        .raw = target.raw_name,
+        .address = target.address,
+        .library = if (target.library_index) |index| project.libraries[index].name else null,
+    };
+}
+
+pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
+    var platform = try platform_mod.Platform.init(allocator, options.window_size);
+    defer platform.deinit();
+    platform.pointer_hover = true;
+    var renderer = try renderer_mod.Renderer.init(allocator, platform.window(), .{});
+    defer renderer.deinit();
+    const font_bytes = try @import("../text/default_font.zig").read(allocator, io, options.font_path);
+    defer allocator.free(font_bytes);
+    var font = try outline_mod.Font.init(allocator, font_bytes, options.font_px);
+    defer font.deinit();
+    try renderer.uploadOutlines(font.curves);
+
+    var session = try Session.init(allocator, io, options);
+    defer session.deinit();
+    if (options.project) |path| {
+        session.openBinary(path) catch |err| session.setStatusFmt(true, "could not open project: {s}", .{@errorName(err)});
+    }
+
+    var frame_arena = std.heap.ArenaAllocator.init(allocator);
+    defer frame_arena.deinit();
+    var batcher = batcher_mod.Batcher.init(frame_arena.allocator());
+    defer batcher.deinit();
+    var events: std.ArrayList(harness_mod.InputEvent) = .empty;
+    defer events.deinit(allocator);
+    var text_buf: std.ArrayList(u8) = .empty;
+    defer text_buf.deinit(allocator);
+
+    var stats: Stats = .{ .project = session.mode == .project };
+    var captured_frame: i64 = -1;
+    while (options.max_frames == null or stats.frames < options.max_frames.?) {
+        events.clearRetainingCapacity();
+        text_buf.clearRetainingCapacity();
+        // Block until input or a refresh period; a live agent command wakes
+        // this within one frame. Scripted captures still present exact frames.
+        platform.idle_wait_ms = 16;
+        const pumped = platform.pump(&events, &text_buf);
+        if (pumped.quit or session.quit) break;
+        if (pumped.resized) {
+            renderer.recreate() catch |err| switch (err) {
+                error.DeviceLost => try renderer.uploadOutlines(font.curves),
+                else => return err,
+            };
+        }
+
+        session.pollControl();
+        session.pollAnalysis();
+        session.pollFileScan();
+
+        const pixels = platform.pixelSize();
+        const width: f32 = @floatFromInt(@max(pixels[0], 1));
+        const height: f32 = @floatFromInt(@max(pixels[1], 1));
+        for (events.items) |event| {
+            switch (event) {
+                .mouse_motion, .mouse_button_down, .mouse_button_up, .mouse_wheel => {
+                    if (session.picker.open) session.handlePickerEvent(event, &platform) else session.handleMouse(event, &platform, width, height);
+                },
+                else => session.handleEvent(event, &platform),
+            }
+        }
+
+        _ = frame_arena.reset(.retain_capacity);
+        const arena = frame_arena.allocator();
+        batcher.reset();
+        try drawFrame(&session, arena, &batcher, &font, width, height);
+
+        const batch = try batcher.finish();
+        const capture_this_frame = if (options.capture_path != null)
+            stats.frames == (options.capture_frame orelse (if (options.max_frames) |max| max - 1 else 0))
+        else
+            false;
+        if (capture_this_frame) try renderer.armCapture();
+        renderer.draw(batch, @as([4]f32, .{ 0.063, 0.075, 0.098, 1.0 })) catch |err| switch (err) {
+            error.DeviceLost => {
+                try renderer.uploadOutlines(font.curves);
+                continue;
+            },
+            else => return err,
+        };
+        if (capture_this_frame) {
+            const path = options.capture_path.?;
+            const pixels_out = try renderer.captureFrame(allocator);
+            defer allocator.free(pixels_out);
+            const extent = renderer.captureExtent();
+            const png = try capture_mod.encodePng(allocator, pixels_out, extent[0], extent[1]);
+            defer allocator.free(png);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
+            captured_frame = @intCast(stats.frames);
+        }
+        stats.frames += 1;
+    }
+    if (session.project) |*project| {
+        stats.symbols = project.app_symbols.len;
+        stats.libraries = project.libraries.len;
+    }
+    stats.project = session.mode == .project;
+    stats.captured_frame = captured_frame;
+    return stats;
+}
+
+fn drawFrame(
+    session: *Session,
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    width: f32,
+    height: f32,
+) !void {
+    batcher.quad(.{ .x = 0, .y = 0, .w = width, .h = height }, background);
+    if (session.mode == .menu) try drawMenu(session, arena, batcher, font, width, height) else try drawProject(session, arena, batcher, font, width, height);
+    if (session.picker.open) try drawPicker(session, arena, batcher, font, width, height);
+    try drawStatusBar(session, arena, batcher, font, width, height);
+}
+
+fn drawMenu(
+    session: *Session,
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    width: f32,
+    height: f32,
+) !void {
+    const line_h = lineHeight(session.options.font_px);
+    const row_h = line_h + 8;
+    _ = try drawText(arena, batcher, font, "NITRO", 48, 52, accent_color);
+    _ = try drawText(arena, batcher, font, "REVERSE ENGINEERING", 48, 82, text_color);
+    _ = try drawText(arena, batcher, font, "Choose a project, or start from any executable or shared library.", 48, 112, muted_color);
+
+    const top = menuRowsTop();
+    // Action row first: "open / new project" must never scroll away.
+    const action_rect = batcher_mod.Rect{ .x = 36, .y = top - 4, .w = width - 72, .h = row_h };
+    if (session.menu_selected == 0 or session.hover.menu_row == 0)
+        batcher.quad(action_rect, if (session.menu_selected == 0) selected_color else hover_color);
+    _ = try drawText(arena, batcher, font, "+  Open / new project", 48, top + baselineOffset(session.options.font_px), accent_color);
+    _ = try drawText(arena, batcher, font, "M-q", width - 92, top + baselineOffset(session.options.font_px), muted_color);
+
+    var list_top = top + row_h + line_h * 0.7;
+    _ = try drawText(arena, batcher, font, "EXISTING PROJECTS", 48, list_top, muted_color);
+    list_top += line_h + 4;
+    if (session.entries.len == 0) {
+        _ = try drawText(arena, batcher, font, "No projects yet. Open a binary to create the first one.", 48, list_top + baselineOffset(session.options.font_px), muted_color);
+        return;
+    }
+    const visible = @max(1, @as(usize, @intFromFloat(@floor(@max(0.0, height - list_top - statusHeight(session.options.font_px)) / row_h))));
+    session.menu_visible = visible;
+    const end = @min(session.entries.len, session.menu_scroll + visible);
+    for (session.entries[session.menu_scroll..end], session.menu_scroll..) |entry, index| {
+        const y = list_top + row_h * @as(f32, @floatFromInt(index - session.menu_scroll));
+        const selected = session.menu_selected == index + 1;
+        if (selected or session.hover.menu_row == index + 1)
+            batcher.quad(.{ .x = 36, .y = y - 4, .w = width - 72, .h = row_h }, if (selected) selected_color else hover_color);
+        batcher.pushScissor(.{ .x = 48, .y = y, .w = @max(0, width - 96), .h = row_h });
+        _ = try drawText(arena, batcher, font, entry.name, 48, y + baselineOffset(session.options.font_px), if (selected) accent_color else text_color);
+        const detail_width = try textWidth(arena, font, entry.binary);
+        _ = try drawText(arena, batcher, font, entry.binary, @max(48, width - 48 - detail_width), y + baselineOffset(session.options.font_px), muted_color);
+        batcher.popScissor();
+    }
+    if (session.menu_scroll > 0) _ = try drawText(arena, batcher, font, "↑ more", width - 96, top + row_h, muted_color);
+    if (end < session.entries.len) _ = try drawText(arena, batcher, font, "↓ more", width - 96, height - statusHeight(session.options.font_px) - line_h, muted_color);
+}
+
+fn drawProject(
+    session: *Session,
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    width: f32,
+    height: f32,
+) !void {
+    if (session.project == null) {
+        _ = try drawText(arena, batcher, font, "No project open. Press M-q.", 32, 48, muted_color);
+        return;
+    }
+    const project = if (session.project) |*value| value else unreachable;
+    const sidebar_w = sidebarWidth(width);
+    const status_h = statusHeight(session.options.font_px);
+    const row_h = lineHeight(session.options.font_px);
+    batcher.quad(.{ .x = 0, .y = 0, .w = sidebar_w, .h = height - status_h }, sidebar_color);
+    batcher.quad(.{ .x = sidebar_w, .y = 0, .w = 1, .h = height - status_h }, border_color);
+    _ = try drawText(arena, batcher, font, "SYMBOLS", 20, 28, muted_color);
+    var count_buf: [64]u8 = undefined;
+    const count = std.fmt.bufPrint(&count_buf, "{d}", .{project.app_symbols.len}) catch "0";
+    _ = try drawText(arena, batcher, font, count, 92, 28, accent_color);
+    _ = try drawText(arena, batcher, font, project.display_name, 20, 50, text_color);
+
+    const top = 64.0;
+    const visible = session.visibleSidebarRows(height);
+    session.sidebar_visible = visible;
+    if (session.row_scroll > session.rows.items.len -| visible) session.row_scroll = session.rows.items.len -| visible;
+    const end = @min(session.rows.items.len, session.row_scroll + visible);
+    for (session.rows.items[session.row_scroll..end], session.row_scroll..) |row, index| {
+        if (row.kind == .libraries_header) continue;
+        const y = top + row_h * @as(f32, @floatFromInt(index - session.row_scroll));
+        const selected = index == session.cursor_row;
+        const hovered = session.hover.sidebar_row == index and !selected;
+        const active = (row.kind == .app_symbol or row.kind == .library_symbol) and row.address == session.selection_address and row.library == session.selection_library;
+        if (selected or hovered or active) {
+            const color = if (selected) selected_color else if (active) .{ 0x1f, 0x2b, 0x3a, 255 } else hover_color;
+            batcher.quad(.{ .x = 4, .y = y - 2, .w = sidebar_w - 8, .h = row_h }, color);
+        }
+        batcher.pushScissor(.{ .x = 8, .y = y, .w = sidebar_w - 16, .h = row_h });
+        var x: f32 = 16;
+        switch (row.kind) {
+            .libraries_header, .library => {
+                const triangle = if (row.expanded) "▾" else "▸";
+                _ = try drawText(arena, batcher, font, triangle, x, y + baselineOffset(session.options.font_px), muted_color);
+                x += 18;
+            },
+            .library_symbol => x += 22,
+            .app_symbol => x += 18,
+        }
+        const name_color = switch (row.kind) {
+            .libraries_header, .library => if (row.kind == .library) library_color else accent_color,
+            .app_symbol, .library_symbol => if (active) accent_color else text_color,
+        };
+        _ = try drawText(arena, batcher, font, row.name, x, y + baselineOffset(session.options.font_px), name_color);
+        if (row.kind == .app_symbol or row.kind == .library_symbol) {
+            var address_buf: [24]u8 = undefined;
+            const address = model.formatAddress(&address_buf, row.address);
+            const address_width = try textWidth(arena, font, address);
+            _ = try drawText(arena, batcher, font, address, @max(x + 20, sidebar_w - 16 - address_width), y + baselineOffset(session.options.font_px), address_color);
+        }
+        batcher.popScissor();
+    }
+
+    // The linked-libraries group stays reachable at the bottom no matter how
+    // many application symbols precede it.
+    const pinned = session.pinnedLibrariesRect(width, height);
+    const header_index = session.librariesHeaderIndex();
+    const pinned_active = header_index != null and session.cursor_row == header_index.?;
+    if (pinned_active or session.hover.pinned_libraries)
+        batcher.quad(pinned, if (pinned_active) selected_color else hover_color);
+    batcher.quad(.{ .x = 4, .y = pinned.y - 4, .w = sidebar_w - 8, .h = 1 }, border_color);
+    _ = try drawText(arena, batcher, font, if (session.libraries_open) "▾" else "▸", 12, pinned.y + baselineOffset(session.options.font_px), muted_color);
+    var libraries_buf: [64]u8 = undefined;
+    const libraries_label = std.fmt.bufPrint(&libraries_buf, "Linked libraries ({d})", .{project.libraries.len}) catch "Linked libraries";
+    _ = try drawText(arena, batcher, font, libraries_label, 30, pinned.y + baselineOffset(session.options.font_px), if (session.libraries_open) library_color else accent_color);
+
+    const content_x = sidebar_w + 28;
+    const content_right = width - 28;
+    const header_y = 30.0;
+    if (project.assembly_label.len != 0) {
+        _ = try drawText(arena, batcher, font, project.assembly_label, content_x, header_y, accent_color);
+        var address_buf: [24]u8 = undefined;
+        const address = model.formatAddress(&address_buf, project.assembly_address);
+        _ = try drawText(arena, batcher, font, address, content_x + 420, header_y, address_color);
+        if (session.selection_library) |library_index| {
+            if (library_index < project.libraries.len)
+                _ = try drawText(arena, batcher, font, project.libraries[library_index].name, content_x + 600, header_y, library_color);
+        }
+    } else {
+        _ = try drawText(arena, batcher, font, if (session.analyzing) "Analyzing…" else "Select a symbol", content_x, header_y, muted_color);
+    }
+    batcher.quad(.{ .x = content_x, .y = 46, .w = @max(0, content_right - content_x), .h = 1 }, border_color);
+
+    const asm_top = 62.0;
+    const asm_bottom = height - status_h - 8;
+    const line_h = asmLineHeight(session.options.font_px);
+    const visible_asm = @max(1, @as(usize, @intFromFloat(@floor(@max(0.0, asm_bottom - asm_top) / line_h))));
+    if (session.asm_scroll > project.assembly.len -| visible_asm) session.asm_scroll = project.assembly.len -| visible_asm;
+    const asm_end = @min(project.assembly.len, session.asm_scroll + visible_asm);
+    const addr_column: f32 = 10.0 * @as(f32, @floatFromInt(session.options.font_px)) * 0.62;
+    if (project.assembly.len == 0) {
+        const hint = if (session.analyzing) "Reading symbols from the binary…" else "Click a function in the symbol list.";
+        _ = try drawText(arena, batcher, font, hint, content_x, asm_top + 12, muted_color);
+    } else {
+        batcher.pushScissor(.{ .x = content_x, .y = asm_top, .w = @max(0, content_right - content_x), .h = @max(0, asm_bottom - asm_top) });
+        for (project.assembly[session.asm_scroll..asm_end], session.asm_scroll..) |line, index| {
+            const y = asm_top + line_h * @as(f32, @floatFromInt(index - session.asm_scroll));
+            var address_buf: [24]u8 = undefined;
+            const address = model.formatAddress(&address_buf, line.address);
+            _ = try drawText(arena, batcher, font, address, content_x, y + baselineOffset(session.options.font_px), address_color);
+            _ = try drawText(arena, batcher, font, line.text, content_x + addr_column, y + baselineOffset(session.options.font_px), text_color);
+        }
+        batcher.popScissor();
+    }
+}
+
+fn drawPicker(
+    session: *Session,
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    width: f32,
+    height: f32,
+) !void {
+    const rect = pickerRect(session, width, height);
+    const line_h = lineHeight(session.options.font_px);
+    const pad = pickerPad();
+    batcher.quad(.{ .x = rect.x - 2, .y = rect.y - 2, .w = rect.w + 4, .h = rect.h + 4 }, border_color);
+    batcher.quad(.{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h }, panel_color);
+    const query_y = rect.y + pad + baselineOffset(session.options.font_px);
+    _ = try drawText(arena, batcher, font, ">", rect.x + pad, query_y, accent_color);
+    const query_x = rect.x + pad + try textWidth(arena, font, "> ");
+    batcher.pushScissor(.{ .x = query_x, .y = rect.y, .w = rect.w - (query_x - rect.x) - pad, .h = line_h + 2 });
+    _ = try drawText(arena, batcher, font, session.picker.query.items, query_x, query_y, text_color);
+    batcher.popScissor();
+
+    var count_buf: [64]u8 = undefined;
+    const count = std.fmt.bufPrint(&count_buf, "{d}/{d}", .{ session.picker.ranked.items.len, session.picker.entries.items.len }) catch "";
+    _ = try drawText(arena, batcher, font, count, rect.x + rect.w - pad - try textWidth(arena, font, count), query_y, muted_color);
+
+    const view = session.picker.window();
+    const list_top = rect.y + pad + line_h;
+    for (0..view.count) |row| {
+        const ranked = session.picker.ranked.items[view.first + row];
+        const entry = session.picker.entries.items[ranked.index];
+        const row_y = list_top + line_h * @as(f32, @floatFromInt(row));
+        const selected = view.first + row == session.picker.selected;
+        const hovered = session.picker.hovered == view.first + row and !selected;
+        if (selected or hovered)
+            batcher.quad(.{ .x = rect.x + 2, .y = row_y, .w = rect.w - 4, .h = line_h }, if (selected) selected_color else hover_color);
+        const baseline = row_y + baselineOffset(session.options.font_px);
+        var text_right = rect.x + rect.w - pad;
+        if (entry.detail.len != 0) {
+            const detail_width = try textWidth(arena, font, entry.detail);
+            const detail_x = @max(rect.x + pad, text_right - detail_width);
+            batcher.pushScissor(.{ .x = detail_x, .y = row_y, .w = @max(0, text_right - detail_x), .h = line_h });
+            _ = try drawText(arena, batcher, font, entry.detail, detail_x, baseline, muted_color);
+            batcher.popScissor();
+            text_right = @max(rect.x + pad, detail_x - 8);
+        }
+        batcher.pushScissor(.{ .x = rect.x + pad, .y = row_y, .w = @max(0, text_right - (rect.x + pad)), .h = line_h });
+        _ = try drawText(arena, batcher, font, entry.text, rect.x + pad, baseline, if (selected) accent_color else text_color);
+        batcher.popScissor();
+    }
+    if (view.count == 0) {
+        _ = try drawText(arena, batcher, font, "type a path", rect.x + pad, list_top + baselineOffset(session.options.font_px), muted_color);
+    }
+    _ = try drawText(arena, batcher, font, if (session.picker_mode == .file) "Enter open · double-click open · Esc close" else "↑/↓ select · Enter open · double-click open · Esc close", rect.x + pad, rect.y + rect.h - pad + 2, muted_color);
+}
+
+fn drawStatusBar(
+    session: *Session,
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    width: f32,
+    height: f32,
+) !void {
+    const status_h = statusHeight(session.options.font_px);
+    const y = height - status_h;
+    batcher.quad(.{ .x = 0, .y = y, .w = width, .h = status_h }, sidebar_color);
+    batcher.quad(.{ .x = 0, .y = y, .w = width, .h = 1 }, border_color);
+    const baseline = y + status_h * 0.5 + afterBaseline(session.options.font_px);
+    const hints = if (session.mode == .menu)
+        "M-q projects · ↑/↓ · Enter open · Esc quit"
+    else
+        "M-q projects · C-o/M-o back · C-u/M-u forward · Enter jump · Esc menu";
+    _ = try drawText(arena, batcher, font, hints, 16, baseline, muted_color);
+    if (session.status_len != 0) {
+        const color = if (session.status_error) error_color else accent_color;
+        const message = session.statusText();
+        const message_width = try textWidth(arena, font, message);
+        const right = if (session.project) |project| project.display_name else "";
+        const right_width = try textWidth(arena, font, right);
+        const available = width - 32 - @max(300.0, right_width + 24);
+        const start_x = @max(16, width - right_width - 24 - @min(message_width, @max(0.0, available)));
+        _ = try drawText(arena, batcher, font, message, start_x, baseline, color);
+        if (session.status_len == 0) _ = try drawText(arena, batcher, font, right, width - right_width - 16, baseline, muted_color);
+    }
+}
+
+fn afterBaseline(font_px: u32) f32 {
+    return @round(@as(f32, @floatFromInt(font_px)) * 0.32);
+}
+
+fn textWidth(arena: std.mem.Allocator, font: *outline_mod.Font, text: []const u8) !f32 {
+    const cps = try shape.decode(arena, text);
+    return shape.runWidth(font, cps, &.{});
+}
+
+fn drawText(
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    text: []const u8,
+    x: f32,
+    baseline: f32,
+    color: [4]u8,
+) !f32 {
+    const cps = try shape.decode(arena, text);
+    const placed = try shape.layoutLine(arena, font, cps, x, baseline);
+    for (placed) |p| {
+        if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
+        batcher.glyph(
+            .{ .x = p.x, .y = p.y, .w = p.glyph.width, .h = p.glyph.height },
+            p.glyph.curve_first,
+            p.glyph.curve_count,
+            color,
+        );
+    }
+    return shape.runWidth(font, cps, &.{}) catch 0;
+}
+
+const testing = std.testing;
+
+test "C-o/C-u and M-o/M-u map to jump history in the RE surface" {
+    try testing.expectEqual(.back, jumpActionFor(.{ .terminal_control = 15 }));
+    try testing.expectEqual(.forward, jumpActionFor(.{ .terminal_control = 21 }));
+    try testing.expectEqual(.back, jumpActionFor(.buffer_history_previous));
+    try testing.expectEqual(.forward, jumpActionFor(.run_last_shell_command));
+    try testing.expectEqual(.none, jumpActionFor(.newline));
+}

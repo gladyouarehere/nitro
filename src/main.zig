@@ -1,6 +1,8 @@
 //! nitro — entry point and CLI dispatch.
 //!
-//! - `nitro` (no args): launches the interactive editor (editor/run).
+//! - `nitro` (no args): launches the reverse-engineering project menu.
+//!   `nitro run` keeps the ordinary editor launch.
+//! - `nitro re ...`: reverse-engineering surface and its external-agent CLI.
 //! - `nitro PATH`: opens a directory, or opens a file with its parent as the
 //!   startup workspace. Relative paths are interpreted from the caller's cwd.
 //! - `nitro run [--frames N] [--type TEXT] [--file PATH] [--stream TEXT]
@@ -62,6 +64,8 @@ fn printUsage() void {
             "             | logout openrouter|chatgpt|claude\n" ++
             "             | auth\n" ++
             "             | extensions\n" ++
+            "             | re [--project PATH] [--frames N] [--capture FILE] [--window WxH] [--control PATH]\n" ++
+            "             | re projects|open PATH|status|symbols [FILTER]|goto SYMBOL|rename SYMBOL NAME|ctl JSON\n" ++
             "             | lsp-check PATH [diagnostics|hover]\n" ++
             "             | notebook convert INPUT.ipynb OUTPUT.py\n" ++
             "             | notebook convert INPUT.py OUTPUT.ipynb\n" ++
@@ -78,7 +82,7 @@ fn isLoginProvider(name: []const u8) bool {
 
 fn isEditorPathArgument(arg: []const u8) bool {
     if (std.mem.startsWith(u8, arg, "-")) return false;
-    for ([_][]const u8{ "run", "stream", "ghost", "morph", "replay", "graph", "login", "logout", "auth", "extensions", "lsp-check", "notebook", "version" }) |command| {
+    for ([_][]const u8{ "run", "stream", "ghost", "morph", "replay", "graph", "login", "logout", "auth", "extensions", "lsp-check", "notebook", "version", "re" }) |command| {
         if (std.mem.eql(u8, arg, command)) return false;
     }
     return true;
@@ -163,9 +167,15 @@ pub fn main(init: std.process.Init) !void {
     defer args.deinit();
     _ = args.next(); // program name
     const sub = args.next() orelse {
-        try runEditor(init, .{});
+        // Branch prototype default: a bare launch is the reverse-engineering
+        // surface. `nitro run` (without arguments) remains the editor.
+        try reverse.runWindow(init.gpa, init.io, .{});
         return;
     };
+    if (std.mem.eql(u8, sub, "re")) {
+        try reverse.handle(init.gpa, init.io, &args);
+        return;
+    }
     if (std.mem.eql(u8, sub, "notebook")) {
         const action = args.next() orelse return error.ExpectedNotebookAction;
         if (!std.mem.eql(u8, action, "convert")) return error.UnknownNotebookAction;
@@ -789,6 +799,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 const editor = @import("editor/root.zig");
+const reverse = @import("reverse/cli.zig");
 
 test "positional nested file opens in its parent and directory paths open without a file" {
     const a = std.testing.allocator;

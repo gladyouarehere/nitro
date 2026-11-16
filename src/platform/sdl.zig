@@ -589,6 +589,14 @@ pub const Platform = struct {
         return .{ @intCast(@max(w, 0)), @intCast(@max(h, 0)) };
     }
 
+    /// Logical window size in the same coordinate space as SDL input events.
+    pub fn logicalSize(self: *const Platform) [2]u32 {
+        var w: c_int = 0;
+        var h: c_int = 0;
+        _ = c.SDL_GetWindowSize(self.window_ptr, &w, &h);
+        return .{ @intCast(@max(w, 0)), @intCast(@max(h, 0)) };
+    }
+
     /// Publishes copied text through SDL's system clipboard on explicit input.
     pub fn setClipboardText(self: *Platform, text: []const u8) bool {
         const owned = self.allocator.dupeSentinel(u8, text, 0) catch return false;

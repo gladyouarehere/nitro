@@ -1,0 +1,19 @@
+//! reverse — reverse-engineering prototype: project menu, symbol browser,
+//! assembly pane, jump history, and a live JSON-lines control socket.
+const std = @import("std");
+
+pub const model = @import("model.zig");
+pub const analysis = @import("analysis.zig");
+pub const projects = @import("projects.zig");
+pub const control = @import("control.zig");
+pub const ui = @import("ui.zig");
+pub const cli = @import("cli.zig");
+
+test {
+    _ = model;
+    _ = analysis;
+    _ = projects;
+    _ = control;
+    _ = ui;
+    _ = cli;
+}
