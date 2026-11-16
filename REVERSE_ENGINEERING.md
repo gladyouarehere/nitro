@@ -106,12 +106,23 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   decompiler engine, with its recovered signatures and types, not a
   pseudo-C reimplementation. The request runs on the existing analysis worker
   with a 120 s bound, so the frame loop stays responsive while Ghidra analyzes.
-- `pdgj` annotations map source spans to instruction/global addresses. Resting
-  the pointer on a C line highlights every assembly line at those addresses with
+- C syntax is colored independently of the semantic annotations: keywords and
+  control flow, built-in/types (`uint32_t`, `undefined4`, …), numeric literals,
+  strings/chars and comments. Function/global/local/parameter spans keep their
+  annotation colors, so highlighting survives every persisted rename.
+- `pdgj` annotations map source spans to instruction/global addresses. Resting the
+  pointer on a C line highlights every assembly line at those addresses with
   a soft blue tint (quieter than the selected row and function-bound rules).
   Wheel, Home/End and the half-page chords (`M-,`/`M-.`) scroll the pane under
   the pointer; clicking a line focuses the C pane and selects the identifier
   under the pointer.
+- With the C pane focused, `x` looks up the selected identifier's cross
+  references (`r2 axtj`, including calls and data references) and `d` jumps to
+  its definition address. A single reference jumps immediately; several open
+  the fuzzy picker (`references`) listing the caller and instruction for each
+  hit. Accepting one jumps to the containing function and scrolls the assembly
+  pane to the exact call/reference instruction. `x`/`d` are ignored while the
+  sidebar owns typing, so they still filter symbol names there.
 - Identifier rendering and renaming:
   - functions/globals resolve through the analysed symbols, so an existing
     sidebar rename immediately changes call sites and the function header;
@@ -273,7 +284,7 @@ saving/reloading the binary.
 |File|Role|
 |---|---|
 |`src/reverse/model.zig`|Owned symbol/library/assembly model, nm/objdump/readelf parsers, renames, jump history|
-|`src/reverse/analysis.zig`|Worker thread: binutils capture, nm/objdump header fallback, per-symbol disassembly, metadata writes|
+|`src/reverse/analysis.zig`|Worker thread: binutils capture, nm/objdump header fallback, per-symbol disassembly, r2 decompilation and cross references, metadata writes|
 |`src/reverse/projects.zig`|XDG project registry, atomic metadata save, socket path|
 |`src/reverse/control.zig`|Unix socket accept loop, SPSC command/reply handoff, blocking CLI client|
 |`src/reverse/ui.zig`|Project menu, mouse+keyboard picker, symbol sidebar, assembly pane, jump keys, control dispatch|
@@ -306,9 +317,12 @@ promote these fixed regions to pane leaves once the interaction set is stable.
   renames affect the C pane; objdump operand text is not rewritten with variable names.
   If r2ghidra is missing, the pane and `decompiler_error` say so instead of falling back
   to misleading pseudo-C.
-- **No xrefs, strings, data symbols, sections, types, or call graph.** Only text/function
-  symbols are listed. Stripped recovery is a call-target heuristic: it can include PLT
-  stubs or miss leaf functions, and it is not a full function-boundary analysis.
+- **Cross references are radare2 `axtj` results, not a call graph.** `x` resolves the
+  identifier's address and lists callers/data references with the instruction each one
+  came from; several hit the picker, a single hit jumps straight there. There is no
+  reverse call tree, no per-instruction xref column, and no data/section/type browser.
+  Stripped recovery is a call-target heuristic: it can include PLT stubs or miss leaf
+  functions, and it is not a full function-boundary analysis.
 - **No relocations/base address adjustment.** libc symbols show their link-time addresses;
   ASLR slide is not applied to labels.
 - **Stripped library fallback is limited.** `nm -D` is the library path; a library with no

@@ -75,10 +75,24 @@ pub const DecompilationResult = struct {
     }
 };
 
+pub const XrefsResult = struct {
+    token: u64,
+    address: u64,
+    entries: []model.Xref = &.{},
+    err: ?[]u8 = null,
+
+    pub fn deinit(self: *XrefsResult, allocator: std.mem.Allocator) void {
+        for (self.entries) |*xref| xref.deinit(allocator);
+        allocator.free(self.entries);
+        if (self.err) |message| allocator.free(message);
+    }
+};
+
 pub const Event = union(enum) {
     analysis: AnalysisResult,
     disassembly: DisassemblyResult,
     decompilation: DecompilationResult,
+    xrefs: XrefsResult,
 };
 
 const Request = union(enum) {
@@ -99,6 +113,7 @@ const Request = union(enum) {
         size: u64,
         library_index: ?usize,
     },
+    xrefs: struct { token: u64, path: []u8, address: u64 },
     save: struct { path: []u8, bytes: []u8 },
 };
 
@@ -113,6 +128,7 @@ fn freeRequest(allocator: std.mem.Allocator, request: Request) void {
             allocator.free(job.path);
             allocator.free(job.label);
         },
+        .xrefs => |job| allocator.free(job.path),
         .save => |job| {
             allocator.free(job.path);
             allocator.free(job.bytes);
@@ -200,6 +216,16 @@ pub const Worker = struct {
         try self.requests.push(request);
     }
 
+    pub fn xrefs(self: *Worker, token: u64, path: []const u8, address: u64) !void {
+        const request: Request = .{ .xrefs = .{
+            .token = token,
+            .path = try self.allocator.dupe(u8, path),
+            .address = address,
+        } };
+        errdefer freeRequest(self.allocator, request);
+        try self.requests.push(request);
+    }
+
     pub fn save(self: *Worker, path: []const u8, bytes: []const u8) !void {
         const request: Request = .{ .save = .{
             .path = try self.allocator.dupe(u8, path),
@@ -220,6 +246,10 @@ pub const Worker = struct {
                 owned.deinit(self.allocator);
             },
             .decompilation => |value| {
+                var owned = value;
+                owned.deinit(self.allocator);
+            },
+            .xrefs => |value| {
                 var owned = value;
                 owned.deinit(self.allocator);
             },
@@ -295,6 +325,21 @@ pub const Worker = struct {
                     };
                     self.allocator.free(job.path);
                     self.publish(.{ .decompilation = result });
+                },
+                .xrefs => |job| {
+                    var result = XrefsResult{ .token = job.token, .address = job.address };
+                    result.entries = xrefsPath(
+                        self.allocator,
+                        self.io,
+                        self.environ,
+                        job.path,
+                        job.address,
+                    ) catch |err| blk: {
+                        result.err = xrefErrorMessage(self.allocator, err);
+                        break :blk &.{};
+                    };
+                    self.allocator.free(job.path);
+                    self.publish(.{ .xrefs = result });
                 },
                 .save => |job| {
                     projects.writeBytes(self.allocator, self.io, job.path, job.bytes) catch {};
@@ -610,6 +655,46 @@ fn decompilePath(
     };
 }
 
+pub const max_xrefs_bytes: usize = 16 * 1024 * 1024;
+
+/// `axtj` is radare2's cross-reference list in JSON. It needs the same `aa`
+/// pass the decompiler runs; both execute on this worker so neither one can
+/// stall the frame loop. The address argument is explicit, so no seek state
+/// has to be kept between commands.
+fn xrefsPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: ?*const std.process.Environ.Map,
+    path: []const u8,
+    address: u64,
+) ![]model.Xref {
+    const script = try std.fmt.allocPrint(allocator, "e scr.color=0; aa; axtj 0x{x}", .{address});
+    defer allocator.free(script);
+    const argv = [_][]const u8{ "r2", "-q", "-e", "bin.cache=true", "-c", script, path };
+    const r2 = runToolTimeout(allocator, io, &argv, max_xrefs_bytes, 120 * std.time.ns_per_s, environ) catch |err| switch (err) {
+        error.FileNotFound => return error.MissingR2,
+        else => return err,
+    };
+    defer r2.deinit(allocator);
+    if (!r2.success) {
+        std.debug.print("nitro re: r2 xref lookup exited unsuccessfully: {s}\n", .{std.mem.trim(u8, r2.stderr, " \t\r\n")});
+        return error.XrefsFailed;
+    }
+    const trimmed = std.mem.trim(u8, r2.stdout, " \t\r\n");
+    if (trimmed.len == 0) return &.{};
+    return model.parseXrefs(allocator, trimmed) catch return error.InvalidXrefs;
+}
+
+fn xrefErrorMessage(allocator: std.mem.Allocator, err: anyerror) ?[]u8 {
+    const text = switch (err) {
+        error.MissingR2 => "radare2 (r2) is required for cross references",
+        error.InvalidXrefs => "r2 did not return reference JSON",
+        error.XrefsFailed => "r2 cross-reference lookup failed",
+        else => "cross-reference lookup failed",
+    };
+    return std.fmt.allocPrint(allocator, "{s}", .{text}) catch null;
+}
+
 fn decompileErrorMessage(allocator: std.mem.Allocator, err: anyerror) ?[]u8 {
     const text = switch (err) {
         error.MissingR2 => "radare2 (r2) is required for decompilation",
@@ -653,6 +738,10 @@ test "worker analysis and targeted disassembly are safe to drive headless" {
                 return;
             },
             .decompilation => |value| {
+                var result = value;
+                result.deinit(testing.allocator);
+            },
+            .xrefs => |value| {
                 var result = value;
                 result.deinit(testing.allocator);
             },
@@ -712,6 +801,10 @@ fn waitAnalysis(
                 var stale = value;
                 stale.deinit(allocator);
             },
+            .xrefs => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
         };
         std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
     }
@@ -740,6 +833,10 @@ fn waitDisassembly(
                 stale.deinit(allocator);
             },
             .decompilation => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
+            .xrefs => |value| {
                 var stale = value;
                 stale.deinit(allocator);
             },
@@ -774,10 +871,76 @@ fn waitDecompilation(
                 var stale = value;
                 stale.deinit(allocator);
             },
+            .xrefs => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
         };
         std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
     }
     return error.DecompilationTimedOut;
+}
+
+test "worker cross references find a real fixture call site" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(path);
+    var worker = try Worker.create(allocator, io, null);
+    defer worker.destroy();
+    var analysis = try waitAnalysis(allocator, io, worker, 21, path, 30_000);
+    defer analysis.deinit(allocator);
+    if (analysis.err != null) return error.SkipZigTest;
+    const packet = findTestSymbol(analysis.app_symbols, "packet_parse") orelse return error.MissingFixtureSymbol;
+    try worker.xrefs(5, path, packet.address);
+    var result = try waitXrefs(allocator, io, worker, 5, 120_000);
+    defer result.deinit(allocator);
+    if (result.err) |message| {
+        // r2 is an optional runtime dependency, like the decompiler backend.
+        try testing.expect(message.len != 0);
+        return;
+    }
+    try testing.expect(result.entries.len >= 1);
+    for (result.entries) |xref| {
+        try testing.expect(xref.from != 0);
+        try testing.expect(xref.kind.len != 0);
+    }
+}
+
+fn waitXrefs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    worker: *Worker,
+    token: u64,
+    timeout_ms: usize,
+) !XrefsResult {
+    for (0..timeout_ms) |_| {
+        while (worker.poll()) |event| switch (event) {
+            .xrefs => |value| {
+                if (value.token != token) {
+                    var stale = value;
+                    stale.deinit(allocator);
+                    continue;
+                }
+                return value;
+            },
+            .analysis => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
+            .disassembly => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
+            .decompilation => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
+        };
+        std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    return error.XrefsTimedOut;
 }
 
 fn findTestSymbol(symbols: []const model.Symbol, name: []const u8) ?*const model.Symbol {

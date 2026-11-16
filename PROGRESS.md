@@ -16,8 +16,9 @@
   scheme), shows Intel/NASM-style targeted
   disassembly with 1 KiB of neighbour context and
   marked function bounds, a Ghidra C pane through r2ghidra (right in landscape, underneath
-  when the window is tall/narrow) with hover-linked assembly lines and persistent
-  symbol/global/local renames, keeps C-o/C-u/M-o/M-u
+  when the window is tall/narrow) with syntax-colored C, hover-linked assembly lines,
+  `x` cross-reference lookup (picker when several matches) and `d` definition jumps,
+  and persistent symbol/global/local renames, keeps C-o/C-u/M-o/M-u
   jump history, and accepts live JSON-lines agent commands
   (open/status/symbols/goto/decompile/decompilation/assembly/rename/rename-variable)
   over a 0600 Unix socket. `Ctrl+=`/`Ctrl+-`/`Ctrl+0` scale the whole surface (menu,
@@ -1799,6 +1800,33 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — RE decompiler colors, cross references and definition jumps
+
+- Phase: n/a — Goal: Binary Ninja-style decompiler navigation on the RE surface
+- Did: added C syntax coloring to the Ghidra pane (keywords/control flow, built-in types,
+  numbers, strings/chars, comments) while semantic annotations keep their own colors and
+  renames still apply. Added `x` cross references in the focused C pane via a new worker
+  `axtj` request (`aa; axtj ADDRESS`): one hit jumps directly, several open the existing fuzzy
+  picker with caller + instruction per row. Added `d` definition jumps for function/global
+  annotations, including address-only decompiler data via a synthetic target. A cross-reference
+  jump focuses and scrolls the assembly pane to the exact call instruction. `x`/`d` do not
+  steal typing from the sidebar filter, which still owns printable keys while it has focus.
+- Changed/deleted: `src/reverse/model.zig` (`Xref` + `parseXrefs`, `symbolContaining`,
+  `pathForLibrary`), `src/reverse/analysis.zig` (`XrefsResult`/request/worker path, tests),
+  `src/reverse/ui.zig` (syntax colorizer, x/d key path, xref picker/jump, asm focus,
+  `decompAnnotationIndex`), `REVERSE_ENGINEERING.md`, `PROGRESS.md`.
+- Verified: `zig build -Dsystem-install=false --summary all` → 23/23 steps;
+  `zig build test -Dsystem-install=false --summary all` → 809/811 pass, 2 environment/platform
+  skips, including new model xref parsing/containment tests, a real-r2 worker `axtj` fixture
+  test, and a session test that drives `d`, the xref picker and call-site focus. Real Vulkan
+  capture `nitro re --project .zig-cache/re-fixtures/demo_debug --frames 420 --capture
+  /tmp/re-syntax.png --capture-frame 400 --window 1280x800` showed colored keywords/types/
+  numbers/strings and the `x refs · d define` hint.
+- Notes/deviations: cross references are radare2 `axtj` rows, not a maintained call graph, and
+  `aa` runs per lookup like the decompiler request (worker-bound, 120 s). Definition jumps to
+  non-function data addresses still queue a decompile; the pane reports that r2ghidra found no
+  function there while the assembly pane shows the address range.
 
 ## 2026-11-16 — RE Ghidra decompilation pane, hover links and live renames
 - Phase: n/a — Goal: reverse-engineering surface usability + hand-in-hand agent workflow

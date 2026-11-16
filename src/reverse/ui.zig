@@ -73,6 +73,12 @@ const bound_color: [4]u8 = .{ 0x7a, 0xb8, 0xf0, 0xa0 };
 /// softer than `selected_color` and `bound_color`.
 const linked_asm_color: [4]u8 = .{ 0x22, 0x36, 0x4c, 0xd8 };
 const linked_text_color: [4]u8 = .{ 0xe8, 0xee, 0xf8, 255 };
+/// Decompiler C syntax colors. Identifiers keep their semantic annotation
+/// colors; these cover the plain text between annotations.
+const keyword_color: [4]u8 = .{ 0xc7, 0x92, 0xea, 255 };
+const type_color: [4]u8 = .{ 0x82, 0xcf, 0xd9, 255 };
+const number_color: [4]u8 = .{ 0xe5, 0xc0, 0x7b, 255 };
+const string_color: [4]u8 = .{ 0x9c, 0xd4, 0x8e, 255 };
 const hover_address_delay_ns: u64 = 350 * std.time.ns_per_ms;
 
 const line_height_scale: f32 = 1.45;
@@ -135,7 +141,7 @@ fn applyZoom(options: *Options, base_font_px: u32, event: harness_mod.InputEvent
 }
 
 const Mode = enum { menu, project };
-const PickerMode = enum { none, project, file };
+const PickerMode = enum { none, project, file, xrefs };
 const SidebarTab = enum { symbols, strings };
 const RowKind = enum { app_symbol, libraries_header, library, library_symbol, string_entry };
 const Row = struct {
@@ -235,6 +241,15 @@ const Session = struct {
     decomp_cursor_line: ?usize = null,
     decomp_selected: ?SelectedToken = null,
     hover_asm_addresses: std.ArrayList(u64) = .empty,
+    /// Cross references to the last queried identifier, and the file they
+    /// were found in (needed to turn an instruction address back into a
+    /// function).
+    xrefs: []model.Xref = &.{},
+    xref_token: u64 = 0,
+    xref_library: ?usize = null,
+    /// Instruction a cross-reference jump must reveal once its function's
+    /// disassembly arrives.
+    asm_focus_address: ?u64 = null,
     renaming: ?RenameState = null,
 
     const Hover = struct {
@@ -284,6 +299,7 @@ const Session = struct {
         self.rows.deinit(self.allocator);
         self.filter.deinit(self.allocator);
         self.hover_asm_addresses.deinit(self.allocator);
+        self.freeXrefs();
         if (self.decomp_error) |message| self.allocator.free(message);
         if (self.renaming) |*rename| rename.deinit(self.allocator);
         self.history.deinit();
@@ -357,6 +373,10 @@ const Session = struct {
         self.decomp_cursor_line = null;
         self.decomp_selected = null;
         self.hover_asm_addresses.clearRetainingCapacity();
+        self.freeXrefs();
+        self.xref_token +%= 1;
+        self.xref_library = null;
+        self.asm_focus_address = null;
         self.history.clear();
         self.disasm_token +%= 1;
         self.decomp_token +%= 1;
@@ -496,6 +516,14 @@ const Session = struct {
                         self.asm_last = index;
                     }
                     self.asm_scroll = if (self.asm_first) |first| first -| 1 else 0;
+                    if (self.asm_focus_address) |focus| {
+                        for (project.assembly, 0..) |line, index| {
+                            if (line.address != focus) continue;
+                            self.asm_scroll = index -| 2;
+                            break;
+                        }
+                        self.asm_focus_address = null;
+                    }
                     const own = if (self.asm_first != null and self.asm_last != null)
                         self.asm_last.? - self.asm_first.? + 1
                     else
@@ -532,7 +560,40 @@ const Session = struct {
                 }
                 result.deinit(self.allocator);
             },
+            .xrefs => |value| {
+                var result = value;
+                if (result.token != self.xref_token) {
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                self.freeXrefs();
+                if (result.err) |message| {
+                    result.err = null;
+                    self.setStatus(true, message);
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                self.xrefs = result.entries;
+                result.entries = &.{};
+                const address = result.address;
+                result.deinit(self.allocator);
+                if (self.xrefs.len == 0) {
+                    self.setStatusFmt(false, "no references to 0x{x}", .{address});
+                } else if (self.xrefs.len == 1) {
+                    self.jumpToXref(&self.xrefs[0]);
+                } else {
+                    self.openXrefPicker() catch {
+                        self.setStatus(true, "could not open the reference picker");
+                    };
+                }
+            },
         };
+    }
+
+    fn freeXrefs(self: *Session) void {
+        for (self.xrefs) |*xref| xref.deinit(self.allocator);
+        self.allocator.free(self.xrefs);
+        self.xrefs = &.{};
     }
 
     fn rebuildRows(self: *Session) void {
@@ -700,6 +761,8 @@ const Session = struct {
         self.decomp_cursor_line = null;
         self.decomp_selected = null;
         self.hover_asm_addresses.clearRetainingCapacity();
+        self.asm_focus_address = null;
+        self.xref_token +%= 1;
         self.disasm_token +%= 1;
         self.decomp_token +%= 1;
         if (self.project) |*project| {
@@ -939,6 +1002,12 @@ const Session = struct {
                     return;
                 self.closePicker();
                 self.openBinary(path) catch |err| self.setStatusFmt(true, "could not open: {s}", .{@errorName(err)});
+            },
+            .xrefs => {
+                const chosen = self.picker.selectedEntry() orelse return;
+                const index: usize = chosen.id;
+                self.closePicker();
+                if (index < self.xrefs.len) self.jumpToXref(&self.xrefs[index]);
             },
         }
     }
@@ -1246,7 +1315,9 @@ const Session = struct {
             .insert_text => |text| {
                 if (self.mode == .menu) {
                     if (text.len != 0 and (text[0] == 'n' or text[0] == 'o')) self.openProjectPicker();
-                } else self.appendFilter(text);
+                } else if (!self.handleDecompCommand(text)) {
+                    self.appendFilter(text);
+                }
             },
             .backspace => if (self.mode == .project) self.backspaceFilter(),
             // Tab flips between the symbol and string lists.
@@ -1642,22 +1713,172 @@ const Session = struct {
         return null;
     }
 
+    /// The decompiler annotation commands act on: the clicked token, else the
+    /// first identifier on the cursor line.
+    fn decompAnnotationIndex(self: *Session) ?usize {
+        if (self.content_focus != .decompilation) return null;
+        const project = if (self.project) |*value| value else return null;
+        const decompilation = project.decompilation orelse return null;
+        if (self.decomp_selected) |selected| {
+            if (selected.annotation < decompilation.annotations.len) return selected.annotation;
+        }
+        if (self.decomp_cursor_line) |line| return self.firstTokenOnLine(line);
+        return null;
+    }
+
+    /// x = cross references, d = definition. Only while the C pane owns focus,
+    /// so ordinary typing in the sidebar still filters symbol names.
+    fn handleDecompCommand(self: *Session, text: []const u8) bool {
+        if (text.len != 1 or self.content_focus != .decompilation) return false;
+        if (text[0] != 'x' and text[0] != 'd') return false;
+        const index = self.decompAnnotationIndex() orelse {
+            self.setStatus(true, "click a name in the decompiler first");
+            return true;
+        };
+        const project = if (self.project) |*value| value else return true;
+        const decompilation = project.decompilation orelse return true;
+        if (index >= decompilation.annotations.len) return true;
+        const annotation = decompilation.annotations[index];
+        if (text[0] == 'x') {
+            self.requestXrefs(project, annotation);
+        } else {
+            self.jumpToDefinition(project, annotation);
+        }
+        return true;
+    }
+
+    fn requestXrefs(self: *Session, project: *model.Project, annotation: model.DecompAnnotation) void {
+        const address = annotation.address orelse {
+            self.setStatus(true, "that identifier has no address to reference");
+            return;
+        };
+        const label = project.decompTokenName(project.decompilation_address, annotation);
+        self.xref_library = if (project.targetAnywhere(address)) |target| target.library_index else self.selection_library;
+        self.freeXrefs();
+        self.xref_token +%= 1;
+        self.analysis.xrefs(self.xref_token, project.pathForLibrary(self.xref_library), address) catch {
+            self.setStatus(true, "could not queue a reference lookup");
+            return;
+        };
+        self.setStatusFmt(false, "finding references to {s}…", .{label});
+    }
+
+    fn jumpToDefinition(self: *Session, project: *model.Project, annotation: model.DecompAnnotation) void {
+        switch (annotation.kind) {
+            .local, .parameter => {
+                self.setStatus(true, "a local has no definition address");
+                return;
+            },
+            .constant => {
+                self.setStatus(true, "a constant has no definition address");
+                return;
+            },
+            else => {},
+        }
+        const address = annotation.address orelse {
+            self.setStatus(true, "that identifier has no definition address");
+            return;
+        };
+        if (project.targetAnywhere(address)) |target| {
+            self.jumpTo(target, true);
+        } else {
+            // A decompiler-only data name has no nm entry; name the synthetic
+            // target from the pane so the assembly header stays readable.
+            var name_buffer: [512]u8 = undefined;
+            const name = std.fmt.bufPrint(
+                &name_buffer,
+                "{s}",
+                .{project.decompTokenName(project.decompilation_address, annotation)},
+            ) catch "data";
+            self.jumpTo(.{
+                .raw_name = name,
+                .display_name = name,
+                .address = address,
+                .size = 0,
+                .library_index = self.selection_library,
+            }, true);
+        }
+        self.asm_focus_address = address;
+    }
+
+    fn jumpToXref(self: *Session, xref: *const model.Xref) void {
+        const project = if (self.project) |*value| value else return;
+        const base_address = xref.function_address orelse xref.from;
+        var target: ?model.Target = null;
+        if (project.targetByLocation(base_address, self.xref_library)) |found| {
+            target = found;
+        } else if (project.targetAnywhere(base_address)) |found| {
+            target = found;
+        } else {
+            target = project.symbolContaining(xref.from, self.xref_library);
+        }
+        var name_buffer: [128]u8 = undefined;
+        const resolved = target orelse blk: {
+            const name = if (xref.function_name.len != 0)
+                model.stripSymbolPrefix(xref.function_name)
+            else if (project.displayForAddress(base_address)) |display|
+                display
+            else
+                std.fmt.bufPrint(&name_buffer, "sub_{x}", .{base_address}) catch "sub";
+            break :blk model.Target{
+                .raw_name = name,
+                .display_name = name,
+                .address = base_address,
+                .size = 0,
+                .library_index = self.xref_library,
+            };
+        };
+        self.jumpTo(resolved, true);
+        self.asm_focus_address = xref.from;
+        var address_buffer: [24]u8 = undefined;
+        self.setStatusFmt(false, "reference at {s}", .{model.formatAddress(&address_buffer, xref.from)});
+    }
+
+    fn xrefCallerLabel(self: *const Session, project: *const model.Project, xref: model.Xref) []const u8 {
+        if (xref.function_address) |address| {
+            if (project.targetByLocation(address, self.xref_library)) |target| return target.display_name;
+            if (project.targetAnywhere(address)) |target| return target.display_name;
+        }
+        if (project.symbolContaining(xref.from, self.xref_library)) |target| return target.display_name;
+        if (xref.function_name.len != 0) return model.stripSymbolPrefix(xref.function_name);
+        return "??";
+    }
+
+    fn openXrefPicker(self: *Session) !void {
+        const project = if (self.project) |*value| value else return;
+        var entries: std.ArrayList(picker_mod.Entry) = .empty;
+        defer entries.deinit(self.allocator);
+        for (self.xrefs, 0..) |xref, index| {
+            var label_buffer: [768]u8 = undefined;
+            var detail_buffer: [64]u8 = undefined;
+            var address_buffer: [24]u8 = undefined;
+            const caller = self.xrefCallerLabel(project, xref);
+            const label = if (xref.opcode.len != 0)
+                std.fmt.bufPrint(&label_buffer, "{s}  {s}", .{ caller, xref.opcode }) catch caller
+            else
+                caller;
+            const address = model.formatAddress(&address_buffer, xref.from);
+            const detail = if (xref.kind.len != 0)
+                std.fmt.bufPrint(&detail_buffer, "{s}  {s}", .{ address, xref.kind }) catch address
+            else
+                address;
+            try entries.append(self.allocator, .{
+                .text = label,
+                .detail = detail,
+                .id = @intCast(index),
+            });
+        }
+        self.closePicker();
+        try self.picker.show(.references, entries.items);
+        self.picker_mode = .xrefs;
+    }
+
     fn beginRename(self: *Session) void {
         const project = if (self.project) |*value| value else return;
-        if (self.content_focus == .decompilation) {
-            var selection = self.decomp_selected;
-            if (selection == null) {
-                if (self.decomp_cursor_line) |line| {
-                    if (self.firstTokenOnLine(line)) |annotation| selection = .{ .line = line, .annotation = annotation };
-                }
-            }
-            if (selection) |selected| {
-                const decompilation = if (project.decompilation) |*value| value else return;
-                if (selected.annotation < decompilation.annotations.len) {
-                    self.startRenameForAnnotation(decompilation, selected.annotation);
-                    return;
-                }
-            }
+        if (self.decompAnnotationIndex()) |annotation| {
+            const decompilation = if (project.decompilation) |*value| value else return;
+            self.startRenameForAnnotation(decompilation, annotation);
+            return;
         }
         if (project.targetAnywhere(self.selection_address)) |target| {
             self.startRenameState(.symbol, target.address, target.library_index, target.address, target.display_name);
@@ -2528,7 +2749,7 @@ fn drawDecompLine(
         if (start >= end) continue;
         if (start < cursor) continue;
         if (start > cursor) {
-            draw_x += try drawText(arena, batcher, font, decompilation.code[cursor..start], draw_x, baseline, text_color);
+            draw_x += try drawCodeText(arena, batcher, font, decompilation.code[cursor..start], draw_x, baseline);
             if (draw_x - x > max_width) return;
         }
         const name = project.decompTokenName(project.decompilation_address, annotation);
@@ -2543,7 +2764,117 @@ fn drawDecompLine(
         if (draw_x - x > max_width) return;
     }
     if (cursor < range.end)
-        _ = try drawText(arena, batcher, font, decompilation.code[cursor..range.end], draw_x, baseline, text_color);
+        _ = try drawCodeText(arena, batcher, font, decompilation.code[cursor..range.end], draw_x, baseline);
+}
+
+const CodeKind = enum { plain, keyword, type, number, string, comment };
+
+fn codeColor(kind: CodeKind) [4]u8 {
+    return switch (kind) {
+        .plain => text_color,
+        .keyword => keyword_color,
+        .type => type_color,
+        .number => number_color,
+        .string => string_color,
+        .comment => muted_color,
+    };
+}
+
+const c_keywords = [_][]const u8{
+    "if",       "else",     "while",  "for",      "do",     "switch",   "case",   "default",
+    "break",    "continue", "return", "goto",     "sizeof", "typedef",  "struct", "union",
+    "enum",     "static",   "const",  "volatile", "extern", "register", "inline", "signed",
+    "unsigned", "true",     "false",  "nullptr",
+};
+
+const c_types = [_][]const u8{
+    "void",       "char",       "short",       "int",        "long",       "float",
+    "double",     "bool",       "_Bool",       "size_t",     "ssize_t",    "int8_t",
+    "int16_t",    "int32_t",    "int64_t",     "uint8_t",    "uint16_t",   "uint32_t",
+    "uint64_t",   "intptr_t",   "uintptr_t",   "wchar_t",    "char16_t",   "char32_t",
+    "code",       "byte",       "word",        "dword",      "qword",      "undefined",
+    "undefined1", "undefined2", "undefined3",  "undefined4", "undefined5", "undefined6",
+    "undefined7", "undefined8", "undefined16", "uint",       "ulong",      "uchar",
+    "ushort",     "longlong",   "ulonglong",   "int3",
+};
+
+fn isWordIn(list: []const []const u8, word: []const u8) bool {
+    for (list) |candidate| if (std.mem.eql(u8, candidate, word)) return true;
+    return false;
+}
+
+const CodeToken = struct { kind: CodeKind, end: usize };
+
+fn codeTokenAt(text: []const u8, start: usize) CodeToken {
+    const ch = text[start];
+    if (ch >= 0x80) {
+        var end = start + 1;
+        while (end < text.len and (text[end] & 0xC0) == 0x80) end += 1;
+        return .{ .kind = .plain, .end = end };
+    }
+    if (ch == '/' and start + 1 < text.len) {
+        if (text[start + 1] == '/') return .{ .kind = .comment, .end = text.len };
+        if (text[start + 1] == '*') {
+            if (std.mem.indexOf(u8, text[start + 2 ..], "*/")) |close|
+                return .{ .kind = .comment, .end = start + 2 + close + 2 };
+            return .{ .kind = .comment, .end = text.len };
+        }
+    }
+    if (ch == '"' or ch == '\'') {
+        var end = start + 1;
+        while (end < text.len) : (end += 1) {
+            if (text[end] == '\\') {
+                end += 1;
+                continue;
+            }
+            if (text[end] == ch) return .{ .kind = .string, .end = end + 1 };
+        }
+        return .{ .kind = .string, .end = text.len };
+    }
+    if (std.ascii.isDigit(ch)) {
+        var end = start + 1;
+        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '.' or text[end] == '\'')) end += 1;
+        return .{ .kind = .number, .end = end };
+    }
+    if (ch == '_' or std.ascii.isAlphabetic(ch)) {
+        var end = start + 1;
+        while (end < text.len and (text[end] == '_' or std.ascii.isAlphanumeric(text[end]))) end += 1;
+        const word = text[start..end];
+        if (isWordIn(&c_keywords, word)) return .{ .kind = .keyword, .end = end };
+        if (isWordIn(&c_types, word)) return .{ .kind = .type, .end = end };
+        return .{ .kind = .plain, .end = end };
+    }
+    return .{ .kind = .plain, .end = start + 1 };
+}
+
+/// Colors one plain decompiler segment; semantic annotation spans are drawn
+/// by `drawDecompLine` itself, so this never has to know about identifiers
+/// that carry their own color.
+fn drawCodeText(
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    text: []const u8,
+    x: f32,
+    baseline: f32,
+) !f32 {
+    var draw_x = x;
+    var i: usize = 0;
+    var run_start: usize = 0;
+    var run_kind: CodeKind = .plain;
+    while (i < text.len) {
+        const token = codeTokenAt(text, i);
+        if (token.kind != run_kind) {
+            if (i > run_start)
+                draw_x += try drawText(arena, batcher, font, text[run_start..i], draw_x, baseline, codeColor(run_kind));
+            run_start = i;
+            run_kind = token.kind;
+        }
+        i = token.end;
+    }
+    if (run_start < text.len)
+        draw_x += try drawText(arena, batcher, font, text[run_start..], draw_x, baseline, codeColor(run_kind));
+    return draw_x - x;
 }
 
 fn drawPicker(
@@ -2597,7 +2928,12 @@ fn drawPicker(
     if (view.count == 0) {
         _ = try drawText(arena, batcher, font, "type a path", rect.x + pad, list_top + baselineOffset(session.options.font_px), muted_color);
     }
-    _ = try drawText(arena, batcher, font, if (session.picker_mode == .file) "Enter open · double-click open · Esc close" else "↑/↓ select · Enter open · double-click open · Esc close", rect.x + pad, pickerFooterBaseline(rect, session.options.font_px), muted_color);
+    const footer = switch (session.picker_mode) {
+        .file => "Enter open · double-click open · Esc close",
+        .xrefs => "↑/↓ select · Enter jump · Esc close",
+        else => "↑/↓ select · Enter open · double-click open · Esc close",
+    };
+    _ = try drawText(arena, batcher, font, footer, rect.x + pad, pickerFooterBaseline(rect, session.options.font_px), muted_color);
 }
 
 fn drawStatusBar(
@@ -2616,7 +2952,7 @@ fn drawStatusBar(
     const hints = if (session.mode == .menu)
         "M-q projects · ↑/↓ · Enter open · Esc quit"
     else
-        "click C links asm · M-x rename · Tab symbols/strings · wheel scroll · Esc back";
+        "click C links asm · x refs · d define · M-x rename · Esc back";
     var message_x = width - 16;
     if (session.status_len != 0) {
         const message_width = try textWidth(arena, font, session.statusText());
@@ -3100,6 +3436,60 @@ test "decompiler hover links assembly and renames apply from the C pane" {
     session.applyRename();
     try testing.expect(session.project.?.findSymbol("agent_main") != null);
     try testing.expectEqualStrings("agent_main", session.project.?.assembly_label);
+
+    // `d` on a decompiler token jumps to that symbol's address.
+    const packet = session.project.?.findSymbol("packet_parse").?;
+    const definition_json = try std.fmt.allocPrint(allocator,
+        \\{{"code":"int main()\n{{\n  return packet_parse();\n}}\n","annotations":[
+        \\{{"start":10,"end":22,"type":"function_name","name":"sym.packet_parse","offset":{d}}}]}}
+    , .{packet.address});
+    defer allocator.free(definition_json);
+    var definition = try model.parseDecompilation(allocator, definition_json);
+    session.project.?.setDecompilation(main_address, definition);
+    definition = .{};
+    session.content_focus = .decompilation;
+    session.decomp_cursor_line = 2;
+    session.decomp_selected = .{ .line = 2, .annotation = 0 };
+    try testing.expect(session.handleDecompCommand("d"));
+    try testing.expectEqual(packet.address, session.selection_address);
+    try testing.expectEqual(@as(?u64, packet.address), session.asm_focus_address);
+
+    // Several cross references open the picker; accepting one jumps to the
+    // caller and reveals the exact call instruction.
+    const xrefs = try allocator.alloc(model.Xref, 2);
+    xrefs[0] = .{
+        .from = main_address + 0x10,
+        .kind = try allocator.dupe(u8, "CALL"),
+        .opcode = try allocator.dupe(u8, "call packet_parse"),
+        .function_address = main_address,
+        .function_name = try allocator.dupe(u8, "main"),
+        .reference = try allocator.dupe(u8, "sym.packet_parse"),
+    };
+    xrefs[1] = .{
+        .from = main_address + 0x20,
+        .kind = try allocator.dupe(u8, "CALL"),
+        .opcode = try allocator.dupe(u8, "call packet_parse"),
+        .function_address = main_address,
+        .function_name = try allocator.dupe(u8, "main"),
+        .reference = try allocator.dupe(u8, "sym.packet_parse"),
+    };
+    session.freeXrefs();
+    session.xrefs = xrefs;
+    session.xref_library = null;
+    try session.openXrefPicker();
+    try testing.expectEqual(PickerMode.xrefs, session.picker_mode);
+    try testing.expectEqual(@as(usize, 2), session.picker.entries.items.len);
+    session.picker.selected = 1;
+    session.acceptPicker();
+    try testing.expect(!session.picker.open);
+    try testing.expectEqual(main_address, session.selection_address);
+    try testing.expectEqual(@as(?u64, main_address + 0x20), session.asm_focus_address);
+    try waitSessionAssembly(&session);
+    for (session.project.?.assembly, 0..) |line, index| {
+        if (line.address != main_address + 0x20) continue;
+        try testing.expectEqual(index -| 2, session.asm_scroll);
+        break;
+    }
 }
 
 test "sidebar tabs and the live filter drive symbols and strings" {

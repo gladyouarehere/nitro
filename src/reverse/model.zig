@@ -228,6 +228,110 @@ fn jsonU64(value: ?std.json.Value) ?u64 {
     };
 }
 
+fn jsonAddress(value: ?std.json.Value) ?u64 {
+    return switch (value orelse return null) {
+        .integer => |integer| if (integer >= 0) @intCast(integer) else null,
+        .string => |text| parseHexAddress(text),
+        else => null,
+    };
+}
+
+pub const max_xrefs: usize = 10_000;
+
+/// One radare2 `axtj` row: an instruction or data location that refers to the
+/// queried address. `function_address`/`function_name` identify the containing
+/// function radare2 reported, so navigation does not depend on our own nm
+/// extents.
+pub const Xref = struct {
+    from: u64,
+    kind: []u8,
+    opcode: []u8,
+    function_address: ?u64 = null,
+    function_name: []u8 = &.{},
+    reference: []u8 = &.{},
+
+    pub fn deinit(self: *Xref, allocator: std.mem.Allocator) void {
+        allocator.free(self.kind);
+        allocator.free(self.opcode);
+        allocator.free(self.function_name);
+        allocator.free(self.reference);
+    }
+};
+
+/// Parse `axtj` output. Radare2 prints `from` as a JSON integer; string
+/// addresses are accepted too because the command also emits them as
+/// quoted hex in some versions. Malformed rows are skipped, never fatal.
+pub fn parseXrefs(allocator: std.mem.Allocator, bytes: []const u8) ![]Xref {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    const array = switch (parsed.value) {
+        .array => |value| value,
+        else => return error.InvalidXrefs,
+    };
+    var out: std.ArrayList(Xref) = .empty;
+    errdefer {
+        for (out.items) |*xref| xref.deinit(allocator);
+        out.deinit(allocator);
+    }
+    for (array.items) |item| {
+        if (out.items.len >= max_xrefs) break;
+        const xref = parseXrefRow(allocator, item) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        out.append(allocator, xref) catch |err| {
+            var owned = xref;
+            owned.deinit(allocator);
+            return err;
+        };
+    }
+    std.mem.sort(Xref, out.items, {}, struct {
+        fn lessThan(_: void, a: Xref, b: Xref) bool {
+            if (a.from != b.from) return a.from < b.from;
+            return std.mem.lessThan(u8, a.kind, b.kind);
+        }
+    }.lessThan);
+    var write: usize = 0;
+    for (out.items) |xref| {
+        if (write != 0) {
+            const previous = out.items[write - 1];
+            if (previous.from == xref.from and std.mem.eql(u8, previous.kind, xref.kind)) {
+                var duplicate = xref;
+                duplicate.deinit(allocator);
+                continue;
+            }
+        }
+        out.items[write] = xref;
+        write += 1;
+    }
+    out.shrinkRetainingCapacity(write);
+    return out.toOwnedSlice(allocator);
+}
+
+fn parseXrefRow(allocator: std.mem.Allocator, item: std.json.Value) !Xref {
+    const object = switch (item) {
+        .object => |value| value,
+        else => return error.InvalidXrefRow,
+    };
+    const from = jsonAddress(object.get("from")) orelse return error.InvalidXrefRow;
+    const kind = try allocator.dupe(u8, jsonString(object.get("type")) orelse "");
+    errdefer allocator.free(kind);
+    const opcode = try allocator.dupe(u8, jsonString(object.get("opcode")) orelse "");
+    errdefer allocator.free(opcode);
+    const function_name = try allocator.dupe(u8, jsonString(object.get("fcn_name")) orelse "");
+    errdefer allocator.free(function_name);
+    const reference = try allocator.dupe(u8, jsonString(object.get("refname")) orelse "");
+    errdefer allocator.free(reference);
+    return .{
+        .from = from,
+        .kind = kind,
+        .opcode = opcode,
+        .function_address = jsonAddress(object.get("fcn_addr")),
+        .function_name = function_name,
+        .reference = reference,
+    };
+}
+
 /// One printable run found by `strings`. `address` is the virtual address the
 /// disassembler uses, mapped from the file offset through the ELF sections.
 pub const StringEntry = struct {
@@ -537,13 +641,48 @@ pub const Project = struct {
         return null;
     }
 
-    pub fn assemblyPath(self: *const Project, target: Target) []const u8 {
-        if (target.library_index) |index| {
+    pub fn pathForLibrary(self: *const Project, library_index: ?usize) []const u8 {
+        if (library_index) |index| {
             if (index < self.libraries.len) return self.libraries[index].path;
         }
         return self.binary_path;
     }
+
+    pub fn assemblyPath(self: *const Project, target: Target) []const u8 {
+        return self.pathForLibrary(target.library_index);
+    }
+
+    /// Nearest symbol whose extent contains `address`; `library_index` scopes
+    /// the search to the file a cross-reference was found in before falling
+    /// back to every namespace. Used to turn a call site address into a jump.
+    pub fn symbolContaining(self: *const Project, address: u64, library_index: ?usize) ?Target {
+        if (library_index) |index| {
+            if (index < self.libraries.len) {
+                if (containingIn(self.libraries[index].symbols, address, index)) |target| return target;
+            }
+        }
+        if (containingIn(self.app_symbols, address, null)) |target| return target;
+        for (self.libraries, 0..) |*library, index| {
+            if (library_index != null and library_index.? == index) continue;
+            if (containingIn(library.symbols, address, index)) |target| return target;
+        }
+        return null;
+    }
 };
+
+fn containingIn(symbols: []const Symbol, address: u64, library_index: ?usize) ?Target {
+    var best: ?Target = null;
+    var best_address: u64 = 0;
+    for (symbols) |*symbol| {
+        if (address < symbol.address) continue;
+        if (address - symbol.address >= instructionExtent(symbol.size)) continue;
+        if (best == null or symbol.address >= best_address) {
+            best = targetOf(symbol, library_index);
+            best_address = symbol.address;
+        }
+    }
+    return best;
+}
 
 pub fn targetOf(symbol: *const Symbol, library_index: ?usize) Target {
     return .{
@@ -1538,6 +1677,45 @@ test "decompiler JSON maps source lines to addresses and applies overlay renames
 
     // Compiler rejection is distinct from a missing plugin.
     try testing.expectError(error.NoFunction, parseDecompilation(testing.allocator, "{\"errors\":[\"No function\"]}"));
+}
+
+test "xref JSON parses radare2 rows, string addresses and duplicate rows" {
+    const json =
+        \\[{"from":4401,"type":"CALL","perm":"--x","opcode":"call sym.helper","fcn_addr":4392,"fcn_name":"main","refname":"sym.helper"},
+        \\ {"from":"0x1130","type":"DATA","opcode":"lea rax, [global]","fcn_addr":"0x1128","fcn_name":"main"},
+        \\ {"from":4401,"type":"CALL","opcode":"duplicate"},
+        \\ {"nonsense":true}]
+    ;
+    const xrefs = try parseXrefs(testing.allocator, json);
+    defer {
+        for (xrefs) |xref| {
+            var owned = xref;
+            owned.deinit(testing.allocator);
+        }
+        testing.allocator.free(xrefs);
+    }
+    try testing.expectEqual(@as(usize, 2), xrefs.len);
+    try testing.expectEqual(@as(u64, 0x1130), xrefs[0].from);
+    try testing.expectEqualStrings("DATA", xrefs[0].kind);
+    try testing.expectEqual(@as(?u64, 0x1128), xrefs[0].function_address);
+    try testing.expectEqual(@as(u64, 4401), xrefs[1].from);
+    try testing.expectEqualStrings("CALL", xrefs[1].kind);
+    try testing.expectEqualStrings("call sym.helper", xrefs[1].opcode);
+    try testing.expectEqualStrings("main", xrefs[1].function_name);
+    try testing.expectEqual(@as(?u64, 4392), xrefs[1].function_address);
+    try testing.expectError(error.InvalidXrefs, parseXrefs(testing.allocator, "{}"));
+}
+
+test "symbol containment finds the nearest enclosing function" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    var app = try testing.allocator.alloc(Symbol, 2);
+    app[0] = try testSymbol(testing.allocator, "main", 0x1000, 0x40);
+    app[1] = try testSymbol(testing.allocator, "helper", 0x1050, 0x20);
+    project.adopt(app, &.{});
+    try testing.expectEqualStrings("main", project.symbolContaining(0x1010, null).?.display_name);
+    try testing.expectEqualStrings("helper", project.symbolContaining(0x1060, null).?.display_name);
+    try testing.expect(project.symbolContaining(0x2000, null) == null);
 }
 
 test "assembly relabel keeps lines while replacing only the display name" {
