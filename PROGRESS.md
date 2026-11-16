@@ -13,7 +13,8 @@
   collapsible linked-libraries group, shows targeted disassembly, keeps C-o/C-u/M-o/M-u
   jump history, and accepts live JSON-lines agent commands (open/status/symbols/goto/rename)
   over a 0600 Unix socket. `Ctrl+=`/`Ctrl+-`/`Ctrl+0` scale the whole surface (menu,
-  sidebar, assembly, picker). 793/824 tests pass (31 skips), including real C/C++ fixtures
+  sidebar, assembly, picker); every header, row and divider derives from the live font,
+  so lines stay separated at high zoom. 793/824 tests pass (31 skips), including real C/C++ fixtures
   with PIE/RELRO/NOW/NX/stack-protector/fortify, stripped C and C++, non-PIE,
   a shared library and a `$ORIGIN`-linked executable; real Vulkan captures confirm
   menu, symbol list, assembly, persisted rename, and lazy libc disassembly. Branch
@@ -615,6 +616,27 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — RE surface layout follows the live font
+- Phase: prototype — no roadmap checkbox
+- Did: the reverse-engineering menu, project sidebar, content header and
+  status bar now derive every header baseline, row top, divider and column
+  offset from the live `font_px` instead of fixed 16px-era pixels, so
+  `Ctrl+=` no longer stacks lines on top of each other. Menu hit testing,
+  sidebar row hit testing, assembly scroll bounds and the pinned-libraries
+  label clip use the same helpers. The status bar drops its hint line when
+  an announcement needs the width, and the project header lays the address
+  and library name out from measured text widths.
+- Changed/deleted: `src/reverse/ui.zig`, `PROGRESS.md`.
+- Verified: `zig build -Dsystem-install=false`; `zig build test --summary all`
+  — 796/798 tests pass (2 skips). Real Wayland/Vulkan captures at
+  `--font-px 48` and `96` (menu, 1265-wide window) show separated header
+  lines and a visible action row; a `--project .zig-cache/re-fixtures/demo_debug`
+  capture at `--font-px 48` shows non-overlapping sidebar, content header,
+  pinned libraries and status bar.
+- Notes/deviations: at `--font-px 96` on an 800px-tall window the header block
+  alone fills the viewport, so the action row sits below the fold; nothing
+  overlaps. Coefficients were picked to reproduce the original 16px geometry.
 
 ## 2026-11-16 — Lazy language support
 - Phase: 6.1 — Goal: Lazy language support

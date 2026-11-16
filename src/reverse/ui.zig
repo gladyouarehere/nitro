@@ -490,7 +490,7 @@ const Session = struct {
 
     fn visibleSidebarRows(self: *Session, height: f32) usize {
         const row_h = lineHeight(self.options.font_px);
-        const usable = @max(0.0, height - 68 - statusHeight(self.options.font_px) - row_h - 4);
+        const usable = @max(0.0, height - sidebarRowsTop(self.options.font_px) - statusHeight(self.options.font_px) - row_h - 4);
         return @max(1, @as(usize, @intFromFloat(@floor(usable / row_h))));
     }
 
@@ -838,13 +838,13 @@ const Session = struct {
     fn menuRowAt(self: *const Session, height: f32, px: f32, py: f32) ?usize {
         if (px < 36) return null;
         const line_h = lineHeight(self.options.font_px);
-        return menuRowForY(line_h, menuRowsTop(), height - statusHeight(self.options.font_px), self.menu_scroll, self.entries.len, py);
+        return menuRowForY(line_h, menuRowsTop(self.options.font_px), height - statusHeight(self.options.font_px), self.menu_scroll, self.entries.len, py);
     }
 
     fn sidebarRowAt(self: *const Session, width: f32, height: f32, px: f32, py: f32) ?usize {
         if (px >= sidebarWidth(width)) return null;
         const row_h = lineHeight(self.options.font_px);
-        return sidebarRowForY(64, row_h, height - statusHeight(self.options.font_px) - row_h - 4, self.row_scroll, self.rows.items.len, py);
+        return sidebarRowForY(sidebarRowsTop(self.options.font_px), row_h, height - statusHeight(self.options.font_px) - row_h - 4, self.row_scroll, self.rows.items.len, py);
     }
 
     /// Ctrl+= / Ctrl+- / Ctrl+0 scale the whole RE surface. There is no pane
@@ -1071,7 +1071,7 @@ const Session = struct {
                 self.wheel_rows -= @floatFromInt(whole);
                 switch (self.mode) {
                     .menu => {
-                        const max_scroll = self.entries.len -| 12;
+                        const max_scroll = self.entries.len -| self.menu_visible;
                         if (whole < 0) {
                             const step: usize = @intCast(-whole);
                             self.menu_scroll = if (self.menu_scroll > step) self.menu_scroll - step else 0;
@@ -1091,8 +1091,7 @@ const Session = struct {
                                 self.row_scroll = @min(self.row_scroll + @as(usize, @intCast(whole)), max_scroll);
                             }
                         } else {
-                            const line_h = asmLineHeight(self.options.font_px);
-                            const visible = @max(1, @as(usize, @intFromFloat(@floor(@max(0.0, height - 96 - statusHeight(self.options.font_px)) / line_h))));
+                            const visible = asmVisibleRows(self.options.font_px, height);
                             const count = if (self.project) |*project| project.assembly.len else 0;
                             const max_scroll = count -| visible;
                             if (whole < 0) {
@@ -1184,8 +1183,35 @@ fn pickerPad() f32 {
     return 10;
 }
 
-fn menuRowsTop() f32 {
-    return 138;
+/// Header baselines and row tops track the live font, so zooming never stacks
+/// one line on the next. The coefficients reproduce the original 16px layout.
+fn menuHeaderBaseline(font_px: u32) f32 {
+    return lineHeight(font_px) * 1.5 + baselineOffset(font_px);
+}
+fn menuHeaderStep(font_px: u32) f32 {
+    return lineHeight(font_px) * 1.3;
+}
+fn menuRowsTop(font_px: u32) f32 {
+    return menuHeaderBaseline(font_px) + 2 * menuHeaderStep(font_px) + lineHeight(font_px) * 1.15;
+}
+
+fn sidebarHeaderBaseline(font_px: u32) f32 {
+    return lineHeight(font_px) + afterBaseline(font_px);
+}
+fn sidebarRowsTop(font_px: u32) f32 {
+    return sidebarHeaderBaseline(font_px) + lineHeight(font_px) * 1.6;
+}
+
+fn contentHeaderBaseline(font_px: u32) f32 {
+    return lineHeight(font_px) * 0.5 + baselineOffset(font_px);
+}
+fn asmRowsTop(font_px: u32) f32 {
+    return contentHeaderBaseline(font_px) + afterBaseline(font_px) + lineHeight(font_px) * 1.2;
+}
+fn asmVisibleRows(font_px: u32, height: f32) usize {
+    const line_h = asmLineHeight(font_px);
+    const bottom = height - statusHeight(font_px) - 8;
+    return @max(1, @as(usize, @intFromFloat(@floor(@max(0.0, bottom - asmRowsTop(font_px)) / line_h))));
 }
 
 fn asmLineHeight(font_px: u32) f32 {
@@ -1347,17 +1373,20 @@ fn drawMenu(
 ) !void {
     const line_h = lineHeight(session.options.font_px);
     const row_h = line_h + 8;
-    _ = try drawText(arena, batcher, font, "NITRO", 48, 52, accent_color);
-    _ = try drawText(arena, batcher, font, "REVERSE ENGINEERING", 48, 82, text_color);
-    _ = try drawText(arena, batcher, font, "Choose a project, or start from any executable or shared library.", 48, 112, muted_color);
+    const header = menuHeaderBaseline(session.options.font_px);
+    const step = menuHeaderStep(session.options.font_px);
+    _ = try drawText(arena, batcher, font, "NITRO", 48, header, accent_color);
+    _ = try drawText(arena, batcher, font, "REVERSE ENGINEERING", 48, header + step, text_color);
+    _ = try drawText(arena, batcher, font, "Choose a project, or start from any executable or shared library.", 48, header + 2 * step, muted_color);
 
-    const top = menuRowsTop();
+    const top = menuRowsTop(session.options.font_px);
     // Action row first: "open / new project" must never scroll away.
     const action_rect = batcher_mod.Rect{ .x = 36, .y = top - 4, .w = width - 72, .h = row_h };
     if (session.menu_selected == 0 or session.hover.menu_row == 0)
         batcher.quad(action_rect, if (session.menu_selected == 0) selected_color else hover_color);
     _ = try drawText(arena, batcher, font, "+  Open / new project", 48, top + baselineOffset(session.options.font_px), accent_color);
-    _ = try drawText(arena, batcher, font, "M-q", width - 92, top + baselineOffset(session.options.font_px), muted_color);
+    const hint_width = try textWidth(arena, font, "M-q");
+    _ = try drawText(arena, batcher, font, "M-q", @max(48, width - 48 - hint_width), top + baselineOffset(session.options.font_px), muted_color);
 
     var list_top = top + row_h + line_h * 0.7;
     _ = try drawText(arena, batcher, font, "EXISTING PROJECTS", 48, list_top, muted_color);
@@ -1393,7 +1422,7 @@ fn drawProject(
     height: f32,
 ) !void {
     if (session.project == null) {
-        _ = try drawText(arena, batcher, font, "No project open. Press M-q.", 32, 48, muted_color);
+        _ = try drawText(arena, batcher, font, "No project open. Press M-q.", 32, lineHeight(session.options.font_px) * 2, muted_color);
         return;
     }
     const project = if (session.project) |*value| value else unreachable;
@@ -1402,13 +1431,14 @@ fn drawProject(
     const row_h = lineHeight(session.options.font_px);
     batcher.quad(.{ .x = 0, .y = 0, .w = sidebar_w, .h = height - status_h }, sidebar_color);
     batcher.quad(.{ .x = sidebar_w, .y = 0, .w = 1, .h = height - status_h }, border_color);
-    _ = try drawText(arena, batcher, font, "SYMBOLS", 20, 28, muted_color);
+    const sidebar_header = sidebarHeaderBaseline(session.options.font_px);
+    _ = try drawText(arena, batcher, font, "SYMBOLS", 20, sidebar_header, muted_color);
     var count_buf: [64]u8 = undefined;
     const count = std.fmt.bufPrint(&count_buf, "{d}", .{project.app_symbols.len}) catch "0";
-    _ = try drawText(arena, batcher, font, count, 92, 28, accent_color);
-    _ = try drawText(arena, batcher, font, project.display_name, 20, 50, text_color);
+    _ = try drawText(arena, batcher, font, count, 20 + try textWidth(arena, font, "SYMBOLS") + 10, sidebar_header, accent_color);
+    _ = try drawText(arena, batcher, font, project.display_name, 20, sidebar_header + row_h, text_color);
 
-    const top = 64.0;
+    const top = sidebarRowsTop(session.options.font_px);
     const visible = session.visibleSidebarRows(height);
     session.sidebar_visible = visible;
     if (session.row_scroll > session.rows.items.len -| visible) session.row_scroll = session.rows.items.len -| visible;
@@ -1456,32 +1486,34 @@ fn drawProject(
     if (pinned_active or session.hover.pinned_libraries)
         batcher.quad(pinned, if (pinned_active) selected_color else hover_color);
     batcher.quad(.{ .x = 4, .y = pinned.y - 4, .w = sidebar_w - 8, .h = 1 }, border_color);
+    batcher.pushScissor(.{ .x = 8, .y = pinned.y - 4, .w = sidebar_w - 16, .h = row_h + 4 });
     _ = try drawText(arena, batcher, font, if (session.libraries_open) "▾" else "▸", 12, pinned.y + baselineOffset(session.options.font_px), muted_color);
     var libraries_buf: [64]u8 = undefined;
     const libraries_label = std.fmt.bufPrint(&libraries_buf, "Linked libraries ({d})", .{project.libraries.len}) catch "Linked libraries";
     _ = try drawText(arena, batcher, font, libraries_label, 30, pinned.y + baselineOffset(session.options.font_px), if (session.libraries_open) library_color else accent_color);
+    batcher.popScissor();
 
     const content_x = sidebar_w + 28;
     const content_right = width - 28;
-    const header_y = 30.0;
+    const header_y = contentHeaderBaseline(session.options.font_px);
     if (project.assembly_label.len != 0) {
-        _ = try drawText(arena, batcher, font, project.assembly_label, content_x, header_y, accent_color);
+        var header_x = content_x + try drawText(arena, batcher, font, project.assembly_label, content_x, header_y, accent_color) + 24;
         var address_buf: [24]u8 = undefined;
         const address = model.formatAddress(&address_buf, project.assembly_address);
-        _ = try drawText(arena, batcher, font, address, content_x + 420, header_y, address_color);
+        header_x += try drawText(arena, batcher, font, address, header_x, header_y, address_color) + 24;
         if (session.selection_library) |library_index| {
             if (library_index < project.libraries.len)
-                _ = try drawText(arena, batcher, font, project.libraries[library_index].name, content_x + 600, header_y, library_color);
+                _ = try drawText(arena, batcher, font, project.libraries[library_index].name, header_x, header_y, library_color);
         }
     } else {
         _ = try drawText(arena, batcher, font, if (session.analyzing) "Analyzing…" else "Select a symbol", content_x, header_y, muted_color);
     }
-    batcher.quad(.{ .x = content_x, .y = 46, .w = @max(0, content_right - content_x), .h = 1 }, border_color);
+    const asm_top = asmRowsTop(session.options.font_px);
+    batcher.quad(.{ .x = content_x, .y = asm_top - 16, .w = @max(0, content_right - content_x), .h = 1 }, border_color);
 
-    const asm_top = 62.0;
     const asm_bottom = height - status_h - 8;
     const line_h = asmLineHeight(session.options.font_px);
-    const visible_asm = @max(1, @as(usize, @intFromFloat(@floor(@max(0.0, asm_bottom - asm_top) / line_h))));
+    const visible_asm = asmVisibleRows(session.options.font_px, height);
     if (session.asm_scroll > project.assembly.len -| visible_asm) session.asm_scroll = project.assembly.len -| visible_asm;
     const asm_end = @min(project.assembly.len, session.asm_scroll + visible_asm);
     const addr_column: f32 = 10.0 * @as(f32, @floatFromInt(session.options.font_px)) * 0.62;
@@ -1572,17 +1604,21 @@ fn drawStatusBar(
         "M-q projects · ↑/↓ · Enter open · Esc quit"
     else
         "M-q projects · C-o/M-o back · C-u/M-u forward · Enter jump · Esc menu";
-    _ = try drawText(arena, batcher, font, hints, 16, baseline, muted_color);
+    var message_x = width - 16;
     if (session.status_len != 0) {
-        const color = if (session.status_error) error_color else accent_color;
-        const message = session.statusText();
-        const message_width = try textWidth(arena, font, message);
+        const message_width = try textWidth(arena, font, session.statusText());
         const right = if (session.project) |project| project.display_name else "";
         const right_width = try textWidth(arena, font, right);
         const available = width - 32 - @max(300.0, right_width + 24);
-        const start_x = @max(16, width - right_width - 24 - @min(message_width, @max(0.0, available)));
-        _ = try drawText(arena, batcher, font, message, start_x, baseline, color);
-        if (session.status_len == 0) _ = try drawText(arena, batcher, font, right, width - right_width - 16, baseline, muted_color);
+        message_x = @max(16, width - right_width - 24 - @min(message_width, @max(0.0, available)));
+    }
+    // Big zoom can make both lines wider than the window; the message wins.
+    const hints_width = try textWidth(arena, font, hints);
+    if (16 + hints_width <= message_x - 12)
+        _ = try drawText(arena, batcher, font, hints, 16, baseline, muted_color);
+    if (session.status_len != 0) {
+        const color = if (session.status_error) error_color else accent_color;
+        _ = try drawText(arena, batcher, font, session.statusText(), message_x, baseline, color);
     }
 }
 
