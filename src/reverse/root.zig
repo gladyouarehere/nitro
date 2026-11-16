@@ -5,6 +5,7 @@ const std = @import("std");
 pub const model = @import("model.zig");
 pub const analysis = @import("analysis.zig");
 pub const projects = @import("projects.zig");
+pub const preferences = @import("preferences.zig");
 pub const control = @import("control.zig");
 pub const ui = @import("ui.zig");
 pub const cli = @import("cli.zig");
@@ -14,6 +15,7 @@ test {
     _ = model;
     _ = analysis;
     _ = projects;
+    _ = preferences;
     _ = control;
     _ = ui;
     _ = cli;

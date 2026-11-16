@@ -19,6 +19,7 @@ const picker_mod = @import("../editor/picker.zig");
 const model = @import("model.zig");
 const analysis = @import("analysis.zig");
 const projects = @import("projects.zig");
+const preferences = @import("preferences.zig");
 const control = @import("control.zig");
 
 pub const Options = struct {
@@ -97,6 +98,21 @@ fn steppedFontPx(current: u32, direction: i32) u32 {
     var next: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(current)) * factor));
     if (next == current) next = if (direction > 0) current + 1 else current -| 1;
     return std.math.clamp(next, min_font_px, max_font_px);
+}
+
+/// The global RE preferences store a scale over the CLI base size, so the same
+/// value survives changing DPI or `--font-px`.
+fn scaledFontPx(base_font_px: u32, scale: f32) u32 {
+    const scaled = std.math.clamp(
+        @as(f32, @floatFromInt(base_font_px)) * scale,
+        @as(f32, @floatFromInt(min_font_px)),
+        @as(f32, @floatFromInt(max_font_px)),
+    );
+    return @intFromFloat(@round(scaled));
+}
+fn fontScale(font_px: u32, base_font_px: u32) f32 {
+    if (base_font_px == 0) return 1;
+    return @as(f32, @floatFromInt(font_px)) / @as(f32, @floatFromInt(base_font_px));
 }
 
 /// Applies a zoom chord to the live font size; false for every other event.
@@ -1317,17 +1333,39 @@ fn symbolDto(project: *const model.Project, target: model.Target) SymbolDto {
 pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
     const font_bytes = try framework_mod.default_font.read(allocator, io, options.font_path);
     defer allocator.free(font_bytes);
+    // Scripted runs stay deterministic and never touch the user's global
+    // preferences. Interactive launches restore the last RE zoom.
+    const base_font_px = options.font_px;
+    var startup_font_px = base_font_px;
+    var preferences_path: ?[]u8 = null;
+    defer if (preferences_path) |path| allocator.free(path);
+    if (options.max_frames == null) {
+        preferences_path = preferences.defaultPath(allocator) catch |err| blk: {
+            std.debug.print("nitro re: UI preferences unavailable: {s}\n", .{@errorName(err)});
+            break :blk null;
+        };
+        if (preferences_path) |path| {
+            const saved = preferences.load(allocator, io, path) catch |err| blk: {
+                std.debug.print("nitro re: ignoring unreadable UI preferences: {s}\n", .{@errorName(err)});
+                break :blk preferences.Preferences{};
+            };
+            startup_font_px = scaledFontPx(base_font_px, saved.font_scale);
+        }
+    }
     var app = try framework_mod.App.init(allocator, .{
         .title = "nitro re",
         .window_size = options.window_size,
         .font_bytes = font_bytes,
-        .font_px = options.font_px,
+        .font_px = startup_font_px,
     });
     defer app.deinit();
     app.window.pointer_hover = true;
 
-    var session = try Session.init(allocator, io, options);
+    var session_options = options;
+    session_options.font_px = startup_font_px;
+    var session = try Session.init(allocator, io, session_options);
     defer session.deinit();
+    session.base_font_px = base_font_px;
     if (options.project) |path| {
         session.openBinary(path) catch |err| session.setStatusFmt(true, "could not open project: {s}", .{@errorName(err)});
     }
@@ -1386,6 +1424,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
         }
         stats.frames += 1;
         app.window.idle_wait_ms = app.pace();
+    }
+    if (preferences_path) |path| {
+        preferences.save(allocator, io, path, .{
+            .font_scale = fontScale(session.options.font_px, base_font_px),
+        }) catch |err| std.debug.print("nitro re: UI preferences not saved: {s}\n", .{@errorName(err)});
     }
     if (session.project) |*project| {
         stats.symbols = project.app_symbols.len;
@@ -1797,6 +1840,11 @@ test "Ctrl+= / Ctrl+- / Ctrl+0 resize the RE surface" {
     options.font_px = 20;
     try testing.expect(!applyZoom(&options, 16, .newline));
     try testing.expectEqual(@as(u32, 20), options.font_px);
+    // Persisted zoom is a scale over the CLI base size, clamped to the font range.
+    try testing.expectEqual(@as(u32, 18), scaledFontPx(16, 1.125));
+    try testing.expectEqual(@as(f32, 1.125), fontScale(18, 16));
+    try testing.expectEqual(@as(u32, min_font_px), scaledFontPx(16, 0.01));
+    try testing.expectEqual(@as(u32, max_font_px), scaledFontPx(16, 100));
 }
 
 test "picker panel reserves a footer line below the last row" {

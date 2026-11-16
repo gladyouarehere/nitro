@@ -16,7 +16,9 @@
   jump history, and accepts live JSON-lines agent commands (open/status/symbols/goto/rename)
   over a 0600 Unix socket. `Ctrl+=`/`Ctrl+-`/`Ctrl+0` scale the whole surface (menu,
   sidebar, assembly, picker); every header, row and divider derives from the live font,
-  so lines stay separated at high zoom. 797/799 tests pass (2 skips), including real C/C++ fixtures
+  so lines stay separated at high zoom. The zoom scale is written globally to
+  `~/.config/nitro/re/ui.json` on close and restored on the next interactive launch
+  (scripted `--frames` runs stay deterministic). 797/799 tests pass (2 skips), including real C/C++ fixtures
   with PIE/RELRO/NOW/NX/stack-protector/fortify, stripped C and C++, non-PIE,
   a shared library and a `$ORIGIN`-linked executable; real Vulkan captures confirm
   menu, symbol list, assembly, persisted rename, and lazy libc disassembly. Branch
@@ -1790,6 +1792,30 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — RE zoom persists globally across launches
+- Phase: n/a — Goal: reverse-engineering surface usability
+- Did: the RE menu's Ctrl+= / Ctrl+- zoom was session-only, so the welcome window always
+  reopened at the default size. Interactive RE launches now read and write a global
+  `~/.config/nitro/re/ui.json` (`font_scale`, versioned), apply it over the `--font-px`
+  base at startup, and save the live scale on a normal close. `Ctrl+0` still returns to the
+  CLI base. Scripted `--frames` runs neither read nor write the file, so captures remain
+  deterministic. An unreadable file is reported and ignored instead of blocking the window.
+- Changed/deleted: `src/reverse/preferences.zig` (new: versioned decode, load, atomic
+  temp+rename save, path under the RE config root, tests), `src/reverse/ui.zig`
+  (scale/px helpers, startup load, clean-exit save, helper test), `src/reverse/root.zig`
+  (export + test import), `REVERSE_ENGINEERING.md` (Zoom section), `PROGRESS.md`.
+- Verified: `zig fmt src/reverse/preferences.zig src/reverse/root.zig src/reverse/ui.zig`
+  clean; `zig build -Doptimize=fast -Dsystem-install=false --summary all` — 22/22 steps;
+  `zig build test -Dsystem-install=false --summary all` — 800/802 tests pass (2 skips),
+  including the new preference round-trip, rejection and default-path tests. Real Wayland
+  interactive runs with an isolated `NITRO_RE_CONFIG` and the documented workspace-10
+  window rule: a preseeded `font_scale: 1.5` opened and, after Escape, rewrote 1.5; a fresh
+  `font_scale: 1` plus a real `wtype` Ctrl+= then Escape wrote 1.125.
+- Notes/deviations: Hyprland 0.56's `hyprctl dispatch focuswindow address:...` is a no-op
+  under the Lua parser; focusing workspace 10 via `hyprctl repl` was required before
+  injecting keys (gate every injection on `activewindow` matching the test PID). Zoom is
+  stored as a scale, not pixels, so changing `--font-px` or DPI does not silently reset it.
 
 ## 2026-11-16 — RE picker footer no longer overlaps the last row
 - Phase: n/a — Goal: reverse-engineering surface usability

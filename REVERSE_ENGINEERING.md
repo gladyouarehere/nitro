@@ -86,9 +86,13 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
 
 - `Ctrl+=` / `Ctrl+-` / `Ctrl+0` scale the whole surface (menu, sidebar, assembly,
   picker) on the same 1.125 cadence as the editor's pane zoom, clamped to 8–96 px.
-  `Ctrl+0` returns to the startup/`--font-px` size. There is no pane tree here, so
-  the editor's `_all` variants mean the same thing. Zoom is a scale change on exact
-  outlines (`Font.setPixelHeight`), not an atlas rebake, and is session-only.
+  There is no pane tree here, so the editor's `_all` variants mean the same thing.
+  Zoom is a scale change on exact outlines (`Font.setPixelHeight`), not an atlas
+  rebake.
+- The scale is global, not per directory: closing an interactive window writes
+  `~/.config/nitro/re/ui.json`, and the next launch applies it over the
+  `--font-px` base (default 16). `Ctrl+0` returns to that base. Scripted
+  `--frames` runs neither read nor write it, so captures stay deterministic.
 
 ### Jump history
 
