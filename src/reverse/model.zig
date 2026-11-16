@@ -127,6 +127,28 @@ pub const Decompilation = struct {
             try out.append(allocator, address);
         }
     }
+
+    /// First decompiled line that mentions `address`, for assembly clicks.
+    pub fn lineForAddress(self: *const Decompilation, address: u64) ?usize {
+        for (self.annotations) |annotation| {
+            if (annotation.address == address) return self.lineAt(annotation.start);
+        }
+        return null;
+    }
+
+    /// Address the line's statement starts at: an `offset` annotation when
+    /// present, else any address on the line.
+    pub fn lineAddress(self: *const Decompilation, line: usize) ?u64 {
+        const range = self.lineRange(line) orelse return null;
+        var fallback: ?u64 = null;
+        for (self.annotations) |annotation| {
+            const address = annotation.address orelse continue;
+            if (annotation.end <= range.start or annotation.start >= range.end) continue;
+            if (annotation.kind == .other) return address;
+            if (fallback == null) fallback = address;
+        }
+        return fallback;
+    }
 };
 
 /// Parse `pdgj` output. The plugin reports failures as `{"errors":[...]}`,
@@ -1657,6 +1679,11 @@ test "decompiler JSON maps source lines to addresses and applies overlay renames
     try testing.expectEqual(@as(usize, 2), addresses.items.len);
     try testing.expectEqual(@as(u64, 4128), addresses.items[0]);
     try testing.expectEqual(@as(u64, 4352), addresses.items[1]);
+    try testing.expectEqual(@as(?usize, 3), decompilation.lineForAddress(4128));
+    try testing.expectEqual(@as(?usize, 0), decompilation.lineForAddress(4096));
+    try testing.expectEqual(@as(?usize, null), decompilation.lineForAddress(9999));
+    try testing.expectEqual(@as(?u64, 4128), decompilation.lineAddress(3));
+    try testing.expectEqual(@as(?u64, 4096), decompilation.lineAddress(0));
 
     var project = try Project.init(testing.allocator, "/tmp/demo");
     defer project.deinit();

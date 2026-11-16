@@ -115,8 +115,11 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   pointer on a C line highlights every assembly line at those addresses with
   a soft blue tint (quieter than the selected row and function-bound rules).
   Wheel, Home/End and the half-page chords (`M-,`/`M-.`) scroll the pane under
-  the pointer; clicking a line focuses the C pane and selects the identifier
-  under the pointer.
+  the pointer; clicking a line focuses the C pane, selects the identifier
+  under the pointer, and scrolls the assembly pane to the line's first
+  instruction when that row is off screen. Clicking an assembly instruction
+  moves the C cursor to the line it was decompiled from and scrolls that line
+  into view, so the two panes re-sync from either side.
 - With the C pane focused, `x` looks up the selected identifier's cross
   references (`r2 axtj`, including calls and data references) and `d` jumps to
   its definition address. A single reference jumps immediately; several open

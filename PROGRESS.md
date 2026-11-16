@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Bidirectional C/assembly click sync (2026-11-16).** Clicking a decompiler line
+  scrolls the assembly pane to that line's first instruction when it is off screen;
+  clicking an assembly instruction moves the C cursor to its decompiled line and
+  scrolls it into view. `zig build test --summary all` is green (23/23 steps).
 - **Mouse-resizable RE panes (2026-11-16).** Every pane in the reverse-engineering
   surface declares a `ui.split.Split` (minimums, automatic share, `resizable`);
   the symbol/strings sidebar's right edge and the C pane's assembly-side divider
@@ -1826,6 +1830,26 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — C/assembly click sync
+- Phase: 7 — Goal: Programs on the same stack (RE surface)
+- Did: Clicking a decompiler line now scrolls the assembly pane to the
+  statement's first instruction when it is out of view, instead of only
+  tinting addresses that may be scrolled away. The reciprocal works too:
+  clicking an assembly instruction resolves its address to the first
+  decompiled line mentioning it, moves the C cursor there and scrolls it into
+  view. `Decompilation.lineForAddress` and `Decompilation.lineAddress` (offset
+  annotation preferred over identifier references) keep the mapping in the
+  model; `asmLineAt` is the assembly row hit test.
+- Changed/deleted: `src/reverse/model.zig`, `src/reverse/ui.zig`,
+  `REVERSE_ENGINEERING.md`, `PROGRESS.md`.
+- Verified: `zig build test --summary all` — 23/23 steps, 817 tests (2 skipped,
+  0 failed), including new assertions in the decompiler-hover fixture test for
+  reveal-from-C and cursor-from-assembly.
+- Notes/deviations: A C line's `offset` annotation is preferred for the
+  assembly jump because identifier annotations also carry callee/global
+  addresses; the reverse lookup accepts any annotation address, so clicking a
+  callee's context instruction still lands on its call line.
 
 ## 2026-11-16 — Mouse-resizable reverse-engineering panes
 - Phase: 7 — Goal: Programs on the same stack (RE surface)

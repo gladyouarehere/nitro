@@ -1589,17 +1589,20 @@ const Session = struct {
                                     if (project.decompilation) |*decomp| {
                                         if (decompLineAt(split, self.options.font_px, self.decomp_scroll, decomp.lineCount(), px, py)) |line| {
                                             self.decomp_cursor_line = line;
-                                            self.decomp_hover_line = line;
+                                            // Force the address list to recompute for this line.
+                                            self.decomp_hover_line = null;
                                             self.decomp_selected = if (self.decompTokenAt(split, line, px)) |annotation|
                                                 SelectedToken{ .line = line, .annotation = annotation }
                                             else
                                                 null;
                                             self.refreshDecompHover(width, height);
+                                            self.revealAssemblyForDecompLine(width, height);
                                         }
                                     }
                                 }
                             } else {
                                 self.content_focus = .assembly;
+                                self.selectAssemblyLine(width, height, px, py);
                             }
                         }
                     },
@@ -1711,6 +1714,37 @@ const Session = struct {
         self.hover_asm_addresses.clearRetainingCapacity();
         if (line) |index|
             decompilation.appendLineAddresses(self.allocator, index, &self.hover_asm_addresses) catch {};
+    }
+
+    /// Clicking a C line brings its first instruction into view; the tint is
+    /// invisible when the two panes are scrolled apart.
+    fn revealAssemblyForDecompLine(self: *Session, width: f32, height: f32) void {
+        const project = if (self.project) |*value| value else return;
+        const decompilation = project.decompilation orelse return;
+        const line = self.decomp_cursor_line orelse return;
+        const address = decompilation.lineAddress(line) orelse return;
+        const index = for (project.assembly, 0..) |asm_line, asm_index| {
+            if (asm_line.address == address) break asm_index;
+        } else return;
+        const split = self.layout.contentSplit(self.options.font_px, width, height);
+        const visible = asmVisibleRows(self.options.font_px, split);
+        if (index >= self.asm_scroll and index < self.asm_scroll + visible) return;
+        self.asm_scroll = index -| 2;
+    }
+
+    /// The reciprocal: an assembly click moves the C cursor to the line that
+    /// instruction was decompiled from and scrolls it into view.
+    fn selectAssemblyLine(self: *Session, width: f32, height: f32, px: f32, py: f32) void {
+        const project = if (self.project) |*value| value else return;
+        const decompilation = project.decompilation orelse return;
+        const split = self.layout.contentSplit(self.options.font_px, width, height);
+        const index = asmLineAt(split, self.options.font_px, self.asm_scroll, project.assembly.len, px, py) orelse return;
+        const line = decompilation.lineForAddress(project.assembly[index].address) orelse return;
+        self.decomp_cursor_line = line;
+        self.decomp_selected = null;
+        const visible = decompVisibleRows(self.options.font_px, split);
+        if (line < self.decomp_scroll or line >= self.decomp_scroll + visible)
+            self.decomp_scroll = line -| 2;
     }
 
     fn decompTokenAt(self: *Session, split: ContentSplit, line: usize, px: f32) ?usize {
@@ -2355,6 +2389,17 @@ fn decompLineAt(split: ContentSplit, font_px: u32, scroll: usize, count: usize, 
 
 fn decompCellWidth(font_px: u32) f32 {
     return @as(f32, @floatFromInt(font_px)) * 0.62;
+}
+
+fn asmLineAt(split: ContentSplit, font_px: u32, scroll: usize, count: usize, px: f32, py: f32) ?usize {
+    if (px < split.asm_x or px > split.asm_x + split.asm_w) return null;
+    const top = asmRowsTop(font_px);
+    if (py < top or py > split.asm_bottom) return null;
+    const line_h = asmLineHeight(font_px);
+    const row: usize = @intFromFloat(@floor((py - top) / line_h));
+    const index = scroll + row;
+    if (index >= count) return null;
+    return index;
 }
 
 fn pickerRect(font_px: u32, rows: usize, width: f32, height: f32) batcher_mod.Rect {
@@ -3572,6 +3617,30 @@ test "decompiler hover links assembly and renames apply from the C pane" {
     session.refreshDecompHover(1280, 800);
     try testing.expectEqual(@as(?usize, 3), session.decomp_hover_line);
     try testing.expect(std.mem.indexOfScalar(u64, session.hover_asm_addresses.items, main_address + 0x10) != null);
+
+    // Clicking that C line reveals its instruction even when the panes are
+    // scrolled apart.
+    var asm_index: ?usize = null;
+    for (session.project.?.assembly, 0..) |line, index| {
+        if (line.address == main_address + 0x10) {
+            asm_index = index;
+            break;
+        }
+    }
+    try testing.expect(asm_index != null);
+    session.asm_scroll = asm_index.? + asmVisibleRows(16, split);
+    session.decomp_cursor_line = 3;
+    session.revealAssemblyForDecompLine(1280, 800);
+    try testing.expectEqual(asm_index.? -| 2, session.asm_scroll);
+
+    // The reciprocal click: an assembly instruction moves the C cursor to
+    // its decompiled line and scrolls it into view.
+    session.decomp_scroll = 40;
+    session.asm_scroll = asm_index.? -| 1;
+    const asm_y = asmRowsTop(16) + asmLineHeight(16) * @as(f32, @floatFromInt(asm_index.? - session.asm_scroll)) + 1;
+    session.selectAssemblyLine(1280, 800, split.asm_x + 5, asm_y);
+    try testing.expectEqual(@as(?usize, 3), session.decomp_cursor_line);
+    try testing.expectEqual(@as(usize, 1), session.decomp_scroll);
 
     // The hovered C line's local is selectable and renamable.
     var local_index: ?usize = null;
