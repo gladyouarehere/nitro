@@ -42,16 +42,27 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
 
 ### Symbol sidebar
 
+- The sidebar has two clickable tabs, **Symbols** and **Strings** (Tab also flips between
+  them). A search field sits below the tabs: while a project is open every printable
+  keystroke edits it, with no click or focus step first. It filters the active list
+  case-insensitively as you type (symbol display/raw names, or string text), and Escape
+  clears the filter before a second Escape returns to the project menu. A filtered symbol
+  search covers every library export even when its library folder is collapsed.
 - Application function symbols are listed in address order. Addresses are hidden to keep
   names legible; resting the pointer on a row for 350 ms reveals its address right-aligned,
   clipped so it never covers the name.
-- The bottom edge keeps a pinned, collapsed **▸ Linked libraries (N)** row, independent of
-  how far the function list scrolls. The disclosure triangle (plus an `expand` hint on hover)
-  marks it as expandable. Expanding turns the group into the final section of the scroll
-  list — header followed by its libraries — and removes the pinned copy; collapsing restores
-  the footer. Each library is itself a collapsible folder (`▸`/`▾`), and its exported
-  functions are leaves. This is the prototype's expansion of the existing collapsible tree
-  idea rather than a second widget framework.
+- The **Linked libraries (N)** group starts expanded as the final section of the scroll
+  list — header followed by its libraries. Each library is itself a collapsible folder
+  (`▸`/`▾`) and stays collapsed, so the default view adds only one row per library; its
+  exported functions are leaves. Collapsing the group pins a **▸ Linked libraries (N)**
+  row to the bottom edge, independent of how far the function list scrolls, with an
+  `expand` hint on hover. This is the prototype's expansion of the existing collapsible
+  tree idea rather than a second widget framework.
+- **Strings** lists printable runs from `strings -a -n 4 -t x`. Their file offsets are
+  mapped through the ELF section headers (`readelf -S -W`) to virtual addresses, so the
+  hovered address matches the disassembler; runs in non-loaded sections (debug data) are
+  omitted because they have no runtime address. Strings are reference data: Enter keeps
+  the row selected instead of disassembling, since objdump only decodes code sections.
 - Symbols come from binutils:
   - `nm -S -n -C --defined-only` for the analysed file;
   - `objdump -d -C --no-show-raw-insn` function headers when nm has no symbols
@@ -62,8 +73,9 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
     `nm -D -S -n -C --defined-only` for each library's exported functions. The analysed
     binary is never executed (no `ldd`).
 - All analysis runs on a worker thread. The frame thread only receives owned results.
-  `max_symbols = 200,000`, `max_libraries = 64`, and `max_library_symbols = 4,000` bound a
-  pathological input; a truncated view is reported by the counts, not silently pretended.
+  `max_symbols = 200,000`, `max_strings = 100,000`, `max_libraries = 64`, and
+  `max_library_symbols = 4,000` bound a pathological input; a truncated view is reported
+  by the counts, not silently pretended.
 
 ### Assembly pane
 

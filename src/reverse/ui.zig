@@ -129,7 +129,8 @@ fn applyZoom(options: *Options, base_font_px: u32, event: harness_mod.InputEvent
 
 const Mode = enum { menu, project };
 const PickerMode = enum { none, project, file };
-const RowKind = enum { app_symbol, libraries_header, library, library_symbol };
+const SidebarTab = enum { symbols, strings };
+const RowKind = enum { app_symbol, libraries_header, library, library_symbol, string_entry };
 const Row = struct {
     kind: RowKind,
     name: []const u8,
@@ -166,7 +167,10 @@ const Session = struct {
     cursor_row: usize = 0,
     sidebar_visible: usize = 20,
     menu_visible: usize = 12,
-    libraries_open: bool = false,
+    sidebar_tab: SidebarTab = .symbols,
+    /// Live sidebar filter. Typing always edits it while a project is open.
+    filter: std.ArrayList(u8) = .empty,
+    libraries_open: bool = true,
     asm_scroll: usize = 0,
     history: model.History,
     status: [max_status_bytes]u8 = undefined,
@@ -231,6 +235,7 @@ const Session = struct {
         self.picker.deinit();
         projects.freeEntries(self.allocator, self.entries);
         self.rows.deinit(self.allocator);
+        self.filter.deinit(self.allocator);
         self.history.deinit();
         if (self.project) |*project| project.deinit();
         if (self.meta_path) |path| self.allocator.free(path);
@@ -359,17 +364,19 @@ const Session = struct {
                     continue;
                 }
                 if (self.project) |*project| {
-                    if (result.app_symbols.len == 0 and result.libraries.len == 0) {
+                    if (result.app_symbols.len == 0 and result.libraries.len == 0 and result.strings.len == 0) {
                         result.deinit(self.allocator);
-                        self.setStatus(true, "no symbols found (stripped binary?)");
+                        self.setStatus(true, "no symbols or strings found (stripped binary?)");
                         continue;
                     }
                     project.adopt(result.app_symbols, result.libraries);
                     result.app_symbols = &.{};
                     result.libraries = &.{};
+                    project.adoptStrings(result.strings);
+                    result.strings = &.{};
                     self.rebuildRows();
                     self.selectInitialSymbol();
-                    self.setStatusFmt(false, "{d} functions, {d} linked libraries", .{ project.app_symbols.len, project.libraries.len });
+                    self.setStatusFmt(false, "{d} functions, {d} linked libraries, {d} strings", .{ project.app_symbols.len, project.libraries.len, project.strings.len });
                 }
                 result.deinit(self.allocator);
             },
@@ -422,46 +429,113 @@ const Session = struct {
         const previous: ?Row = if (self.cursor_row < self.rows.items.len) self.rows.items[self.cursor_row] else null;
         self.rows.clearRetainingCapacity();
         const project = if (self.project) |*value| value else return;
-        for (project.app_symbols) |*symbol| {
-            self.rows.append(self.allocator, .{
-                .kind = .app_symbol,
-                .name = symbol.display_name,
-                .address = symbol.address,
-            }) catch return;
-        }
-        self.rows.append(self.allocator, .{
-            .kind = .libraries_header,
-            .name = "Linked libraries",
-            .expanded = self.libraries_open,
-        }) catch return;
-        if (self.libraries_open) {
-            for (project.libraries, 0..) |*library, index| {
-                self.rows.append(self.allocator, .{
-                    .kind = .library,
-                    .name = library.name,
-                    .library = index,
-                    .expanded = library.expanded,
-                }) catch return;
-                if (!library.expanded) continue;
-                for (library.symbols) |*symbol| {
+        const filter = self.filter.items;
+        switch (self.sidebar_tab) {
+            .symbols => {
+                for (project.app_symbols) |*symbol| {
+                    if (!symbolMatches(symbol, filter)) continue;
                     self.rows.append(self.allocator, .{
-                        .kind = .library_symbol,
+                        .kind = .app_symbol,
                         .name = symbol.display_name,
                         .address = symbol.address,
-                        .library = index,
                     }) catch return;
                 }
-            }
+                if (filter.len != 0) {
+                    // A search covers every library export, including symbols
+                    // whose library row is currently collapsed.
+                    for (project.libraries, 0..) |*library, index| {
+                        for (library.symbols) |*symbol| {
+                            if (!symbolMatches(symbol, filter)) continue;
+                            self.rows.append(self.allocator, .{
+                                .kind = .library_symbol,
+                                .name = symbol.display_name,
+                                .address = symbol.address,
+                                .library = index,
+                            }) catch return;
+                        }
+                    }
+                } else {
+                    self.rows.append(self.allocator, .{
+                        .kind = .libraries_header,
+                        .name = "Linked libraries",
+                        .expanded = self.libraries_open,
+                    }) catch return;
+                    if (self.libraries_open) {
+                        for (project.libraries, 0..) |*library, index| {
+                            self.rows.append(self.allocator, .{
+                                .kind = .library,
+                                .name = library.name,
+                                .library = index,
+                                .expanded = library.expanded,
+                            }) catch return;
+                            if (!library.expanded) continue;
+                            for (library.symbols) |*symbol| {
+                                self.rows.append(self.allocator, .{
+                                    .kind = .library_symbol,
+                                    .name = symbol.display_name,
+                                    .address = symbol.address,
+                                    .library = index,
+                                }) catch return;
+                            }
+                        }
+                    }
+                }
+            },
+            .strings => {
+                for (project.strings) |*entry| {
+                    if (filter.len != 0 and !model.containsIgnoreCase(entry.text, filter)) continue;
+                    self.rows.append(self.allocator, .{
+                        .kind = .string_entry,
+                        .name = entry.text,
+                        .address = entry.address,
+                    }) catch return;
+                }
+            },
         }
         self.cursor_row = if (previous) |old| self.findRowLike(old) orelse 0 else 0;
         self.clampScroll();
+    }
+
+    fn appendFilter(self: *Session, text: []const u8) void {
+        if (self.mode != .project or self.filter.items.len + text.len > 256) return;
+        self.filter.appendSlice(self.allocator, text) catch return;
+        self.applyFilter();
+    }
+
+    fn backspaceFilter(self: *Session) void {
+        if (self.filter.items.len == 0) return;
+        var len = self.filter.items.len - 1;
+        while (len > 0 and (self.filter.items[len] & 0xC0) == 0x80) len -= 1;
+        self.filter.shrinkRetainingCapacity(len);
+        self.applyFilter();
+    }
+
+    fn clearFilter(self: *Session) void {
+        if (self.filter.items.len == 0) return;
+        self.filter.clearRetainingCapacity();
+        self.applyFilter();
+    }
+
+    /// A filter change starts a new result list at its first row.
+    fn applyFilter(self: *Session) void {
+        self.rebuildRows();
+        self.cursor_row = 0;
+        self.row_scroll = 0;
+    }
+
+    fn switchTab(self: *Session, tab: SidebarTab) void {
+        if (self.sidebar_tab == tab) return;
+        self.sidebar_tab = tab;
+        self.cursor_row = 0;
+        self.row_scroll = 0;
+        self.rebuildRows();
     }
 
     fn findRowLike(self: *const Session, want: Row) ?usize {
         for (self.rows.items, 0..) |row, index| {
             if (row.kind != want.kind) continue;
             if (want.library != row.library) continue;
-            if (want.kind == .library_symbol or want.kind == .app_symbol) {
+            if (want.kind == .library_symbol or want.kind == .app_symbol or want.kind == .string_entry) {
                 if (row.address == want.address) return index;
             } else {
                 return index;
@@ -590,6 +664,7 @@ const Session = struct {
                         self.jumpTo(target, true);
                 }
             },
+            .string_entry => {},
         }
     }
 
@@ -933,15 +1008,26 @@ const Session = struct {
         }
         switch (event) {
             .insert_text => |text| {
-                if (self.mode == .menu and text.len != 0 and (text[0] == 'n' or text[0] == 'o')) {
-                    self.openProjectPicker();
-                }
+                if (self.mode == .menu) {
+                    if (text.len != 0 and (text[0] == 'n' or text[0] == 'o')) self.openProjectPicker();
+                } else self.appendFilter(text);
+            },
+            .backspace => if (self.mode == .project) self.backspaceFilter(),
+            // Tab flips between the symbol and string lists.
+            .completion_accept => if (self.mode == .project) {
+                self.switchTab(if (self.sidebar_tab == .symbols) .strings else .symbols);
             },
             .completion_dismiss => {
                 if (self.mode == .project) {
-                    self.mode = .menu;
-                    self.reloadProjects() catch {};
-                    self.setStatus(false, "");
+                    // Escape clears the filter first, so searching never
+                    // strands the user outside the project view.
+                    if (self.filter.items.len != 0) {
+                        self.clearFilter();
+                    } else {
+                        self.mode = .menu;
+                        self.reloadProjects() catch {};
+                        self.setStatus(false, "");
+                    }
                 } else self.quit = true;
             },
             .picker_files => self.openProjectPicker(),
@@ -1116,6 +1202,12 @@ const Session = struct {
                         }
                     },
                     .project => {
+                        if (px < sidebarWidth(width)) {
+                            if (sidebarTabAt(self.options.font_px, px, py)) |tab| {
+                                self.switchTab(tab);
+                                return;
+                            }
+                        }
                         const pinned = self.pinnedLibrariesRect(width, height);
                         if (!self.libraries_open and px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h) {
                             self.toggleLibraries();
@@ -1200,6 +1292,12 @@ pub fn clampRowScroll(scroll: usize, count: usize, visible: usize) usize {
     return @min(scroll, count -| @max(visible, 1));
 }
 
+fn symbolMatches(symbol: *const model.Symbol, filter: []const u8) bool {
+    return filter.len == 0 or
+        model.containsIgnoreCase(symbol.display_name, filter) or
+        model.containsIgnoreCase(symbol.raw_name, filter);
+}
+
 pub fn pickerRowForY(panel_y: f32, line_h: f32, py: f32, visible_rows: usize, first: usize) ?usize {
     const list_top = panel_y + pickerPad() + line_h;
     if (py < list_top) return null;
@@ -1263,8 +1361,38 @@ fn menuRowsTop(font_px: u32) f32 {
 fn sidebarHeaderBaseline(font_px: u32) f32 {
     return lineHeight(font_px) + afterBaseline(font_px);
 }
+fn sidebarSearchTop(font_px: u32) f32 {
+    return sidebarHeaderBaseline(font_px) + lineHeight(font_px) * 0.55;
+}
+fn sidebarSearchRect(font_px: u32, width: f32) batcher_mod.Rect {
+    return .{
+        .x = 10,
+        .y = sidebarSearchTop(font_px),
+        .w = @max(0, sidebarWidth(width) - 20),
+        .h = lineHeight(font_px) + 4,
+    };
+}
 fn sidebarRowsTop(font_px: u32) f32 {
-    return sidebarHeaderBaseline(font_px) + lineHeight(font_px) * 1.6;
+    return sidebarSearchTop(font_px) + lineHeight(font_px) + 12;
+}
+/// "Symbols" and "Strings" are both seven monospace cells, so one fixed tab
+/// width keeps the hit box and the label in the same place.
+fn sidebarTabRect(index: usize, font_px: u32) batcher_mod.Rect {
+    const label_cells = 7.0;
+    const tab_w = @as(f32, @floatFromInt(font_px)) * 0.62 * label_cells + 28;
+    return .{
+        .x = 12 + @as(f32, @floatFromInt(index)) * tab_w,
+        .y = sidebarHeaderBaseline(font_px) - lineHeight(font_px) * 0.9,
+        .w = tab_w,
+        .h = lineHeight(font_px) * 1.35,
+    };
+}
+fn sidebarTabAt(font_px: u32, px: f32, py: f32) ?SidebarTab {
+    for ([_]SidebarTab{ .symbols, .strings }, 0..) |tab, index| {
+        const rect = sidebarTabRect(index, font_px);
+        if (px >= rect.x and px <= rect.x + rect.w and py >= rect.y and py <= rect.y + rect.h) return tab;
+    }
+    return null;
 }
 
 fn contentHeaderBaseline(font_px: u32) f32 {
@@ -1538,11 +1666,40 @@ fn drawProject(
     batcher.quad(.{ .x = 0, .y = 0, .w = sidebar_w, .h = height - status_h }, sidebar_color);
     batcher.quad(.{ .x = sidebar_w, .y = 0, .w = 1, .h = height - status_h }, border_color);
     const sidebar_header = sidebarHeaderBaseline(session.options.font_px);
-    _ = try drawText(arena, batcher, font, "SYMBOLS", 20, sidebar_header, muted_color);
-    var count_buf: [64]u8 = undefined;
-    const count = std.fmt.bufPrint(&count_buf, "{d}", .{project.app_symbols.len}) catch "0";
-    _ = try drawText(arena, batcher, font, count, 20 + try textWidth(arena, font, "SYMBOLS") + 10, sidebar_header, accent_color);
-    _ = try drawText(arena, batcher, font, project.display_name, 20, sidebar_header + row_h, text_color);
+    const tabs = [_]SidebarTab{ .symbols, .strings };
+    for (tabs, 0..) |tab, index| {
+        const label = if (tab == .symbols) "Symbols" else "Strings";
+        const rect = sidebarTabRect(index, session.options.font_px);
+        const active = session.sidebar_tab == tab;
+        if (active)
+            batcher.quad(.{ .x = rect.x + 6, .y = rect.y + rect.h - 2, .w = rect.w - 18, .h = 2 }, accent_color);
+        _ = try drawText(arena, batcher, font, label, rect.x + 6, sidebar_header, if (active) text_color else muted_color);
+    }
+    var count_buf: [32]u8 = undefined;
+    const total: usize = switch (session.sidebar_tab) {
+        .symbols => project.app_symbols.len,
+        .strings => project.strings.len,
+    };
+    const count = std.fmt.bufPrint(&count_buf, "{d}", .{total}) catch "0";
+    _ = try drawText(arena, batcher, font, count, sidebar_w - 14 - try textWidth(arena, font, count), sidebar_header, accent_color);
+
+    // Typing always edits this field while a project is open, so it is the
+    // only focus target in the sidebar and needs no focus state.
+    const search = sidebarSearchRect(session.options.font_px, width);
+    batcher.quad(search, panel_color);
+    batcher.quad(.{ .x = search.x, .y = search.y, .w = search.w, .h = 1 }, border_color);
+    batcher.quad(.{ .x = search.x, .y = search.y + search.h - 1, .w = search.w, .h = 1 }, border_color);
+    const query_baseline = search.y + search.h * 0.5 + afterBaseline(session.options.font_px);
+    _ = try drawText(arena, batcher, font, ">", search.x + 8, query_baseline, accent_color);
+    const query_x = search.x + 8 + try textWidth(arena, font, "> ");
+    batcher.pushScissor(.{ .x = query_x, .y = search.y + 1, .w = @max(0, search.x + search.w - 8 - query_x), .h = search.h - 2 });
+    if (session.filter.items.len == 0) {
+        _ = try drawText(arena, batcher, font, "type to filter", query_x, query_baseline, muted_color);
+    } else {
+        const query_width = try drawText(arena, batcher, font, session.filter.items, query_x, query_baseline, text_color);
+        batcher.quad(.{ .x = query_x + query_width + 1, .y = search.y + 5, .w = 1, .h = search.h - 10 }, accent_color);
+    }
+    batcher.popScissor();
 
     const top = sidebarRowsTop(session.options.font_px);
     const visible = session.visibleSidebarRows(height);
@@ -1562,7 +1719,7 @@ fn drawProject(
         }
         // Addresses stay out of the way until the pointer rests on a symbol;
         // while shown, the name is clipped so the two never overlap.
-        const show_address = (row.kind == .app_symbol or row.kind == .library_symbol) and
+        const show_address = (row.kind == .app_symbol or row.kind == .library_symbol or row.kind == .string_entry) and
             hovered and hoverRevealed(now, session.hover_since_ns);
         var address_buf: [24]u8 = undefined;
         var address_text: []const u8 = "";
@@ -1584,10 +1741,11 @@ fn drawProject(
             },
             .library_symbol => x += 22,
             .app_symbol => x += 18,
+            .string_entry => x += 8,
         }
         const name_color = switch (row.kind) {
             .libraries_header, .library => if (row.kind == .library) library_color else accent_color,
-            .app_symbol, .library_symbol => if (active) accent_color else text_color,
+            .app_symbol, .library_symbol, .string_entry => if (active) accent_color else text_color,
         };
         const name_width = try drawText(arena, batcher, font, row.name, x, y + baselineOffset(session.options.font_px), name_color);
         if (row.kind == .libraries_header) {
@@ -1746,7 +1904,7 @@ fn drawStatusBar(
     const hints = if (session.mode == .menu)
         "M-q projects · ↑/↓ · Enter open · Esc quit"
     else
-        "M-q projects · C-o/M-o back · C-u/M-u forward · Enter jump · Esc menu";
+        "Tab symbols/strings · type filter · ↑/↓ select · Enter jump · Esc clear";
     var message_x = width - 16;
     if (session.status_len != 0) {
         const message_width = try textWidth(arena, font, session.statusText());
@@ -1989,9 +2147,8 @@ test "session opens a real fixture and applies live control commands" {
     try session.openBinary(fixture);
     try waitSessionAnalysis(&session);
     try testing.expect(session.project.?.app_symbols.len >= 10);
-    try testing.expect(session.libraries_open == false);
-    // Expanding replaces the pinned footer with the list's final section.
-    session.toggleLibraries();
+    try testing.expect(session.project.?.strings.len > 0);
+    // Linked libraries start expanded; each library itself stays collapsed.
     try testing.expect(session.libraries_open);
     const header = session.librariesHeaderIndex().?;
     try testing.expect(header >= session.project.?.app_symbols.len);
@@ -2104,4 +2261,62 @@ test "session opens a real fixture and applies live control commands" {
     var bad_r = try parseReply(allocator, bad_rename);
     defer bad_r.deinit();
     try testing.expect(!bad_r.value.object.get("ok").?.bool);
+}
+
+test "sidebar tabs and the live filter drive symbols and strings" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const fixture = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(fixture);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const config = try std.fmt.allocPrint(allocator, "{s}/re", .{dir_buffer[0..len]});
+    defer allocator.free(config);
+    const socket_path = try std.fmt.allocPrint(allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer allocator.free(socket_path);
+    support.setEnv("NITRO_RE_CONFIG", config);
+    defer support.unsetEnv("NITRO_RE_CONFIG");
+
+    var session = try Session.init(allocator, io, .{ .control_path = socket_path });
+    defer session.deinit();
+    try session.openBinary(fixture);
+    try waitSessionAnalysis(&session);
+
+    // Typing filters immediately: there is no focus click to make first.
+    session.appendFilter("packet");
+    try testing.expectEqualStrings("packet", session.filter.items);
+    try testing.expect(session.rows.items.len > 0);
+    for (session.rows.items) |row| {
+        try testing.expect(row.kind == .app_symbol or row.kind == .library_symbol);
+        try testing.expect(model.containsIgnoreCase(row.name, "packet"));
+    }
+    session.backspaceFilter();
+    try testing.expectEqualStrings("packe", session.filter.items);
+    session.clearFilter();
+    try testing.expectEqual(@as(usize, 0), session.filter.items.len);
+    try testing.expect(session.rows.items.len >= session.project.?.app_symbols.len);
+
+    // The strings tab reuses the same field to filter string text.
+    session.switchTab(.strings);
+    try testing.expectEqual(@as(usize, session.project.?.strings.len), session.rows.items.len);
+    try testing.expectEqual(RowKind.string_entry, session.rows.items[0].kind);
+    session.appendFilter("hello");
+    try testing.expect(session.rows.items.len >= 1);
+    for (session.rows.items) |row| {
+        try testing.expectEqual(RowKind.string_entry, row.kind);
+        try testing.expect(model.containsIgnoreCase(row.name, "hello"));
+    }
+    // Enter on a string keeps the row selected; there are no strings in code.
+    session.activateRow(session.cursor_row);
+    try testing.expectEqual(RowKind.string_entry, session.rows.items[session.cursor_row].kind);
+
+    // Tab geometry matches the two labels, and misses outside them.
+    const first = sidebarTabRect(0, 16);
+    const second = sidebarTabRect(1, 16);
+    try testing.expectEqual(@as(?SidebarTab, .symbols), sidebarTabAt(16, first.x + 2, first.y + 2));
+    try testing.expectEqual(@as(?SidebarTab, .strings), sidebarTabAt(16, second.x + 2, second.y + 2));
+    try testing.expect(sidebarTabAt(16, 2, 2) == null);
 }

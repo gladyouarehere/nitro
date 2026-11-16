@@ -51,6 +51,17 @@ pub const AsmLine = struct {
     text: []u8,
 };
 
+/// One printable run found by `strings`. `address` is the virtual address the
+/// disassembler uses, mapped from the file offset through the ELF sections.
+pub const StringEntry = struct {
+    address: u64,
+    text: []u8,
+
+    pub fn deinit(self: *StringEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.text);
+    }
+};
+
 pub const Target = struct {
     raw_name: []const u8,
     display_name: []const u8,
@@ -66,6 +77,7 @@ pub const Project = struct {
     display_name: []u8,
     app_symbols: []Symbol = &.{},
     libraries: []Library = &.{},
+    strings: []StringEntry = &.{},
     assembly: []AsmLine = &.{},
     assembly_label: []u8 = &.{},
     assembly_address: u64 = 0,
@@ -91,6 +103,8 @@ pub const Project = struct {
         allocator.free(self.app_symbols);
         for (self.libraries) |*library| library.deinit(allocator);
         allocator.free(self.libraries);
+        for (self.strings) |*entry| entry.deinit(allocator);
+        allocator.free(self.strings);
         self.clearAssembly();
         var it = self.renames.iterator();
         while (it.next()) |entry| {
@@ -111,6 +125,12 @@ pub const Project = struct {
         self.app_symbols = app_symbols;
         self.libraries = libraries;
         self.applyRenames();
+    }
+
+    pub fn adoptStrings(self: *Project, strings: []StringEntry) void {
+        for (self.strings) |*entry| entry.deinit(self.allocator);
+        self.allocator.free(self.strings);
+        self.strings = strings;
     }
 
     pub fn setAssembly(self: *Project, label: []const u8, address: u64, lines: []AsmLine) !void {
@@ -580,6 +600,81 @@ pub fn parseObjdumpInstructions(allocator: std.mem.Allocator, output: []const u8
 
 pub const LibraryPath = struct { name: []u8, path: []u8 };
 
+pub const max_strings: usize = 100_000;
+
+/// The slice of an ELF section header needed to turn a file offset (what
+/// `strings -t x` prints) into the virtual address objdump uses.
+pub const Section = struct { address: u64, offset: u64, size: u64, alloc: bool };
+
+/// `readelf -S -W` rows. The wide form keeps one section per line, so columns
+/// are stable; lines that are not section rows fail the hex fields.
+pub fn parseSections(allocator: std.mem.Allocator, output: []const u8) ![]Section {
+    var out: std.ArrayList(Section) = .empty;
+    errdefer out.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] != '[') continue;
+        const close = std.mem.indexOfScalar(u8, line, ']') orelse continue;
+        var fields = std.mem.tokenizeAny(u8, line[close + 1 ..], " \t");
+        _ = fields.next() orelse continue; // name
+        _ = fields.next() orelse continue; // type
+        const address = std.fmt.parseInt(u64, fields.next() orelse continue, 16) catch continue;
+        const offset = std.fmt.parseInt(u64, fields.next() orelse continue, 16) catch continue;
+        const size = std.fmt.parseInt(u64, fields.next() orelse continue, 16) catch continue;
+        _ = fields.next() orelse continue; // entry size
+        // A section without flags shifts the flag column into the next one;
+        // only allocated sections matter here and they always print one.
+        const flags = fields.next() orelse "";
+        try out.append(allocator, .{
+            .address = address,
+            .offset = offset,
+            .size = size,
+            .alloc = std.mem.indexOfScalar(u8, flags, 'A') != null,
+        });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// `strings -a -t x` rows: file offset, one space, then the text. Only strings
+/// inside loaded sections are kept, because those are the only ones with an
+/// address the disassembly pane can show. Without a section table the raw file
+/// offset is the best available address (correct for flat/non-PIE images).
+pub fn parseStrings(allocator: std.mem.Allocator, output: []const u8, sections: []const Section) ![]StringEntry {
+    var out: std.ArrayList(StringEntry) = .empty;
+    errdefer {
+        for (out.items) |*entry| entry.deinit(allocator);
+        out.deinit(allocator);
+    }
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |raw_line| {
+        if (out.items.len >= max_strings) break;
+        const line = std.mem.trimStart(u8, raw_line, " \t");
+        const space = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        const file_offset = std.fmt.parseInt(u64, line[0..space], 16) catch continue;
+        const text = std.mem.trimEnd(u8, line[space + 1 ..], "\r");
+        if (text.len == 0) continue;
+        const address = if (sections.len == 0)
+            file_offset
+        else
+            sectionAddress(sections, file_offset) orelse continue;
+        try out.append(allocator, .{
+            .address = address,
+            .text = try allocator.dupe(u8, text),
+        });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn sectionAddress(sections: []const Section, file_offset: u64) ?u64 {
+    for (sections) |section| {
+        if (!section.alloc or section.size == 0) continue;
+        if (file_offset >= section.offset and file_offset - section.offset < section.size)
+            return section.address + (file_offset - section.offset);
+    }
+    return null;
+}
+
 /// `Shared library: [libc.so.6]` rows from `readelf -d`. This inspects the
 /// binary instead of asking `ldd`, which can execute a crafted target.
 pub fn parseReadelfNeeded(allocator: std.mem.Allocator, output: []const u8) ![]LibraryPath {
@@ -780,6 +875,35 @@ test "instruction parser drops headers and keeps addresses" {
     try testing.expectEqual(@as(u64, 0x1000), lines[0].address);
     try testing.expectEqualStrings("endbr64", lines[0].text);
     try testing.expectEqualStrings("lea 0x10(%rip),%rax", lines[1].text);
+}
+
+test "strings map file offsets to loaded section addresses" {
+    const sections_output =
+        \\Section Headers:
+        \\  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
+        \\  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0
+        \\  [ 1] .rodata           PROGBITS        0000000000002000 002000 000100 00   A  0   0  8
+        \\  [ 2] .debug_str        PROGBITS        0000000000000000 004000 000100 01  MS  0   0  1
+    ;
+    const sections = try parseSections(testing.allocator, sections_output);
+    defer testing.allocator.free(sections);
+    try testing.expectEqual(@as(usize, 3), sections.len);
+    try testing.expect(sections[1].alloc);
+    try testing.expect(!sections[2].alloc);
+
+    const strings_output =
+        \\   2010 hello-world
+        \\   4010 debug-only
+        \\   9999 outside-every-section
+    ;
+    const strings = try parseStrings(testing.allocator, strings_output, sections);
+    defer {
+        for (strings) |*entry| entry.deinit(testing.allocator);
+        testing.allocator.free(strings);
+    }
+    try testing.expectEqual(@as(usize, 1), strings.len);
+    try testing.expectEqual(@as(u64, 0x2010), strings[0].address);
+    try testing.expectEqualStrings("hello-world", strings[0].text);
 }
 
 test "readelf NEEDED names and ldconfig paths resolve without executing the binary" {

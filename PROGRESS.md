@@ -10,18 +10,21 @@
 - **Reverse-engineering prototype (2026-11-16).** `nitro re` (and this branch's bare
   `nitro`) opens a project menu over `~/.config/nitro/re/projects`, analyzes an executable
   or library with binutils on a worker, lists application functions with hover-only
-  addresses and a pinned collapsed linked-libraries group that expands as the list's final
-  section, shows Intel/NASM-style targeted disassembly with 1 KiB of neighbour context and
+  addresses, a Symbols/Strings tab pair, an always-typing filter field (Escape clears it),
+  a **Strings** view of printable runs mapped to virtual addresses, and a default-expanded
+  linked-libraries group whose libraries stay collapsed, shows Intel/NASM-style targeted
+  disassembly with 1 KiB of neighbour context and
   marked function bounds, keeps C-o/C-u/M-o/M-u
   jump history, and accepts live JSON-lines agent commands (open/status/symbols/goto/rename)
   over a 0600 Unix socket. `Ctrl+=`/`Ctrl+-`/`Ctrl+0` scale the whole surface (menu,
   sidebar, assembly, picker); every header, row and divider derives from the live font,
   so lines stay separated at high zoom. The zoom scale is written globally to
   `~/.config/nitro/re/ui.json` on close and restored on the next interactive launch
-  (scripted `--frames` runs stay deterministic). 797/799 tests pass (2 skips), including real C/C++ fixtures
+  (scripted `--frames` runs stay deterministic). `zig build test --summary all` is green
+  (23/23 steps), including real C/C++ fixtures
   with PIE/RELRO/NOW/NX/stack-protector/fortify, stripped C and C++, non-PIE,
   a shared library and a `$ORIGIN`-linked executable; real Vulkan captures confirm
-  menu, symbol list, assembly, persisted rename, and lazy libc disassembly. Branch
+  menu, symbol list, strings list, assembly, persisted rename, and lazy libc disassembly. Branch
   `feature/reverse-engineering`; details in `REVERSE_ENGINEERING.md`.
 - **Reusable program layer (2026-11-16).** `src/platform/sdl.zig` is now a generic window
   (`Window` + generic `Event`), editor input mapping lives in `editor/keymap.zig` +
@@ -1792,6 +1795,31 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — RE sidebar tabs, live filter and strings list
+- Phase: n/a — Goal: reverse-engineering surface usability
+- Did: the sidebar now has **Symbols** and **Strings** tabs (Tab key or click) with a search
+  field under them. While a project is open every printable keystroke edits the filter with
+  no focus click; Backspace edits it, matches are case-insensitive over symbol display/raw
+  names or string text, and a symbol search includes collapsed library exports. Escape
+  clears the filter, a second Escape returns to the project menu. Added a Strings view
+  from `strings -a -n 4 -t x`, mapping file offsets to virtual addresses through
+  `readelf -S -W` section headers and dropping runs in non-loaded sections. Linked
+  libraries now start expanded; each library folder stays collapsed, so the default adds
+  one row per library.
+- Changed/deleted: `src/reverse/model.zig` (StringEntry, section/string parsers with tests,
+  `Project.strings`), `src/reverse/analysis.zig` (`readelf -S -W` + `strings` in the worker,
+  result ownership, fixture string assertion), `src/reverse/ui.zig` (tab/filter state and
+  event routing, tab/search geometry and drawing, string rows, click hit test, expanded
+  libraries default, tests), `REVERSE_ENGINEERING.md`, `PROGRESS.md`.
+- Verified: `zig fmt` clean; `zig build -Dsystem-install=false` ok;
+  `zig build test --summary all` — 23/23 steps succeeded (full suite green); real
+  Wayland/Vulkan capture at 1280x800 with the documented workspace-10 rule shows the tab
+  pair, the filter field, and the expanded libraries group, and a strings-default capture
+  shows 42 mapped strings for `demo_debug`.
+- Notes/deviations: strings stay reference data — Enter keeps the row selected instead of
+  disassembling, because objdump only decodes code sections (a `.rodata` hex view would be
+  the way to make string locations navigable later).
 
 ## 2026-11-16 — RE zoom persists globally across launches
 - Phase: n/a — Goal: reverse-engineering surface usability

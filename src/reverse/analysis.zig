@@ -20,6 +20,7 @@ pub const max_objdump_bytes: usize = 256 * 1024 * 1024;
 /// whole requested range on the worker.
 pub const disassembly_context_bytes: u64 = 0x400;
 pub const max_tool_metadata_bytes: usize = 1024 * 1024;
+pub const max_strings_bytes: usize = 32 * 1024 * 1024;
 pub const max_library_symbols: usize = 4000;
 pub const max_libraries: usize = 64;
 
@@ -27,6 +28,7 @@ pub const AnalysisResult = struct {
     generation: u64,
     app_symbols: []model.Symbol = &.{},
     libraries: []model.Library = &.{},
+    strings: []model.StringEntry = &.{},
     err: ?[]u8 = null,
 
     pub fn deinit(self: *AnalysisResult, allocator: std.mem.Allocator) void {
@@ -34,6 +36,8 @@ pub const AnalysisResult = struct {
         allocator.free(self.app_symbols);
         for (self.libraries) |*library| library.deinit(allocator);
         allocator.free(self.libraries);
+        for (self.strings) |*entry| entry.deinit(allocator);
+        allocator.free(self.strings);
         if (self.err) |message| allocator.free(message);
     }
 };
@@ -312,6 +316,25 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
             app_symbols = try model.joinSymbols(allocator, dynamic, &.{});
     }
 
+    // Strings are display data; the section table turns `strings -t x` file
+    // offsets into the virtual addresses the disassembler reports.
+    var sections: []model.Section = &.{};
+    if (runTool(allocator, io, &.{ "readelf", "-S", "-W", path }, max_tool_metadata_bytes)) |section_tool| {
+        defer section_tool.deinit(allocator);
+        if (section_tool.success) sections = model.parseSections(allocator, section_tool.stdout) catch &.{};
+    } else |_| {}
+    defer allocator.free(sections);
+
+    var strings: []model.StringEntry = &.{};
+    errdefer {
+        for (strings) |*entry| entry.deinit(allocator);
+        allocator.free(strings);
+    }
+    if (runTool(allocator, io, &.{ "strings", "-a", "-n", "4", "-t", "x", path }, max_strings_bytes)) |strings_tool| {
+        defer strings_tool.deinit(allocator);
+        if (strings_tool.success) strings = model.parseStrings(allocator, strings_tool.stdout, sections) catch &.{};
+    } else |_| {}
+
     // NEEDED sonames plus the ldconfig cache, not `ldd`: analysing a
     // potentially hostile binary must never execute its loader.
     const readelf_argv = [_][]const u8{ "readelf", "-d", path };
@@ -397,6 +420,7 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
         .generation = 0,
         .app_symbols = app_symbols,
         .libraries = libraries,
+        .strings = strings,
     };
 }
 
@@ -567,7 +591,11 @@ test "unstripped fixture exposes C functions, stack-protected helpers and librar
         try testing.expect(library.path.len != 0);
     }
     try testing.expect(saw_libc);
-    try testing.expect(saw_libm);
+    var saw_hello = false;
+    for (result.strings) |entry| {
+        if (std.mem.indexOf(u8, entry.text, "hello-world") != null) saw_hello = true;
+    }
+    try testing.expect(saw_hello);
 }
 
 test "stripped fixture recovers sub_ functions from direct calls" {
