@@ -1,8 +1,10 @@
 //! reverse/analysis — binutils on a worker, never on the frame thread.
 //!
 //! Analysis is two cheap commands (`nm`, `objdump` headers, `ldd`) plus one
-//! `nm -D` per linked library. Disassembly is a targeted objdump address
-//! range, so a 100 MB binary is never fully materialised as instruction text.
+//! `nm -D` per linked library. Disassembly is targeted Intel-syntax objdump
+//! around the selected function (context included), so it reads like NASM. It
+//! is still a bounded address range: a 100 MB binary is never fully
+//! materialised as instruction text.
 //! The worker owns every tool invocation; the frame thread polls results and
 //! owns their memory.
 const std = @import("std");
@@ -12,6 +14,11 @@ const spsc = @import("../core/spsc.zig");
 
 pub const max_nm_bytes: usize = 64 * 1024 * 1024;
 pub const max_objdump_bytes: usize = 256 * 1024 * 1024;
+
+/// Instructions on each side of the selected function so the assembly pane can
+/// scroll into its neighbours. Kept modest: objdump materialises text for the
+/// whole requested range on the worker.
+pub const disassembly_context_bytes: u64 = 0x400;
 pub const max_tool_metadata_bytes: usize = 1024 * 1024;
 pub const max_library_symbols: usize = 4000;
 pub const max_libraries: usize = 64;
@@ -400,13 +407,16 @@ fn disassemblePath(
     address: u64,
     size: u64,
 ) ![]model.AsmLine {
-    const extent = if (size == 0 or size > 1024 * 1024) model.default_unknown_size else size;
-    const stop_address = address + extent;
-    const start_arg = try std.fmt.allocPrint(allocator, "--start-address=0x{x}", .{address});
+    const extent = model.instructionExtent(size);
+    const start_address = address -| disassembly_context_bytes;
+    const stop_address = address + extent + disassembly_context_bytes;
+    const start_arg = try std.fmt.allocPrint(allocator, "--start-address=0x{x}", .{start_address});
     defer allocator.free(start_arg);
     const stop_arg = try std.fmt.allocPrint(allocator, "--stop-address=0x{x}", .{stop_address});
     defer allocator.free(stop_arg);
-    const argv = [_][]const u8{ "objdump", "-d", "-C", "--no-show-raw-insn", start_arg, stop_arg, path };
+    // NASM-style: Intel operand order and `[base+disp]` memory syntax. objdump
+    // has no NASM printer, so this is the closest available rendering.
+    const argv = [_][]const u8{ "objdump", "-d", "-C", "-M", "intel", "--no-show-raw-insn", start_arg, stop_arg, path };
     const objdump = runTool(allocator, io, &argv, max_objdump_bytes) catch |err| switch (err) {
         error.FileNotFound => return error.MissingObjdump,
         else => return err,
@@ -672,11 +682,16 @@ test "linked executable resolves a sibling .so and disassembles its export" {
         allocator.free(lines);
     }
     try testing.expect(lines.len != 0);
-    try testing.expect(lines[0].address >= target.address);
-    try testing.expect(lines[0].address < target.address + target.size);
+    // The range includes context before the symbol so the pane can scroll up.
+    try testing.expect(lines[0].address <= target.address);
+    var inside = false;
+    for (lines) |line| {
+        if (line.address >= target.address and line.address < target.address + target.size) inside = true;
+    }
+    try testing.expect(inside);
 }
 
-test "targeted disassembly is deterministic and stays within the symbol extent" {
+test "targeted disassembly is deterministic, Intel-syntax and adds context" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = testing.allocator;
     const io = testing.io;
@@ -699,10 +714,15 @@ test "targeted disassembly is deterministic and stays within the symbol extent" 
     for (first, second) |a, b| {
         try testing.expectEqual(a.address, b.address);
         try testing.expectEqualStrings(a.text, b.text);
-        try testing.expect(a.address >= target.address);
-        try testing.expect(a.address < target.address + target.size);
+        if (a.address >= target.address and a.address < target.address + target.size) {
+            // Intel operand order has no AT&T register sigils.
+            try testing.expect(std.mem.indexOfScalar(u8, a.text, '%') == null);
+        }
     }
     try testing.expect(first.len > 4);
+    // Both neighbours are present: scrolling is not stopped at the boundaries.
+    try testing.expect(first[0].address < target.address);
+    try testing.expect(first[first.len - 1].address >= target.address + target.size);
 }
 
 test "analysis never executes the target constructor" {

@@ -9,6 +9,13 @@ const std = @import("std");
 pub const max_symbols: usize = 200_000;
 pub const default_unknown_size: u64 = 0x400;
 
+/// Byte span disassembled for one symbol. Zero and absurd sizes fall back to
+/// `default_unknown_size` so a bad nm row cannot request the whole address
+/// space; the UI uses the same value to mark the function's extent.
+pub fn instructionExtent(size: u64) u64 {
+    return if (size == 0 or size > 1024 * 1024) default_unknown_size else size;
+}
+
 pub const Symbol = struct {
     /// Name as emitted by nm/objdump (already demangled by `-C`).
     raw_name: []u8,

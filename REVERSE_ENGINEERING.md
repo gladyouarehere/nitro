@@ -42,12 +42,16 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
 
 ### Symbol sidebar
 
-- Application function symbols are listed in address order with their addresses.
-- The bottom edge keeps a pinned **Linked libraries (N)** row, independent of how far the
-  function list scrolls; clicking it opens the library group and scrolls to it. Each library
-  is a collapsible folder (`▸`/`▾`), and its exported functions are leaves. This is the
-  prototype's expansion of the existing collapsible tree idea rather than a second widget
-  framework.
+- Application function symbols are listed in address order. Addresses are hidden to keep
+  names legible; resting the pointer on a row for 350 ms reveals its address right-aligned,
+  clipped so it never covers the name.
+- The bottom edge keeps a pinned, collapsed **▸ Linked libraries (N)** row, independent of
+  how far the function list scrolls. The disclosure triangle (plus an `expand` hint on hover)
+  marks it as expandable. Expanding turns the group into the final section of the scroll
+  list — header followed by its libraries — and removes the pinned copy; collapsing restores
+  the footer. Each library is itself a collapsible folder (`▸`/`▾`), and its exported
+  functions are leaves. This is the prototype's expansion of the existing collapsible tree
+  idea rather than a second widget framework.
 - Symbols come from binutils:
   - `nm -S -n -C --defined-only` for the analysed file;
   - `objdump -d -C --no-show-raw-insn` function headers when nm has no symbols
@@ -64,11 +68,17 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
 ### Assembly pane
 
 - Selecting a function requests a targeted objdump range on the analysis worker:
-  `objdump -d -C --no-show-raw-insn --start-address=... --stop-address=...`.
-  No full instruction materialisation is retained, which keeps a large debug binary
-  responsive and makes the same path work for a shared library.
-- Addresses and instruction text are drawn in the centre pane. Wheel, PageUp/PageDown,
-  Home/End scroll it.
+  `objdump -d -C -M intel --no-show-raw-insn --start-address=... --stop-address=...`.
+  The requested span is the symbol extent plus 1 KiB on each side, so the pane can scroll
+  into the preceding and following functions. No full instruction materialisation is
+  retained, which keeps a large debug binary responsive and makes the same path work for a
+  shared library.
+- Instructions render in Intel/NASM-style syntax (Intel operand order, `[base+disp]`
+  memory operands). Addresses and instruction text are drawn in the centre pane with three
+  character cells of separation. Wheel, PageUp/PageDown, Home/End scroll it.
+- The selected function's first and last instruction are marked with a 3 px accent rule —
+  thicker than the header divider — and neighbour instructions are dimmed, so the function's
+  beginning and end stay visible while scrolling above or below it.
 - Clicking a function or library function in the sidebar jumps to its first instruction.
   Goto identifiers and `0x...` addresses are accepted by the agent CLI.
 
@@ -219,6 +229,9 @@ promote these fixed regions to pane leaves once the interaction set is stable.
   dynamic function symbols appears as an empty folder.
 - **Function extents are heuristics** for objdump-only binaries (next header, or 0x400 for
   the last). nm sizes are used when present.
+- **No true NASM printer.** binutils has no NASM dialect; `-M intel` gives Intel operand
+  order and bracketed memory operands, but keeps GAS spellings such as `DWORD PTR [rax]`.
+  ndisasm cannot map virtual addresses or symbols without a separate ELF lookup.
 - **No rename undo.** Rename again or edit the project JSON (symbols are re-derived; raw
   names in the overlay are authoritative).
 - **No idle-frame fingerprint.** The surface presents at roughly 60 Hz while open. Input

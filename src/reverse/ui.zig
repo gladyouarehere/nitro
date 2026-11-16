@@ -62,9 +62,23 @@ const hover_color: [4]u8 = .{ 0x1d, 0x24, 0x2f, 255 };
 const error_color: [4]u8 = .{ 0xf0, 0x7a, 0x7a, 255 };
 const address_color: [4]u8 = .{ 0x8f, 0xad, 0x7a, 255 };
 const library_color: [4]u8 = .{ 0xd8, 0xb0, 0x78, 255 };
+/// Neighbouring functions around the selected one stay readable but recede.
+const context_color: [4]u8 = .{ 0x9c, 0xa6, 0xb4, 255 };
+const bound_color: [4]u8 = .{ 0x7a, 0xb8, 0xf0, 0xa0 };
+const hover_address_delay_ns: u64 = 350 * std.time.ns_per_ms;
 
 const line_height_scale: f32 = 1.45;
 const baseline_scale: f32 = 1.12;
+
+fn nowNs(io: std.Io) u64 {
+    return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+}
+
+/// Symbol addresses are only useful on demand; reveal them once the pointer
+/// has rested on one row instead of crowding every name.
+fn hoverRevealed(now: u64, since: u64) bool {
+    return now -| since >= hover_address_delay_ns;
+}
 
 fn lineHeight(font_px: u32) f32 {
     return @round(@as(f32, @floatFromInt(font_px)) * line_height_scale);
@@ -146,9 +160,15 @@ const Session = struct {
     quit: bool = false,
     pointer: [2]f32 = .{ 0, 0 },
     hover: Hover = .{},
+    hover_since_ns: u64 = 0,
     wheel_rows: f32 = 0,
     selection_address: u64 = 0,
     selection_library: ?usize = null,
+    /// Selected function's extent inside `project.assembly` (which also holds
+    /// context instructions on both sides).
+    asm_end: u64 = 0,
+    asm_first: ?usize = null,
+    asm_last: ?usize = null,
 
     const Hover = struct {
         menu_row: ?usize = null,
@@ -253,6 +273,9 @@ const Session = struct {
         self.row_scroll = 0;
         self.cursor_row = 0;
         self.asm_scroll = 0;
+        self.asm_end = 0;
+        self.asm_first = null;
+        self.asm_last = null;
         self.selection_address = 0;
         self.selection_library = null;
         self.history.clear();
@@ -351,8 +374,22 @@ const Session = struct {
                         continue;
                     };
                     result.lines = &.{};
-                    self.asm_scroll = 0;
-                    self.setStatusFmt(false, "{s}  {d} instructions", .{ result.label, project.assembly.len });
+                    // The worker also returns neighbouring instructions; mark
+                    // which of them belong to the function that was requested.
+                    self.asm_end = result.address + model.instructionExtent(result.size);
+                    self.asm_first = null;
+                    self.asm_last = null;
+                    for (project.assembly, 0..) |line, index| {
+                        if (line.address < result.address or line.address >= self.asm_end) continue;
+                        if (self.asm_first == null) self.asm_first = index;
+                        self.asm_last = index;
+                    }
+                    self.asm_scroll = if (self.asm_first) |first| first -| 1 else 0;
+                    const own = if (self.asm_first != null and self.asm_last != null)
+                        self.asm_last.? - self.asm_first.? + 1
+                    else
+                        0;
+                    self.setStatusFmt(false, "{s}  {d} instructions", .{ result.label, own });
                 }
                 result.deinit(self.allocator);
             },
@@ -441,6 +478,9 @@ const Session = struct {
         self.selection_library = target.library_index;
         if (self.findRowFor(target)) |index| self.setCursorRow(index);
         self.asm_scroll = 0;
+        self.asm_end = 0;
+        self.asm_first = null;
+        self.asm_last = null;
         self.disasm_token +%= 1;
         if (self.project) |*project| {
             self.analysis.disassemble(
@@ -490,7 +530,10 @@ const Session = struct {
 
     fn visibleSidebarRows(self: *Session, height: f32) usize {
         const row_h = lineHeight(self.options.font_px);
-        const usable = @max(0.0, height - sidebarRowsTop(self.options.font_px) - statusHeight(self.options.font_px) - row_h - 4);
+        // Collapsed libraries own a pinned footer row; expanded they are the
+        // tail of the ordinary scroll list and need no reservation.
+        const reserve = statusHeight(self.options.font_px) + if (self.libraries_open) 8 else row_h + 4;
+        const usable = @max(0.0, height - sidebarRowsTop(self.options.font_px) - reserve);
         return @max(1, @as(usize, @intFromFloat(@floor(usable / row_h))));
     }
 
@@ -563,14 +606,15 @@ const Session = struct {
     fn toggleLibraries(self: *Session) void {
         self.libraries_open = !self.libraries_open;
         self.rebuildRows();
-        for (self.rows.items, 0..) |row, index| {
-            if (row.kind == .libraries_header) {
-                self.cursor_row = index;
-                self.row_scroll = index;
-                break;
-            }
+        const header = self.librariesHeaderIndex() orelse return;
+        self.cursor_row = header;
+        // Expanded, the group is the tail of the scroll list: anchor it at the
+        // bottom when it fits, otherwise start it at the top so every entry
+        // stays reachable. Collapsed, the pinned footer needs no scrolling.
+        if (self.libraries_open) {
+            const visible = @max(self.sidebar_visible, 1);
+            self.row_scroll = @min(header, self.rows.items.len -| visible);
         }
-        self.ensureCursorVisible();
     }
 
     fn librariesHeaderIndex(self: *const Session) ?usize {
@@ -844,7 +888,8 @@ const Session = struct {
     fn sidebarRowAt(self: *const Session, width: f32, height: f32, px: f32, py: f32) ?usize {
         if (px >= sidebarWidth(width)) return null;
         const row_h = lineHeight(self.options.font_px);
-        return sidebarRowForY(sidebarRowsTop(self.options.font_px), row_h, height - statusHeight(self.options.font_px) - row_h - 4, self.row_scroll, self.rows.items.len, py);
+        const reserve = statusHeight(self.options.font_px) + if (self.libraries_open) 8 else row_h + 4;
+        return sidebarRowForY(sidebarRowsTop(self.options.font_px), row_h, height - reserve, self.row_scroll, self.rows.items.len, py);
     }
 
     /// Ctrl+= / Ctrl+- / Ctrl+0 scale the whole RE surface. There is no pane
@@ -1027,10 +1072,12 @@ const Session = struct {
                         self.hover.menu_row = self.menuRowAt(height, px, py);
                     },
                     .project => {
+                        const previous = self.hover.sidebar_row;
                         self.hover.sidebar_row = self.sidebarRowAt(width, height, px, py);
+                        if (self.hover.sidebar_row != previous) self.hover_since_ns = nowNs(self.io);
                         self.hover.over_sidebar = px < sidebarWidth(width);
                         const pinned = self.pinnedLibrariesRect(width, height);
-                        self.hover.pinned_libraries = px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h;
+                        self.hover.pinned_libraries = !self.libraries_open and px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h;
                     },
                 }
             },
@@ -1054,7 +1101,7 @@ const Session = struct {
                     },
                     .project => {
                         const pinned = self.pinnedLibrariesRect(width, height);
-                        if (px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h) {
+                        if (!self.libraries_open and px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h) {
                             self.toggleLibraries();
                         } else if (self.sidebarRowAt(width, height, px, py)) |row| {
                             self.activateRow(row);
@@ -1082,6 +1129,8 @@ const Session = struct {
                     .project => {
                         const over_sidebar = px < sidebarWidth(width);
                         if (over_sidebar) {
+                            // The pointer did not move, but the row under it did.
+                            self.hover.sidebar_row = null;
                             const visible = self.visibleSidebarRows(height);
                             const max_scroll = self.rows.items.len -| visible;
                             if (whole < 0) {
@@ -1457,8 +1506,9 @@ fn drawProject(
     session.sidebar_visible = visible;
     if (session.row_scroll > session.rows.items.len -| visible) session.row_scroll = session.rows.items.len -| visible;
     const end = @min(session.rows.items.len, session.row_scroll + visible);
+    const now = nowNs(session.io);
     for (session.rows.items[session.row_scroll..end], session.row_scroll..) |row, index| {
-        if (row.kind == .libraries_header) continue;
+        if (row.kind == .libraries_header and !session.libraries_open) continue;
         const y = top + row_h * @as(f32, @floatFromInt(index - session.row_scroll));
         const selected = index == session.cursor_row;
         const hovered = session.hover.sidebar_row == index and !selected;
@@ -1467,7 +1517,21 @@ fn drawProject(
             const color = if (selected) selected_color else if (active) .{ 0x1f, 0x2b, 0x3a, 255 } else hover_color;
             batcher.quad(.{ .x = 4, .y = y - 2, .w = sidebar_w - 8, .h = row_h }, color);
         }
-        batcher.pushScissor(.{ .x = 8, .y = y, .w = sidebar_w - 16, .h = row_h });
+        // Addresses stay out of the way until the pointer rests on a symbol;
+        // while shown, the name is clipped so the two never overlap.
+        const show_address = (row.kind == .app_symbol or row.kind == .library_symbol) and
+            hovered and hoverRevealed(now, session.hover_since_ns);
+        var address_buf: [24]u8 = undefined;
+        var address_text: []const u8 = "";
+        var address_x: f32 = 0;
+        var name_right = sidebar_w - 8;
+        if (show_address) {
+            address_text = model.formatAddress(&address_buf, row.address);
+            const address_width = try textWidth(arena, font, address_text);
+            address_x = @max(16.0, sidebar_w - 16 - address_width);
+            name_right = @max(16.0, address_x - 12);
+        }
+        batcher.pushScissor(.{ .x = 8, .y = y, .w = @max(0, name_right - 8), .h = row_h });
         var x: f32 = 16;
         switch (row.kind) {
             .libraries_header, .library => {
@@ -1482,30 +1546,42 @@ fn drawProject(
             .libraries_header, .library => if (row.kind == .library) library_color else accent_color,
             .app_symbol, .library_symbol => if (active) accent_color else text_color,
         };
-        _ = try drawText(arena, batcher, font, row.name, x, y + baselineOffset(session.options.font_px), name_color);
-        if (row.kind == .app_symbol or row.kind == .library_symbol) {
-            var address_buf: [24]u8 = undefined;
-            const address = model.formatAddress(&address_buf, row.address);
-            const address_width = try textWidth(arena, font, address);
-            _ = try drawText(arena, batcher, font, address, @max(x + 20, sidebar_w - 16 - address_width), y + baselineOffset(session.options.font_px), address_color);
+        const name_width = try drawText(arena, batcher, font, row.name, x, y + baselineOffset(session.options.font_px), name_color);
+        if (row.kind == .libraries_header) {
+            var libraries_count_buf: [24]u8 = undefined;
+            const libraries_count = std.fmt.bufPrint(&libraries_count_buf, "({d})", .{project.libraries.len}) catch "";
+            _ = try drawText(arena, batcher, font, libraries_count, x + name_width + 10, y + baselineOffset(session.options.font_px), muted_color);
+        }
+        batcher.popScissor();
+        if (show_address) {
+            _ = try drawText(arena, batcher, font, address_text, address_x, y + baselineOffset(session.options.font_px), address_color);
+        }
+    }
+
+    // Collapsed, the linked-libraries group is pinned as the sidebar's last
+    // row so it stays one click away however far the symbols scroll. Expanded,
+    // it is drawn as the final section of the list itself.
+    if (!session.libraries_open) {
+        const pinned = session.pinnedLibrariesRect(width, height);
+        const header_index = session.librariesHeaderIndex();
+        const pinned_active = header_index != null and session.cursor_row == header_index.?;
+        if (pinned_active or session.hover.pinned_libraries)
+            batcher.quad(pinned, if (pinned_active) selected_color else hover_color);
+        batcher.quad(.{ .x = 4, .y = pinned.y - 4, .w = sidebar_w - 8, .h = 1 }, border_color);
+        batcher.pushScissor(.{ .x = 8, .y = pinned.y - 4, .w = sidebar_w - 16, .h = row_h + 4 });
+        const pinned_baseline = pinned.y + baselineOffset(session.options.font_px);
+        _ = try drawText(arena, batcher, font, "▸", 12, pinned_baseline, accent_color);
+        var libraries_buf: [64]u8 = undefined;
+        const libraries_label = std.fmt.bufPrint(&libraries_buf, "Linked libraries ({d})", .{project.libraries.len}) catch "Linked libraries";
+        const label_width = try drawText(arena, batcher, font, libraries_label, 30, pinned_baseline, accent_color);
+        if (session.hover.pinned_libraries) {
+            const hint = "expand";
+            const hint_width = try textWidth(arena, font, hint);
+            if (30 + label_width + 12 < sidebar_w - 16 - hint_width)
+                _ = try drawText(arena, batcher, font, hint, sidebar_w - 16 - hint_width, pinned_baseline, muted_color);
         }
         batcher.popScissor();
     }
-
-    // The linked-libraries group stays reachable at the bottom no matter how
-    // many application symbols precede it.
-    const pinned = session.pinnedLibrariesRect(width, height);
-    const header_index = session.librariesHeaderIndex();
-    const pinned_active = header_index != null and session.cursor_row == header_index.?;
-    if (pinned_active or session.hover.pinned_libraries)
-        batcher.quad(pinned, if (pinned_active) selected_color else hover_color);
-    batcher.quad(.{ .x = 4, .y = pinned.y - 4, .w = sidebar_w - 8, .h = 1 }, border_color);
-    batcher.pushScissor(.{ .x = 8, .y = pinned.y - 4, .w = sidebar_w - 16, .h = row_h + 4 });
-    _ = try drawText(arena, batcher, font, if (session.libraries_open) "▾" else "▸", 12, pinned.y + baselineOffset(session.options.font_px), muted_color);
-    var libraries_buf: [64]u8 = undefined;
-    const libraries_label = std.fmt.bufPrint(&libraries_buf, "Linked libraries ({d})", .{project.libraries.len}) catch "Linked libraries";
-    _ = try drawText(arena, batcher, font, libraries_label, 30, pinned.y + baselineOffset(session.options.font_px), if (session.libraries_open) library_color else accent_color);
-    batcher.popScissor();
 
     const content_x = sidebar_w + 28;
     const content_right = width - 28;
@@ -1530,18 +1606,28 @@ fn drawProject(
     const visible_asm = asmVisibleRows(session.options.font_px, height);
     if (session.asm_scroll > project.assembly.len -| visible_asm) session.asm_scroll = project.assembly.len -| visible_asm;
     const asm_end = @min(project.assembly.len, session.asm_scroll + visible_asm);
-    const addr_column: f32 = 10.0 * @as(f32, @floatFromInt(session.options.font_px)) * 0.62;
+    // Ten address characters plus three cells of breathing room; the old ten
+    // left the address touching the mnemonic.
+    const addr_column: f32 = 13.0 * @as(f32, @floatFromInt(session.options.font_px)) * 0.62;
     if (project.assembly.len == 0) {
         const hint = if (session.analyzing) "Reading symbols from the binary…" else "Click a function in the symbol list.";
         _ = try drawText(arena, batcher, font, hint, content_x, asm_top + 12, muted_color);
     } else {
-        batcher.pushScissor(.{ .x = content_x, .y = asm_top, .w = @max(0, content_right - content_x), .h = @max(0, asm_bottom - asm_top) });
+        const asm_width = @max(0, content_right - content_x);
+        batcher.pushScissor(.{ .x = content_x, .y = asm_top, .w = asm_width, .h = @max(0, asm_bottom - asm_top) });
         for (project.assembly[session.asm_scroll..asm_end], session.asm_scroll..) |line, index| {
             const y = asm_top + line_h * @as(f32, @floatFromInt(index - session.asm_scroll));
+            const in_function = session.asm_end != 0 and line.address >= project.assembly_address and line.address < session.asm_end;
+            // Thicker than the header rule: these are the selected function's
+            // edges, with neighbour instructions readable on either side.
+            if (session.asm_first == index)
+                batcher.quad(.{ .x = content_x, .y = y, .w = asm_width, .h = 3 }, bound_color);
+            if (session.asm_last == index)
+                batcher.quad(.{ .x = content_x, .y = y + line_h - 3, .w = asm_width, .h = 3 }, bound_color);
             var address_buf: [24]u8 = undefined;
             const address = model.formatAddress(&address_buf, line.address);
             _ = try drawText(arena, batcher, font, address, content_x, y + baselineOffset(session.options.font_px), address_color);
-            _ = try drawText(arena, batcher, font, line.text, content_x + addr_column, y + baselineOffset(session.options.font_px), text_color);
+            _ = try drawText(arena, batcher, font, line.text, content_x + addr_column, y + baselineOffset(session.options.font_px), if (in_function) text_color else context_color);
         }
         batcher.popScissor();
     }
@@ -1669,6 +1755,14 @@ fn drawText(
 }
 
 const testing = std.testing;
+
+test "symbol addresses stay hidden until the hover delay elapses" {
+    try testing.expect(!hoverRevealed(hover_address_delay_ns - 1, 0));
+    try testing.expect(hoverRevealed(hover_address_delay_ns, 0));
+    try testing.expect(hoverRevealed(hover_address_delay_ns * 3, 0));
+    // A timestamp that appears to go backwards never reveals early.
+    try testing.expect(!hoverRevealed(10, hover_address_delay_ns));
+}
 
 test "C-o/C-u and M-o/M-u map to jump history in the RE surface" {
     try testing.expectEqual(.back, jumpActionFor(.{ .terminal_control = 15 }));
@@ -1848,6 +1942,15 @@ test "session opens a real fixture and applies live control commands" {
     try waitSessionAnalysis(&session);
     try testing.expect(session.project.?.app_symbols.len >= 10);
     try testing.expect(session.libraries_open == false);
+    // Expanding replaces the pinned footer with the list's final section.
+    session.toggleLibraries();
+    try testing.expect(session.libraries_open);
+    const header = session.librariesHeaderIndex().?;
+    try testing.expect(header >= session.project.?.app_symbols.len);
+    try testing.expect(session.rows.items[header].expanded);
+    try testing.expect(session.rows.items.len > session.project.?.libraries.len + header);
+    session.toggleLibraries();
+    try testing.expect(!session.libraries_open);
     // The initial jump selects main and lands its disassembly.
     try waitSessionAssembly(&session);
 

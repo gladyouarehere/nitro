@@ -9,12 +9,14 @@
   the first-open prompt, and a C/C++ system-tool toast.
 - **Reverse-engineering prototype (2026-11-16).** `nitro re` (and this branch's bare
   `nitro`) opens a project menu over `~/.config/nitro/re/projects`, analyzes an executable
-  or library with binutils on a worker, lists application functions with a pinned
-  collapsible linked-libraries group, shows targeted disassembly, keeps C-o/C-u/M-o/M-u
+  or library with binutils on a worker, lists application functions with hover-only
+  addresses and a pinned collapsed linked-libraries group that expands as the list's final
+  section, shows Intel/NASM-style targeted disassembly with 1 KiB of neighbour context and
+  marked function bounds, keeps C-o/C-u/M-o/M-u
   jump history, and accepts live JSON-lines agent commands (open/status/symbols/goto/rename)
   over a 0600 Unix socket. `Ctrl+=`/`Ctrl+-`/`Ctrl+0` scale the whole surface (menu,
   sidebar, assembly, picker); every header, row and divider derives from the live font,
-  so lines stay separated at high zoom. 793/824 tests pass (31 skips), including real C/C++ fixtures
+  so lines stay separated at high zoom. 797/799 tests pass (2 skips), including real C/C++ fixtures
   with PIE/RELRO/NOW/NX/stack-protector/fortify, stripped C and C++, non-PIE,
   a shared library and a `$ORIGIN`-linked executable; real Vulkan captures confirm
   menu, symbol list, assembly, persisted rename, and lazy libc disassembly. Branch
@@ -616,6 +618,34 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — RE symbol/assembly readability
+- Phase: prototype — no roadmap checkbox
+- Did: symbol addresses are no longer painted on every row; a 350 ms hover rest reveals
+  the address right-aligned while the name clips so they cannot overlap. The linked
+  libraries group stays pinned at the sidebar's bottom edge, collapsed, with a bright
+  disclosure triangle and an `expand` hint on hover; expanding removes the pinned copy
+  and renders the group as the final section of the ordinary scroll list (so large export
+  lists remain scrollable), collapsing restores the footer. Disassembly now asks objdump
+  for Intel (`-M intel`, NASM-style operand order) over the symbol extent plus 1 KiB of
+  context on each side; the first and last in-extent instructions get a 3 px accent rule,
+  neighbour instructions are dimmed, a jump starts one line above the function start, and
+  the address column grew from 10 to 13 character cells.
+- Changed/deleted: `src/reverse/ui.zig`, `src/reverse/analysis.zig`, `src/reverse/model.zig`
+  (`instructionExtent`), `REVERSE_ENGINEERING.md`, `PROGRESS.md`.
+- Verified: `zig build -Dsystem-install=false --summary all` (22/22 steps);
+  `zig build test -Dsystem-install=false --summary all` (23/23 steps, test binary
+  797/799 pass, 2 environment skips). Real Vulkan captures with the documented Hyprland
+  smoke rule at 1280x800 (`demo_debug`, capture 2560x1600): sidebar rows show no
+  addresses, pinned `▸ Linked libraries (2)`; `main` and a live-socket `goto crc32_update`
+  render Intel syntax (`mov rbp,rsp`, `[rbp+0x30]`), one context instruction above the
+  start rule and `parse_header` context below the end rule; `crc32_update` shows 3 px
+  accent bands above `endbr64` (0x1cc0) and below `ret`, with both neighbours dimmed.
+- Notes/deviations: binutils has no NASM printer; `-M intel` is the closest available and
+  keeps GAS spellings like `DWORD PTR [rax]` (documented in `REVERSE_ENGINEERING.md`).
+  Hover reveal was not captured because the routed smoke window is unfocused and receives
+  no pointer; the 350 ms predicate is unit-tested (`hoverRevealed`) and the drawing branch
+  is shared with the verified no-hover render.
 
 ## 2026-11-16 — RE menu rows no longer collide with their paths
 - Phase: prototype — no roadmap item
