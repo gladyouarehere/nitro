@@ -111,7 +111,8 @@ zig build -Dsystem-install=false # local artifacts only
 ./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar ~/.local # install latest build for this user without sudo
 zig build --prefix /tmp/nitro-stage # custom prefixes disable automatic system installation
 zig build test-install           # installer + terminal lifecycle checks (Python 3, disposable prefixes; no sudo)
-zig build test                   # unit tests (use --summary all — silent on success); retains zig-out/bin
+zig build test                   # unit tests + real C/C++ RE fixture binaries (use --summary all)
+tools/reverse/build-fixtures.sh "$(command -v zig)" .zig-cache/re-fixtures # rebuild fixtures manually
 nitro                                           # branch default: detached reverse-engineering project menu
 nitro run                                       # detached editor; returns immediately
 nitro re                                        # same reverse-engineering project menu
@@ -858,7 +859,7 @@ nitro/
 ├── install_fedora_dependencies.sh # provision Fedora (DNF deps + managed tools; existing Zig)
 ├── install_debian_dependencies.sh # provision Debian (APT deps + managed tools; existing Zig)
 ├── build_windows.ps1  # checksum-verified Zig bootstrap + dependency-free Windows build
-├── tools/             # install-system.sh, nitro-launcher.sh, installer/lifecycle tests, nitro.desktop; visual/language verification tools; debian/ and fedora/ provisioning helpers
+├── tools/             # install-system.sh, nitro-launcher.sh, installer/lifecycle tests, nitro.desktop; visual/language verification tools; reverse/ C/C++ fixture builder; debian/ and fedora/ provisioning helpers
 ├── examples/          # experiment_lab.ipynb: native data inspection and persistent experimental comparisons
 ├── vendor/            # hash-pinned: Vulkan-Headers, SDL3 Windows devel/runtime, stb, Lua, tree-sitter + grammars
 ├── src/
@@ -885,7 +886,7 @@ nitro/
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client
 │   ├── clojure/       # stateful Babashka/Clojure evaluator script and worker-thread client
 │   ├── reverse/       # RE project menu, symbol/assembly view, jump history, binutils worker,
-│   │                  #   project registry, and the JSON-lines agent control socket
+│   │                  #   project registry, JSON-lines agent control socket, and real C/C++ fixtures
 │   └── ai/            # sidecar protocol + editor-side sidecar client (Phase 4)
 └── sidecar/           # AI sidecar binary (Phase 4)
 ```

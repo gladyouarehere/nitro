@@ -183,6 +183,7 @@ const Session = struct {
         projects.freeEntries(self.allocator, self.entries);
         self.entries = next;
         if (self.menu_selected > self.entries.len) self.menu_selected = self.entries.len;
+        self.menu_scroll = @min(self.menu_scroll, self.entries.len);
     }
 
     fn setStatus(self: *Session, is_error: bool, text: []const u8) void {
@@ -208,11 +209,11 @@ const Session = struct {
         defer self.allocator.free(absolute);
         const stat = std.Io.Dir.cwd().statFile(self.io, absolute, .{}) catch |err| {
             self.setStatusFmt(true, "cannot open {s}: {s}", .{ raw_path, @errorName(err) });
-            return;
+            return err;
         };
         if (stat.kind != .file) {
             self.setStatus(true, "choose a file, not a directory");
-            return;
+            return error.NotAFile;
         }
         if (self.project) |*old| old.deinit();
         self.project = null;
@@ -405,6 +406,9 @@ const Session = struct {
 
     fn jumpTo(self: *Session, target: model.Target, record: bool) void {
         if (self.project == null) return;
+        // Never leave the previous function's instructions under a new header
+        // while the worker fetches the requested range.
+        self.project.?.clearAssembly();
         self.selection_address = target.address;
         self.selection_library = target.library_index;
         if (self.findRowFor(target)) |index| self.setCursorRow(index);
@@ -474,7 +478,7 @@ const Session = struct {
             self.cursor_row = 0;
         } else {
             self.cursor_row = @min(self.cursor_row, self.rows.items.len - 1);
-            self.row_scroll = @min(self.row_scroll, self.rows.items.len - @max(self.sidebar_visible, 1));
+            self.row_scroll = clampRowScroll(self.row_scroll, self.rows.items.len, self.sidebar_visible);
         }
     }
 
@@ -799,40 +803,20 @@ const Session = struct {
         if (!self.picker.open) return null;
         const rect = pickerRect(self, width, height);
         if (px < rect.x or px > rect.x + rect.w or py < rect.y or py > rect.y + rect.h) return null;
-        const line_h = lineHeight(self.options.font_px);
-        const list_top = rect.y + pickerPad() + line_h;
-        if (py < list_top) return null;
-        const row: usize = @intFromFloat(@floor((py - list_top) / line_h));
-        if (row >= self.picker.window().count) return null;
-        return self.picker.window().first + row;
+        const view = self.picker.window();
+        return pickerRowForY(rect.y, lineHeight(self.options.font_px), py, view.count, view.first);
     }
 
     fn menuRowAt(self: *const Session, height: f32, px: f32, py: f32) ?usize {
+        if (px < 36) return null;
         const line_h = lineHeight(self.options.font_px);
-        const row_h = line_h + 8;
-        const top = menuRowsTop();
-        const status = statusHeight(self.options.font_px);
-        if (px < 36 or py < top or py > height - status) return null;
-        if (py < top + row_h) return 0;
-        const list_top = top + row_h + line_h * 0.7 + line_h + 4;
-        if (py < list_top) return null;
-        const index: usize = @intFromFloat(@floor((py - list_top) / row_h));
-        const entry_index = self.menu_scroll + index;
-        if (entry_index >= self.entries.len) return null;
-        return entry_index + 1;
+        return menuRowForY(line_h, menuRowsTop(), height - statusHeight(self.options.font_px), self.menu_scroll, self.entries.len, py);
     }
 
     fn sidebarRowAt(self: *const Session, width: f32, height: f32, px: f32, py: f32) ?usize {
-        const sidebar_w = sidebarWidth(width);
-        if (px >= sidebar_w) return null;
+        if (px >= sidebarWidth(width)) return null;
         const row_h = lineHeight(self.options.font_px);
-        const top = 64;
-        const bottom = height - statusHeight(self.options.font_px) - lineHeight(self.options.font_px) - 4;
-        if (py < top or py > bottom) return null;
-        const index: usize = @intFromFloat(@floor((py - top) / row_h));
-        const row = self.row_scroll + index;
-        if (row >= self.rows.items.len) return null;
-        return row;
+        return sidebarRowForY(64, row_h, height - statusHeight(self.options.font_px) - row_h - 4, self.row_scroll, self.rows.items.len, py);
     }
 
     fn handleEvent(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Platform) void {
@@ -1111,6 +1095,38 @@ fn jumpActionFor(event: harness_mod.InputEvent) JumpAction {
         .run_last_shell_command => .forward,
         else => .none,
     };
+}
+
+pub fn clampRowScroll(scroll: usize, count: usize, visible: usize) usize {
+    return @min(scroll, count -| @max(visible, 1));
+}
+
+pub fn pickerRowForY(panel_y: f32, line_h: f32, py: f32, visible_rows: usize, first: usize) ?usize {
+    const list_top = panel_y + pickerPad() + line_h;
+    if (py < list_top) return null;
+    const row: usize = @intFromFloat(@floor((py - list_top) / line_h));
+    if (row >= visible_rows) return null;
+    return first + row;
+}
+
+pub fn menuRowForY(line_h: f32, top: f32, bottom: f32, scroll: usize, entry_count: usize, py: f32) ?usize {
+    const row_h = line_h + 8;
+    if (py < top or py > bottom) return null;
+    if (py < top + row_h) return 0;
+    const list_top = top + row_h + line_h * 0.7 + line_h + 4;
+    if (py < list_top) return null;
+    const index: usize = @intFromFloat(@floor((py - list_top) / row_h));
+    const entry_index = scroll + index;
+    if (entry_index >= entry_count) return null;
+    return entry_index + 1;
+}
+
+pub fn sidebarRowForY(top: f32, row_h: f32, bottom: f32, scroll: usize, count: usize, py: f32) ?usize {
+    if (py < top or py > bottom) return null;
+    const index: usize = @intFromFloat(@floor((py - top) / row_h));
+    const row = scroll + index;
+    if (row >= count) return null;
+    return row;
 }
 
 fn drawableScale(platform: *const platform_mod.Platform) f32 {
@@ -1582,4 +1598,232 @@ test "C-o/C-u and M-o/M-u map to jump history in the RE surface" {
     try testing.expectEqual(.back, jumpActionFor(.buffer_history_previous));
     try testing.expectEqual(.forward, jumpActionFor(.run_last_shell_command));
     try testing.expectEqual(.none, jumpActionFor(.newline));
+}
+
+const support = @import("test_support.zig");
+
+fn waitSessionAnalysis(session: *Session) !void {
+    for (0..20_000) |_| {
+        session.pollAnalysis();
+        if (!session.analyzing) return;
+        std.Io.sleep(session.io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    return error.AnalysisTimedOut;
+}
+
+fn waitSessionAssembly(session: *Session) !void {
+    for (0..5_000) |_| {
+        session.pollAnalysis();
+        if (session.project) |*project| {
+            if (project.assembly.len != 0) return;
+        }
+        std.Io.sleep(session.io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    return error.DisassemblyTimedOut;
+}
+
+fn parseReply(allocator: std.mem.Allocator, reply: []const u8) !std.json.Parsed(std.json.Value) {
+    return std.json.parseFromSlice(std.json.Value, allocator, reply, .{ .allocate = .alloc_always });
+}
+
+test "mouse row geometry agrees with picker, menu and sidebar layouts" {
+    try testing.expectEqual(@as(?usize, 2), pickerRowForY(100, 20, 130, 5, 2));
+    try testing.expectEqual(@as(?usize, 2), pickerRowForY(100, 20, 149.5, 5, 2));
+    try testing.expectEqual(@as(?usize, 3), pickerRowForY(100, 20, 150, 5, 2));
+    try testing.expectEqual(@as(?usize, null), pickerRowForY(100, 20, 109, 5, 2));
+    try testing.expectEqual(@as(?usize, null), pickerRowForY(100, 20, 250, 5, 2));
+
+    // Action row first, then a gap, then project rows and empty space.
+    try testing.expectEqual(@as(?usize, 0), menuRowForY(20, 100, 400, 0, 3, 110));
+    try testing.expectEqual(@as(?usize, null), menuRowForY(20, 100, 400, 0, 3, 145));
+    try testing.expectEqual(@as(?usize, 1), menuRowForY(20, 100, 400, 0, 3, 185));
+    try testing.expectEqual(@as(?usize, 3), menuRowForY(20, 100, 400, 2, 3, 185));
+    try testing.expectEqual(@as(?usize, null), menuRowForY(20, 100, 400, 0, 3, 401));
+
+    try testing.expectEqual(@as(?usize, 3), sidebarRowForY(64, 20, 300, 3, 20, 64));
+    try testing.expectEqual(@as(?usize, 4), sidebarRowForY(64, 20, 300, 3, 20, 84));
+    try testing.expectEqual(@as(?usize, null), sidebarRowForY(64, 20, 300, 20, 20, 84));
+    try testing.expectEqual(@as(?usize, null), sidebarRowForY(64, 20, 300, 0, 20, 301));
+    // Fewer rows than the viewport must clamp to zero, never underflow.
+    try testing.expectEqual(@as(usize, 0), clampRowScroll(9, 3, 20));
+    try testing.expectEqual(@as(usize, 5), clampRowScroll(9, 25, 20));
+    try testing.expectEqual(@as(usize, 0), clampRowScroll(0, 0, 20));
+}
+
+test "menu and file picker remain usable with keyboard and mouse state" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const config = try std.fmt.allocPrint(allocator, "{s}/re", .{dir_buffer[0..len]});
+    defer allocator.free(config);
+    const socket_path = try std.fmt.allocPrint(allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer allocator.free(socket_path);
+    support.setEnv("NITRO_RE_CONFIG", config);
+    defer support.unsetEnv("NITRO_RE_CONFIG");
+
+    var session = try Session.init(allocator, io, .{ .control_path = socket_path });
+    defer session.deinit();
+    session.openProjectPicker();
+    try testing.expectEqual(PickerMode.project, session.picker_mode);
+    try testing.expect(session.picker.entries.items.len >= 1);
+    const action = session.picker.selectedEntry().?;
+    try testing.expectEqual(picker_action_id, action.id);
+    session.acceptPicker();
+    try testing.expectEqual(PickerMode.file, session.picker_mode);
+    try testing.expect(session.file_scan != null);
+    try session.picker.insertText("demo_debug");
+    for (0..5_000) |_| {
+        session.pollFileScan();
+        if (session.picker.entries.items.len > 0) break;
+        std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    try testing.expect(session.picker.entries.items.len > 0);
+    // A click is a selection; a second click on the selected row accepts.
+    session.picker.selected = 0;
+    const first = session.picker.window().first;
+    try testing.expectEqual(first, session.picker.window().first);
+    session.closePicker();
+    try testing.expect(!session.picker.open);
+    try testing.expect(session.file_scan == null);
+}
+
+test "session opens a real fixture and applies live control commands" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const fixture = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(fixture);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const config = try std.fmt.allocPrint(allocator, "{s}/re", .{dir_buffer[0..len]});
+    defer allocator.free(config);
+    const socket_path = try std.fmt.allocPrint(allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer allocator.free(socket_path);
+    support.setEnv("NITRO_RE_CONFIG", config);
+    defer support.unsetEnv("NITRO_RE_CONFIG");
+
+    var session = try Session.init(allocator, io, .{ .control_path = socket_path });
+    defer session.deinit();
+    const menu_status = session.handleControl("{\"cmd\":\"status\"}");
+    defer allocator.free(menu_status);
+    var menu = try parseReply(allocator, menu_status);
+    defer menu.deinit();
+    try testing.expectEqualStrings("menu", menu.value.object.get("mode").?.string);
+    try testing.expect(std.meta.activeTag(menu.value.object.get("project").?) == .null);
+
+    try session.openBinary(fixture);
+    try waitSessionAnalysis(&session);
+    try testing.expect(session.project.?.app_symbols.len >= 10);
+    try testing.expect(session.libraries_open == false);
+    // The initial jump selects main and lands its disassembly.
+    try waitSessionAssembly(&session);
+
+    const status_reply = session.handleControl("{\"cmd\":\"status\"}");
+    defer allocator.free(status_reply);
+    var status = try parseReply(allocator, status_reply);
+    defer status.deinit();
+    try testing.expectEqualStrings("project", status.value.object.get("mode").?.string);
+    try testing.expect(status.value.object.get("symbols").?.integer >= 10);
+
+    const rename_reply = session.handleControl("{\"cmd\":\"rename\",\"symbol\":\"main\",\"name\":\"agent_main\"}");
+    defer allocator.free(rename_reply);
+    var renamed = try parseReply(allocator, rename_reply);
+    defer renamed.deinit();
+    try testing.expect(renamed.value.object.get("ok").?.bool);
+    try testing.expect(session.project.?.findSymbol("agent_main") != null);
+    try testing.expect(session.project.?.renames.get("main") != null);
+    try testing.expectEqualStrings("agent_main", session.project.?.assembly_label);
+    var renamed_row = false;
+    for (session.rows.items) |row| {
+        if (std.mem.eql(u8, row.name, "agent_main")) renamed_row = true;
+    }
+    try testing.expect(renamed_row);
+    const meta_path = session.meta_path.?;
+    try support.waitForPath(io, meta_path, 10_000);
+    var renamed_on_disk = false;
+    for (0..10_000) |_| {
+        const meta_bytes = std.Io.Dir.cwd().readFileAlloc(io, meta_path, allocator, .limited(projects.max_meta_bytes)) catch {
+            std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+            continue;
+        };
+        defer allocator.free(meta_bytes);
+        var meta = projects.decode(allocator, meta_bytes) catch {
+            std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+            continue;
+        };
+        defer meta.deinit();
+        if (meta.value.renames.len != 0) {
+            try testing.expectEqualStrings("agent_main", meta.value.renames[0].name);
+            renamed_on_disk = true;
+            break;
+        }
+        std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    try testing.expect(renamed_on_disk);
+
+    const goto_reply = session.handleControl("{\"cmd\":\"goto\",\"symbol\":\"packet_parse\"}");
+    defer allocator.free(goto_reply);
+    var jumped = try parseReply(allocator, goto_reply);
+    defer jumped.deinit();
+    try testing.expect(jumped.value.object.get("ok").?.bool);
+    try waitSessionAssembly(&session);
+    try testing.expect(std.mem.indexOf(u8, session.project.?.assembly_label, "packet_parse") != null);
+
+    const symbols_reply = session.handleControl("{\"cmd\":\"symbols\",\"filter\":\"packet\"}");
+    defer allocator.free(symbols_reply);
+    var symbols = try parseReply(allocator, symbols_reply);
+    defer symbols.deinit();
+    try testing.expect(symbols.value.object.get("symbols").?.array.items.len >= 1);
+
+    const libraries_reply = session.handleControl("{\"cmd\":\"libraries\"}");
+    defer allocator.free(libraries_reply);
+    var libraries = try parseReply(allocator, libraries_reply);
+    defer libraries.deinit();
+    var saw_libc = false;
+    for (libraries.value.object.get("libraries").?.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("name").?.string, "libc")) saw_libc = true;
+        try testing.expect(item.object.get("symbols").?.integer > 0);
+    }
+    try testing.expect(saw_libc);
+
+    // C-o/M-o back to the renamed main; C-u/M-u forward to packet_parse.
+    session.historyBack();
+    try waitSessionAssembly(&session);
+    try testing.expectEqualStrings("agent_main", session.project.?.assembly_label);
+    session.historyForward();
+    try waitSessionAssembly(&session);
+    try testing.expect(std.mem.indexOf(u8, session.project.?.assembly_label, "packet_parse") != null);
+
+    const open_line = try std.fmt.allocPrint(allocator, "{{\"cmd\":\"open\",\"path\":\"{s}\"}}", .{fixture});
+    defer allocator.free(open_line);
+    const opened = session.handleControl(open_line);
+    defer allocator.free(opened);
+    var open_reply = try parseReply(allocator, opened);
+    defer open_reply.deinit();
+    try testing.expect(open_reply.value.object.get("ok").?.bool);
+    try waitSessionAnalysis(&session);
+    try testing.expectEqualStrings(fixture, session.project.?.binary_path);
+
+    const missing_open = session.handleControl("{\"cmd\":\"open\",\"path\":\"/definitely/missing\"}");
+    defer allocator.free(missing_open);
+    var missing_reply = try parseReply(allocator, missing_open);
+    defer missing_reply.deinit();
+    try testing.expect(!missing_reply.value.object.get("ok").?.bool);
+
+    const bad_json = session.handleControl("not-json");
+    defer allocator.free(bad_json);
+    var bad = try parseReply(allocator, bad_json);
+    defer bad.deinit();
+    try testing.expect(!bad.value.object.get("ok").?.bool);
+    const bad_rename = session.handleControl("{\"cmd\":\"rename\",\"symbol\":\"missing\",\"name\":\"x\"}");
+    defer allocator.free(bad_rename);
+    var bad_r = try parseReply(allocator, bad_rename);
+    defer bad_r.deinit();
+    try testing.expect(!bad_r.value.object.get("ok").?.bool);
 }

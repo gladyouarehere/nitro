@@ -357,6 +357,110 @@ pub fn parseNmLimit(allocator: std.mem.Allocator, output: []const u8, limit: usi
     return symbols.toOwnedSlice(allocator);
 }
 
+/// Direct `call` targets in objdump output. Stripped ELF files have no symbol
+/// table, but a call target is still a valid function entry; this is the
+/// minimum useful function recovery for the prototype. Indirect calls are
+/// skipped; jumps are not treated as entries because most target local blocks.
+pub fn parseObjdumpCallTargets(allocator: std.mem.Allocator, output: []const u8) ![]u64 {
+    var targets: std.ArrayList(u64) = .empty;
+    errdefer targets.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |raw_line| {
+        if (raw_line.len == 0 or !std.ascii.isWhitespace(raw_line[0])) continue;
+        const colon = std.mem.indexOfScalar(u8, raw_line, ':') orelse continue;
+        const text = std.mem.trimStart(u8, raw_line[colon + 1 ..], " \t");
+        const mnemonics = [_][]const u8{ "call ", "callq ", "bl " };
+        var rest: ?[]const u8 = null;
+        for (mnemonics) |mnemonic| {
+            if (std.mem.startsWith(u8, text, mnemonic)) {
+                rest = text[mnemonic.len..];
+                break;
+            }
+        }
+        const operand = std.mem.trimStart(u8, rest orelse continue, " \t");
+        if (operand.len == 0 or operand[0] == '*') continue;
+        var end: usize = 0;
+        while (end < operand.len and std.ascii.isHex(operand[end])) : (end += 1) {}
+        if (end == 0) continue;
+        const address = std.fmt.parseInt(u64, operand[0..end], 16) catch continue;
+        if (address != 0) try targets.append(allocator, address);
+    }
+    std.mem.sort(u64, targets.items, {}, std.sort.asc(u64));
+    return targets.toOwnedSlice(allocator);
+}
+
+/// Function list for a stripped file: objdump labels and dynamic symbols when
+/// present, plus `sub_<address>` entries from direct branches. Sizes are
+/// clamped to the next discovered start so an inserted synthetic function
+/// cannot make an earlier header overlap it.
+pub fn discoverStrippedFunctions(
+    allocator: std.mem.Allocator,
+    output: []const u8,
+    dynamic_symbols: []Symbol,
+    headers: []FunctionHeader,
+) ![]Symbol {
+    var base = try joinSymbols(allocator, dynamic_symbols, headers);
+    errdefer {
+        for (base) |*symbol| symbol.deinit(allocator);
+        allocator.free(base);
+    }
+    const targets = try parseObjdumpCallTargets(allocator, output);
+    defer allocator.free(targets);
+
+    var list: std.ArrayList(Symbol) = .empty;
+    errdefer {
+        for (list.items) |*symbol| symbol.deinit(allocator);
+        list.deinit(allocator);
+    }
+    var addresses = std.AutoHashMap(u64, void).init(allocator);
+    defer addresses.deinit();
+    for (base) |*symbol| {
+        try addresses.put(symbol.address, {});
+        try list.append(allocator, symbol.*);
+        symbol.* = .{ .raw_name = &.{}, .display_name = &.{}, .address = 0, .size = 0 };
+    }
+    allocator.free(base);
+    base = &.{};
+
+    for (targets) |address| {
+        if (addresses.contains(address)) continue;
+        var inside = false;
+        for (list.items) |symbol| {
+            if (symbol.size != 0 and address > symbol.address and address < symbol.address + symbol.size) {
+                inside = true;
+                break;
+            }
+        }
+        if (inside) continue;
+        if (list.items.len >= max_symbols) break;
+        const name = try std.fmt.allocPrint(allocator, "sub_{x}", .{address});
+        errdefer allocator.free(name);
+        const display = try allocator.dupe(u8, name);
+        errdefer allocator.free(display);
+        try list.append(allocator, .{
+            .raw_name = name,
+            .display_name = display,
+            .address = address,
+        });
+        try addresses.put(address, {});
+    }
+    std.mem.sort(Symbol, list.items, {}, struct {
+        fn lessThan(_: void, a: Symbol, b: Symbol) bool {
+            return a.address < b.address;
+        }
+    }.lessThan);
+    for (list.items, 0..) |*symbol, index| {
+        if (index + 1 < list.items.len) {
+            const next = list.items[index + 1].address;
+            if (next > symbol.address and (symbol.size == 0 or symbol.size > next - symbol.address))
+                symbol.size = next - symbol.address;
+        } else if (symbol.size == 0) {
+            symbol.size = default_unknown_size;
+        }
+    }
+    return list.toOwnedSlice(allocator);
+}
+
 pub const FunctionHeader = struct { address: u64, name: []u8 };
 
 /// Function labels from `objdump -d -C --no-show-raw-insn`. Instruction lines
@@ -733,4 +837,268 @@ test "address lookup accepts 0x and bare hex, not names" {
     try testing.expectEqual(@as(?u64, 0x401000), parseHexAddress("401000"));
     try testing.expectEqual(@as(?u64, 0xdead), parseHexAddress("dead"));
     try testing.expectEqual(@as(?u64, null), parseHexAddress("main"));
+}
+
+fn testSymbol(allocator: std.mem.Allocator, raw: []const u8, address: u64, size: u64) !Symbol {
+    return .{
+        .raw_name = try allocator.dupe(u8, raw),
+        .display_name = try allocator.dupe(u8, raw),
+        .address = address,
+        .size = size,
+    };
+}
+
+fn freeTestSymbols(allocator: std.mem.Allocator, symbols: []Symbol) void {
+    for (symbols) |*symbol| symbol.deinit(allocator);
+    allocator.free(symbols);
+}
+
+test "nm parser accepts weak/ifunc/versioned functions and rejects PLT stubs" {
+    const output =
+        \\0000000000001000 0000000000000010 T packet_parse
+        \\0000000000001010 0000000000000008 W weak_helper
+        \\0000000000001018 0000000000000008 i resolver
+        \\0000000000001020 0000000000000004 T printf@@GLIBC_2.2.5
+        \\0000000000001030 0000000000000004 T printf$plt
+        \\0000000000001040 0000000000000008 D data_object
+        \\0000000000001050 0000000000000008 U missing_import
+    ;
+    const symbols = try parseNm(testing.allocator, output);
+    defer freeTestSymbols(testing.allocator, symbols);
+    try testing.expectEqual(@as(usize, 4), symbols.len);
+    try testing.expectEqualStrings("packet_parse", symbols[0].raw_name);
+    try testing.expectEqualStrings("weak_helper", symbols[1].raw_name);
+    try testing.expectEqualStrings("resolver", symbols[2].raw_name);
+    try testing.expectEqualStrings("printf@@GLIBC_2.2.5", symbols[3].raw_name);
+}
+
+test "nm limit stops before pathological symbol tables" {
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(testing.allocator);
+    var line_buffer: [64]u8 = undefined;
+    for (0..20) |i| {
+        const line = try std.fmt.bufPrint(&line_buffer, "{x:0>8} 00000001 T fn_{d}\n", .{ 0x1000 + i * 4, i });
+        try output.appendSlice(testing.allocator, line);
+    }
+    const symbols = try parseNmLimit(testing.allocator, output.items, 7);
+    defer freeTestSymbols(testing.allocator, symbols);
+    try testing.expectEqual(@as(usize, 7), symbols.len);
+    try testing.expectEqualStrings("fn_6", symbols[6].raw_name);
+}
+
+test "joinSymbols gives nm sizes priority and derives missing header extents" {
+    const nm = try testing.allocator.alloc(Symbol, 2);
+    nm[0] = try testSymbol(testing.allocator, "main", 0x1000, 0x20);
+    nm[1] = try testSymbol(testing.allocator, "main_alias", 0x1000, 0x20);
+    const headers = try testing.allocator.alloc(FunctionHeader, 2);
+    headers[0] = .{ .address = 0x1000, .name = try testing.allocator.dupe(u8, "objdump_main") };
+    headers[1] = .{ .address = 0x1040, .name = try testing.allocator.dupe(u8, "stripped_fn") };
+    defer {
+        for (headers) |header| testing.allocator.free(header.name);
+        testing.allocator.free(headers);
+    }
+    const joined = try joinSymbols(testing.allocator, nm, headers);
+    defer {
+        testing.allocator.free(nm);
+        freeTestSymbols(testing.allocator, joined);
+    }
+    try testing.expectEqual(@as(usize, 3), joined.len);
+    try testing.expectEqualStrings("main", joined[0].raw_name);
+    try testing.expectEqualStrings("main_alias", joined[1].raw_name);
+    try testing.expectEqual(@as(u64, 0x20), joined[0].size);
+    try testing.expectEqual(@as(u64, 0x20), joined[1].size);
+    try testing.expectEqualStrings("stripped_fn", joined[2].raw_name);
+    try testing.expectEqual(default_unknown_size, joined[2].size);
+}
+
+test "call-target discovery finds direct x86 and arm branches, never indirect calls" {
+    const output =
+        \\0000000000001000 <main>:
+        \\    1000: call 1100 <helper>
+        \\    1004: call *%rax
+        \\    1008: bl 1200 <other>
+        \\    100c: jmp 1300 <tail>
+        \\    1010: callq 1400 <again>
+    ;
+    const targets = try parseObjdumpCallTargets(testing.allocator, output);
+    defer testing.allocator.free(targets);
+    try testing.expectEqual(@as(usize, 3), targets.len);
+    try testing.expectEqual(@as(u64, 0x1100), targets[0]);
+    try testing.expectEqual(@as(u64, 0x1200), targets[1]);
+    try testing.expectEqual(@as(u64, 0x1400), targets[2]);
+}
+
+test "stripped discovery synthesizes sub_ functions and respects known ranges" {
+    const output =
+        \\0000000000001000 <.text>:
+        \\    1000: call 1100 <helper>
+        \\    1005: call 1150 <inside_helper>
+        \\    100a: call 1200 <other>
+        \\    100f: call 1300 <named>
+        \\0000000000001300 <named>:
+        \\    1300: ret
+    ;
+    var dynamic = try testing.allocator.alloc(Symbol, 1);
+    dynamic[0] = try testSymbol(testing.allocator, "helper", 0x1100, 0x100);
+    const headers = try testing.allocator.alloc(FunctionHeader, 0);
+    const discovered = try discoverStrippedFunctions(testing.allocator, output, dynamic, headers);
+    defer {
+        testing.allocator.free(dynamic);
+        testing.allocator.free(headers);
+        freeTestSymbols(testing.allocator, discovered);
+    }
+    try testing.expectEqual(@as(usize, 3), discovered.len);
+    try testing.expectEqual(@as(u64, 0x1100), discovered[0].address);
+    try testing.expectEqual(@as(u64, 0x100), discovered[0].size);
+    try testing.expectEqualStrings("sub_1200", discovered[1].raw_name);
+    try testing.expectEqual(@as(u64, 0x100), discovered[1].size);
+    try testing.expectEqualStrings("sub_1300", discovered[2].raw_name);
+    try testing.expectEqual(default_unknown_size, discovered[2].size);
+}
+
+test "readelf and ldconfig parsers reject malformed rows and dedupe sonames" {
+    const needed = try parseReadelfNeeded(testing.allocator,
+        \\ 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]
+        \\ no bracket here
+        \\ 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]
+        \\ 0x0000000000000001 (NEEDED) Shared library: [libm.so.6]
+    );
+    defer {
+        for (needed) |lib| {
+            testing.allocator.free(lib.name);
+            testing.allocator.free(lib.path);
+        }
+        testing.allocator.free(needed);
+    }
+    try testing.expectEqual(@as(usize, 2), needed.len);
+    try testing.expectEqualStrings("libc.so.6", needed[0].name);
+    const cache = try parseLdconfig(testing.allocator,
+        \\2566 libs found in cache
+        \\ libc.so.6 (libc6,x86-64) => /usr/lib/libc.so.6
+        \\ bad row without arrow
+        \\ libm.so.6 (libc6,x86-64) => relative/path.so
+        \\ libz.so.1 (libc6,x86-64) => /usr/lib/libz.so.1
+    );
+    defer {
+        for (cache) |lib| {
+            testing.allocator.free(lib.name);
+            testing.allocator.free(lib.path);
+        }
+        testing.allocator.free(cache);
+    }
+    try testing.expectEqual(@as(usize, 2), cache.len);
+    try testing.expectEqualStrings("libc.so.6", cache[0].name);
+    try testing.expectEqualStrings("/usr/lib/libz.so.1", cache[1].path);
+}
+
+test "library group names keep useful identity and trim soname versions" {
+    const cases = [_]struct { input: []const u8, want: []const u8 }{
+        .{ .input = "libc.so.6", .want = "libc" },
+        .{ .input = "libm.so.6", .want = "libm" },
+        .{ .input = "libSDL3.so.0.2.16", .want = "libSDL3" },
+        .{ .input = "libstdc++.so.6", .want = "libstdc++" },
+        .{ .input = "ld-linux-x86-64.so.2", .want = "ld-linux-x86-64.so.2" },
+        .{ .input = "plugin", .want = "plugin" },
+    };
+    for (cases) |case| try testing.expectEqualStrings(case.want, libraryShortName(case.input));
+}
+
+test "findSymbol prefers exact app names, versioned library names, addresses and fixtures" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    var app = try testing.allocator.alloc(Symbol, 3);
+    app[0] = try testSymbol(testing.allocator, "printf_helper", 0x2000, 0x40);
+    app[1] = try testSymbol(testing.allocator, "main", 0x2100, 0x80);
+    app[2] = try testSymbol(testing.allocator, "CamelCase", 0x2200, 0x10);
+    var lib_symbols = try testing.allocator.alloc(Symbol, 1);
+    lib_symbols[0] = try testSymbol(testing.allocator, "printf@@GLIBC_2.2.5", 0x5000, 0x20);
+    var libs = try testing.allocator.alloc(Library, 1);
+    libs[0] = .{
+        .name = try testing.allocator.dupe(u8, "libc"),
+        .path = try testing.allocator.dupe(u8, "/lib/libc.so.6"),
+        .symbols = lib_symbols,
+    };
+    project.adopt(app, libs);
+
+    try testing.expectEqualStrings("main", project.findSymbol("main").?.display_name);
+    try testing.expectEqualStrings("printf@@GLIBC_2.2.5", project.findSymbol("printf").?.display_name);
+    try testing.expectEqual(@as(usize, 0), project.findSymbol("printf").?.library_index.?);
+    try testing.expectEqualStrings("main", project.findSymbol("0x2150").?.display_name);
+    try testing.expectEqualStrings("CamelCase", project.findSymbol("camelcase").?.display_name);
+    try testing.expectEqualStrings("printf_helper", project.findSymbol("printf_").?.display_name);
+    try testing.expect(project.findSymbol("no-such-symbol") == null);
+    try testing.expect(project.findSymbol("   ") == null);
+}
+
+test "rename updates aliases in app and libraries, persists, and validates input" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    var app = try testing.allocator.alloc(Symbol, 2);
+    app[0] = try testSymbol(testing.allocator, "sub_401000", 0x401000, 0x20);
+    app[1] = try testSymbol(testing.allocator, "sub_401000_alias", 0x401000, 0x20);
+    var lib_symbols = try testing.allocator.alloc(Symbol, 1);
+    lib_symbols[0] = try testSymbol(testing.allocator, "sub_401000", 0x7000, 0x10);
+    var libs = try testing.allocator.alloc(Library, 1);
+    libs[0] = .{
+        .name = try testing.allocator.dupe(u8, "libx"),
+        .path = try testing.allocator.dupe(u8, "/x.so"),
+        .symbols = lib_symbols,
+    };
+    project.adopt(app, libs);
+    try testing.expect(try project.rename("sub_401000", "inspect_packet"));
+    try testing.expectEqualStrings("inspect_packet", project.app_symbols[0].display_name);
+    try testing.expectEqualStrings("inspect_packet", project.libraries[0].symbols[0].display_name);
+    try testing.expectEqualStrings("inspect_packet", project.renames.get("sub_401000").?);
+    try testing.expect(!(try project.rename("missing", "x")));
+    try testing.expect(!(try project.rename("inspect_packet", "")));
+    const long_name = try testing.allocator.alloc(u8, 513);
+    defer testing.allocator.free(long_name);
+    @memset(long_name, 'x');
+    try testing.expect(!(try project.rename("inspect_packet", long_name)));
+    _ = try project.rename("sub_401000", "second_name");
+    try testing.expectEqualStrings("second_name", project.app_symbols[0].display_name);
+    try testing.expectEqualStrings("second_name", project.renames.get("sub_401000").?);
+}
+
+test "assembly relabel keeps lines while replacing only the display name" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    const lines = try testing.allocator.alloc(AsmLine, 1);
+    lines[0] = .{ .address = 0x1000, .text = try testing.allocator.dupe(u8, "ret") };
+    try project.setAssembly("old_name", 0x1000, lines);
+    try project.relabelAssembly("new_name");
+    try testing.expectEqualStrings("new_name", project.assembly_label);
+    try testing.expectEqual(@as(usize, 1), project.assembly.len);
+    try testing.expectEqual(@as(u64, 0x1000), project.assembly_address);
+}
+
+test "jump history dedupes adjacent targets, truncates forward entries and clears" {
+    var history = History.init(testing.allocator);
+    defer history.deinit();
+    const first = Target{ .raw_name = "a", .display_name = "a", .address = 0x10, .size = 4, .library_index = null };
+    const second = Target{ .raw_name = "b", .display_name = "b", .address = 0x20, .size = 4, .library_index = null };
+    try history.record(first);
+    try history.record(first);
+    try history.record(second);
+    try testing.expectEqual(@as(usize, 2), history.items.items.len);
+    try testing.expectEqual(@as(u64, 0x10), history.previous().?.address);
+    try testing.expectEqual(@as(u64, 0x20), history.next().?.address);
+    try testing.expect(history.next() == null);
+    // Going back and jumping elsewhere truncates the old forward entry.
+    _ = history.previous();
+    try history.record(.{ .raw_name = "c", .display_name = "c", .address = 0x30, .size = 4, .library_index = null });
+    try testing.expectEqual(@as(usize, 2), history.items.items.len);
+    try testing.expectEqual(@as(u64, 0x30), history.items.items[1].address);
+    try testing.expect(history.next() == null);
+    history.clear();
+    try testing.expectEqual(@as(usize, 0), history.items.items.len);
+    try testing.expect(history.previous() == null);
+}
+
+test "address formatting and hex parsing cover wide and malformed values" {
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("0xdeadbeef", formatAddress(&buf, 0xdeadbeef));
+    try testing.expectEqual(@as(?u64, null), parseHexAddress("0x"));
+    try testing.expectEqual(@as(?u64, null), parseHexAddress("1234567890abcdef0"));
+    try testing.expectEqual(@as(?u64, null), parseHexAddress("dead beef"));
 }

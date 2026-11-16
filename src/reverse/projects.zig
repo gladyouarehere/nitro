@@ -45,6 +45,9 @@ pub const Entry = struct {
 };
 
 pub fn configRoot(allocator: std.mem.Allocator) ![]u8 {
+    if (std.c.getenv("NITRO_RE_CONFIG")) |configured| {
+        if (configured[0] != 0) return allocator.dupe(u8, std.mem.span(configured));
+    }
     const windows = @import("builtin").os.tag == .windows;
     const configured = std.c.getenv(if (windows) "APPDATA" else "XDG_CONFIG_HOME");
     if (configured) |root| if (root[0] != 0)
@@ -64,6 +67,10 @@ pub fn projectsDir(allocator: std.mem.Allocator) ![]u8 {
 pub fn jsonPathFor(allocator: std.mem.Allocator, binary: []const u8) ![]u8 {
     const dir = try projectsDir(allocator);
     defer allocator.free(dir);
+    return jsonPathIn(allocator, dir, binary);
+}
+
+pub fn jsonPathIn(allocator: std.mem.Allocator, dir: []const u8, binary: []const u8) ![]u8 {
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(binary, &hash, .{});
     const hex = std.fmt.bytesToHex(hash, .lower);
@@ -106,6 +113,10 @@ fn entryLessThan(_: void, a: Entry, b: Entry) bool {
 pub fn list(allocator: std.mem.Allocator, io: std.Io) ![]Entry {
     const dir_path = try projectsDir(allocator);
     defer allocator.free(dir_path);
+    return listIn(allocator, io, dir_path);
+}
+
+pub fn listIn(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]Entry {
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return &.{},
         else => return err,
@@ -221,4 +232,137 @@ test "library short names group versioned sonames" {
     try testing.expectEqualStrings("libc", model.libraryShortName("libc.so.6"));
     try testing.expectEqualStrings("libSDL3", model.libraryShortName("libSDL3.so.0.2.16"));
     try testing.expectEqualStrings("loader", model.libraryShortName("loader"));
+}
+
+const support = @import("test_support.zig");
+
+fn decodeError(bytes: []const u8) !void {
+    var parsed = decode(testing.allocator, bytes) catch |err| return err;
+    parsed.deinit();
+    return error.ExpectedDecodeFailure;
+}
+
+test "metadata validation rejects bad versions, relative paths and invalid renames" {
+    const valid =
+        \\{"version":1,"name":"demo","binary":"/bin/demo","renames":[{"raw":"sub_1","name":"read_packet"}]}
+    ;
+    var parsed = try decode(testing.allocator, valid);
+    defer parsed.deinit();
+    try testing.expectEqualStrings("read_packet", parsed.value.renames[0].name);
+
+    try testing.expectError(error.UnsupportedMetaVersion, decodeError(
+        \\{"version":99,"name":"demo","binary":"/bin/demo"}
+    ));
+    try testing.expectError(error.InvalidBinaryPath, decodeError(
+        \\{"version":1,"name":"demo","binary":"bin/demo"}
+    ));
+    try testing.expectError(error.InvalidProjectName, decodeError(
+        \\{"version":1,"name":"","binary":"/bin/demo"}
+    ));
+    try testing.expectError(error.InvalidRename, decodeError(
+        \\{"version":1,"name":"demo","binary":"/bin/demo","renames":[{"raw":"x","name":""}]}
+    ));
+    const oversized = try testing.allocator.alloc(u8, max_meta_bytes + 1);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, 'x');
+    try testing.expectError(error.MetaTooLarge, decodeError(oversized));
+}
+
+test "registry lists only valid project files sorted by name" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const registry = try std.fmt.allocPrint(testing.allocator, "{s}/projects", .{dir_buffer[0..len]});
+    defer testing.allocator.free(registry);
+    try tmp.dir.createDirPath(io, "projects");
+
+    const zeta_path = try std.fs.path.join(testing.allocator, &.{ registry, "zeta.json" });
+    defer testing.allocator.free(zeta_path);
+    const alpha_path = try std.fs.path.join(testing.allocator, &.{ registry, "alpha.json" });
+    defer testing.allocator.free(alpha_path);
+    try save(testing.allocator, io, zeta_path, .{
+        .name = "zeta",
+        .binary = "/bin/zeta",
+        .renames = &.{.{ .raw = "z", .name = "renamed_z" }},
+    });
+    try save(testing.allocator, io, alpha_path, .{ .name = "alpha", .binary = "/bin/alpha" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "projects/invalid.json", .data = "{broken" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "projects/ignored.txt", .data = "not json" });
+
+    const entries = try listIn(testing.allocator, io, registry);
+    defer freeEntries(testing.allocator, entries);
+    try testing.expectEqual(@as(usize, 2), entries.len);
+    try testing.expectEqualStrings("alpha", entries[0].name);
+    try testing.expectEqualStrings("zeta", entries[1].name);
+    try testing.expect(std.mem.endsWith(u8, entries[0].json_path, "alpha.json"));
+    try testing.expectEqualStrings("renamed_z", entries[1].renames[0].name);
+}
+
+test "project JSON paths are stable, private and content-addressed" {
+    const first = try jsonPathIn(testing.allocator, "/tmp/registry", "/bin/a");
+    defer testing.allocator.free(first);
+    const second = try jsonPathIn(testing.allocator, "/tmp/registry", "/bin/a");
+    defer testing.allocator.free(second);
+    const other = try jsonPathIn(testing.allocator, "/tmp/registry", "/bin/b");
+    defer testing.allocator.free(other);
+    try testing.expectEqualStrings(first, second);
+    try testing.expect(!std.mem.eql(u8, first, other));
+    try testing.expect(std.mem.endsWith(u8, first, ".json"));
+}
+
+test "atomic metadata write creates a 0600 project and leaves no temp files" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/deep/project.json", .{dir_buffer[0..len]});
+    defer testing.allocator.free(path);
+    const payload = "{\"version\":1,\"name\":\"demo\",\"binary\":\"/bin/demo\"}";
+    try writeBytes(testing.allocator, io, path, payload);
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, testing.allocator, .limited(1024));
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings(payload, bytes);
+    var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path).?, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |entry| {
+        try testing.expect(std.mem.indexOf(u8, entry.name, ".tmp-") == null);
+        count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), count);
+}
+
+test "environment overrides isolate the project root and control socket" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const root = try std.fmt.allocPrint(testing.allocator, "{s}/re", .{dir_buffer[0..len]});
+    defer testing.allocator.free(root);
+    const socket_path = try std.fmt.allocPrint(testing.allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer testing.allocator.free(socket_path);
+    support.setEnv("NITRO_RE_CONFIG", root);
+    defer support.unsetEnv("NITRO_RE_CONFIG");
+    support.setEnv("NITRO_RE_SOCKET", socket_path);
+    defer support.unsetEnv("NITRO_RE_SOCKET");
+    const resolved_root = try configRoot(testing.allocator);
+    defer testing.allocator.free(resolved_root);
+    try testing.expectEqualStrings(root, resolved_root);
+    const projects_path = try projectsDir(testing.allocator);
+    defer testing.allocator.free(projects_path);
+    const expected_projects = try std.fmt.allocPrint(testing.allocator, "{s}/projects", .{root});
+    defer testing.allocator.free(expected_projects);
+    try testing.expectEqualStrings(expected_projects, projects_path);
+    const resolved_socket = try defaultSocketPath(testing.allocator);
+    defer testing.allocator.free(resolved_socket);
+    try testing.expectEqualStrings(socket_path, resolved_socket);
 }

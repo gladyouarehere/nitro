@@ -8,6 +8,7 @@ pub const projects = @import("projects.zig");
 pub const control = @import("control.zig");
 pub const ui = @import("ui.zig");
 pub const cli = @import("cli.zig");
+pub const fixture_tests = @import("fixture_tests.zig");
 
 test {
     _ = model;
@@ -16,4 +17,5 @@ test {
     _ = control;
     _ = ui;
     _ = cli;
+    _ = fixture_tests;
 }

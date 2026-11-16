@@ -67,6 +67,7 @@ readonly -a PKGS_CORE=(
   ttf-dejavu
 )
 readonly -a PKGS_DEV=(
+  binutils # nm/objdump/readelf/strip: reverse-engineering analysis + test fixtures
   glslang
   vulkan-validation-layers
   vulkan-tools
@@ -278,6 +279,7 @@ probe() { # label, command...
 }
 
 probe 'glslangValidator'  sh -c 'glslangValidator --version | head -1'
+probe 'binutils RE tools' sh -c 'nm --version | head -1; objdump --version | head -1; readelf --version | head -1'
 probe 'default font'      sh -c "test -r '$FONT_PATH' && echo '$FONT_PATH'"
 probe 'Vulkan loader'     sh -c 'ldconfig -p | grep -m1 "libvulkan.so.1"'
 probe 'vulkan ICD'        sh -c 'ls /usr/share/vulkan/icd.d/*.json 2>/dev/null | tr "\n" " "'

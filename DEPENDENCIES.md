@@ -43,6 +43,11 @@ Linux build, also installs them under `/usr/local/lib/nitro/`. The command
 The installation copies complete binaries and replaces them by rename, so an
 already-running editor can continue using its original executable.
 
+Reverse-engineering analysis (`nitro re`) uses GNU binutils (`nm`, `objdump`,
+`readelf`, `strip`) plus the system `ldconfig` cache. The Arch, Fedora and Debian
+installers package `binutils` and verify those tools, and the test suite also
+builds its C/C++ fixtures with Zig's bundled C/C++ compiler plus `strip`.
+
 Bare `nitro` and `nitro PATH` launches return immediately and run the editor
 in a new session, independent of the calling terminal. The launcher uses
 `setsid` from util-linux, preserves arguments and the caller's working directory,

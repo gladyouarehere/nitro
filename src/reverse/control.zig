@@ -154,6 +154,7 @@ pub fn request(
 const testing = std.testing;
 
 test "control socket round-trips a command after the main side replies" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -187,4 +188,134 @@ test "control socket round-trips a command after the main side replies" {
     try testing.expect(response != null);
     defer testing.allocator.free(response.?);
     try testing.expect(std.mem.indexOf(u8, response.?, "\"ok\":true") != null);
+}
+
+test "control socket is owner-only and its path is removed on destroy" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer testing.allocator.free(path);
+    var server = try Server.create(testing.allocator, io, path);
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    server.destroy();
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
+}
+
+test "a stale socket pathname is replaced and a fresh server becomes reachable" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer testing.allocator.free(path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "stale" });
+    var server = try Server.create(testing.allocator, io, path);
+    defer server.destroy();
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    try testing.expect(stat.kind == .unix_domain_socket);
+    // The stale regular file is gone and the new listener accepts a connection.
+    const address = try std.Io.net.UnixAddress.init(path);
+    const stream = try address.connect(io);
+    stream.close(io);
+}
+
+test "oversized commands are rejected before they reach a server" {
+    const io = testing.io;
+    const oversized = try testing.allocator.alloc(u8, max_command_bytes + 1);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, 'x');
+    try testing.expectError(error.CommandTooLarge, request(testing.allocator, io, "/tmp/does-not-matter.sock", oversized));
+}
+
+test "three sequential commands receive three replies in order" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer testing.allocator.free(path);
+    var server = try Server.create(testing.allocator, io, path);
+    defer server.destroy();
+
+    const Client = struct {
+        fn run(allocator: std.mem.Allocator, io_: std.Io, socket_path: []const u8, replies: *[3]?[]u8) void {
+            for (0..3) |i| {
+                var buf: [64]u8 = undefined;
+                const line = std.fmt.bufPrint(&buf, "{{\"cmd\":\"step\",\"n\":{d}}}", .{i}) catch return;
+                replies[i] = request(allocator, io_, socket_path, line) catch null;
+                if (replies[i] == null) return;
+            }
+        }
+    };
+    var replies: [3]?[]u8 = .{ null, null, null };
+    const thread = try std.Thread.spawn(.{}, Client.run, .{ testing.allocator, io, path, &replies });
+    var handled: usize = 0;
+    for (0..5000) |_| {
+        while (server.poll()) |command| {
+            const reply = try std.fmt.allocPrint(testing.allocator, "{{\"ok\":true,\"n\":{d}}}", .{handled});
+            server.reply(command.id, reply);
+            testing.allocator.free(command.line);
+            handled += 1;
+        }
+        if (handled == 3) break;
+        std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    thread.join();
+    try testing.expectEqual(@as(usize, 3), handled);
+    for (replies, 0..) |reply, i| {
+        defer if (reply) |bytes| testing.allocator.free(bytes);
+        try testing.expect(reply != null);
+        var buf: [64]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&buf, "{{\"ok\":true,\"n\":{d}}}", .{i});
+        try testing.expectEqualStrings(expected, reply.?);
+    }
+}
+
+test "two concurrent clients are serialized without losing a reply" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer testing.allocator.free(path);
+    var server = try Server.create(testing.allocator, io, path);
+    defer server.destroy();
+
+    const Client = struct {
+        fn run(allocator: std.mem.Allocator, io_: std.Io, socket_path: []const u8, reply: *?[]u8) void {
+            reply.* = request(allocator, io_, socket_path, "{\"cmd\":\"status\"}") catch null;
+        }
+    };
+    var first: ?[]u8 = null;
+    var second: ?[]u8 = null;
+    const one = try std.Thread.spawn(.{}, Client.run, .{ testing.allocator, io, path, &first });
+    const two = try std.Thread.spawn(.{}, Client.run, .{ testing.allocator, io, path, &second });
+    var handled: usize = 0;
+    for (0..5000) |_| {
+        while (server.poll()) |command| {
+            server.reply(command.id, try testing.allocator.dupe(u8, "{\"ok\":true}"));
+            testing.allocator.free(command.line);
+            handled += 1;
+        }
+        if (handled == 2) break;
+        std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    one.join();
+    two.join();
+    try testing.expectEqual(@as(usize, 2), handled);
+    defer if (first) |bytes| testing.allocator.free(bytes);
+    defer if (second) |bytes| testing.allocator.free(bytes);
+    try testing.expectEqualStrings("{\"ok\":true}", first.?);
+    try testing.expectEqualStrings("{\"ok\":true}", second.?);
 }

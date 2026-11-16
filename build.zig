@@ -109,6 +109,26 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_src_tests.step);
 
     if (builtin.os.tag == .linux) {
+        // Real C/C++ binaries with PIE, RELRO/NOW, stack protector, fortify,
+        // stripped and non-PIE variants. Built once by the test dependency;
+        // the test process receives the artifact directory in its environment.
+        const fixture_root = b.pathJoin(&.{
+            b.root.root_dir.path orelse ".",
+            ".zig-cache",
+            "re-fixtures",
+        });
+        const build_fixtures = b.addSystemCommand(&.{"bash"});
+        build_fixtures.addFileArg(b.path("tools/reverse/build-fixtures.sh"));
+        build_fixtures.addArg(b.graph.zig_exe);
+        build_fixtures.addArg(fixture_root);
+        build_fixtures.has_side_effects = true;
+        build_fixtures.stdio = .inherit;
+        run_src_tests.step.dependOn(&build_fixtures.step);
+        test_step.dependOn(&build_fixtures.step);
+        run_src_tests.setEnvironmentVariable("NITRO_RE_FIXTURES", fixture_root);
+    }
+
+    if (builtin.os.tag == .linux) {
         const test_install = b.addSystemCommand(&.{"bash"});
         test_install.addFileArg(b.path("tools/test-install-system.sh"));
         test_install.stdio = .inherit;

@@ -17,7 +17,7 @@ readonly -a PKGS_CORE=(
   vulkan-loader dejavu-sans-fonts dejavu-sans-mono-fonts
   poppler-utils file xdg-utils openssh-clients
 )
-readonly -a PKGS_DEV=(glslang vulkan-validation-layers vulkan-tools)
+readonly -a PKGS_DEV=(binutils glslang vulkan-validation-layers vulkan-tools)
 readonly -a PKGS_TOOLS=(
   clang clang-tools-extra make curl tar xz gzip
   # File provides select Fedora's default versioned Node/npm packages and
@@ -177,7 +177,8 @@ probe 'Vulkan loader' sh -c '/sbin/ldconfig -p | grep "libvulkan.so.1"'
 probe 'Vulkan ICD' vulkan_icds
 probe 'validation layer' test -r /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json
 probe 'glslangValidator' glslangValidator --version
-for tool in clang clangd clang-format node npm black ruff shellcheck go gopls cargo rustfmt rust-analyzer ctags pdfinfo pdftoppm file; do
+probe 'binutils RE tools' sh -c 'nm --version | head -1; objdump --version | head -1; readelf --version | head -1'
+for tool in clang clangd clang-format node npm black ruff shellcheck go gopls cargo rustfmt rust-analyzer ctags pdfinfo pdftoppm file nm objdump readelf strip; do
   probe "$tool" command -v "$tool"
 done
 

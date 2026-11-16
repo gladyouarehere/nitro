@@ -50,8 +50,10 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   framework.
 - Symbols come from binutils:
   - `nm -S -n -C --defined-only` for the analysed file;
-  - `objdump -d -C --no-show-raw-insn` function headers only when nm has no symbols
-    (stripped executable/object);
+  - `objdump -d -C --no-show-raw-insn` function headers when nm has no symbols
+    (stripped executable/object), plus direct `call` targets recovered as
+    `sub_<address>` entries (indirect calls and local jumps are not treated as
+    function entries);
   - `readelf -d` for NEEDED sonames and `ldconfig -p` to resolve them to paths, then
     `nm -D -S -n -C --defined-only` for each library's exported functions. The analysed
     binary is never executed (no `ldd`).
@@ -138,9 +140,9 @@ nitro re rename sub_401000 inspect_packet
 nitro re ctl '{"cmd":"status"}'
 ```
 
-All output is JSON (except the usage text), so an agent can pipe it directly. `projects`
-works without a running window; the rest require one and report
-`no running reverse-engineering window` otherwise.
+All command output is JSON on **stdout** (usage/help is the one text exception), so an
+agent can pipe it directly. `projects` works without a running window; the rest require
+one and report `no running reverse-engineering window` otherwise.
 
 Safe rename example for an agent:
 
@@ -157,7 +159,8 @@ saving/reloading the binary.
 ## Persistence
 
 - One JSON file per binary, keyed by SHA-256 of the absolute binary path:
-  `.../nitro/re/projects/<sha256>.json`.
+  `.../nitro/re/projects/<sha256>.json`. `NITRO_RE_CONFIG` overrides the `re`
+  root directory (used by the session tests to keep a temp registry).
 - Contents: version, display name, absolute binary path, rename overlay (`raw` → display).
   Symbol data is always re-derived on open; an executable changing on disk cannot be shown
   through a stale parse.
@@ -177,6 +180,9 @@ saving/reloading the binary.
 |`src/reverse/ui.zig`|Project menu, mouse+keyboard picker, symbol sidebar, assembly pane, jump keys, control dispatch|
 |`src/reverse/cli.zig`|`nitro re` window options, CLI wrappers, project listing|
 |`src/reverse/root.zig`|Test aggregator and public imports|
+|`src/reverse/test_support.zig`|Fixture discovery, bounded tool capture, env isolation|
+|`src/reverse/fixture_tests.zig`|Real-ELF protection/stripping/exports assertions|
+|`src/reverse/testdata/`|C/C++ fixture sources compiled by `tools/reverse/build-fixtures.sh`|
 
 Reused unchanged: `platform/sdl.zig` (plus a `logicalSize()` accessor), `gpu/root.zig`,
 `ui/batcher.zig`, `text/outline.zig`, `text/shape.zig`, `editor/picker.zig` (picker model,
@@ -193,7 +199,8 @@ promote these fixed regions to pane leaves once the interaction set is stable.
   can replace/augment the analysis worker behind the same model. Keep it out of the frame
   loop and keep the disassembly request targeted.
 - **No xrefs, strings, data symbols, sections, types, or call graph.** Only text/function
-  symbols are listed.
+  symbols are listed. Stripped recovery is a call-target heuristic: it can include PLT
+  stubs or miss leaf functions, and it is not a full function-boundary analysis.
 - **No relocations/base address adjustment.** libc symbols show their link-time addresses;
   ASLR slide is not applied to labels.
 - **Stripped library fallback is limited.** `nm -D` is the library path; a library with no
@@ -210,16 +217,48 @@ promote these fixed regions to pane leaves once the interaction set is stable.
 - **No automatic reopen of the last project.** The menu is the default page; this is a
   deliberate prototype choice, not session restoration.
 
+## Test fixtures and protection coverage
+
+`zig build test` builds real C/C++ fixture binaries before running the suite:
+
+```sh
+tools/reverse/build-fixtures.sh "$(command -v zig)" .zig-cache/re-fixtures
+```
+
+The source is in `src/reverse/testdata/`. The generated set includes:
+
+- `demo_debug`: PIE, `-fstack-protector-all`, `-D_FORTIFY_SOURCE=2`,
+  `-fcf-protection=full`, RELRO + BIND_NOW, NX stack, C constructors, local/static
+  functions, hidden and exported symbols, function-pointer dispatch and `libm`.
+- `demo_stripped`: the same program with no `.symtab`, exercising call-target
+  `sub_` recovery.
+- `demo_partial`: symbols retained, debug info stripped.
+- `demo_nopie`: non-PIE `EXEC` with absolute addresses.
+- `libfixture.so` / `libfixture_stripped.so`: shared library with exported and
+  hidden symbols; the stripped copy must expose only dynamic exports.
+- `demo_linked`: linked against `libfixture.so` via `$ORIGIN`; exercises sibling
+  library resolution instead of relying on `ldconfig`.
+- `demo_cpp` / `demo_cpp_stripped`: namespaces, virtual methods, overloads and
+  template instantiations, with and without `.symtab`.
+
+The tests assert the protection properties with `readelf`/`objdump`, verify the
+constructor marker file is **not** created during analysis (proving the target is
+not executed), parse the unstripped/stripped/C++/non-PIE/shared/linked variants,
+exercise targeted disassembly bounds and determinism, and analyse the real
+`/usr/bin/ls` stripped executable as a system-binary check. Session-level tests
+drive real fixture analysis, live `open`/`status`/`symbols`/`libraries`/`goto`/
+`rename` control JSON, persisted rename metadata, jump history and picker state.
+
 ## Verification performed
 
 ```sh
-# unit tests: 713 pass, 31 environment/platform skips
+# unit tests: 757 pass, 31 environment/platform skips
 zig build test -Dsystem-install=false --summary all
 
 # real optimized/debug Vulkan window, with the documented Hyprland smoke rule
 ./zig-out/bin/nitro re --project ./zig-out/bin/nitro \
   --frames 180 --capture /tmp/re-final.png --capture-frame 150 --window 1280x800
-# exit 0, capture 2560x1600, 17,970 app symbols, 3 linked libraries,
+# exit 0, capture 2560x1600, ~18k app symbols, 3 linked libraries,
 # persisted rename agent_main visible after restart
 
 # live agent path while the window is running

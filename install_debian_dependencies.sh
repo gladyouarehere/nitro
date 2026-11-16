@@ -15,7 +15,7 @@ readonly -a PKGS_CORE=(
   libsystemd-dev liburing-dev libglvnd-dev
   libvulkan1 fonts-dejavu-core poppler-utils file xdg-utils openssh-client
 )
-readonly -a PKGS_DEV=(glslang-tools vulkan-validationlayers vulkan-tools)
+readonly -a PKGS_DEV=(binutils glslang-tools vulkan-validationlayers vulkan-tools)
 readonly -a PKGS_TOOLS=(
   clang clangd clang-format make curl tar xz-utils gzip python3
   nodejs npm black shellcheck
@@ -169,7 +169,8 @@ probe 'Vulkan loader' sh -c '/sbin/ldconfig -p | grep "libvulkan.so.1"'
 probe 'Vulkan ICD' vulkan_icds
 probe 'validation layer' test -r /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json
 probe 'glslangValidator' glslangValidator --version
-for tool in clang clangd clang-format node npm black shellcheck go gopls cargo rustfmt rust-analyzer ctags pdfinfo pdftoppm file; do
+probe 'binutils RE tools' sh -c 'nm --version | head -1; objdump --version | head -1; readelf --version | head -1'
+for tool in clang clangd clang-format node npm black shellcheck go gopls cargo rustfmt rust-analyzer ctags pdfinfo pdftoppm file nm objdump readelf strip; do
   probe "$tool" command -v "$tool"
 done
 

@@ -6,8 +6,10 @@
   or library with binutils on a worker, lists application functions with a pinned
   collapsible linked-libraries group, shows targeted disassembly, keeps C-o/C-u/M-o/M-u
   jump history, and accepts live JSON-lines agent commands (open/status/symbols/goto/rename)
-  over a 0600 Unix socket. 713/744 tests pass (31 skips); real Vulkan captures confirm menu,
-  symbol list, assembly, persisted rename, and lazy libc disassembly. Branch
+  over a 0600 Unix socket. 757/788 tests pass (31 skips), including real C/C++ fixtures
+  with PIE/RELRO/NOW/NX/stack-protector/fortify, stripped C and C++, non-PIE,
+  a shared library and a `$ORIGIN`-linked executable; real Vulkan captures confirm
+  menu, symbol list, assembly, persisted rename, and lazy libc disassembly. Branch
   `feature/reverse-engineering`; details in `REVERSE_ENGINEERING.md`.
 - **Empty lines indent into their block (2026-10-31).** `o`/`O`/Enter on a blank C/C++
   line continues the innermost enclosing block's first code line instead of the outer
@@ -600,6 +602,38 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — Reverse-engineering test suite and stripped recovery
+
+- Phase: prototype hardening — no roadmap checkbox
+- Did: added 44 tests covering the RE model, parsers, project registry, control
+  socket, worker, UI command/state paths, CLI parser, and end-to-end real
+  binaries. Added C/C++ fixture sources and `tools/reverse/build-fixtures.sh`
+  producing PIE/RELRO/NOW/NX/stack-protector/fortify, stripped, partially
+  stripped, non-PIE, C++ (unstripped/stripped), shared-library and
+  `$ORIGIN`-linked variants. Added direct-call `sub_<address>` recovery for
+  stripped ELF files, sibling `.so` resolution when ldconfig does not know a
+  private library, and a test-only `NITRO_RE_CONFIG` registry override.
+  Refactored the CLI into a pure `parseArgs` + dispatch so every command form
+  is tested. Added an isolation test proving analysis never executes the
+  target's constructor, plus a `/usr/bin/ls` system-binary test.
+- Changed/deleted: added `src/reverse/{test_support,fixture_tests}.zig`,
+  `src/reverse/testdata/{demo.c,demo_cpp.cpp,demo_linked.c,libfixture.c}`,
+  `tools/reverse/build-fixtures.sh`; extended `src/reverse/{model,analysis,projects,control,ui,cli}.zig`,
+  `build.zig` (fixture build + `NITRO_RE_FIXTURES`), `src/tests.zig`/`root.zig`,
+  install scripts (binutils), `AGENTS.md`, `REVERSE_ENGINEERING.md`, this log.
+- Verified: `zig build test -Dsystem-install=false --summary all` — 757 pass,
+  31 environment/platform skips (788 total). `zig build -Dsystem-install=false
+  -Doptimize=Debug` succeeds. The suite builds the fixtures, asserts ELF
+  protection/segment/dynamic properties, proves no `.symtab` on stripped
+  variants, disassembles C/C++ fixtures in-range, resolves the sibling
+  `libfixture.so`, checks the constructor marker is absent, and exercises live
+  open/rename/goto/history through the real Session and control JSON handlers.
+- Notes/deviations: fixture binaries live under ignored `.zig-cache/re-fixtures`
+  and are rebuilt by the build dependency; non-Linux test runs skip them. The
+  stripped recovery is deliberately a direct-call heuristic, not full function
+  boundary analysis. `/usr/bin/ls` is used as a real stripped system binary but
+  skipped if absent.
 
 ## 2026-11-16 — Reverse-engineering prototype
 

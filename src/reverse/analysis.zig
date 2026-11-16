@@ -250,6 +250,8 @@ fn runTool(
 }
 
 fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !AnalysisResult {
+    const file_stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    if (file_stat.kind != .file) return error.NotAFile;
     var app_symbols: []model.Symbol = &.{};
     var libraries: []model.Library = &.{};
     errdefer {
@@ -270,25 +272,38 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
     defer allocator.free(nm_symbols);
 
     // A normal binary's nm table is authoritative and much cheaper than
-    // asking objdump for every instruction header. Only fall back to objdump
-    // labels when nm returns nothing (stripped executable/object).
-    var headers: []model.FunctionHeader = &.{};
-    if (nm_symbols.len == 0) {
+    // asking objdump for every instruction header. Stripped files fall back
+    // to dynamic exports, objdump labels and direct-branch discovery.
+    if (nm_symbols.len != 0) {
+        app_symbols = try model.joinSymbols(allocator, nm_symbols, &.{});
+    } else {
+        const nm_d_argv = [_][]const u8{ "nm", "-D", "-S", "-n", "-C", "--defined-only", path };
+        var dynamic: []model.Symbol = &.{};
+        if (runTool(allocator, io, &nm_d_argv, max_nm_bytes)) |nm_d| {
+            defer nm_d.deinit(allocator);
+            if (nm_d.success and nm_d.stdout.len != 0)
+                dynamic = model.parseNmLimit(allocator, nm_d.stdout, model.max_symbols) catch &.{};
+        } else |_| {}
+        defer allocator.free(dynamic);
+
         const objdump_argv = [_][]const u8{ "objdump", "-d", "-C", "--no-show-raw-insn", path };
         if (runTool(allocator, io, &objdump_argv, max_objdump_bytes)) |objdump| {
             defer objdump.deinit(allocator);
-            if (objdump.success) headers = try model.parseObjdumpHeaders(allocator, objdump.stdout);
+            if (objdump.success) {
+                const headers = try model.parseObjdumpHeaders(allocator, objdump.stdout);
+                defer {
+                    for (headers) |header| allocator.free(header.name);
+                    allocator.free(headers);
+                }
+                app_symbols = try model.discoverStrippedFunctions(allocator, objdump.stdout, dynamic, headers);
+            }
         } else |err| switch (err) {
-            error.FileNotFound => {},
-            error.StreamTooLong => {},
+            error.FileNotFound, error.StreamTooLong => {},
             else => return err,
         }
+        if (app_symbols.len == 0)
+            app_symbols = try model.joinSymbols(allocator, dynamic, &.{});
     }
-    defer {
-        for (headers) |header| allocator.free(header.name);
-        allocator.free(headers);
-    }
-    app_symbols = try model.joinSymbols(allocator, nm_symbols, headers);
 
     // NEEDED sonames plus the ldconfig cache, not `ldd`: analysing a
     // potentially hostile binary must never execute its loader.
@@ -332,6 +347,21 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
                 resolved = candidate.path;
                 break;
             }
+        }
+        // Private/relocated libraries are not in ldconfig: look beside the
+        // analysed binary before giving up. $ORIGIN-relative fixtures and
+        // portable app bundles resolve here.
+        var sibling_path: ?[]u8 = null;
+        defer if (sibling_path) |owned| allocator.free(owned);
+        if (resolved == null) {
+            const directory = std.fs.path.dirname(path) orelse ".";
+            const candidate_path = try std.fs.path.join(allocator, &.{ directory, lib.name });
+            if (std.Io.Dir.cwd().statFile(io, candidate_path, .{})) |stat| {
+                if (stat.kind == .file) {
+                    sibling_path = candidate_path;
+                    resolved = sibling_path.?;
+                } else allocator.free(candidate_path);
+            } else |_| allocator.free(candidate_path);
         }
         const library_path = resolved orelse lib.name;
         var symbols: []model.Symbol = &.{};
@@ -425,4 +455,329 @@ test "worker analysis and targeted disassembly are safe to drive headless" {
     }
     if (got_analysis) return error.DisassemblyTimedOut;
     return error.AnalysisTimedOut;
+}
+
+const support = @import("test_support.zig");
+
+fn waitAnalysis(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    worker: *Worker,
+    generation: u64,
+    path: []const u8,
+    timeout_ms: usize,
+) !AnalysisResult {
+    try worker.analyze(generation, path);
+    for (0..timeout_ms) |_| {
+        while (worker.poll()) |event| switch (event) {
+            .analysis => |value| {
+                if (value.generation != generation) {
+                    var stale = value;
+                    stale.deinit(allocator);
+                    continue;
+                }
+                return value;
+            },
+            .disassembly => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
+        };
+        std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    return error.AnalysisTimedOut;
+}
+
+fn waitDisassembly(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    worker: *Worker,
+    token: u64,
+    timeout_ms: usize,
+) !DisassemblyResult {
+    for (0..timeout_ms) |_| {
+        while (worker.poll()) |event| switch (event) {
+            .disassembly => |value| {
+                if (value.token != token) {
+                    var stale = value;
+                    stale.deinit(allocator);
+                    continue;
+                }
+                return value;
+            },
+            .analysis => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
+        };
+        std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    return error.DisassemblyTimedOut;
+}
+
+fn findTestSymbol(symbols: []const model.Symbol, name: []const u8) ?*const model.Symbol {
+    for (symbols) |*symbol| if (std.mem.eql(u8, symbol.display_name, name) or std.mem.eql(u8, symbol.raw_name, name)) return symbol;
+    return null;
+}
+
+fn expectContainsName(symbols: []const model.Symbol, needle: []const u8) !void {
+    for (symbols) |symbol| {
+        if (std.mem.indexOf(u8, symbol.display_name, needle) != null) return;
+    }
+    std.debug.print("missing symbol containing: {s}\n", .{needle});
+    return error.MissingFixtureSymbol;
+}
+
+test "unstripped fixture exposes C functions, stack-protected helpers and libraries" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(path);
+    var result = try analyzePath(allocator, io, path);
+    defer result.deinit(allocator);
+    try testing.expectEqual(@as(?[]u8, null), result.err);
+    try testing.expect(result.app_symbols.len >= 10);
+    try testing.expect(findTestSymbol(result.app_symbols, "main") != null);
+    try testing.expect(findTestSymbol(result.app_symbols, "packet_parse") != null);
+    try testing.expect(findTestSymbol(result.app_symbols, "crc32_update") != null);
+    try testing.expect(findTestSymbol(result.app_symbols, "hidden_api") != null);
+    const packet = findTestSymbol(result.app_symbols, "packet_parse").?;
+    try testing.expect(packet.size > 16);
+    var previous: u64 = 0;
+    for (result.app_symbols) |symbol| {
+        try testing.expect(symbol.address >= previous);
+        previous = symbol.address;
+    }
+    var saw_libc = false;
+    var saw_libm = false;
+    for (result.libraries) |library| {
+        if (std.mem.eql(u8, library.name, "libc")) saw_libc = true;
+        if (std.mem.eql(u8, library.name, "libm")) saw_libm = true;
+        try testing.expect(library.path.len != 0);
+    }
+    try testing.expect(saw_libc);
+    try testing.expect(saw_libm);
+}
+
+test "stripped fixture recovers sub_ functions from direct calls" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_stripped");
+    defer allocator.free(path);
+    var result = try analyzePath(allocator, io, path);
+    defer result.deinit(allocator);
+    try testing.expectEqual(@as(?[]u8, null), result.err);
+    try testing.expect(result.app_symbols.len >= 8);
+    // The static symbol table is gone; names must be synthetic.
+    try testing.expect(findTestSymbol(result.app_symbols, "packet_parse") == null);
+    var synthetic: usize = 0;
+    for (result.app_symbols) |symbol| {
+        if (std.mem.startsWith(u8, symbol.raw_name, "sub_")) synthetic += 1;
+        try testing.expect(symbol.size > 0);
+    }
+    try testing.expect(synthetic >= 5);
+    const nm = try support.runTool(allocator, io, &.{ "nm", "-S", "--defined-only", path }, 1024 * 1024);
+    defer nm.deinit(allocator);
+    try testing.expect(!nm.success or std.mem.indexOf(u8, nm.stdout, "packet_parse") == null);
+}
+
+test "C++ fixture keeps namespaces, overloads and template instantiations" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_cpp");
+    defer allocator.free(path);
+    var result = try analyzePath(allocator, io, path);
+    defer result.deinit(allocator);
+    try testing.expectEqual(@as(?[]u8, null), result.err);
+    try expectContainsName(result.app_symbols, "wire::BinaryParser::parse");
+    try expectContainsName(result.app_symbols, "wire::clamp_add<int>");
+    try expectContainsName(result.app_symbols, "wire::overloaded(int)");
+    try expectContainsName(result.app_symbols, "wire::overloaded(double)");
+    try testing.expect(findTestSymbol(result.app_symbols, "cpp_entry") != null);
+}
+
+test "stripped C++ falls back to a large synthetic function list" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_cpp_stripped");
+    defer allocator.free(path);
+    var result = try analyzePath(allocator, io, path);
+    defer result.deinit(allocator);
+    try testing.expectEqual(@as(?[]u8, null), result.err);
+    try testing.expect(result.app_symbols.len > 100);
+    var synthetic: usize = 0;
+    for (result.app_symbols) |symbol| {
+        if (std.mem.startsWith(u8, symbol.raw_name, "sub_")) synthetic += 1;
+    }
+    try testing.expect(synthetic > 100);
+}
+
+test "partially stripped and non-PIE fixtures analyse without symbol loss" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const partial = try support.requireFixture(allocator, "demo_partial");
+    defer allocator.free(partial);
+    var partial_result = try analyzePath(allocator, io, partial);
+    defer partial_result.deinit(allocator);
+    try testing.expect(findTestSymbol(partial_result.app_symbols, "packet_parse") != null);
+
+    const nopie = try support.requireFixture(allocator, "demo_nopie");
+    defer allocator.free(nopie);
+    var nopie_result = try analyzePath(allocator, io, nopie);
+    defer nopie_result.deinit(allocator);
+    try testing.expect(nopie_result.app_symbols.len >= 8);
+    for (nopie_result.app_symbols) |symbol| {
+        if (std.mem.startsWith(u8, symbol.raw_name, "sub_"))
+            try testing.expect(symbol.address >= 0x100000);
+    }
+}
+
+test "stripped shared library exposes only dynamic exports" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "libfixture_stripped.so");
+    defer allocator.free(path);
+    var result = try analyzePath(allocator, io, path);
+    defer result.deinit(allocator);
+    try testing.expect(findTestSymbol(result.app_symbols, "lib_add") != null);
+    try testing.expect(findTestSymbol(result.app_symbols, "lib_transform") != null);
+    try testing.expect(findTestSymbol(result.app_symbols, "lib_internal") == null);
+}
+
+test "linked executable resolves a sibling .so and disassembles its export" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_linked");
+    defer allocator.free(path);
+    var result = try analyzePath(allocator, io, path);
+    defer result.deinit(allocator);
+    var fixture_library: ?*const model.Library = null;
+    for (result.libraries) |*library| {
+        if (std.mem.eql(u8, library.name, "libfixture")) fixture_library = library;
+    }
+    try testing.expect(fixture_library != null);
+    try testing.expect(std.mem.endsWith(u8, fixture_library.?.path, "libfixture.so"));
+    const target = findTestSymbol(fixture_library.?.symbols, "lib_add") orelse
+        return error.MissingFixtureSymbol;
+    const lines = try disassemblePath(allocator, io, fixture_library.?.path, target.address, target.size);
+    defer {
+        for (lines) |line| allocator.free(line.text);
+        allocator.free(lines);
+    }
+    try testing.expect(lines.len != 0);
+    try testing.expect(lines[0].address >= target.address);
+    try testing.expect(lines[0].address < target.address + target.size);
+}
+
+test "targeted disassembly is deterministic and stays within the symbol extent" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(path);
+    var result = try analyzePath(allocator, io, path);
+    defer result.deinit(allocator);
+    const target = findTestSymbol(result.app_symbols, "packet_parse") orelse return error.MissingFixtureSymbol;
+    const first = try disassemblePath(allocator, io, path, target.address, target.size);
+    defer {
+        for (first) |line| allocator.free(line.text);
+        allocator.free(first);
+    }
+    const second = try disassemblePath(allocator, io, path, target.address, target.size);
+    defer {
+        for (second) |line| allocator.free(line.text);
+        allocator.free(second);
+    }
+    try testing.expectEqual(first.len, second.len);
+    for (first, second) |a, b| {
+        try testing.expectEqual(a.address, b.address);
+        try testing.expectEqualStrings(a.text, b.text);
+        try testing.expect(a.address >= target.address);
+        try testing.expect(a.address < target.address + target.size);
+    }
+    try testing.expect(first.len > 4);
+}
+
+test "analysis never executes the target constructor" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(path);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const marker = try std.fmt.allocPrint(allocator, "{s}/marker", .{dir_buffer[0..len]});
+    defer allocator.free(marker);
+    std.Io.Dir.cwd().deleteFile(io, marker) catch {};
+    support.setEnv("NITRO_RE_EXEC_MARKER", marker);
+    defer support.unsetEnv("NITRO_RE_EXEC_MARKER");
+    var result = try analyzePath(allocator, io, path);
+    result.deinit(allocator);
+    try testing.expectError(error.FileNotFound, support.statPath(io, marker));
+}
+
+test "worker reports missing files and persists metadata requests" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var worker = try Worker.create(allocator, io);
+    defer worker.destroy();
+    var missing = try waitAnalysis(allocator, io, worker, 77, "/definitely/not/a/binary", 5000);
+    defer missing.deinit(allocator);
+    try testing.expect(missing.err != null);
+    try testing.expect(std.mem.indexOf(u8, missing.err.?, "FileNotFound") != null);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const path = try std.fmt.allocPrint(allocator, "{s}/project.json", .{dir_buffer[0..len]});
+    defer allocator.free(path);
+    try worker.save(path, "{\"version\":1}");
+    try support.waitForPath(io, path, 5000);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64));
+    defer allocator.free(bytes);
+    try testing.expectEqualStrings("{\"version\":1}", bytes);
+}
+
+test "real system /usr/bin/ls is analysed without symbols" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const stat = support.statPath(io, "/usr/bin/ls") catch return error.SkipZigTest;
+    if (stat.kind != .file) return error.SkipZigTest;
+    var result = try analyzePath(allocator, io, "/usr/bin/ls");
+    defer result.deinit(allocator);
+    try testing.expectEqual(@as(?[]u8, null), result.err);
+    try testing.expect(result.app_symbols.len > 10);
+    try testing.expect(result.libraries.len > 0);
+}
+
+test "worker routes analysis and targeted disassembly with independent tokens" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(path);
+    var worker = try Worker.create(allocator, io);
+    defer worker.destroy();
+    var analysis_result = try waitAnalysis(allocator, io, worker, 42, path, 15_000);
+    defer analysis_result.deinit(allocator);
+    const target = findTestSymbol(analysis_result.app_symbols, "packet_parse") orelse return error.MissingFixtureSymbol;
+    try worker.disassemble(7, path, target.display_name, target.address, target.size, null);
+    var disassembly_result = try waitDisassembly(allocator, io, worker, 7, 15_000);
+    defer disassembly_result.deinit(allocator);
+    try testing.expectEqual(@as(u64, 42), analysis_result.generation);
+    try testing.expectEqual(@as(u64, 7), disassembly_result.token);
+    try testing.expectEqualStrings("packet_parse", disassembly_result.label);
+    try testing.expect(disassembly_result.lines.len > 4);
 }
