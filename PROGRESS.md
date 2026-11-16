@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE C/assembly linkage follows selection, not hover (2026-11-16).** Clicking a
+  decompiler line tints every assembly instruction at that line's addresses and the
+  tint survives pointer motion; clicking an assembly instruction marks all asm lines
+  of its decompiled C line and highlights that C line. Hovering no longer links
+  anything, and with no decompiled C the assembly pane has no linkage at all.
+  `zig build test --summary all` is green (23/23 steps, 821 pass, 2 skips).
 - **RE jump history restores the decompiler line (2026-11-16).** Leaving a function
   records the clicked C line and token on its jump entry; `C-o`/`C-u` returns to that
   line highlighted, with `x`/`d` still targeting the same token. `zig build test

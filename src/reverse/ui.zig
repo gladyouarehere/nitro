@@ -245,13 +245,14 @@ const Session = struct {
     decompiling: bool = false,
     decomp_error: ?[]u8 = null,
     decomp_scroll: usize = 0,
-    decomp_hover_line: ?usize = null,
     decomp_cursor_line: ?usize = null,
     decomp_selected: ?SelectedToken = null,
     /// Line/token a history jump should restore once its decompilation lands.
     pending_decomp_line: ?usize = null,
     pending_decomp_annotation: ?usize = null,
-    hover_asm_addresses: std.ArrayList(u64) = .empty,
+    /// Instructions behind the selected C line, tinted on both sides so the
+    /// mapping survives pointer motion.
+    linked_asm_addresses: std.ArrayList(u64) = .empty,
     /// Cross references to the last queried identifier, and the file they
     /// were found in (needed to turn an instruction address back into a
     /// function).
@@ -309,7 +310,7 @@ const Session = struct {
         projects.freeEntries(self.allocator, self.entries);
         self.rows.deinit(self.allocator);
         self.filter.deinit(self.allocator);
-        self.hover_asm_addresses.deinit(self.allocator);
+        self.linked_asm_addresses.deinit(self.allocator);
         self.freeXrefs();
         if (self.decomp_error) |message| self.allocator.free(message);
         if (self.renaming) |*rename| rename.deinit(self.allocator);
@@ -381,12 +382,11 @@ const Session = struct {
         if (self.decomp_error) |message| self.allocator.free(message);
         self.decomp_error = null;
         self.decomp_scroll = 0;
-        self.decomp_hover_line = null;
         self.decomp_cursor_line = null;
         self.decomp_selected = null;
         self.pending_decomp_line = null;
         self.pending_decomp_annotation = null;
-        self.hover_asm_addresses.clearRetainingCapacity();
+        self.linked_asm_addresses.clearRetainingCapacity();
         self.freeXrefs();
         self.xref_token +%= 1;
         self.xref_library = null;
@@ -594,8 +594,7 @@ const Session = struct {
                     self.decomp_cursor_line = null;
                     self.decomp_selected = null;
                     self.applyPendingDecompPosition();
-                    self.decomp_hover_line = null;
-                    self.hover_asm_addresses.clearRetainingCapacity();
+                    self.refreshLinkedAsmAddresses();
                     self.setStatusFmt(false, "{s} decompiled", .{result.label});
                 }
                 result.deinit(self.allocator);
@@ -823,12 +822,11 @@ const Session = struct {
         if (self.decomp_error) |message| self.allocator.free(message);
         self.decomp_error = null;
         self.decomp_scroll = 0;
-        self.decomp_hover_line = null;
         self.decomp_cursor_line = null;
         self.decomp_selected = null;
         self.pending_decomp_line = null;
         self.pending_decomp_annotation = null;
-        self.hover_asm_addresses.clearRetainingCapacity();
+        self.linked_asm_addresses.clearRetainingCapacity();
         self.asm_focus_address = null;
         self.xref_token +%= 1;
         self.disasm_token +%= 1;
@@ -1004,6 +1002,7 @@ const Session = struct {
         if (line >= decompilation.lineCount()) return;
         self.decomp_cursor_line = line;
         self.decomp_scroll = line -| 2;
+        self.refreshLinkedAsmAddresses();
         if (annotation) |index| {
             if (index < decompilation.annotations.len)
                 self.decomp_selected = .{ .line = line, .annotation = index };
@@ -1444,8 +1443,7 @@ const Session = struct {
                         self.focus = .assembly;
                         self.decomp_selected = null;
                         self.decomp_cursor_line = null;
-                        self.decomp_hover_line = null;
-                        self.hover_asm_addresses.clearRetainingCapacity();
+                        self.linked_asm_addresses.clearRetainingCapacity();
                     } else if (self.filter.items.len != 0) {
                         self.clearFilter();
                     } else {
@@ -1502,7 +1500,6 @@ const Session = struct {
             .cursor_home => if (self.mode == .project) {
                 if (self.pointerOverDecompPane(pane_width, pane_height)) {
                     self.decomp_scroll = 0;
-                    self.refreshDecompHover(pane_width, pane_height);
                 } else self.asm_scroll = 0;
             },
             .cursor_end => if (self.mode == .project) {
@@ -1511,13 +1508,11 @@ const Session = struct {
                         if (project.decompilation) |*decompilation|
                             self.decomp_scroll = decompilation.lineCount();
                     }
-                    self.refreshDecompHover(pane_width, pane_height);
                 } else if (self.project) |*project| self.asm_scroll = project.assembly.len;
             },
             .scroll_half_page_up => {
                 if (self.mode == .project and self.pointerOverDecompPane(pane_width, pane_height)) {
                     self.decomp_scroll -|= 8;
-                    self.refreshDecompHover(pane_width, pane_height);
                 } else self.asm_scroll -|= 8;
             },
             .scroll_half_page_down => {
@@ -1526,7 +1521,6 @@ const Session = struct {
                         if (project.decompilation) |*decompilation|
                             self.decomp_scroll = @min(self.decomp_scroll + 8, decompilation.lineCount());
                     }
-                    self.refreshDecompHover(pane_width, pane_height);
                 } else if (self.project) |*project| {
                     self.asm_scroll = @min(self.asm_scroll + 8, project.assembly.len);
                 }
@@ -1639,7 +1633,6 @@ const Session = struct {
                         self.hover.over_sidebar = px < self.layout.sidebarWidth(width, height, self.options.font_px);
                         const pinned = self.pinnedLibrariesRect(width, height);
                         self.hover.pinned_libraries = !self.libraries_open and px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h;
-                        self.refreshDecompHover(width, height);
                     },
                 }
             },
@@ -1690,13 +1683,11 @@ const Session = struct {
                                     if (project.decompilation) |*decomp| {
                                         if (decompLineAt(split, self.options.font_px, self.decomp_scroll, decomp.lineCount(), px, py)) |line| {
                                             self.decomp_cursor_line = line;
-                                            // Force the address list to recompute for this line.
-                                            self.decomp_hover_line = null;
                                             self.decomp_selected = if (self.decompTokenAt(split, line, px)) |annotation|
                                                 SelectedToken{ .line = line, .annotation = annotation }
                                             else
                                                 null;
-                                            self.refreshDecompHover(width, height);
+                                            self.refreshLinkedAsmAddresses();
                                             self.revealAssemblyForDecompLine(width, height);
                                         }
                                     }
@@ -1767,7 +1758,6 @@ const Session = struct {
                             } else {
                                 self.decomp_scroll = @min(self.decomp_scroll + @as(usize, @intCast(whole)), max_scroll);
                             }
-                            self.refreshDecompHover(width, height);
                         } else {
                             const visible = asmVisibleRows(self.options.font_px, split);
                             const count = if (self.project) |*project| project.assembly.len else 0;
@@ -1790,31 +1780,14 @@ const Session = struct {
         return pointerInDecomp(self.layout.contentSplit(self.options.font_px, width, height), self.pointer[0], self.pointer[1]);
     }
 
-    fn refreshDecompHover(self: *Session, width: f32, height: f32) void {
-        const split = self.layout.contentSplit(self.options.font_px, width, height);
-        const project = if (self.project) |*value| value else {
-            self.decomp_hover_line = null;
-            self.hover_asm_addresses.clearRetainingCapacity();
-            return;
-        };
-        const decompilation = if (project.decompilation) |*value| value else {
-            self.decomp_hover_line = null;
-            self.hover_asm_addresses.clearRetainingCapacity();
-            return;
-        };
-        const line = decompLineAt(
-            split,
-            self.options.font_px,
-            self.decomp_scroll,
-            decompilation.lineCount(),
-            self.pointer[0],
-            self.pointer[1],
-        );
-        if (line == self.decomp_hover_line and self.hover_asm_addresses.items.len != 0) return;
-        self.decomp_hover_line = line;
-        self.hover_asm_addresses.clearRetainingCapacity();
-        if (line) |index|
-            decompilation.appendLineAddresses(self.allocator, index, &self.hover_asm_addresses) catch {};
+    /// Instructions behind the selected C line, shared by both panes so the
+    /// tint persists while the pointer moves. No decompilation, no linkage.
+    fn refreshLinkedAsmAddresses(self: *Session) void {
+        self.linked_asm_addresses.clearRetainingCapacity();
+        const project = self.project orelse return;
+        const decompilation = project.decompilation orelse return;
+        const line = self.decomp_cursor_line orelse return;
+        decompilation.appendLineAddresses(self.allocator, line, &self.linked_asm_addresses) catch {};
     }
 
     /// Clicking a C line brings its first instruction into view; the tint is
@@ -1843,6 +1816,7 @@ const Session = struct {
         const line = decompilation.lineForAddress(project.assembly[index].address) orelse return;
         self.decomp_cursor_line = line;
         self.decomp_selected = null;
+        self.refreshLinkedAsmAddresses();
         const visible = decompVisibleRows(self.options.font_px, split);
         if (line < self.decomp_scroll or line >= self.decomp_scroll + visible)
             self.decomp_scroll = line -| 2;
@@ -2947,9 +2921,9 @@ fn drawAssemblyPane(
     for (project.assembly[session.asm_scroll..asm_end], session.asm_scroll..) |line, index| {
         const y = asm_top + line_h * @as(f32, @floatFromInt(index - session.asm_scroll));
         const in_function = session.asm_end != 0 and line.address >= project.assembly_address and line.address < session.asm_end;
-        // Softly tint the instructions the hovered C line came from. It stays
+        // Softly tint the instructions behind the selected C line. It stays
         // quieter than selection so the user can still read operands.
-        const linked = std.mem.indexOfScalar(u64, session.hover_asm_addresses.items, line.address) != null;
+        const linked = std.mem.indexOfScalar(u64, session.linked_asm_addresses.items, line.address) != null;
         if (linked)
             batcher.quad(.{ .x = content_x, .y = y, .w = split.asm_w, .h = line_h }, linked_asm_color);
         // Thicker than the header rule: these are the selected function's
@@ -3020,10 +2994,9 @@ fn drawDecompilerPane(
     batcher.pushScissor(.{ .x = split.decomp_x + 2, .y = rows_top, .w = @max(0, split.decomp_w - 4), .h = @max(0, split.decomp_y + split.decomp_h - rows_top) });
     for (session.decomp_scroll..end) |line_index| {
         const y = rows_top + line_h * @as(f32, @floatFromInt(line_index - session.decomp_scroll));
-        const hovered = session.decomp_hover_line == line_index;
         const cursor = session.decomp_cursor_line == line_index;
-        if (hovered or cursor)
-            batcher.quad(.{ .x = split.decomp_x + 2, .y = y, .w = @max(0, split.decomp_w - 4), .h = line_h }, if (cursor) selected_color else hover_color);
+        if (cursor)
+            batcher.quad(.{ .x = split.decomp_x + 2, .y = y, .w = @max(0, split.decomp_w - 4), .h = line_h }, selected_color);
         try drawDecompLine(arena, batcher, font, project, decompilation, line_index, split.decomp_x + 12, y + baselineOffset(session.options.font_px), split.decomp_w - 24);
     }
     batcher.popScissor();
@@ -3675,7 +3648,7 @@ test "session opens a real fixture and applies live control commands" {
     try testing.expect(!bad_r.value.object.get("ok").?.bool);
 }
 
-test "decompiler hover links assembly and renames apply from the C pane" {
+test "decompiler selection links assembly and renames apply from the C pane" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = testing.allocator;
     const io = testing.io;
@@ -3715,11 +3688,13 @@ test "decompiler hover links assembly and renames apply from the C pane" {
 
     const split = session.layout.contentSplit(16, 1280, 800);
     try testing.expectEqual(DecompPlacement.right, split.placement);
-    const rows_top = split.decomp_y + asmRowsTop(16);
-    session.pointer = .{ split.decomp_x + 20, rows_top + asmLineHeight(16) * 3 + 2 };
-    session.refreshDecompHover(1280, 800);
-    try testing.expectEqual(@as(?usize, 3), session.decomp_hover_line);
-    try testing.expect(std.mem.indexOfScalar(u64, session.hover_asm_addresses.items, main_address + 0x10) != null);
+    // Pointer motion alone links nothing; only the selected line does.
+    session.pointer = .{ split.decomp_x + 20, split.decomp_y + asmRowsTop(16) + asmLineHeight(16) * 3 + 2 };
+    session.refreshLinkedAsmAddresses();
+    try testing.expectEqual(@as(usize, 0), session.linked_asm_addresses.items.len);
+    session.decomp_cursor_line = 3;
+    session.refreshLinkedAsmAddresses();
+    try testing.expect(std.mem.indexOfScalar(u64, session.linked_asm_addresses.items, main_address + 0x10) != null);
 
     // Clicking that C line reveals its instruction even when the panes are
     // scrolled apart.
@@ -3737,15 +3712,17 @@ test "decompiler hover links assembly and renames apply from the C pane" {
     try testing.expectEqual(asm_index.? -| 2, session.asm_scroll);
 
     // The reciprocal click: an assembly instruction moves the C cursor to
-    // its decompiled line and scrolls it into view.
+    // its decompiled line and links every instruction of that C line.
     session.decomp_scroll = 40;
     session.asm_scroll = asm_index.? -| 1;
     const asm_y = asmRowsTop(16) + asmLineHeight(16) * @as(f32, @floatFromInt(asm_index.? - session.asm_scroll)) + 1;
     session.selectAssemblyLine(1280, 800, split.asm_x + 5, asm_y);
     try testing.expectEqual(@as(?usize, 3), session.decomp_cursor_line);
     try testing.expectEqual(@as(usize, 1), session.decomp_scroll);
+    try testing.expect(std.mem.indexOfScalar(u64, session.linked_asm_addresses.items, main_address + 0x10) != null);
+    try testing.expect(std.mem.indexOfScalar(u64, session.linked_asm_addresses.items, main_address) != null);
 
-    // The hovered C line's local is selectable and renamable.
+    // The selected C line's local is selectable and renamable.
     var local_index: ?usize = null;
     for (session.project.?.decompilation.?.annotations, 0..) |annotation, index| {
         if (annotation.kind == .local and std.mem.eql(u8, annotation.name, "x")) {
@@ -3833,6 +3810,10 @@ test "decompiler hover links assembly and renames apply from the C pane" {
         try testing.expectEqual(index -| 2, session.asm_scroll);
         break;
     }
+    // Without a C view there is nothing to link: assembly clicks stay plain.
+    session.project.?.clearDecompilation();
+    session.refreshLinkedAsmAddresses();
+    try testing.expectEqual(@as(usize, 0), session.linked_asm_addresses.items.len);
 }
 
 test "jump history restores the clicked decompiler line" {
