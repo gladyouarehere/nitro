@@ -6,7 +6,7 @@
   or library with binutils on a worker, lists application functions with a pinned
   collapsible linked-libraries group, shows targeted disassembly, keeps C-o/C-u/M-o/M-u
   jump history, and accepts live JSON-lines agent commands (open/status/symbols/goto/rename)
-  over a 0600 Unix socket. 759/790 tests pass (31 skips), including real C/C++ fixtures
+  over a 0600 Unix socket. 793/824 tests pass (31 skips), including real C/C++ fixtures
   with PIE/RELRO/NOW/NX/stack-protector/fortify, stripped C and C++, non-PIE,
   a shared library and a `$ORIGIN`-linked executable; real Vulkan captures confirm
   menu, symbol list, assembly, persisted rename, and lazy libc disassembly. Branch
@@ -625,16 +625,19 @@
   `AGENTS.md`, `PROGRESS.md`, `REVERSE_ENGINEERING.md`; upstream merge brought
   `src/framework/`, `src/editor/{input,keymap}.zig`, graph/demo changes, and the
   new reusable-window platform.
-- Verified: `zig build test -Dsystem-install=false --summary all` — 759 pass,
-  31 skips (790 total); Linux Debug build and `-Dtarget=x86_64-windows-gnu` both
+- Verified: `zig build test -Dsystem-install=false --summary all` — 793 pass,
+  31 skips (824 total); Linux Debug build and `-Dtarget=x86_64-windows-gnu` both
   succeed; `zig fmt --check` clean. Real Wayland/Vulkan smoke after the port:
   `nitro re --project .zig-cache/re-fixtures/demo_debug --frames 260
   --capture ... --window 1280x800` exits 0 with a 2560x1600 PNG, 19 symbols and
   2 libraries; live `status` and `goto packet_parse` work over the socket.
 - Notes/deviations: the RE program intentionally imports `editor/input.zig` and
   `editor/picker.zig` to preserve editor key/picker behavior; AGENTS §Program layer
-  records that exception. An untracked `src/editor/language_support_install.sh`
-  appeared from another session during the merge and was left untouched.
+  records that exception. Two untracked language-support files (`language_support.zig` and
+  `language_support_install.sh`) appeared from another session during the merge
+  and were left untouched. The merge commit was verified in a clean detached
+  worktree at `046b5e28`; the shared worktree's concurrent `run.zig` edits are
+  not part of it.
 
 ## 2026-11-16 — Reverse-engineering test suite and stripped recovery
 

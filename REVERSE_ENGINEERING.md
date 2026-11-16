@@ -256,7 +256,7 @@ drive real fixture analysis, live `open`/`status`/`symbols`/`libraries`/`goto`/
 ## Verification performed
 
 ```sh
-# unit tests: 759 pass, 31 environment/platform skips
+# unit tests: 793 pass, 31 environment/platform skips
 zig build test -Dsystem-install=false --summary all
 
 # real optimized/debug Vulkan window, with the documented Hyprland smoke rule
