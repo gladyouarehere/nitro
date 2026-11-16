@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Reusable program layer (2026-11-16).** `src/platform/sdl.zig` is now a generic window
+  (`Window` + generic `Event`), editor input mapping lives in `editor/keymap.zig` +
+  `editor/input.zig`, and `src/framework/` exposes `App` (window + renderer + batcher + font +
+  pacing) with `nitro demo` as a complete sample program. The 3D graph view uses the generic
+  window directly. `zig build test` is green (22/22 steps); demo, editor typing and graph
+  smokes pass on native Wayland/Vulkan.
 - **Empty lines indent into their block (2026-10-31).** `o`/`O`/Enter on a blank C/C++
   line continues the innermost enclosing block's first code line instead of the outer
   column the empty line carries; Python and the other-language path continue the
@@ -592,6 +598,42 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — Reusable program layer (generic window + framework App + demo)
+
+- Phase: 7 — Programs on the same stack
+- Did: Split the editor-coupled SDL shell into a generic `platform.Window` that emits generic
+  `Event`s (keys, text, mouse, wheel, resize, display change, focus loss, close) and owns IME
+  composition, clipboard, pointer capture and display sizes. Moved the editor key table and
+  user-binding resolution to `editor/keymap.zig` and the window→`harness.InputEvent` adapter to
+  `editor/input.zig`; `run.zig` keeps its public API through re-exports. Added `src/framework/`:
+  `root.zig` (one public import), `app.zig` (window + renderer + font + heap-owned frame arena +
+  batcher; `begin`/`present`/`pace`, resize and device-loss recovery), `pacing.zig` (shared
+  `refreshPeriodNs`/`paceFrame`, moved out of run.zig) and `demo.zig` (`nitro demo`: animated
+  quads + text + optional framebuffer capture). Migrated `nitro graph` to the generic window and
+  events, removing its `completion_dismiss` Escape hack. Added the `demo` CLI and framework tests
+  to `src/tests.zig`.
+- Changed/deleted: `src/platform/sdl.zig` (rewritten generic; 1354 → 633 lines),
+  `src/editor/keymap.zig` (new, moved), `src/editor/input.zig` (new adapter + tests),
+  `src/framework/{root,app,pacing,demo}.zig` (new), `src/editor/run.zig` (adapter import,
+  composition accessor, pacing aliases), `src/editor/graph.zig`, `src/main.zig`, `src/tests.zig`,
+  `AGENTS.md`, `GOAL.md` (decision #20, architecture, Phase 7, revised widget-toolkit non-goal).
+- Verified: `zig build -Dsystem-install=false` ok; `zig build test -Dsystem-install=false
+  --summary all` → 22/22 steps green; `nitro demo --frames 90 --window 1280x800 --capture
+  /tmp/nitro-demo.png --capture-frame 60` → `demo frames=90`, 2560x1600 PNG (2x display),
+  visually verified; `nitro run --frames 80 --file /tmp/nitro-smoke.txt --type "ihello
+  framework" --capture /tmp/nitro-editor.png` → 80 frames, 16 input samples, file persisted
+  exactly `hello framework`; `nitro graph --frames 20
+  --dir src/framework --no-labels` → 20 frames, `depth_samples_passed=44620/frame(precise,n=18)`.
+  All smoke windows ran through the documented Hyprland routing rule, which was reloaded after.
+- Notes/deviations: `App` heap-owns its arena because a value-returned `ArenaAllocator` would
+  leave the batcher's allocator pointer dangling; `uploadOutlines` runs only at init and after
+  device loss (a second call returns `OutlinesAlreadyUploaded`). `--type` text into a document is
+  interpreted by the modal engine (vim starts in normal mode), so the smoke begins with `i` to
+  enter insert exactly as a user does. The 17k-line `run.zig` frame loop was not
+  split further: pacing was extracted, and the framework is the seam new programs should use
+  instead of copying that loop. Worktree `/home/user/nitro-framework`, branch
+  `refactor/reusable-framework`.
 
 ## 2026-10-31 — Installers say what they install
 - Phase: n/a — Goal: publication readiness

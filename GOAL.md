@@ -58,6 +58,7 @@ left only in a local commit. See `AGENTS.md` rule 10 for the session workflow an
 | 17 | Rope memory | refcounted tree nodes + snapshot retention policy (AI staged branches pinned explicitly); marks/anchors are part of the rope API from birth | persistent structures must reclaim dead versions; cursors/LSP ranges/staged regions must survive edits |
 | 19 | Depth convention | **Reverse-Z with an infinite far plane**: near maps to 1, distance to 0, the attachment clears to 0 and the test is `GREATER`; `D32_SFLOAT` preferred, integer depth is a fallback that keeps the pass correct without the precision. Vulkan clip space (y-down) is produced by negating the projection's y, which is why outward faces reach the rasterizer CLOCKWISE | float depth spends its exponent bits near zero, so putting the far distance there is what makes one buffer precise across a whole scene; there is no far plane to tune, and the winding rule is pinned by a test that runs real geometry through the real projection rather than by a comment |
 | 18 | GPU resource binding | **Backend-native bindless resources** (REVISED 2026-09-12 — see PROGRESS.md): Vulkan passes every shader-visible buffer by device address in a push block and declares zero descriptor sets; D3D12 places SRV/UAV views in one shader-visible descriptor heap and binds one-entry tables at the same logical registers. Sampled images, when added, extend the same backend-owned tables | Vulkan device addresses are the lowest-ceremony form for its three storage buffers; D3D12 root descriptors were rejected on the reference runtime, while one persistent descriptor heap preserves fixed-capacity, allocation-free frame submission without leaking API types through the renderer seam |
+| 20 | Programs | **One reusable program layer** (`src/framework/`): `platform.Window` emits generic events, and `App` composes window + renderer + batcher + font + pacing for any graphical program. Editor-specific input mapping lives in `editor/keymap.zig` and `editor/input.zig`; the editor, the 3D graph view, and `nitro demo` consume the same modules | the GPU/UI stack is the project's moat; a second program (reverse-engineering view, simulation, game, viewer) must not fork a 17k-line editor loop or an editor-only window/input layer |
 
 ## Architecture
 
@@ -69,7 +70,9 @@ src/
 ├── text/       # stb outline extraction, shaped runs and line layout
 ├── ui/         # quad batcher, springs, widgets (we own them), animation layer
 │              # (shaders emit linear light; the attachment encodes — SDR sRGB or scRGB HDR)
-├── editor/     # view model, input map, commands, staging layer for AI edits
+├── platform/   # generic SDL3 window: generic events, IME, clipboard, pointer capture
+├── framework/  # reusable program layer: App composition, pacing, demo, public root
+├── editor/     # view model, editor keymap/input adapter, commands, staging for AI edits
 ├── lsp/        # JSON-RPC client
 └── ai/         # sidecar protocol (comptime-shared structs), staged edit machinery
 sidecar/        # AI daemon binary: HTTPS/SSE providers → JSON-lines over stdio
@@ -457,6 +460,14 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       namespace snapshots, add click-to-copy, and allow final-cell result expressions without
       unused-expression warnings while retaining real Python errors (2026-10-13).
 
+### Phase 7 — Programs on the same stack
+
+- [x] Reusable program layer (`src/framework/`): the SDL window emits generic events, and
+      `App` composes window + renderer + batcher + font + pacing for any graphical program.
+      Editor input mapping moved to `editor/keymap.zig` + `editor/input.zig`; the 3D graph view
+      consumes the generic window directly, and `nitro demo` is a complete sample program
+      (2026-11-16).
+
 ### Verification debt (things claimed but not proven on this host)
 
 - [ ] RADV (AMD) half of the risk-#5 driver matrix: device loss, bindless addresses, the depth
@@ -493,7 +504,9 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 
 - macOS port (the renderer seam exists for the day this changes)
 - Web/Electron anything
-- A general-purpose widget framework — we own exactly the widgets the editor needs
+- A general-purpose **widget toolkit** — the reusable layer is window, GPU, text, batching and the
+  `App` composition (`src/framework/`); programs draw their own widgets, and the editor keeps the
+  widgets it needs (REVISED 2026-11-16 — see PROGRESS.md)
 - Plugin marketplace — a local Lua extension API ships (see `EXTENDING.md`, REVISED 2026-09-08 —
   see PROGRESS.md), but discovery, distribution, sandboxed third-party code and versioning do not
 - Huge-file (GB-scale) lazy loading — sum-tree handles it structurally; mmap/streamed loading is later

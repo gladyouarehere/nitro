@@ -147,6 +147,7 @@ tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual re
 ./zig-out/bin/nitro run --frames 1600 --file foo.c --edit "TEXT" --edit-all --edit-decisions ar  # whole-file deterministic review smoke; a=accept, r=reject after a rendered control frame
 ./zig-out/bin/nitro run --frames N --file foo.c --save-frame M --type "…"  # deterministic explicit-save smoke: the real .save event path fires at presented frame M; post-save edits stay in memory (requires --file)
 ./zig-out/bin/nitro graph [--frames N] [--dir PATH] [--no-labels]  # 3D codebase-graph view: the scanned source tree as depth-tested geometry, 2D labels composed on top
+./zig-out/bin/nitro demo [--frames N] [--window WxH] [--capture FILE] [--font PATH] # reusable-framework sample program: animated quads + text
 ./zig-out/bin/nitro morph                       # deterministic adversarial-stream demo (headless)
 ./zig-out/bin/nitro ghost                        # offline live ghost render/accept
 ./zig-out/bin/nitro stream                       # headless Phase 2 DoD: insert-expand + deletion-collapse invariant lines
@@ -837,6 +838,29 @@ HDR10/PQ is deliberately NOT a direct output path: hardware blending would run
 in PQ-encoded space, which mangles antialiased edges and alpha fades, and
 correcting that needs an offscreen linear pass this renderer does not have.
 
+## Program layer (`src/framework/`)
+
+The graphics stack is reusable. A new program — tool, viewer, simulation, game — imports one file:
+
+- `src/framework/root.zig` — public API: `Window`/`Event`, `Renderer`, `Batcher`, `Font`/`shape`,
+  `Spring`, `pacing`, and `App`.
+- `src/platform/sdl.zig` — generic SDL3 window: generic events, IME composition, clipboard, pointer
+  capture, display sizes. It imports no editor types.
+- `src/framework/app.zig` — `App.init` (window + renderer + font + per-frame arena + batcher),
+  `begin()` (pump, resize/device-loss recovery, arena/batcher reset), `present(scene?)`, `pace()`.
+- `src/framework/demo.zig` — `nitro demo`, the reference program.
+- `src/editor/keymap.zig` + `src/editor/input.zig` — the editor's own key table and window-event
+  adapter. Editor policy stays here, never in `platform/`.
+
+Rules for a new program:
+
+1. Import `framework/root.zig`; never reach into `editor/`.
+2. Draw through `App.batcher` between `App.begin` and `App.present`; text is
+   `shape.decode` + `shape.layoutRun` (see `demo.zig`). The per-frame arena is `app.arena`.
+3. Give it a `run(allocator, io, options)` entry point and dispatch it from `main.zig`; keep
+   program state outside the framework unless two programs share it.
+4. `zig build test` covers it: `src/tests.zig` imports the framework root.
+
 ## Repo layout
 
 > Materialized through Phase 1; update as it grows.
@@ -855,13 +879,16 @@ nitro/
 ├── examples/          # experiment_lab.ipynb: native data inspection and persistent experimental comparisons
 ├── vendor/            # hash-pinned: Vulkan-Headers, SDL3 Windows devel/runtime, stb, Lua, tree-sitter + grammars
 ├── src/
-│   ├── main.zig       # dispatch: default=editor, run, stream, ghost, replay, version
+│   ├── main.zig       # dispatch: default=editor, run, demo, stream, ghost, replay, graph, version
 │   ├── core/          # headless harness: input queue → editor core → display list; SPSC primitive; math.zig (Vec3/Mat4/Camera)
+│   ├── platform/      # generic SDL3 window: generic input events, IME composition, clipboard, pointer capture, display sizes
+│   ├── framework/     # reusable program layer: root.zig public API, app.zig (window+renderer+batcher+font), pacing.zig, demo.zig
 │   ├── gpu/           # comptime renderer seam; raw Vulkan + GLSL/SPIR-V on Linux, raw D3D12 + HLSL/DXIL on Windows
 │   ├── buffer/        # persistent sum-tree rope + gap-buffer fuzz oracle
 │   ├── text/          # stb_truetype outline extraction, identity shaper, line layout, default_font.zig (bundled TTF)
 │   ├── ui/            # solid + analytic-glyph + document-image batcher (frozen 20-byte Vertex, scissor ops), mesh.zig (3D builder, frozen 20-byte Vertex), spring.zig
 │   ├── editor/        # commands, state/run loop, staging, highlighting, ghost completions, crash-safe persistence,
+│   │                  #   keymap.zig (SDL keys → harness events) + input.zig (window-event adapter),
 │   │                  #   graph.zig (3D codebase view), modal.zig (vim), ui_preferences.zig (worker-persisted appearance), fuzzy.zig + picker.zig (M-q / M-x), palette.zig, tags.zig,
 │   │                  #   file_tree.zig + file_tree_scan.zig + tree_style.zig + tree_context.zig (menu/desktop launches), terminal.zig + Linux PTY / Windows ConPTY transports,
 │   │                  #   python_env.zig + python_tools.zig + python_modules.zig (worker-cached import candidates),

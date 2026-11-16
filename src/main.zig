@@ -57,6 +57,7 @@ fn printUsage() void {
             "             | graph [--frames N] [--dir PATH] [--font PATH] [--no-labels]\n" ++
             "             | ghost\n" ++
             "             | morph\n" ++
+            "             | demo [--frames N] [--window WxH] [--capture FILE] [--font PATH]\n" ++
             "             | replay [seed] [events]\n" ++
             "             | login openrouter|chatgpt|claude\n" ++
             "             | logout openrouter|chatgpt|claude\n" ++
@@ -78,7 +79,7 @@ fn isLoginProvider(name: []const u8) bool {
 
 fn isEditorPathArgument(arg: []const u8) bool {
     if (std.mem.startsWith(u8, arg, "-")) return false;
-    for ([_][]const u8{ "run", "stream", "ghost", "morph", "replay", "graph", "login", "logout", "auth", "extensions", "lsp-check", "notebook", "version" }) |command| {
+    for ([_][]const u8{ "run", "stream", "ghost", "morph", "replay", "graph", "demo", "login", "logout", "auth", "extensions", "lsp-check", "notebook", "version", "re" }) |command| {
         if (std.mem.eql(u8, arg, command)) return false;
     }
     return true;
@@ -227,6 +228,69 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("\n", .{});
         }
         if (runtime.notification().len != 0) std.debug.print("last error: {s}\n", .{runtime.notification()});
+        return;
+    }
+    if (std.mem.eql(u8, sub, "demo")) {
+        var options: @import("framework/demo.zig").Options = .{};
+        while (args.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--frames")) {
+                const v = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                options.max_frames = std.fmt.parseInt(u64, v, 10) catch {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--capture")) {
+                options.capture_path = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--capture-frame")) {
+                const v = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                options.capture_frame = std.fmt.parseInt(u64, v, 10) catch {
+                    printUsage();
+                    return;
+                };
+            } else if (std.mem.eql(u8, arg, "--window")) {
+                const v = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+                const x_index = std.mem.indexOfScalar(u8, v, 'x') orelse {
+                    printUsage();
+                    return;
+                };
+                const w = std.fmt.parseInt(u32, v[0..x_index], 10) catch {
+                    printUsage();
+                    return;
+                };
+                const h = std.fmt.parseInt(u32, v[x_index + 1 ..], 10) catch {
+                    printUsage();
+                    return;
+                };
+                if (w < 320 or h < 240 or w > 16384 or h > 16384) {
+                    std.debug.print("--window must be 320x240..16384x16384 logical pixels\n", .{});
+                    printUsage();
+                    return;
+                }
+                options.window_size = .{ w, h };
+            } else if (std.mem.eql(u8, arg, "--font")) {
+                options.font_path = args.next() orelse {
+                    printUsage();
+                    return;
+                };
+            } else {
+                std.debug.print("nitro demo: unknown option `{s}`\n", .{arg});
+                printUsage();
+                return;
+            }
+        }
+        try @import("framework/demo.zig").run(init.gpa, init.io, options);
         return;
     }
     if (std.mem.eql(u8, sub, "lsp-check")) {
