@@ -617,6 +617,20 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-16 — RE menu rows no longer collide with their paths
+- Phase: prototype — no roadmap item
+- Did: at zoom the project row drew the name at x=48 and the right-aligned
+  binary path at `max(48, width - 48 - path_width)`, so both landed on x=48
+  and overprinted. The path now right-aligns only when the name still fits
+  beside it; otherwise it is drawn after the name and clipped at the window
+  edge. The action row's `M-q` hint is dropped when it would touch the label.
+- Changed/deleted: `src/reverse/ui.zig`, `PROGRESS.md`.
+- Verified: `zig build -Dsystem-install=false`; `zig build test --summary all
+  --time-report` (forced full rebuild) — 830/832 tests pass (2 skips). Vulkan
+  captures at `--font-px 48` show
+  `demo_debug /home/user/nitro/.zig-cache/re-fixtu…` on one line with no
+  overprint; `--font-px 16` still shows the full path right-aligned.
+
 ## 2026-11-16 — RE surface layout follows the live font
 - Phase: prototype — no roadmap checkbox
 - Did: the reverse-engineering menu, project sidebar, content header and

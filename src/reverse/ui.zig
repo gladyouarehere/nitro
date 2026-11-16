@@ -1386,7 +1386,9 @@ fn drawMenu(
         batcher.quad(action_rect, if (session.menu_selected == 0) selected_color else hover_color);
     _ = try drawText(arena, batcher, font, "+  Open / new project", 48, top + baselineOffset(session.options.font_px), accent_color);
     const hint_width = try textWidth(arena, font, "M-q");
-    _ = try drawText(arena, batcher, font, "M-q", @max(48, width - 48 - hint_width), top + baselineOffset(session.options.font_px), muted_color);
+    const hint_x = width - 48 - hint_width;
+    if (hint_x > 48 + try textWidth(arena, font, "+  Open / new project") + 16)
+        _ = try drawText(arena, batcher, font, "M-q", hint_x, top + baselineOffset(session.options.font_px), muted_color);
 
     var list_top = top + row_h + line_h * 0.7;
     _ = try drawText(arena, batcher, font, "EXISTING PROJECTS", 48, list_top, muted_color);
@@ -1403,10 +1405,22 @@ fn drawMenu(
         const selected = session.menu_selected == index + 1;
         if (selected or session.hover.menu_row == index + 1)
             batcher.quad(.{ .x = 36, .y = y - 4, .w = width - 72, .h = row_h }, if (selected) selected_color else hover_color);
-        batcher.pushScissor(.{ .x = 48, .y = y, .w = @max(0, width - 96), .h = row_h });
-        _ = try drawText(arena, batcher, font, entry.name, 48, y + baselineOffset(session.options.font_px), if (selected) accent_color else text_color);
+        const baseline = y + baselineOffset(session.options.font_px);
+        const name_color = if (selected) accent_color else text_color;
+        const name_width = try textWidth(arena, font, entry.name);
+        const name_end = 48 + name_width;
         const detail_width = try textWidth(arena, font, entry.binary);
-        _ = try drawText(arena, batcher, font, entry.binary, @max(48, width - 48 - detail_width), y + baselineOffset(session.options.font_px), muted_color);
+        const detail_x = width - 48 - detail_width;
+        batcher.pushScissor(.{ .x = 48, .y = y, .w = @max(0, width - 96), .h = row_h });
+        _ = try drawText(arena, batcher, font, entry.name, 48, baseline, name_color);
+        if (detail_x > name_end + 16) {
+            _ = try drawText(arena, batcher, font, entry.binary, detail_x, baseline, muted_color);
+        } else if (name_end + 24 < width - 48) {
+            // Right alignment no longer fits: show the path clipped after the name.
+            batcher.pushScissor(.{ .x = name_end + 16, .y = y, .w = @max(0, width - 64 - name_end), .h = row_h });
+            _ = try drawText(arena, batcher, font, entry.binary, name_end + 16, baseline, muted_color);
+            batcher.popScissor();
+        }
         batcher.popScissor();
     }
     if (session.menu_scroll > 0) _ = try drawText(arena, batcher, font, "↑ more", width - 96, top + row_h, muted_color);
