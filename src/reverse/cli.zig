@@ -165,7 +165,18 @@ pub fn handle(
         std.debug.print("nitro re: out of memory\n", .{});
         return;
     };
-    const action = parseArgs(list.items) catch {
+    try handleArgs(allocator, io, environ, list.items);
+}
+
+/// Same commands with the arguments already collected, so `main` can inspect
+/// a window launch before deciding to host it.
+pub fn handleArgs(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: ?*const std.process.Environ.Map,
+    argv: []const []const u8,
+) !void {
+    const action = parseArgs(argv) catch {
         printUsage();
     };
     switch (action) {

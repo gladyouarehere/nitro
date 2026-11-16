@@ -124,6 +124,10 @@ pub const InputEvent = union(enum) {
     font_reset_all,
     /// Named-command actions that do not otherwise have a core input event.
     quit,
+    /// Mode tabs: a fresh editor / reverse-engineering program in its own
+    /// tab, starting in the current mode's folder.
+    editor_mode,
+    reverse_mode,
     toggle_modal,
     toggle_line_numbers,
     palette,
@@ -416,6 +420,10 @@ pub const Harness = struct {
             .mouse_button_up,
             .mouse_motion,
             .mouse_wheel,
+            // Mode-tab switches are host policy; the editor core has no state
+            // for them and the runner consumes them before this point.
+            .editor_mode,
+            .reverse_mode,
             => {},
         }
         try self.refreshDisplay();

@@ -264,6 +264,9 @@ fn coreModule(
         addCBindings(b, mod, "c_terminal", "#define _GNU_SOURCE 1\n#include <errno.h>\n#include <fcntl.h>\n" ++
             "#include <signal.h>\n#include <sys/ioctl.h>\n#include <sys/wait.h>\n" ++
             "#include <stdlib.h>\n#include <unistd.h>\n");
+        // Mode tabs park whole programs on their own stacks; Linux uses the
+        // POSIX context switch and is the only platform that enables them.
+        addCBindings(b, mod, "c_ucontext", "#define _XOPEN_SOURCE 700\n#include <ucontext.h>\n");
     }
     return mod;
 }

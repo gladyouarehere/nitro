@@ -5,6 +5,10 @@
 //! from `Frame.events`. The editor does not use this loop (its frame is 17k
 //! lines of editor policy), but it consumes the same window, renderer,
 //! batcher, font and pacing modules, so all three programs share one stack.
+//!
+//! A mode tab (`modes.zig`) borrows the first mode's window and renderer:
+//! `initHosted` builds the per-program font/batcher and leaves the surface
+//! owned by that first mode.
 
 const std = @import("std");
 const gpu = @import("../gpu/root.zig");
@@ -12,6 +16,7 @@ const ui = @import("../ui/root.zig");
 const outline = @import("../text/outline.zig");
 const platform = @import("../platform/sdl.zig");
 const pacing = @import("pacing.zig");
+const modes = @import("modes.zig");
 
 pub const Options = struct {
     title: []const u8 = "nitro app",
@@ -43,6 +48,10 @@ pub const App = struct {
     batcher: ui.batcher.Batcher,
     /// Heap-owned so the batcher's allocator pointer survives `App` moves.
     arena: *std.heap.ArenaAllocator,
+    /// Set for a hosted mode: this program uses the first mode's surface and
+    /// must not destroy it.
+    borrowed_window: ?*platform.Window = null,
+    borrowed_renderer: ?*gpu.Renderer = null,
     events: std.ArrayList(platform.Event) = .empty,
     text_buf: std.ArrayList(u8) = .empty,
     clear_color: [4]f32,
@@ -57,9 +66,9 @@ pub const App = struct {
         errdefer renderer.deinit();
         var font = try outline.Font.init(allocator, options.font_bytes, options.font_px);
         errdefer font.deinit();
-        try renderer.uploadOutlines(font.curves);
-        const arena = try allocator.create(std.heap.ArenaAllocator);
-        arena.* = std.heap.ArenaAllocator.init(allocator);
+        // A hosted mode publishes its table through the mode host instead.
+        if (!modes.hosted()) try renderer.uploadOutlines(font.curves);
+        const arena = try makeArena(allocator);
         return .{
             .allocator = allocator,
             .window = window,
@@ -71,6 +80,44 @@ pub const App = struct {
         };
     }
 
+    /// A second program in an existing window. The window/renderer belong to
+    /// the mode that opened them; this App owns only its font and batch.
+    pub fn initHosted(
+        allocator: std.mem.Allocator,
+        options: Options,
+        window: *platform.Window,
+        renderer: *gpu.Renderer,
+    ) !App {
+        var font = try outline.Font.init(allocator, options.font_bytes, options.font_px);
+        errdefer font.deinit();
+        const arena = try makeArena(allocator);
+        return .{
+            .allocator = allocator,
+            .window = undefined,
+            .renderer = undefined,
+            .borrowed_window = window,
+            .borrowed_renderer = renderer,
+            .font = font,
+            .batcher = ui.batcher.Batcher.init(arena.allocator()),
+            .arena = arena,
+            .clear_color = options.clear_color,
+        };
+    }
+
+    fn makeArena(allocator: std.mem.Allocator) !*std.heap.ArenaAllocator {
+        const arena = try allocator.create(std.heap.ArenaAllocator);
+        arena.* = std.heap.ArenaAllocator.init(allocator);
+        return arena;
+    }
+
+    pub fn winPtr(self: *App) *platform.Window {
+        return self.borrowed_window orelse &self.window;
+    }
+
+    pub fn rendererPtr(self: *App) *gpu.Renderer {
+        return self.borrowed_renderer orelse &self.renderer;
+    }
+
     pub fn deinit(self: *App) void {
         self.batcher.deinit();
         self.events.deinit(self.allocator);
@@ -78,8 +125,8 @@ pub const App = struct {
         self.arena.deinit();
         self.allocator.destroy(self.arena);
         self.font.deinit();
-        self.renderer.deinit();
-        self.window.deinit();
+        if (self.borrowed_renderer == null) self.renderer.deinit();
+        if (self.borrowed_window == null) self.window.deinit();
     }
 
     /// Pumps input, handles resize/device loss, and resets the per-frame arena
@@ -94,22 +141,24 @@ pub const App = struct {
 
         self.events.clearRetainingCapacity();
         self.text_buf.clearRetainingCapacity();
-        const pumped = self.window.pump(&self.events, &self.text_buf);
+        const win = self.winPtr();
+        const pumped = win.pump(&self.events, &self.text_buf);
         if (pumped.display_changed) {
-            if (displayRefreshHz(&self.window)) |hz| {
+            if (displayRefreshHz(win)) |hz| {
                 self.vsync_hz = hz;
                 self.next_frame_target_ns = 0;
             }
         }
+        const renderer = self.rendererPtr();
         if (pumped.resized) {
-            self.renderer.recreate() catch |err| switch (err) {
-                error.DeviceLost => try self.renderer.uploadOutlines(self.font.curves),
+            renderer.recreate() catch |err| switch (err) {
+                error.DeviceLost => try renderer.uploadOutlines(self.font.curves),
                 else => return err,
             };
         }
         _ = self.arena.reset(.retain_capacity);
         self.batcher.reset();
-        const pixels = self.window.pixelSize();
+        const pixels = win.pixelSize();
         return .{
             .events = self.events.items,
             .width = @floatFromInt(@max(pixels[0], 1)),
@@ -125,13 +174,14 @@ pub const App = struct {
     /// depth-tested 3D pass.
     pub fn present(self: *App, scene: ?gpu.Scene) !void {
         const batch = try self.batcher.finish();
+        const renderer = self.rendererPtr();
         if (scene) |value| {
-            self.renderer.drawScene(value, batch, self.clear_color) catch |err| {
+            renderer.drawScene(value, batch, self.clear_color) catch |err| {
                 try self.recover(err);
                 return err;
             };
         } else {
-            self.renderer.draw(batch, self.clear_color) catch |err| {
+            renderer.draw(batch, self.clear_color) catch |err| {
                 try self.recover(err);
                 return err;
             };
@@ -142,11 +192,11 @@ pub const App = struct {
         if (err != error.DeviceLost) return;
         // The renderer recovered internally; device-scoped uploads died with
         // the old device, so restore the immutable outline table.
-        try self.renderer.uploadOutlines(self.font.curves);
+        try self.rendererPtr().uploadOutlines(self.font.curves);
     }
 
     /// How long the loop may block before the next refresh. Assign it to
-    /// `app.window.idle_wait_ms` (the demo shows the two-line loop).
+    /// `app.winPtr().idle_wait_ms` (the demo shows the two-line loop).
     pub fn pace(self: *App) i32 {
         return pacing.paceFrame(&self.next_frame_target_ns, gpu.monotonicNowNs(), pacing.refreshPeriodNs(self.vsync_hz));
     }

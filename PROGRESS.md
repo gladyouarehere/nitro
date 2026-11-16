@@ -1,6 +1,15 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Live mode tabs: editor + reverse engineering in one window (2026-11-16).**
+  A right-edge tab column holds whole programs, not views: `M-x editor-mode` /
+  `reverse-mode` (or the column's `+ editor` / `+ reverse` rows) spawn a new tab
+  in the active mode's folder, and the previous program stays suspended with all
+  of its state. Each mode is a Linux ucontext fiber parked once per frame; the
+  first tab owns the window/renderer and later tabs borrow both, with the font
+  curve table swapped between modes. Tabs keep independent working folders after
+  the spawn. `zig build test --summary all` is green (23/23 steps, 830 pass,
+  2 skips, 0 failed); real Vulkan captures show two editor tabs and an RE tab.
 - **RE pane titles centered in their header band (2026-11-16).** The assembly and
   decompiler titles now have equal padding above and below: the rule under
   `main <address>` no longer crowds the baseline, and the first instruction/signature
@@ -1996,6 +2005,45 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — Live mode tabs: editor and RE in one window
+- Phase: 7 — Goal: Programs on the same stack (RE surface)
+- Did: Added a mode host that keeps several whole programs alive in one window
+  and switches between them from a compact top-right tab column. `M-x
+  editor-mode` / `reverse-mode` and the column's `+ editor` / `+ reverse` rows
+  spawn a tab in the active mode's current folder; the new tab then owns its own
+  cwd. Each mode runs on a POSIX ucontext fiber and parks once per frame, so the
+  inactive program keeps its editor state, RE session, workers, and unsaved
+  buffers. The first tab owns the window and renderer; later tabs borrow the
+  surface, and the host replaces the renderer's outline table when the active
+  mode's font changes. The editor's idle build fingerprint includes the host's
+  tab epoch, so a switch can never leave a stale strip on screen. Spawned tabs
+  drop demo/capture/script inputs and inherit only a `--frames` budget, so
+  deterministic smokes terminate; extra RE tabs leave the control socket to the
+  first window.
+- Changed/deleted: `src/framework/modes.zig` (new), `src/framework/fiber.zig`
+  (new), `src/modes_setup.zig` (new), `src/framework/app.zig` (hosted App +
+  accessors), `src/framework/root.zig`, `src/editor/input.zig` (borrowed
+  window), `src/editor/run.zig` (hosted setup, park, strip draw/click, palette
+  commands), `src/editor/palette.zig`, `src/core/harness.zig` (two tags),
+  `src/reverse/ui.zig` (hosted setup, park, strip, cwd/open handling, optional
+  control socket), `src/reverse/cli.zig` (handleArgs for host interception),
+  `src/gpu/vulkan.zig` (`setOutlines` table replacement), `src/main.zig`,
+  `build.zig` (ucontext bindings), `AGENTS.md`, `EXTENDING.md`, `PROGRESS.md`.
+- Verified: `zig build test --summary all` — 23/23 steps, 830/832 tests passed
+  (2 skipped, 0 failed), including a GPU-free host test that spawns a second
+  mode, switches to it, and resumes the first after it finishes, plus a fiber
+  alternation test. Scripted hosted smokes: `nitro run --frames 40 --script
+  "M-x|type:reverse-mode|enter|wait:2"` ran the spawned RE for 40 frames and then
+  returned to the editor, which finished its own 40 frames; both stats lines
+  printed. Real Vulkan captures (2560x1600) show the right-edge column, a second
+  editor tab, and a live RE tab rendering its project menu with the borrowed
+  surface.
+- Notes/deviations: Linux-only (ucontext); Windows keeps the single-mode
+  launch. `setOutlines` waits for GPU idle on switch and copies the new table
+  into the existing host-visible buffer when it fits, growing it at most once
+  per new font size. Concurrent editor tabs share directory session/UI
+  preference files with the existing last-close-wins semantics.
 
 ## 2026-11-16 — Unmapped assembly clicks select their instruction
 - Phase: 7 — Goal: Programs on the same stack (RE surface)

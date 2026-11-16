@@ -129,6 +129,13 @@ workspace operations, file-tree creation, shell-command history, and the
 Scheme/Clojure commands and the notebook commands below. `commands` and `find` remain additional compatibility
 names for opening those two surfaces.
 
+`editor-mode` and `reverse-mode` open another live program tab (editor or
+reverse-engineering surface) in the current folder, without closing the current
+one. The narrow tab column at the top right shows every live tab and accepts
+clicks; its `+ editor` / `+ reverse` rows spawn the same tabs. Tabs keep their
+own working folder after the first switch. This is Linux-only; other platforms
+keep the single-mode launch.
+
 ## Keys
 
 Ctrl+C / Ctrl+Shift+C copy the document selection; Ctrl+V / Ctrl+Shift+V paste literal

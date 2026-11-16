@@ -122,6 +122,7 @@
 const std = @import("std");
 const zig_builtin = @import("builtin");
 const platform_mod = @import("input.zig");
+const modes_mod = @import("../framework/modes.zig");
 const pacing = @import("../framework/pacing.zig");
 const time_c = @import("c_time");
 const renderer_mod = @import("../gpu/root.zig");
@@ -5926,7 +5927,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     }
     defer if (preferences) |store| store.destroy();
     // -- long-lived setup --------------------------------------------------
-    var platform = try platform_mod.Platform.init(allocator, options.window_size);
+    // A mode tab borrows the first tab's window and renderer; only the mode
+    // that opened them destroys them.
+    const hosted = modes_mod.hosted();
+    const borrowed = if (hosted) modes_mod.surface() else null;
+    var platform = if (borrowed) |surface_now|
+        try platform_mod.Platform.initBorrowed(allocator, surface_now.window)
+    else
+        try platform_mod.Platform.init(allocator, options.window_size);
     defer platform.deinit();
     var bindings = try resolveBindings(allocator, &extensions);
     defer bindings.deinit(allocator);
@@ -5934,12 +5942,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
 
     // Renderer init failure (headless/no display) surfaces as-is: this
     // binary IS the interactive product; CI exercises the headless replay.
-    var renderer = try renderer_mod.Renderer.init(allocator, platform.window(), .{
-        .hdr = options.hdr,
-        .sdr_white_nits = options.sdr_white_nits,
-        .text_sharpen = options.text_sharpen,
-    });
-    defer renderer.deinit();
+    var owned_renderer: renderer_mod.Renderer = undefined;
+    const renderer: *renderer_mod.Renderer = if (borrowed) |surface_now|
+        surface_now.renderer
+    else blk: {
+        owned_renderer = try renderer_mod.Renderer.init(allocator, platform.window(), .{
+            .hdr = options.hdr,
+            .sdr_white_nits = options.sdr_white_nits,
+            .text_sharpen = options.text_sharpen,
+        });
+        break :blk &owned_renderer;
+    };
+    const owns_renderer = borrowed == null;
+    defer if (owns_renderer) renderer.deinit();
+    if (hosted and borrowed == null) modes_mod.publishSurface(platform.sdlWindow(), renderer);
 
     const font_bytes = try readFont(allocator, io, options.font_path);
     defer allocator.free(font_bytes);
@@ -6226,7 +6242,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     defer python_modules.deinit();
     var python_modules_observed_ready = false;
     font.setPixelHeight(paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px));
-    try renderer.uploadOutlines(font.curves);
+    if (hosted) try modes_mod.publishOutlines(font.curves) else try renderer.uploadOutlines(font.curves);
 
     var h = harness_mod.Harness.init(allocator);
     defer h.deinit();
@@ -6851,6 +6867,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         if (options.max_frames) |cap| {
             if (frames >= cap) break;
         }
+        modes_mod.park();
         chrome_layout_font_px = chromeLayoutFontPx(&workspace_slots[active_workspace], initial_font_px);
         const active_language = if (open_path) |path| extensions.language(path) else null;
         font.tab_columns = if (active_language) |language| language.tab_width else extensions.tab_width;
@@ -6973,6 +6990,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 notebook_canvas.rebuild(current.lines, notebookVisibleLines(current.lines, open_path, true), notebook_canvas.rect, lineHeight(layout_font_px), cache, h.editor().notebook_markdown_edit, current.cursor_line, id);
             }
             var event = events.items[event_index];
+            if (hosted) {
+                switch (modes_mod.handlePointer(event, windowScale(&platform))) {
+                    .consumed => continue,
+                    .hover_changed => force_redraw = true,
+                    .ignored => {},
+                }
+            }
             const clipboard_paste = event == .clipboard_paste;
             var clipboard_text: ?[:0]u8 = null;
             defer if (clipboard_text) |text| platform_mod.c.SDL_free(text.ptr);
@@ -10183,6 +10207,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     } else status_message = "open a file to select its formatter";
                 },
                 .quit => quit_command = true,
+                .editor_mode => {
+                    if (!modes_mod.spawn(.editor, null))
+                        status_message = "mode tabs are unavailable";
+                },
+                .reverse_mode => {
+                    if (!modes_mod.spawn(.reverse, null))
+                        status_message = "mode tabs are unavailable";
+                },
                 .toggle_modal => {
                     modal.enabled = !modal.enabled;
                     modal.mode = .normal;
@@ -10981,7 +11013,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // abort this frame after an accepted editor mutation.
         if (pumped.resized) {
             renderer.recreate() catch |err| switch (err) {
-                error.DeviceLost => try recoverOutlines(&renderer, &font),
+                error.DeviceLost => try recoverOutlines(renderer, &font),
                 else => return err,
             };
         }
@@ -12177,6 +12209,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         };
         const state_fingerprint = source_state_fingerprint ^ std.hash.Wyhash.hash(0, std.mem.asBytes(&document_fields)) ^ std.hash.Wyhash.hash(1, std.mem.asBytes(&surface_fields)) ^
             std.hash.Wyhash.hash(2, hover_word_buf[0..hover_word_len]) ^
+            modes_mod.signature() ^
             std.hash.Wyhash.hash(4, std.mem.asBytes(&[2]u32{ @bitCast(scroll_x_spring.value), @bitCast(scroll_x_spring.target) })) ^
             (if (jump_flash_ns != 0) std.hash.Wyhash.hash(5, std.mem.asBytes(&[2]u64{ jump_flash_line, (frame_start -| jump_flash_ns) / (8 * std.time.ns_per_ms) })) else 0) ^
             (if (grammar_card_shown) std.hash.Wyhash.hash(3, std.mem.asBytes(&[3]u64{
@@ -13903,6 +13936,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // tail, so those shifts stay inside it instead of desyncing the
         // batch fingerprint (and the pre-layout state fingerprint) with
         // changes that alter no visible pixel.
+        if (hosted) modes_mod.draw(arena, &batcher, &font, chrome_layout_font_px, viewport_w, @floatFromInt(px_size[1]));
         const overlay_from = batcher.mark();
         // Interactive sessions skip the strip entirely — the rows above are
         // document space and the same numbers print to stderr at exit.
@@ -14038,7 +14072,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 // with the old device. Drop this frame and restore the
                 // immutable outline table before continuing.
                 error.DeviceLost => {
-                    try recoverOutlines(&renderer, &font);
+                    try recoverOutlines(renderer, &font);
                     force_redraw = true;
                     continue;
                 },

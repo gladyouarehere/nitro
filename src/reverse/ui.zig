@@ -15,6 +15,7 @@ const outline_mod = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
 const harness_mod = @import("../core/harness.zig");
 const framework_mod = @import("../framework/root.zig");
+const modes_mod = @import("../framework/modes.zig");
 const input_mod = @import("../editor/input.zig");
 const picker_mod = @import("../editor/picker.zig");
 const model = @import("model.zig");
@@ -34,6 +35,8 @@ pub const Options = struct {
     window_size: ?[2]u32 = null,
     /// Overrides `NITRO_RE_SOCKET` / the XDG runtime default.
     control_path: ?[]const u8 = null,
+    /// Extra tabs leave the single control socket to the first window.
+    control: bool = true,
     /// Parent environment; r2 needs SLEIGHHOME/R2_LIBR_PLUGINS even when the
     /// plugin is installed outside the compiled-in prefix.
     environ: ?*const std.process.Environ.Map = null,
@@ -335,15 +338,17 @@ const Session = struct {
         };
         errdefer session.deinit();
         session.reloadProjects() catch {};
-        const socket_path = if (options.control_path) |path|
-            try allocator.dupe(u8, path)
-        else
-            try projects.defaultSocketPath(allocator);
-        defer allocator.free(socket_path);
-        session.control = control.Server.create(allocator, io, socket_path) catch |err| blk: {
-            session.setStatusFmt(true, "control socket unavailable: {s}", .{@errorName(err)});
-            break :blk null;
-        };
+        if (options.control) {
+            const socket_path = if (options.control_path) |path|
+                try allocator.dupe(u8, path)
+            else
+                try projects.defaultSocketPath(allocator);
+            defer allocator.free(socket_path);
+            session.control = control.Server.create(allocator, io, socket_path) catch |err| blk: {
+                session.setStatusFmt(true, "control socket unavailable: {s}", .{@errorName(err)});
+                break :blk null;
+            };
+        }
         return session;
     }
 
@@ -497,6 +502,7 @@ const Session = struct {
         self.project = project;
         self.mode = .project;
         self.analyzing = true;
+        modes_mod.setCwd(std.fs.path.dirname(absolute) orelse absolute);
         self.setStatusFmt(false, "analyzing {s}…", .{std.fs.path.basename(absolute)});
         self.closePicker();
         if (matched_entry == null) self.persistMeta();
@@ -3135,14 +3141,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
             startup_font_px = scaledFontPx(base_font_px, saved_preferences.font_scale);
         }
     }
-    var app = try framework_mod.App.init(allocator, .{
-        .title = "nitro re",
-        .window_size = options.window_size,
-        .font_bytes = font_bytes,
-        .font_px = startup_font_px,
-    });
+    const hosted = modes_mod.hosted();
+    const borrowed = if (hosted) modes_mod.surface() else null;
+    var app = if (borrowed) |surface_now|
+        try framework_mod.App.initHosted(allocator, .{
+            .title = "nitro re",
+            .font_bytes = font_bytes,
+            .font_px = startup_font_px,
+        }, surface_now.window, surface_now.renderer)
+    else
+        try framework_mod.App.init(allocator, .{
+            .title = "nitro re",
+            .window_size = options.window_size,
+            .font_bytes = font_bytes,
+            .font_px = startup_font_px,
+        });
     defer app.deinit();
-    app.window.pointer_hover = true;
+    if (hosted) {
+        if (borrowed == null) modes_mod.publishSurface(app.winPtr(), app.rendererPtr());
+        try modes_mod.publishOutlines(app.font.curves);
+    }
+    app.winPtr().pointer_hover = true;
 
     var session_options = options;
     session_options.font_px = startup_font_px;
@@ -3162,6 +3181,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
     var stats: Stats = .{ .project = session.mode == .project };
     var captured_frame: i64 = -1;
     while (options.max_frames == null or stats.frames < options.max_frames.?) {
+        modes_mod.park();
         const frame = try app.begin();
         if (frame.quit or session.quit) break;
 
@@ -3172,44 +3192,51 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
         // The generic window emits platform events; the editor adapter keeps
         // C-o/C-u, M-o/M-u, M-q, arrows and mouse semantics identical.
         translated_events.clearRetainingCapacity();
-        var adapter = input_mod.Platform{ .win = app.window };
+        var adapter = input_mod.Platform{ .win = app.winPtr().* };
         adapter.translate(frame.events, &translated_events);
         for (translated_events.items) |event| {
+            if (hosted) {
+                switch (modes_mod.handlePointer(event, drawableScale(app.winPtr()))) {
+                    .consumed => continue,
+                    else => {},
+                }
+            }
             switch (event) {
                 .mouse_motion, .mouse_button_down, .mouse_button_up, .mouse_wheel => {
                     if (session.picker.open)
-                        session.handlePickerEvent(event, &app.window)
+                        session.handlePickerEvent(event, app.winPtr())
                     else
-                        session.handleMouse(event, &app.window, frame.width, frame.height);
+                        session.handleMouse(event, app.winPtr(), frame.width, frame.height);
                 },
-                else => session.handleEvent(event, &app.window),
+                else => session.handleEvent(event, app.winPtr()),
             }
         }
 
         const arena = app.arena.allocator();
         try drawFrame(&session, arena, &app.batcher, &app.font, frame.width, frame.height);
+        if (hosted) modes_mod.draw(arena, &app.batcher, &app.font, session.options.font_px, frame.width, frame.height);
 
         const capture_this_frame = if (options.capture_path != null)
             stats.frames == (options.capture_frame orelse (if (options.max_frames) |max| max - 1 else 0))
         else
             false;
-        if (capture_this_frame) try app.renderer.armCapture();
+        if (capture_this_frame) try app.rendererPtr().armCapture();
         app.present(null) catch |err| switch (err) {
             error.DeviceLost => continue,
             else => return err,
         };
         if (capture_this_frame) {
             const path = options.capture_path.?;
-            const pixels = try app.renderer.captureFrame(allocator);
+            const pixels = try app.rendererPtr().captureFrame(allocator);
             defer allocator.free(pixels);
-            const extent = app.renderer.captureExtent();
+            const extent = app.rendererPtr().captureExtent();
             const png = try capture_mod.encodePng(allocator, pixels, extent[0], extent[1]);
             defer allocator.free(png);
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
             captured_frame = @intCast(stats.frames);
         }
         stats.frames += 1;
-        app.window.idle_wait_ms = app.pace();
+        app.winPtr().idle_wait_ms = app.pace();
     }
     if (preferences_path) |path| {
         preferences.save(allocator, io, path, .{

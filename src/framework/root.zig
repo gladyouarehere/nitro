@@ -60,12 +60,15 @@ pub const default_font = @import("../text/default_font.zig");
 pub const App = @import("app.zig").App;
 pub const AppOptions = @import("app.zig").Options;
 pub const Frame = @import("app.zig").Frame;
+pub const modes = @import("modes.zig");
 pub const pacing = @import("pacing.zig");
 
 test {
     _ = App;
+    _ = modes;
     _ = pacing;
     std.testing.refAllDecls(platform);
     std.testing.refAllDecls(@import("app.zig"));
+    std.testing.refAllDecls(modes);
     std.testing.refAllDecls(pacing);
 }

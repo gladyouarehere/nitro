@@ -171,11 +171,27 @@ pub fn main(init: std.process.Init) !void {
     const sub = args.next() orelse {
         // Branch prototype default: a bare launch is the reverse-engineering
         // surface. `nitro run` (without arguments) remains the editor.
-        reverse.runWindow(init.gpa, init.io, init.environ_map, .{}) catch |err| return err;
+        if (comptime modes.available) {
+            try modes_setup.run(init.gpa, init.io, init.minimal.environ, init.environ_map, .reverse, .{}, .{});
+        } else {
+            reverse.runWindow(init.gpa, init.io, init.environ_map, .{}) catch |err| return err;
+        }
         return;
     };
     if (std.mem.eql(u8, sub, "re")) {
-        try reverse.handle(init.gpa, init.io, init.environ_map, &args);
+        var list: std.ArrayList([]const u8) = .empty;
+        defer list.deinit(init.gpa);
+        while (args.next()) |arg| try list.append(init.gpa, arg);
+        if (comptime modes.available) {
+            switch (reverse.parseArgs(list.items) catch .help) {
+                .window => |options| {
+                    try modes_setup.run(init.gpa, init.io, init.minimal.environ, init.environ_map, .reverse, .{}, options);
+                    return;
+                },
+                else => {},
+            }
+        }
+        try reverse.handleArgs(init.gpa, init.io, init.environ_map, list.items);
         return;
     }
     if (std.mem.eql(u8, sub, "notebook")) {
@@ -688,7 +704,11 @@ pub fn main(init: std.process.Init) !void {
             if (options.ui_state_path) |path| options.ui_state_path = try absoluteArgumentPath(init.arena.allocator(), init.io, path);
             try std.process.setCurrentPath(init.io, target.directory);
         }
-        try runEditor(init, options);
+        if (comptime modes.available) {
+            try modes_setup.run(init.gpa, init.io, init.minimal.environ, init.environ_map, .editor, options, .{});
+        } else {
+            try runEditor(init, options);
+        }
         return;
     }
     if (std.mem.eql(u8, sub, "stream")) {
@@ -865,6 +885,8 @@ pub fn main(init: std.process.Init) !void {
 
 const editor = @import("editor/root.zig");
 const reverse = @import("reverse/cli.zig");
+const modes = @import("framework/modes.zig");
+const modes_setup = @import("modes_setup.zig");
 
 test "positional nested file opens in its parent and directory paths open without a file" {
     const a = std.testing.allocator;

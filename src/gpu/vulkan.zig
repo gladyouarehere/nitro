@@ -1167,6 +1167,28 @@ pub const Renderer = struct {
         // block. No descriptor write, and no per-frame-slot fan-out.
     }
 
+    /// Hosted-program switch: replace the curve table in place when the new
+    /// table fits. Runs between frames on a user tab switch, so waiting for
+    /// idle is safe; a larger table grows the buffer once per new font.
+    pub fn setOutlines(self: *Renderer, curves: []const outline.Curve) !void {
+        const dev = &self.dev;
+        if (dev.device == null) return error.OutlinesMissing;
+        const bytes = std.mem.sliceAsBytes(curves);
+        if (bytes.len == 0) return error.EmptyOutlines;
+        _ = vk.vkDeviceWaitIdle(dev.device);
+        if (dev.outlines) |existing| {
+            if (existing.size >= bytes.len) {
+                @memcpy(existing.mapped.?[@intCast(existing.offset)..][0..bytes.len], bytes);
+                return;
+            }
+            vk.vkDestroyBuffer(dev.device, existing.buffer, null);
+            dev.outlines = null;
+        }
+        const buffer = try dev.allocator.allocBuffer(bytes.len, storage_usage, u(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+        dev.outlines = buffer;
+        @memcpy(buffer.mapped.?[@intCast(buffer.offset)..][0..bytes.len], bytes);
+    }
+
     /// Immutable scene geometry for the depth-tested pass, uploaded once per
     /// device lifetime. Device loss asks the caller to upload it again, on the
     /// same contract as the outline table. Vertices are pulled by address in

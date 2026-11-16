@@ -91,19 +91,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
             frames == (options.capture_frame orelse (options.max_frames orelse 0) -| 1)
         else
             false;
-        if (capture_this_frame) try app.renderer.armCapture();
+        if (capture_this_frame) try app.rendererPtr().armCapture();
         try app.present(null);
         if (capture_this_frame) {
-            const pixels = try app.renderer.captureFrame(allocator);
+            const pixels = try app.rendererPtr().captureFrame(allocator);
             defer allocator.free(pixels);
-            const extent = app.renderer.captureExtent();
+            const extent = app.rendererPtr().captureExtent();
             const png = try capture_mod.encodePng(allocator, pixels, extent[0], extent[1]);
             defer allocator.free(png);
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = options.capture_path.?, .data = png });
         }
 
         frames += 1;
-        app.window.idle_wait_ms = app.pace();
+        app.winPtr().idle_wait_ms = app.pace();
     }
     std.debug.print("demo frames={d}\n", .{frames});
 }

@@ -44,23 +44,47 @@ pub const Platform = struct {
     /// Reused translation buffer: the frame path must not allocate per pump.
     raw_events: std.ArrayList(sdl.Event) = .empty,
 
+    /// Set when a mode tab uses the first mode's window. The adapter then
+    /// must not destroy SDL state it does not own.
+    borrowed: ?*sdl.Window = null,
     pub fn init(allocator: std.mem.Allocator, window_size: ?[2]u32) !Platform {
         return .{ .win = try sdl.Window.init(allocator, .{ .title = "nitro", .size = window_size }) };
     }
 
+    pub fn initBorrowed(allocator: std.mem.Allocator, sdl_window: *sdl.Window) !Platform {
+        _ = allocator;
+        return .{ .win = undefined, .borrowed = sdl_window };
+    }
+
+    fn winPtr(self: *Platform) *sdl.Window {
+        return self.borrowed orelse &self.win;
+    }
+
+    fn winPtrConst(self: *const Platform) *const sdl.Window {
+        return self.borrowed orelse &self.win;
+    }
+
+    /// The live window, for publishing a mode's surface and scaling pointer
+    /// coordinates.
+    pub fn sdlWindow(self: *Platform) *sdl.Window {
+        return self.winPtr();
+    }
+
     pub fn deinit(self: *Platform) void {
-        self.raw_events.deinit(self.win.allocator);
-        self.win.deinit();
+        const win = self.winPtr();
+        self.raw_events.deinit(win.allocator);
+        if (self.borrowed == null) win.deinit();
     }
 
     /// Drains the window, translating generic events into editor events.
     /// Text bytes are copied into `text_buf`; the caller clears it before each
     /// pump, so insert events stay valid until they are applied.
     pub fn pump(self: *Platform, events: *std.ArrayList(harness.InputEvent), text_buf: *std.ArrayList(u8)) sdl.PumpResult {
-        self.win.pointer_hover = self.pointer_hover;
-        self.win.idle_wait_ms = self.idle_wait_ms;
+        const win = self.winPtr();
+        win.pointer_hover = self.pointer_hover;
+        win.idle_wait_ms = self.idle_wait_ms;
         self.raw_events.clearRetainingCapacity();
-        const result = self.win.pump(&self.raw_events, text_buf);
+        const result = win.pump(&self.raw_events, text_buf);
         self.translate(self.raw_events.items, events);
         return result;
     }
@@ -68,8 +92,9 @@ pub const Platform = struct {
     /// Translates one pump's generic events. Split from `pump` so the mapping
     /// (bindings, keymap, text suppression) is testable without SDL.
     pub fn translate(self: *Platform, raw: []const sdl.Event, events: *std.ArrayList(harness.InputEvent)) void {
-        const composition_len = self.win.composition.text.len;
-        const allocator = self.win.allocator;
+        const win = self.winPtr();
+        const composition_len = win.composition.text.len;
+        const allocator = win.allocator;
         for (raw) |event| switch (event) {
             .key_down => |key| {
                 if (self.bindings_enabled and composition_len == 0) {
@@ -130,31 +155,31 @@ pub const Platform = struct {
 
     /// Live IME composition, read by the frame loop to draw the preedit.
     pub fn composition(self: *const Platform) *const sdl.Composition {
-        return &self.win.composition;
+        return &self.winPtrConst().composition;
     }
 
     pub fn window(self: *const Platform) *anyopaque {
-        return self.win.window();
+        return self.winPtrConst().window();
     }
 
     pub fn pixelSize(self: *const Platform) [2]u32 {
-        return self.win.pixelSize();
+        return self.winPtrConst().pixelSize();
     }
 
     pub fn logicalSize(self: *const Platform) [2]u32 {
-        return self.win.logicalSize();
+        return self.winPtrConst().logicalSize();
     }
 
     pub fn setClipboardText(self: *Platform, text: []const u8) bool {
-        return self.win.setClipboardText(text);
+        return self.winPtr().setClipboardText(text);
     }
 
     pub fn getClipboardText(self: *Platform) ![:0]u8 {
-        return self.win.getClipboardText();
+        return self.winPtr().getClipboardText();
     }
 
     pub fn setCaretArea(self: *Platform, x: i32, y: i32, h: i32) void {
-        self.win.setCaretArea(x, y, h);
+        self.winPtr().setCaretArea(x, y, h);
     }
 
     pub fn videoDriver() []const u8 {

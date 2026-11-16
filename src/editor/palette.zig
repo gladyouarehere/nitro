@@ -81,6 +81,8 @@ pub const Action = enum {
     workspace_picker,
     run_shell_command,
     run_last_shell_command,
+    editor_mode,
+    reverse_mode,
 };
 
 pub const Command = struct {
@@ -166,6 +168,8 @@ pub const commands = [_]Command{
     .{ .name = "switch workspace", .action = .workspace_picker, .binding = "Meta+1…9" },
     .{ .name = "run-shell-cmd", .action = .run_shell_command, .binding = "Meta+Shift+U" },
     .{ .name = "run-last-shell-cmd", .action = .run_last_shell_command, .binding = "Meta+U" },
+    .{ .name = "editor-mode", .action = .editor_mode },
+    .{ .name = "reverse-mode", .action = .reverse_mode },
 };
 
 /// The one execution path for named built-ins. M-x, `editor.bind`, and
@@ -239,6 +243,8 @@ pub fn inputEvent(action: Action) InputEvent {
         .workspace_picker => .workspace_picker,
         .run_shell_command => .run_shell_command,
         .run_last_shell_command => .run_last_shell_command,
+        .editor_mode => .editor_mode,
+        .reverse_mode => .reverse_mode,
     };
 }
 
