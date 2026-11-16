@@ -66,7 +66,8 @@ fn printUsage() void {
             "             | auth\n" ++
             "             | extensions\n" ++
             "             | re [--project PATH] [--frames N] [--capture FILE] [--window WxH] [--control PATH]\n" ++
-            "             | re projects|open PATH|status|symbols [FILTER]|goto SYMBOL|rename SYMBOL NAME|ctl JSON\n" ++
+            "             | re projects|open PATH|status|symbols [FILTER]|goto SYMBOL\n" ++
+            "                  decompile [SYMBOL]|disassembly [SYMBOL]|rename SYMBOL NAME|rename-var SYMBOL OLD NEW|ctl JSON\n" ++
             "             | lsp-check PATH [diagnostics|hover]\n" ++
             "             | notebook convert INPUT.ipynb OUTPUT.py\n" ++
             "             | notebook convert INPUT.py OUTPUT.ipynb\n" ++
@@ -170,11 +171,11 @@ pub fn main(init: std.process.Init) !void {
     const sub = args.next() orelse {
         // Branch prototype default: a bare launch is the reverse-engineering
         // surface. `nitro run` (without arguments) remains the editor.
-        try reverse.runWindow(init.gpa, init.io, .{});
+        reverse.runWindow(init.gpa, init.io, init.environ_map, .{}) catch |err| return err;
         return;
     };
     if (std.mem.eql(u8, sub, "re")) {
-        try reverse.handle(init.gpa, init.io, &args);
+        try reverse.handle(init.gpa, init.io, init.environ_map, &args);
         return;
     }
     if (std.mem.eql(u8, sub, "notebook")) {

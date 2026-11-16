@@ -12,10 +12,14 @@
   or library with binutils on a worker, lists application functions with hover-only
   addresses, a Symbols/Strings tab pair, an always-typing filter field (Escape clears it),
   a **Strings** view of printable runs mapped to virtual addresses, and a default-expanded
-  linked-libraries group whose libraries stay collapsed, shows Intel/NASM-style targeted
+  linked-libraries group whose libraries stay collapsed (nested rows share one indentation
+  scheme), shows Intel/NASM-style targeted
   disassembly with 1 KiB of neighbour context and
-  marked function bounds, keeps C-o/C-u/M-o/M-u
-  jump history, and accepts live JSON-lines agent commands (open/status/symbols/goto/rename)
+  marked function bounds, a Ghidra C pane through r2ghidra (right in landscape, underneath
+  when the window is tall/narrow) with hover-linked assembly lines and persistent
+  symbol/global/local renames, keeps C-o/C-u/M-o/M-u
+  jump history, and accepts live JSON-lines agent commands
+  (open/status/symbols/goto/decompile/decompilation/assembly/rename/rename-variable)
   over a 0600 Unix socket. `Ctrl+=`/`Ctrl+-`/`Ctrl+0` scale the whole surface (menu,
   sidebar, assembly, picker); every header, row and divider derives from the live font,
   so lines stay separated at high zoom. The zoom scale is written globally to
@@ -1795,6 +1799,47 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — RE Ghidra decompilation pane, hover links and live renames
+- Phase: n/a — Goal: reverse-engineering surface usability + hand-in-hand agent workflow
+- Did: added a Ghidra C pane driven by radare2 + r2ghidra (`pdgj`). The split is
+  right-hand in landscape windows and underneath the assembly when the window is
+  tall/narrow (`width < height * 1.25` or under 980 drawable pixels). `pdgj`
+  annotations map each C span to instruction/global addresses: hovering a C line
+  tints the matching assembly rows with a soft blue band. Clicking a C line sets a
+  cursor and selects the identifier under the pointer; `M-x` opens an inline rename
+  (Enter apply, Escape cancel). Function/global symbols reuse the existing rename
+  overlay (so call sites and headers update), data/global addresses get an
+  address-keyed overlay, and locals/parameters get a function-address + original-name
+  overlay. All three persist in project JSON. Added agent commands `decompile`,
+  `decompilation`, `assembly`/`disassembly`, address form of `rename`, and
+  `rename-variable`; CLI wrappers poll until the worker finishes so one command
+  returns complete JSON. Also gave every nested sidebar row a shared `depth`/indent
+  calculation (Linked libraries and their exports now step inward) and propagated the
+  launch environment into the worker so r2 sees `R2_LIBR_PLUGINS`/`SLEIGHHOME`.
+- Changed/deleted: `src/reverse/model.zig` (Decompilation/annotations/line map,
+  parse + overlay rendering, variable/address rename maps, tests),
+  `src/reverse/analysis.zig` (decompile request/event, bounded r2 invocation,
+  environment pass-through, failure diagnostics, tests), `src/reverse/ui.zig`
+  (responsive split, C pane drawing/syntax colors, hover linking, click/key/wheel
+  routing, inline rename flow, agent commands, row indentation, tests),
+  `src/reverse/projects.zig` (address/variable rename persistence in version-1 JSON
+  with backward-compatible defaults), `src/reverse/cli.zig` (decompile/disassembly/
+  rename-var parsing, polling wrappers, tests), `src/main.zig` (environment and usage),
+  `REVERSE_ENGINEERING.md`, `AGENTS.md`, `PROGRESS.md`.
+- Verified: `zig fmt` clean; `zig build -Dsystem-install=false`; `zig build test
+  -Dsystem-install=false --summary all` — 806/808 tests pass (2 skips). Real
+  Wayland/Vulkan capture at 1280x800 with the locally extracted Arch `r2ghidra`
+  package shows the right-hand pane, Ghidra types, indented library rows, and
+  `main decompiled`. A live window driven through the agent CLI returned 427
+  instruction lines, renamed `value`→`total` (visible as `uint32_t total;` and in
+  uses), and renamed `main`→`main_agent` (visible in the C signature and status).
+- Notes/deviations: Ghidra is reached through r2ghidra because this host has no
+  standalone Ghidra install; `sudo pacman -S r2ghidra` is the normal install. A local
+  package can be used with `R2_LIBR_PLUGINS` + `SLEIGHHOME`; the environment now
+  reaches the worker. Local renames are a display overlay because r2ghidra ignores
+  `afvn` for Ghidra-generated names; re-running Ghidra re-applies the overlay. The
+  pane still shows only one function and has no type/struct/comment editing.
 
 ## 2026-11-16 — RE sidebar tabs, live filter and strings list
 - Phase: n/a — Goal: reverse-engineering surface usability

@@ -5,8 +5,8 @@ separate view loop, not a rewrite of the editor; ordinary editing (`nitro run`, 
 is unchanged.
 
 **One sentence:** open an executable or shared library, browse its functions and linked
-libraries, read targeted disassembly, and let an external agent rename symbols or jump the
-view live over a JSON-lines socket.
+libraries, read targeted disassembly plus Ghidra C, rename symbols/locals, and let an
+external agent fetch either view or rename things live over a JSON-lines socket.
 
 ## Entry points
 
@@ -87,12 +87,45 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   shared library.
 - Instructions render in Intel/NASM-style syntax (Intel operand order, `[base+disp]`
   memory operands). Addresses and instruction text are drawn in the centre pane with three
-  character cells of separation. Wheel, PageUp/PageDown, Home/End scroll it.
+  character cells of separation. Wheel, Home/End and the half-page chords
+  (`M-,`/`M-.`) scroll it.
 - The selected function's first and last instruction are marked with a 3 px accent rule —
   thicker than the header divider — and neighbour instructions are dimmed, so the function's
   beginning and end stay visible while scrolling above or below it.
 - Clicking a function or library function in the sidebar jumps to its first instruction.
   Goto identifiers and `0x...` addresses are accepted by the agent CLI.
+
+### Decompilation pane
+
+- A Ghidra C pane sits beside the assembly. On landscape windows it is on the
+  right; when the window is tiled tall/narrow (`width < height * 1.25`, or under
+  980 drawable pixels) it moves underneath the assembly instead of shrinking
+  both views to unusable columns.
+- Backend: radare2 plus the **r2ghidra** plugin (`r2 -q -e bin.cache=true -c
+  'e scr.color=0; aa; s ADDRESS; pdgj'`). This is the same C++ Ghidra
+  decompiler engine, with its recovered signatures and types, not a
+  pseudo-C reimplementation. The request runs on the existing analysis worker
+  with a 120 s bound, so the frame loop stays responsive while Ghidra analyzes.
+- `pdgj` annotations map source spans to instruction/global addresses. Resting
+  the pointer on a C line highlights every assembly line at those addresses with
+  a soft blue tint (quieter than the selected row and function-bound rules).
+  Wheel, Home/End and the half-page chords (`M-,`/`M-.`) scroll the pane under
+  the pointer; clicking a line focuses the C pane and selects the identifier
+  under the pointer.
+- Identifier rendering and renaming:
+  - functions/globals resolve through the analysed symbols, so an existing
+    sidebar rename immediately changes call sites and the function header;
+  - data/global identifiers with no function-index entry get an address-keyed
+    rename overlay;
+  - locals and parameters get a function-address + original-name overlay.
+  Click a line (or move the cursor line with a click) and press `M-x` to edit
+  the name; Enter applies, Escape cancels. All three overlays persist in the
+  project JSON and are applied to the agent's `decompilation` output too.
+- Installation: `sudo pacman -S r2ghidra` on Arch. A locally unpacked plugin
+  also works by exporting `R2_LIBR_PLUGINS` and `SLEIGHHOME` (or
+  `%SLEIGHHOME`) before launching `nitro re`; the worker inherits the launch
+  environment. Missing r2/r2ghidra is reported in the pane and through
+  `status.decompiler_error`, never as a blank pane.
 
 ### Zoom
 
@@ -147,11 +180,16 @@ with `analyzing: true`; poll `status` or `symbols` until `analyzing` is false.
 {"cmd":"libraries"}
 {"cmd":"goto","symbol":"sub_401000"}
 {"cmd":"goto","address":"0x401000"}
+{"cmd":"decompile","symbol":"main"}
+{"cmd":"decompilation"}
+{"cmd":"assembly"}
 {"cmd":"rename","symbol":"sub_401000","name":"inspect_packet"}
+{"cmd":"rename","address":"0x405000","name":"global_state"}
+{"cmd":"rename-variable","function":"main","variable":"value","name":"total"}
 ```
 
 - `status` → mode, project name/binary, `analyzing`, app symbol count, library count,
-  current selected symbol.
+  current selected symbol, `decompiling`, `decompiled`, and `decompiler_error`.
 - `open` → resolves against the editor process' working directory; a missing project entry
   is created automatically.
 - `symbols` → up to 200 application symbols first, then library exports; `name`, `raw`
@@ -159,8 +197,19 @@ with `analyzing: true`; poll `status` or `symbols` until `analyzing` is false.
   linked library, its resolved path, and how many exports were indexed.
 - `goto` → name, raw name, plain versioned name (`printf` matches
   `printf@@GLIBC_2.2.5`), or an address/address inside a symbol's extent.
+- `decompile` → with `symbol`, jumps there and queues Ghidra; without it uses
+  the current selection. The reply includes the target and `decompiling`.
+- `decompilation` → when ready, returns the whole rendered C function in
+  `code` with every persisted rename applied. Poll it (or use the CLI wrapper),
+  because decompilation is asynchronous.
+- `assembly` (alias `disassembly`) → current targeted disassembly as
+  `lines: [{address, text}]`.
 - `rename` → updates every alias with that raw name, redraws the sidebar immediately,
   relabels the assembly header if it is the current symbol, and persists the overlay.
+  With `address` instead of `symbol`, renames a decompiler-discovered
+  data/global identifier by address.
+- `rename-variable` → stores a function-address-scoped local/parameter rename;
+  the next `decompilation` reply and the window show the new name.
 
 ### CLI wrappers
 
@@ -170,8 +219,22 @@ nitro re open ./target
 nitro re status
 nitro re symbols packet
 nitro re goto sub_401000
+nitro re decompile sub_401000
+nitro re disassembly sub_401000
 nitro re rename sub_401000 inspect_packet
+nitro re rename-var main value total
 nitro re ctl '{"cmd":"status"}'
+```
+
+`decompile` and `disassembly` poll the window until the worker finishes and
+print one complete JSON document, so an agent needs no timing logic. A sample
+hand-in-hand loop:
+
+```sh
+nitro re decompile parse_packet | jq -r .code
+nitro re rename-var parse_packet value packet_len
+nitro re rename parse_packet parse_header_v2
+nitro re decompile parse_header_v2
 ```
 
 All command output is JSON on **stdout** (usage/help is the one text exception), so an
@@ -233,9 +296,14 @@ promote these fixed regions to pane leaves once the interaction set is stable.
 
 ## Limits and next steps
 
-- **No decompiler yet.** Ghidra headless, rizin/radare2, Binary Ninja, or an owned lifter
-  can replace/augment the analysis worker behind the same model. Keep it out of the frame
-  loop and keep the disassembly request targeted.
+- **Decompiler scope.** Each function request spawns one `r2` process and runs `aa`
+  before `pdgj`; large binaries pay that analysis cost per jump. The pane is read-only
+  apart from renames — there is no type editor, struct layout editor, or comment editor
+  yet. Local renames are a display overlay keyed by function address + original name, so
+  they survive reanalysis but do not rewrite r2's variable metadata. Address/global
+  renames affect the C pane; objdump operand text is not rewritten with variable names.
+  If r2ghidra is missing, the pane and `decompiler_error` say so instead of falling back
+  to misleading pseudo-C.
 - **No xrefs, strings, data symbols, sections, types, or call graph.** Only text/function
   symbols are listed. Stripped recovery is a call-target heuristic: it can include PLT
   stubs or miss leaf functions, and it is not a full function-boundary analysis.
@@ -293,22 +361,28 @@ drive real fixture analysis, live `open`/`status`/`symbols`/`libraries`/`goto`/
 ## Verification performed
 
 ```sh
-# unit tests: 793 pass, 31 environment/platform skips
+# unit tests: 806 pass, 2 environment/platform skips
 zig build test -Dsystem-install=false --summary all
 
-# real optimized/debug Vulkan window, with the documented Hyprland smoke rule
-./zig-out/bin/nitro re --project ./zig-out/bin/nitro \
-  --frames 180 --capture /tmp/re-final.png --capture-frame 150 --window 1280x800
-# exit 0, capture 2560x1600, ~18k app symbols, 3 linked libraries,
-# persisted rename agent_main visible after restart
+# real Vulkan window with locally unpacked r2ghidra (pacman package extracted)
+R2_LIBR_PLUGINS=/tmp/r2gh/usr/lib/radare2/6.2.2 \
+SLEIGHHOME=/tmp/r2gh/usr/lib/radare2/6.2.2/r2ghidra_sleigh \
+./zig-out/bin/nitro re --project .zig-cache/re-fixtures/demo_debug \
+  --frames 320 --capture /tmp/re-decomp.png --capture-frame 300 --window 1280x800
+# exit 0: right-hand Ghidra C pane, indented library rows, "main decompiled"
 
 # live agent path while the window is running
 ./zig-out/bin/nitro re status
-./zig-out/bin/nitro re rename main agent_main
-./zig-out/bin/nitro re goto printf       # library target, lazy libc disassembly
-./zig-out/bin/nitro re open ./zig-out/bin/nitro  # menu -> project live
+./zig-out/bin/nitro re decompile main      # returns complete rendered C JSON
+./zig-out/bin/nitro re disassembly main    # returns instruction JSON
+./zig-out/bin/nitro re rename-var main value total
+./zig-out/bin/nitro re decompile main      # code now declares "uint32_t total;"
+./zig-out/bin/nitro re rename main main_agent
+./zig-out/bin/nitro re decompile main_agent # signature shows "bool main_agent(...)"
 ```
 
 The captured frames confirm: project menu and existing-project row; symbol list with
-addresses; pinned linked-libraries group; assembly header/instructions; libc disassembly
-with a `libc` tag; status/footer hints.
+addresses; indented linked-libraries children; assembly header/instructions; libc
+disassembly with a `libc` tag; and the Ghidra C pane with recovered types at 1280x800.
+Session tests cover hover source-address extraction, C-pane variable rename, address
+rename persistence, and the landscape/portrait split decision.

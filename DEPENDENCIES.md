@@ -199,6 +199,31 @@ unmanaged download path. Rust uses an existing `rust-analyzer`, or
 beside the installed tooling (`install.log`, `go/install.log`,
 `tree-sitter/zig-install.log`).
 
+## Reverse-engineering tooling (optional, runtime)
+
+`nitro re` needs binutils (`nm`, `objdump`, `readelf`) and GNU `strings`; the
+install scripts already provide them. Disassembly is Intel-syntax objdump. The
+Ghidra C pane uses radare2 plus the **r2ghidra** plugin; neither is required to
+build, and a missing plugin is reported in the pane rather than falling back to
+pseudo-C:
+
+```sh
+sudo pacman -S radare2 r2ghidra   # Arch
+```
+
+The worker inherits the launch environment. A locally unpacked r2ghidra package
+can be used without root by exporting both variables before launching:
+
+```sh
+R2_LIBR_PLUGINS=/path/to/usr/lib/radare2/6.2.2 \
+SLEIGHHOME=/path/to/usr/lib/radare2/6.2.2/r2ghidra_sleigh \
+./zig-out/bin/nitro re --project ./target
+```
+
+The decompiler request runs `aa` before `pdgj` on the analysis worker with a
+120-second bound; it never touches the frame thread. Binary analysis is
+read-only and never executes the target.
+
 ## stb_truetype
 
 VENDORED (2026-09-04): `vendor/stb/stb_truetype.h`, fetched from nothings/stb

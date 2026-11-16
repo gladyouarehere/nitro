@@ -33,6 +33,9 @@ pub const Options = struct {
     window_size: ?[2]u32 = null,
     /// Overrides `NITRO_RE_SOCKET` / the XDG runtime default.
     control_path: ?[]const u8 = null,
+    /// Parent environment; r2 needs SLEIGHHOME/R2_LIBR_PLUGINS even when the
+    /// plugin is installed outside the compiled-in prefix.
+    environ: ?*const std.process.Environ.Map = null,
 };
 
 pub const Stats = struct {
@@ -66,6 +69,10 @@ const library_color: [4]u8 = .{ 0xd8, 0xb0, 0x78, 255 };
 /// Neighbouring functions around the selected one stay readable but recede.
 const context_color: [4]u8 = .{ 0x9c, 0xa6, 0xb4, 255 };
 const bound_color: [4]u8 = .{ 0x7a, 0xb8, 0xf0, 0xa0 };
+/// Source-line hover in C tints the matching instructions; deliberately
+/// softer than `selected_color` and `bound_color`.
+const linked_asm_color: [4]u8 = .{ 0x22, 0x36, 0x4c, 0xd8 };
+const linked_text_color: [4]u8 = .{ 0xe8, 0xee, 0xf8, 255 };
 const hover_address_delay_ns: u64 = 350 * std.time.ns_per_ms;
 
 const line_height_scale: f32 = 1.45;
@@ -137,6 +144,36 @@ const Row = struct {
     address: u64 = 0,
     library: ?usize = null,
     expanded: bool = false,
+    /// Tree depth for every nested row group (libraries today, any future
+    /// syntax/search tree tomorrow). Indentation is drawn from this alone.
+    depth: u8 = 0,
+};
+
+fn rowIndentX(depth: u8, font_px: u32) f32 {
+    return 16 + @as(f32, @floatFromInt(depth)) * (@as(f32, @floatFromInt(font_px)) * 1.15);
+}
+fn rowLabelX(row: Row, font_px: u32) f32 {
+    return rowIndentX(row.depth, font_px) + 18;
+}
+
+const ContentFocus = enum { assembly, decompilation };
+const SelectedToken = struct { line: usize, annotation: usize };
+const RenameKind = enum { symbol, address, variable };
+const RenameState = struct {
+    kind: RenameKind,
+    /// Target symbol / decompiler address being renamed.
+    address: u64,
+    /// Enclosing decompiled function, for variable keys.
+    function_address: u64 = 0,
+    library: ?usize = null,
+    /// Original identifier shown beside the prompt.
+    original: []u8,
+    text: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *RenameState, allocator: std.mem.Allocator) void {
+        allocator.free(self.original);
+        self.text.deinit(allocator);
+    }
 };
 
 const max_status_bytes: usize = 512;
@@ -189,6 +226,16 @@ const Session = struct {
     asm_end: u64 = 0,
     asm_first: ?usize = null,
     asm_last: ?usize = null,
+    content_focus: ContentFocus = .assembly,
+    decomp_token: u64 = 0,
+    decompiling: bool = false,
+    decomp_error: ?[]u8 = null,
+    decomp_scroll: usize = 0,
+    decomp_hover_line: ?usize = null,
+    decomp_cursor_line: ?usize = null,
+    decomp_selected: ?SelectedToken = null,
+    hover_asm_addresses: std.ArrayList(u64) = .empty,
+    renaming: ?RenameState = null,
 
     const Hover = struct {
         menu_row: ?usize = null,
@@ -201,7 +248,7 @@ const Session = struct {
     fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !Session {
         const cwd = try std.process.currentPathAlloc(io, allocator);
         var picker = picker_mod.Picker.init(allocator);
-        const worker = analysis.Worker.create(allocator, io) catch |err| {
+        const worker = analysis.Worker.create(allocator, io, options.environ) catch |err| {
             picker.deinit();
             allocator.free(cwd);
             return err;
@@ -236,6 +283,9 @@ const Session = struct {
         projects.freeEntries(self.allocator, self.entries);
         self.rows.deinit(self.allocator);
         self.filter.deinit(self.allocator);
+        self.hover_asm_addresses.deinit(self.allocator);
+        if (self.decomp_error) |message| self.allocator.free(message);
+        if (self.renaming) |*rename| rename.deinit(self.allocator);
         self.history.deinit();
         if (self.project) |*project| project.deinit();
         if (self.meta_path) |path| self.allocator.free(path);
@@ -299,7 +349,17 @@ const Session = struct {
         self.asm_last = null;
         self.selection_address = 0;
         self.selection_library = null;
+        self.decompiling = false;
+        if (self.decomp_error) |message| self.allocator.free(message);
+        self.decomp_error = null;
+        self.decomp_scroll = 0;
+        self.decomp_hover_line = null;
+        self.decomp_cursor_line = null;
+        self.decomp_selected = null;
+        self.hover_asm_addresses.clearRetainingCapacity();
         self.history.clear();
+        self.disasm_token +%= 1;
+        self.decomp_token +%= 1;
         self.analyzing = false;
 
         var project = try model.Project.init(self.allocator, absolute);
@@ -313,6 +373,10 @@ const Session = struct {
         }
         if (matched_entry) |index| {
             for (self.entries[index].renames) |rename| project.putRename(rename.raw, rename.name) catch {};
+            for (self.entries[index].addresses) |rename|
+                project.putAddressRename(rename.address, rename.name) catch {};
+            for (self.entries[index].variables) |rename|
+                project.putVariableRename(rename.address, rename.name, rename.new_name) catch {};
         }
         const meta_path = if (matched_entry) |index|
             try self.allocator.dupe(u8, self.entries[index].json_path)
@@ -342,7 +406,31 @@ const Session = struct {
             while (it.next()) |entry| {
                 renames.append(self.allocator, .{ .raw = entry.key_ptr.*, .name = entry.value_ptr.* }) catch return;
             }
-            const meta = projects.Meta{ .name = project.display_name, .binary = project.binary_path, .renames = renames.items };
+            var addresses: std.ArrayList(projects.AddressRename) = .empty;
+            defer addresses.deinit(self.allocator);
+            var address_it = project.address_renames.iterator();
+            while (address_it.next()) |entry| {
+                addresses.append(self.allocator, .{ .address = entry.key_ptr.*, .name = entry.value_ptr.* }) catch return;
+            }
+            var variables: std.ArrayList(projects.VariableRename) = .empty;
+            defer variables.deinit(self.allocator);
+            var variable_it = project.variable_renames.iterator();
+            while (variable_it.next()) |entry| {
+                const separator = std.mem.indexOfScalar(u8, entry.key_ptr.*, 0) orelse continue;
+                const address = std.fmt.parseInt(u64, entry.key_ptr.*[0..separator], 16) catch continue;
+                variables.append(self.allocator, .{
+                    .address = address,
+                    .name = entry.key_ptr.*[separator + 1 ..],
+                    .new_name = entry.value_ptr.*,
+                }) catch return;
+            }
+            const meta = projects.Meta{
+                .name = project.display_name,
+                .binary = project.binary_path,
+                .renames = renames.items,
+                .addresses = addresses.items,
+                .variables = variables.items,
+            };
             const bytes = projects.encode(self.allocator, meta) catch return;
             defer self.allocator.free(bytes);
             self.analysis.save(path, bytes) catch {};
@@ -416,6 +504,34 @@ const Session = struct {
                 }
                 result.deinit(self.allocator);
             },
+            .decompilation => |value| {
+                var result = value;
+                if (result.token != self.decomp_token) {
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                self.decompiling = false;
+                if (self.decomp_error) |message| self.allocator.free(message);
+                self.decomp_error = null;
+                if (result.err) |message| {
+                    result.err = null;
+                    self.decomp_error = message;
+                    self.setStatus(true, message);
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                if (self.project) |*project| {
+                    project.setDecompilation(result.address, result.decompilation);
+                    result.decompilation = .{};
+                    self.decomp_scroll = 0;
+                    self.decomp_cursor_line = null;
+                    self.decomp_selected = null;
+                    self.decomp_hover_line = null;
+                    self.hover_asm_addresses.clearRetainingCapacity();
+                    self.setStatusFmt(false, "{s} decompiled", .{result.label});
+                }
+                result.deinit(self.allocator);
+            },
         };
     }
 
@@ -451,6 +567,7 @@ const Session = struct {
                                 .name = symbol.display_name,
                                 .address = symbol.address,
                                 .library = index,
+                                .depth = 1,
                             }) catch return;
                         }
                     }
@@ -459,6 +576,7 @@ const Session = struct {
                         .kind = .libraries_header,
                         .name = "Linked libraries",
                         .expanded = self.libraries_open,
+                        .depth = 0,
                     }) catch return;
                     if (self.libraries_open) {
                         for (project.libraries, 0..) |*library, index| {
@@ -467,6 +585,7 @@ const Session = struct {
                                 .name = library.name,
                                 .library = index,
                                 .expanded = library.expanded,
+                                .depth = 1,
                             }) catch return;
                             if (!library.expanded) continue;
                             for (library.symbols) |*symbol| {
@@ -475,6 +594,7 @@ const Session = struct {
                                     .name = symbol.display_name,
                                     .address = symbol.address,
                                     .library = index,
+                                    .depth = 2,
                                 }) catch return;
                             }
                         }
@@ -561,9 +681,10 @@ const Session = struct {
 
     fn jumpTo(self: *Session, target: model.Target, record: bool) void {
         if (self.project == null) return;
-        // Never leave the previous function's instructions under a new header
-        // while the worker fetches the requested range.
+        // Never leave the previous function's instructions or C under a new
+        // header while the worker fetches the requested range.
         self.project.?.clearAssembly();
+        self.project.?.clearDecompilation();
         self.selection_address = target.address;
         self.selection_library = target.library_index;
         if (self.findRowFor(target)) |index| self.setCursorRow(index);
@@ -571,7 +692,16 @@ const Session = struct {
         self.asm_end = 0;
         self.asm_first = null;
         self.asm_last = null;
+        self.decompiling = true;
+        if (self.decomp_error) |message| self.allocator.free(message);
+        self.decomp_error = null;
+        self.decomp_scroll = 0;
+        self.decomp_hover_line = null;
+        self.decomp_cursor_line = null;
+        self.decomp_selected = null;
+        self.hover_asm_addresses.clearRetainingCapacity();
         self.disasm_token +%= 1;
+        self.decomp_token +%= 1;
         if (self.project) |*project| {
             self.analysis.disassemble(
                 self.disasm_token,
@@ -583,6 +713,17 @@ const Session = struct {
             ) catch {
                 self.setStatus(true, "could not queue disassembly");
                 return;
+            };
+            self.analysis.decompile(
+                self.decomp_token,
+                project.assemblyPath(target),
+                target.display_name,
+                target.address,
+                target.size,
+                target.library_index,
+            ) catch {
+                self.decompiling = false;
+                self.setStatus(true, "could not queue decompilation");
             };
         }
         self.setStatusFmt(false, "loading {s}…", .{target.display_name});
@@ -850,28 +991,113 @@ const Session = struct {
             }
             return self.errorReply("no project is open");
         }
-        if (std.mem.eql(u8, command, "rename")) {
-            const symbol = jsonString(root.get("symbol")) orelse return self.errorReply("rename requires symbol");
-            const name = jsonString(root.get("name")) orelse return self.errorReply("rename requires name");
+        if (std.mem.eql(u8, command, "decompile")) {
             if (self.project) |*project| {
-                const found = project.findSymbol(symbol) orelse return self.errorReply("symbol not found");
-                const address = found.address;
-                const library_index = found.library_index;
-                const old_copy = self.allocator.dupe(u8, found.display_name) catch return self.errorReply("out of memory");
-                defer self.allocator.free(old_copy);
-                const old = old_copy;
-                if (!(project.rename(symbol, name) catch false)) return self.errorReply("rename rejected");
-                self.rebuildRows();
-                if (project.assembly_address == address and project.assembly_label.len != 0) {
-                    if (project.targetByLocation(address, library_index)) |current| {
-                        project.relabelAssembly(current.display_name) catch {};
-                    }
+                var target: ?model.Target = null;
+                if (jsonString(root.get("symbol"))) |query| {
+                    target = project.findSymbol(query) orelse return self.errorReply("symbol not found");
+                    self.jumpTo(target.?, true);
+                } else if (project.targetAnywhere(self.selection_address)) |current| {
+                    target = current;
+                } else {
+                    return self.errorReply("no symbol selected");
                 }
-                self.persistMeta();
-                self.setStatusFmt(false, "renamed {s} → {s}", .{ old, name });
-                return self.replyJson(.{ .ok = true, .symbol = old, .name = name });
+                return self.replyJson(.{
+                    .ok = true,
+                    .name = target.?.display_name,
+                    .address = target.?.address,
+                    .library = if (target.?.library_index) |index| project.libraries[index].name else null,
+                    .decompiling = self.decompiling,
+                });
             }
             return self.errorReply("no project is open");
+        }
+        if (std.mem.eql(u8, command, "decompilation")) {
+            const project = if (self.project) |*value| value else return self.errorReply("no project is open");
+            if (project.decompilation != null) {
+                const code = project.renderDecompilation(self.allocator) catch return self.errorReply("out of memory");
+                defer self.allocator.free(code);
+                return self.replyJson(.{
+                    .ok = true,
+                    .decompiling = false,
+                    .address = project.decompilation_address,
+                    .code = code,
+                });
+            }
+            return self.replyJson(.{
+                .ok = self.decomp_error == null,
+                .decompiling = self.decompiling,
+                .@"error" = if (self.decomp_error) |message| message else null,
+            });
+        }
+        if (std.mem.eql(u8, command, "assembly") or std.mem.eql(u8, command, "disassembly")) {
+            const project = if (self.project) |*value| value else return self.errorReply("no project is open");
+            const LineDto = struct { address: u64, text: []const u8 };
+            var lines: std.ArrayList(LineDto) = .empty;
+            defer lines.deinit(self.allocator);
+            for (project.assembly) |instruction| {
+                lines.append(self.allocator, .{ .address = instruction.address, .text = instruction.text }) catch return self.errorReply("out of memory");
+            }
+            return self.replyJson(.{
+                .ok = true,
+                .label = project.assembly_label,
+                .address = project.assembly_address,
+                .lines = lines.items,
+            });
+        }
+        if (std.mem.eql(u8, command, "rename")) {
+            const name = jsonString(root.get("name")) orelse return self.errorReply("rename requires name");
+            if (self.project) |*project| {
+                if (jsonString(root.get("symbol"))) |symbol| {
+                    const found = project.findSymbol(symbol) orelse return self.errorReply("symbol not found");
+                    const address = found.address;
+                    const library_index = found.library_index;
+                    const old_copy = self.allocator.dupe(u8, found.display_name) catch return self.errorReply("out of memory");
+                    defer self.allocator.free(old_copy);
+                    const old = old_copy;
+                    if (!(project.rename(symbol, name) catch false)) return self.errorReply("rename rejected");
+                    self.rebuildRows();
+                    if (project.assembly_address == address and project.assembly_label.len != 0) {
+                        if (project.targetByLocation(address, library_index)) |current| {
+                            project.relabelAssembly(current.display_name) catch {};
+                        }
+                    }
+                    self.persistMeta();
+                    self.setStatusFmt(false, "renamed {s} → {s}", .{ old, name });
+                    return self.replyJson(.{ .ok = true, .symbol = old, .name = name });
+                }
+                const address = jsonAddress(root.get("address")) orelse return self.errorReply("rename requires symbol or address");
+                if (project.targetAnywhere(address)) |found| {
+                    const old_copy = self.allocator.dupe(u8, found.display_name) catch return self.errorReply("out of memory");
+                    defer self.allocator.free(old_copy);
+                    if (!(project.rename(found.raw_name, name) catch false)) return self.errorReply("rename rejected");
+                    self.rebuildRows();
+                    if (project.assembly_address == address) {
+                        if (project.targetAnywhere(address)) |current|
+                            project.relabelAssembly(current.display_name) catch {};
+                    }
+                    self.persistMeta();
+                    self.setStatusFmt(false, "renamed {s} → {s}", .{ old_copy, name });
+                    return self.replyJson(.{ .ok = true, .symbol = old_copy, .name = name, .address = address });
+                }
+                project.putAddressRename(address, name) catch return self.errorReply("rename rejected");
+                self.persistMeta();
+                self.setStatusFmt(false, "renamed {x} → {s}", .{ address, name });
+                return self.replyJson(.{ .ok = true, .address = address, .name = name });
+            }
+            return self.errorReply("no project is open");
+        }
+        if (std.mem.eql(u8, command, "rename-variable")) {
+            const function_query = jsonString(root.get("function")) orelse return self.errorReply("rename-variable requires function");
+            const variable = jsonString(root.get("variable")) orelse return self.errorReply("rename-variable requires variable");
+            const name = jsonString(root.get("name")) orelse return self.errorReply("rename-variable requires name");
+            if (name.len == 0 or name.len > 512) return self.errorReply("rename rejected");
+            const project = if (self.project) |*value| value else return self.errorReply("no project is open");
+            const target = project.findSymbol(function_query) orelse return self.errorReply("function not found");
+            project.putVariableRename(target.address, variable, name) catch return self.errorReply("rename rejected");
+            self.persistMeta();
+            self.setStatusFmt(false, "renamed {s} → {s}", .{ variable, name });
+            return self.replyJson(.{ .ok = true, .function = target.display_name, .variable = variable, .name = name });
         }
         return self.errorReply("unknown command");
     }
@@ -912,6 +1138,9 @@ const Session = struct {
             .symbols = symbol_count,
             .libraries = library_count,
             .selected = selected,
+            .decompiling = self.decompiling,
+            .decompiled = if (self.project) |*project| project.decompilation != null else false,
+            .decompiler_error = if (self.decomp_error) |message| message else null,
         });
     }
 
@@ -990,11 +1219,18 @@ const Session = struct {
     }
 
     fn handleEvent(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Window) void {
+        if (self.renaming != null) {
+            self.handleRenameEvent(event);
+            return;
+        }
         if (self.handleZoom(event)) return;
         if (self.picker.open) {
             self.handlePickerEvent(event, platform);
             return;
         }
+        const pixel_size = platform.pixelSize();
+        const pane_width: f32 = @floatFromInt(pixel_size[0]);
+        const pane_height: f32 = @floatFromInt(pixel_size[1]);
         switch (jumpActionFor(event)) {
             .none => {},
             .back => {
@@ -1019,9 +1255,15 @@ const Session = struct {
             },
             .completion_dismiss => {
                 if (self.mode == .project) {
-                    // Escape clears the filter first, so searching never
-                    // strands the user outside the project view.
-                    if (self.filter.items.len != 0) {
+                    // Escape leaves the decompiler before it leaves the
+                    // project, then clears the filter, then shows the menu.
+                    if (self.content_focus == .decompilation and self.filter.items.len == 0) {
+                        self.content_focus = .assembly;
+                        self.decomp_selected = null;
+                        self.decomp_cursor_line = null;
+                        self.decomp_hover_line = null;
+                        self.hover_asm_addresses.clearRetainingCapacity();
+                    } else if (self.filter.items.len != 0) {
                         self.clearFilter();
                     } else {
                         self.mode = .menu;
@@ -1030,6 +1272,7 @@ const Session = struct {
                     }
                 } else self.quit = true;
             },
+            .palette => if (self.mode == .project) self.beginRename(),
             .picker_files => self.openProjectPicker(),
             .cursor_up => {
                 if (self.mode == .menu) {
@@ -1074,14 +1317,36 @@ const Session = struct {
                 }
             },
             .cursor_home => if (self.mode == .project) {
-                self.asm_scroll = 0;
+                if (self.pointerOverDecompPane(pane_width, pane_height)) {
+                    self.decomp_scroll = 0;
+                    self.refreshDecompHover(pane_width, pane_height);
+                } else self.asm_scroll = 0;
             },
             .cursor_end => if (self.mode == .project) {
-                if (self.project) |*project| self.asm_scroll = project.assembly.len;
+                if (self.pointerOverDecompPane(pane_width, pane_height)) {
+                    if (self.project) |*project| {
+                        if (project.decompilation) |*decompilation|
+                            self.decomp_scroll = decompilation.lineCount();
+                    }
+                    self.refreshDecompHover(pane_width, pane_height);
+                } else if (self.project) |*project| self.asm_scroll = project.assembly.len;
             },
-            .scroll_half_page_up => self.asm_scroll -|= 8,
-            .scroll_half_page_down => if (self.project) |*project| {
-                self.asm_scroll = @min(self.asm_scroll + 8, project.assembly.len);
+            .scroll_half_page_up => {
+                if (self.mode == .project and self.pointerOverDecompPane(pane_width, pane_height)) {
+                    self.decomp_scroll -|= 8;
+                    self.refreshDecompHover(pane_width, pane_height);
+                } else self.asm_scroll -|= 8;
+            },
+            .scroll_half_page_down => {
+                if (self.mode == .project and self.pointerOverDecompPane(pane_width, pane_height)) {
+                    if (self.project) |*project| {
+                        if (project.decompilation) |*decompilation|
+                            self.decomp_scroll = @min(self.decomp_scroll + 8, decompilation.lineCount());
+                    }
+                    self.refreshDecompHover(pane_width, pane_height);
+                } else if (self.project) |*project| {
+                    self.asm_scroll = @min(self.asm_scroll + 8, project.assembly.len);
+                }
             },
             .terminal_control => |byte| switch (byte) {
                 15 => self.historyBack(),
@@ -1180,6 +1445,7 @@ const Session = struct {
                         self.hover.over_sidebar = px < sidebarWidth(width);
                         const pinned = self.pinnedLibrariesRect(width, height);
                         self.hover.pinned_libraries = !self.libraries_open and px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h;
+                        self.refreshDecompHover(width, height);
                     },
                 }
             },
@@ -1203,6 +1469,7 @@ const Session = struct {
                     },
                     .project => {
                         if (px < sidebarWidth(width)) {
+                            self.content_focus = .assembly;
                             if (sidebarTabAt(self.options.font_px, px, py)) |tab| {
                                 self.switchTab(tab);
                                 return;
@@ -1213,6 +1480,26 @@ const Session = struct {
                             self.toggleLibraries();
                         } else if (self.sidebarRowAt(width, height, px, py)) |row| {
                             self.activateRow(row);
+                        } else {
+                            const split = contentSplit(self.options.font_px, width, height);
+                            if (pointerInDecomp(split, px, py)) {
+                                self.content_focus = .decompilation;
+                                if (self.project) |*project| {
+                                    if (project.decompilation) |*decomp| {
+                                        if (decompLineAt(split, self.options.font_px, self.decomp_scroll, decomp.lineCount(), px, py)) |line| {
+                                            self.decomp_cursor_line = line;
+                                            self.decomp_hover_line = line;
+                                            self.decomp_selected = if (self.decompTokenAt(split, line, px)) |annotation|
+                                                SelectedToken{ .line = line, .annotation = annotation }
+                                            else
+                                                null;
+                                            self.refreshDecompHover(width, height);
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.content_focus = .assembly;
+                            }
                         }
                     },
                 }
@@ -1236,6 +1523,8 @@ const Session = struct {
                     },
                     .project => {
                         const over_sidebar = px < sidebarWidth(width);
+                        const split = contentSplit(self.options.font_px, width, height);
+                        const over_decomp = pointerInDecomp(split, px, wheel.mouse_y * scale);
                         if (over_sidebar) {
                             // The pointer did not move, but the row under it did.
                             self.hover.sidebar_row = null;
@@ -1247,8 +1536,22 @@ const Session = struct {
                             } else {
                                 self.row_scroll = @min(self.row_scroll + @as(usize, @intCast(whole)), max_scroll);
                             }
+                        } else if (over_decomp) {
+                            const visible = decompVisibleRows(self.options.font_px, split);
+                            var count: usize = 0;
+                            if (self.project) |*project| {
+                                if (project.decompilation) |*decompilation| count = decompilation.lineCount();
+                            }
+                            const max_scroll = count -| visible;
+                            if (whole < 0) {
+                                const step: usize = @intCast(-whole);
+                                self.decomp_scroll = if (self.decomp_scroll > step) self.decomp_scroll - step else 0;
+                            } else {
+                                self.decomp_scroll = @min(self.decomp_scroll + @as(usize, @intCast(whole)), max_scroll);
+                            }
+                            self.refreshDecompHover(width, height);
                         } else {
-                            const visible = asmVisibleRows(self.options.font_px, height);
+                            const visible = asmVisibleRows(self.options.font_px, split);
                             const count = if (self.project) |*project| project.assembly.len else 0;
                             const max_scroll = count -| visible;
                             if (whole < 0) {
@@ -1263,6 +1566,211 @@ const Session = struct {
             },
             else => {},
         }
+    }
+
+    fn pointerOverDecompPane(self: *const Session, width: f32, height: f32) bool {
+        return pointerInDecomp(contentSplit(self.options.font_px, width, height), self.pointer[0], self.pointer[1]);
+    }
+
+    fn refreshDecompHover(self: *Session, width: f32, height: f32) void {
+        const split = contentSplit(self.options.font_px, width, height);
+        const project = if (self.project) |*value| value else {
+            self.decomp_hover_line = null;
+            self.hover_asm_addresses.clearRetainingCapacity();
+            return;
+        };
+        const decompilation = if (project.decompilation) |*value| value else {
+            self.decomp_hover_line = null;
+            self.hover_asm_addresses.clearRetainingCapacity();
+            return;
+        };
+        const line = decompLineAt(
+            split,
+            self.options.font_px,
+            self.decomp_scroll,
+            decompilation.lineCount(),
+            self.pointer[0],
+            self.pointer[1],
+        );
+        if (line == self.decomp_hover_line and self.hover_asm_addresses.items.len != 0) return;
+        self.decomp_hover_line = line;
+        self.hover_asm_addresses.clearRetainingCapacity();
+        if (line) |index|
+            decompilation.appendLineAddresses(self.allocator, index, &self.hover_asm_addresses) catch {};
+    }
+
+    fn decompTokenAt(self: *Session, split: ContentSplit, line: usize, px: f32) ?usize {
+        const project = if (self.project) |*value| value else return null;
+        const decompilation = if (project.decompilation) |*value| value else return null;
+        const range = decompilation.lineRange(line) orelse return null;
+        const text_x = split.decomp_x + 12;
+        if (px < text_x) return null;
+        const column: usize = @intFromFloat(@floor((px - text_x) / decompCellWidth(self.options.font_px)));
+        var rendered: std.ArrayList(u8) = .empty;
+        defer rendered.deinit(self.allocator);
+        const Span = struct { annotation: usize, start: usize, end: usize };
+        var spans: std.ArrayList(Span) = .empty;
+        defer spans.deinit(self.allocator);
+        var cursor = range.start;
+        for (decompilation.annotations, 0..) |annotation, index| {
+            if (annotation.name.len == 0) continue;
+            const start = @max(annotation.start, range.start);
+            const end = @min(annotation.end, range.end);
+            if (start >= end or start < cursor) continue;
+            rendered.appendSlice(self.allocator, decompilation.code[cursor..start]) catch return null;
+            const span_start = rendered.items.len;
+            rendered.appendSlice(self.allocator, project.decompTokenName(project.decompilation_address, annotation)) catch return null;
+            spans.append(self.allocator, .{ .annotation = index, .start = span_start, .end = rendered.items.len }) catch return null;
+            cursor = end;
+        }
+        rendered.appendSlice(self.allocator, decompilation.code[cursor..range.end]) catch return null;
+        for (spans.items) |span| {
+            if (column >= span.start and column < span.end) return span.annotation;
+        }
+        return null;
+    }
+
+    fn firstTokenOnLine(self: *const Session, line: usize) ?usize {
+        const project = if (self.project) |*value| value else return null;
+        const decompilation = if (project.decompilation) |*value| value else return null;
+        const range = decompilation.lineRange(line) orelse return null;
+        for (decompilation.annotations, 0..) |annotation, index| {
+            if (annotation.kind == .other or annotation.kind == .constant or annotation.name.len == 0) continue;
+            if (annotation.end <= range.start or annotation.start >= range.end) continue;
+            return index;
+        }
+        return null;
+    }
+
+    fn beginRename(self: *Session) void {
+        const project = if (self.project) |*value| value else return;
+        if (self.content_focus == .decompilation) {
+            var selection = self.decomp_selected;
+            if (selection == null) {
+                if (self.decomp_cursor_line) |line| {
+                    if (self.firstTokenOnLine(line)) |annotation| selection = .{ .line = line, .annotation = annotation };
+                }
+            }
+            if (selection) |selected| {
+                const decompilation = if (project.decompilation) |*value| value else return;
+                if (selected.annotation < decompilation.annotations.len) {
+                    self.startRenameForAnnotation(decompilation, selected.annotation);
+                    return;
+                }
+            }
+        }
+        if (project.targetAnywhere(self.selection_address)) |target| {
+            self.startRenameState(.symbol, target.address, target.library_index, target.address, target.display_name);
+            return;
+        }
+        self.setStatus(true, "click a name in the decompiler first");
+    }
+
+    fn startRenameForAnnotation(self: *Session, decompilation: *const model.Decompilation, index: usize) void {
+        const project = if (self.project) |*value| value else return;
+        const annotation = decompilation.annotations[index];
+        switch (annotation.kind) {
+            .local, .parameter => {
+                if (annotation.name.len == 0) return;
+                self.startRenameState(.variable, 0, null, project.decompilation_address, annotation.name);
+            },
+            .function, .global => {
+                const address = annotation.address orelse {
+                    self.setStatus(true, "that identifier has no address to rename");
+                    return;
+                };
+                if (project.targetAnywhere(address)) |target| {
+                    self.startRenameState(.symbol, target.address, target.library_index, project.decompilation_address, target.display_name);
+                } else {
+                    self.startRenameState(.address, address, null, project.decompilation_address, project.decompTokenName(project.decompilation_address, annotation));
+                }
+            },
+            .constant, .other => self.setStatus(true, "constants cannot be renamed"),
+        }
+    }
+
+    fn startRenameState(
+        self: *Session,
+        kind: RenameKind,
+        address: u64,
+        library: ?usize,
+        function_address: u64,
+        original: []const u8,
+    ) void {
+        if (self.renaming) |*old| old.deinit(self.allocator);
+        const original_copy = self.allocator.dupe(u8, original) catch return;
+        self.renaming = .{
+            .kind = kind,
+            .address = address,
+            .library = library,
+            .function_address = function_address,
+            .original = original_copy,
+        };
+        self.setStatusFmt(false, "rename {s}… (Enter apply · Esc cancel)", .{original});
+    }
+
+    fn cancelRename(self: *Session) void {
+        if (self.renaming) |*rename| rename.deinit(self.allocator);
+        self.renaming = null;
+        self.setStatus(false, "");
+    }
+
+    fn handleRenameEvent(self: *Session, event: harness_mod.InputEvent) void {
+        if (self.renaming == null) return;
+        const rename = &self.renaming.?;
+        switch (event) {
+            .insert_text => |text| {
+                if (rename.text.items.len + text.len > 512) return;
+                rename.text.appendSlice(self.allocator, text) catch {};
+            },
+            .backspace => {
+                if (rename.text.items.len == 0) return;
+                var len = rename.text.items.len - 1;
+                while (len > 0 and (rename.text.items[len] & 0xC0) == 0x80) len -= 1;
+                rename.text.shrinkRetainingCapacity(len);
+            },
+            .newline => self.applyRename(),
+            .completion_dismiss => self.cancelRename(),
+            else => {},
+        }
+    }
+
+    fn applyRename(self: *Session) void {
+        const project = if (self.project) |*value| value else return;
+        const rename = if (self.renaming) |*value| value else return;
+        const new_name = std.mem.trim(u8, rename.text.items, " \t\r\n");
+        if (new_name.len == 0 or new_name.len > 512) {
+            self.cancelRename();
+            return;
+        }
+        var applied = false;
+        switch (rename.kind) {
+            .symbol => {
+                if (project.targetByLocation(rename.address, rename.library)) |target| {
+                    applied = project.rename(target.raw_name, new_name) catch false;
+                    if (applied and project.assembly_address == rename.address) {
+                        if (project.targetByLocation(rename.address, rename.library)) |current|
+                            project.relabelAssembly(current.display_name) catch {};
+                    }
+                }
+            },
+            .address => {
+                project.putAddressRename(rename.address, new_name) catch {};
+                applied = true;
+            },
+            .variable => {
+                project.putVariableRename(rename.function_address, rename.original, new_name) catch {};
+                applied = true;
+            },
+        }
+        if (applied) {
+            self.persistMeta();
+            self.rebuildRows();
+            self.setStatusFmt(false, "renamed {s} → {s}", .{ rename.original, new_name });
+        } else {
+            self.setStatus(true, "rename rejected");
+        }
+        self.cancelRename();
     }
 
     fn pollControl(self: *Session) void {
@@ -1401,14 +1909,97 @@ fn contentHeaderBaseline(font_px: u32) f32 {
 fn asmRowsTop(font_px: u32) f32 {
     return contentHeaderBaseline(font_px) + afterBaseline(font_px) + lineHeight(font_px) * 1.2;
 }
-fn asmVisibleRows(font_px: u32, height: f32) usize {
+fn asmVisibleRows(font_px: u32, split: ContentSplit) usize {
     const line_h = asmLineHeight(font_px);
-    const bottom = height - statusHeight(font_px) - 8;
-    return @max(1, @as(usize, @intFromFloat(@floor(@max(0.0, bottom - asmRowsTop(font_px)) / line_h))));
+    return @max(1, @as(usize, @intFromFloat(@floor(@max(0.0, split.asm_bottom - asmRowsTop(font_px)) / line_h))));
 }
 
 fn asmLineHeight(font_px: u32) f32 {
     return @round(@as(f32, @floatFromInt(font_px)) * 1.35);
+}
+
+pub const DecompPlacement = enum { right, bottom };
+
+/// A window tiled to the side is taller than it is wide; there the C pane
+/// belongs underneath the assembly. A normal landscape editor window keeps it
+/// on the right.
+pub fn decompPlacement(width: f32, height: f32) DecompPlacement {
+    if (width < 980 or width < height * 1.25) return .bottom;
+    return .right;
+}
+
+pub const ContentSplit = struct {
+    asm_x: f32,
+    asm_w: f32,
+    asm_bottom: f32,
+    decomp_x: f32,
+    decomp_y: f32,
+    decomp_w: f32,
+    decomp_h: f32,
+    placement: DecompPlacement,
+};
+
+pub fn contentSplit(font_px: u32, width: f32, height: f32) ContentSplit {
+    const left = sidebarWidth(width) + 28;
+    const right = width - 28;
+    const bottom = height - statusHeight(font_px) - 8;
+    const placement = decompPlacement(width, height);
+    if (placement == .right) {
+        const gap: f32 = 20;
+        const wanted = std.math.clamp((right - left) * 0.42, 300, 760);
+        const decomp_w = @min(wanted, @max(0, right - left - 220));
+        const asm_w = @max(0, right - left - gap - decomp_w);
+        return .{
+            .asm_x = left,
+            .asm_w = asm_w,
+            .asm_bottom = bottom,
+            .decomp_x = left + asm_w + gap,
+            .decomp_y = 0,
+            .decomp_w = decomp_w,
+            .decomp_h = bottom,
+            .placement = .right,
+        };
+    }
+    const gap: f32 = 16;
+    const wanted = std.math.clamp((bottom - asmRowsTop(font_px)) * 0.46, 180, 520);
+    const decomp_h = @min(wanted, @max(0, bottom - 120));
+    const decomp_y = bottom - decomp_h;
+    return .{
+        .asm_x = left,
+        .asm_w = right - left,
+        .asm_bottom = @max(asmRowsTop(font_px), decomp_y - gap),
+        .decomp_x = left,
+        .decomp_y = decomp_y,
+        .decomp_w = right - left,
+        .decomp_h = decomp_h,
+        .placement = .bottom,
+    };
+}
+
+fn decompVisibleRows(font_px: u32, split: ContentSplit) usize {
+    const top = split.decomp_y + asmRowsTop(font_px);
+    const line_h = asmLineHeight(font_px);
+    return @max(1, @as(usize, @intFromFloat(@floor(@max(0.0, split.decomp_y + split.decomp_h - top) / line_h))));
+}
+
+fn pointerInDecomp(split: ContentSplit, px: f32, py: f32) bool {
+    return px >= split.decomp_x and px <= split.decomp_x + split.decomp_w and
+        py >= split.decomp_y and py <= split.decomp_y + split.decomp_h;
+}
+
+fn decompLineAt(split: ContentSplit, font_px: u32, scroll: usize, count: usize, px: f32, py: f32) ?usize {
+    if (!pointerInDecomp(split, px, py)) return null;
+    const top = split.decomp_y + asmRowsTop(font_px);
+    if (py < top) return null;
+    const line_h = asmLineHeight(font_px);
+    const row: usize = @intFromFloat(@floor((py - top) / line_h));
+    const line = scroll + row;
+    if (line >= count) return null;
+    return line;
+}
+
+fn decompCellWidth(font_px: u32) f32 {
+    return @as(f32, @floatFromInt(font_px)) * 0.62;
 }
 
 fn pickerRect(font_px: u32, rows: usize, width: f32, height: f32) batcher_mod.Rect {
@@ -1436,6 +2027,14 @@ fn jsonString(value: ?std.json.Value) ?[]const u8 {
     const v = value orelse return null;
     return switch (v) {
         .string => |text| text,
+        else => null,
+    };
+}
+
+fn jsonAddress(value: ?std.json.Value) ?u64 {
+    return switch (value orelse return null) {
+        .string => |text| model.parseHexAddress(text),
+        .integer => |integer| if (integer >= 0) @intCast(integer) else null,
         else => null,
     };
 }
@@ -1732,17 +2331,12 @@ fn drawProject(
             name_right = @max(16.0, address_x - 12);
         }
         batcher.pushScissor(.{ .x = 8, .y = y, .w = @max(0, name_right - 8), .h = row_h });
-        var x: f32 = 16;
-        switch (row.kind) {
-            .libraries_header, .library => {
-                const triangle = if (row.expanded) "▾" else "▸";
-                _ = try drawText(arena, batcher, font, triangle, x, y + baselineOffset(session.options.font_px), muted_color);
-                x += 18;
-            },
-            .library_symbol => x += 22,
-            .app_symbol => x += 18,
-            .string_entry => x += 8,
+        const indent = rowIndentX(row.depth, session.options.font_px);
+        if (row.kind == .libraries_header or row.kind == .library) {
+            const triangle = if (row.expanded) "▾" else "▸";
+            _ = try drawText(arena, batcher, font, triangle, indent, y + baselineOffset(session.options.font_px), muted_color);
         }
+        const x = rowLabelX(row, session.options.font_px);
         const name_color = switch (row.kind) {
             .libraries_header, .library => if (row.kind == .library) library_color else accent_color,
             .app_symbol, .library_symbol, .string_entry => if (active) accent_color else text_color,
@@ -1784,8 +2378,20 @@ fn drawProject(
         batcher.popScissor();
     }
 
-    const content_x = sidebar_w + 28;
-    const content_right = width - 28;
+    const split = contentSplit(session.options.font_px, width, height);
+    try drawAssemblyPane(session, arena, batcher, font, project, split);
+    try drawDecompilerPane(session, arena, batcher, font, project, split);
+}
+
+fn drawAssemblyPane(
+    session: *Session,
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    project: *model.Project,
+    split: ContentSplit,
+) !void {
+    const content_x = split.asm_x;
     const header_y = contentHeaderBaseline(session.options.font_px);
     if (project.assembly_label.len != 0) {
         var header_x = content_x + try drawText(arena, batcher, font, project.assembly_label, content_x, header_y, accent_color) + 24;
@@ -1800,11 +2406,11 @@ fn drawProject(
         _ = try drawText(arena, batcher, font, if (session.analyzing) "Analyzing…" else "Select a symbol", content_x, header_y, muted_color);
     }
     const asm_top = asmRowsTop(session.options.font_px);
-    batcher.quad(.{ .x = content_x, .y = asm_top - 16, .w = @max(0, content_right - content_x), .h = 1 }, border_color);
+    batcher.quad(.{ .x = content_x, .y = asm_top - 16, .w = split.asm_w, .h = 1 }, border_color);
 
-    const asm_bottom = height - status_h - 8;
+    const asm_bottom = split.asm_bottom;
     const line_h = asmLineHeight(session.options.font_px);
-    const visible_asm = asmVisibleRows(session.options.font_px, height);
+    const visible_asm = @max(1, @as(usize, @intFromFloat(@floor(@max(0.0, asm_bottom - asm_top) / line_h))));
     if (session.asm_scroll > project.assembly.len -| visible_asm) session.asm_scroll = project.assembly.len -| visible_asm;
     const asm_end = @min(project.assembly.len, session.asm_scroll + visible_asm);
     // Ten address characters plus three cells of breathing room; the old ten
@@ -1813,25 +2419,131 @@ fn drawProject(
     if (project.assembly.len == 0) {
         const hint = if (session.analyzing) "Reading symbols from the binary…" else "Click a function in the symbol list.";
         _ = try drawText(arena, batcher, font, hint, content_x, asm_top + 12, muted_color);
-    } else {
-        const asm_width = @max(0, content_right - content_x);
-        batcher.pushScissor(.{ .x = content_x, .y = asm_top, .w = asm_width, .h = @max(0, asm_bottom - asm_top) });
-        for (project.assembly[session.asm_scroll..asm_end], session.asm_scroll..) |line, index| {
-            const y = asm_top + line_h * @as(f32, @floatFromInt(index - session.asm_scroll));
-            const in_function = session.asm_end != 0 and line.address >= project.assembly_address and line.address < session.asm_end;
-            // Thicker than the header rule: these are the selected function's
-            // edges, with neighbour instructions readable on either side.
-            if (session.asm_first == index)
-                batcher.quad(.{ .x = content_x, .y = y, .w = asm_width, .h = 3 }, bound_color);
-            if (session.asm_last == index)
-                batcher.quad(.{ .x = content_x, .y = y + line_h - 3, .w = asm_width, .h = 3 }, bound_color);
-            var address_buf: [24]u8 = undefined;
-            const address = model.formatAddress(&address_buf, line.address);
-            _ = try drawText(arena, batcher, font, address, content_x, y + baselineOffset(session.options.font_px), address_color);
-            _ = try drawText(arena, batcher, font, line.text, content_x + addr_column, y + baselineOffset(session.options.font_px), if (in_function) text_color else context_color);
-        }
-        batcher.popScissor();
+        return;
     }
+    batcher.pushScissor(.{ .x = content_x, .y = asm_top, .w = split.asm_w, .h = @max(0, asm_bottom - asm_top) });
+    for (project.assembly[session.asm_scroll..asm_end], session.asm_scroll..) |line, index| {
+        const y = asm_top + line_h * @as(f32, @floatFromInt(index - session.asm_scroll));
+        const in_function = session.asm_end != 0 and line.address >= project.assembly_address and line.address < session.asm_end;
+        // Softly tint the instructions the hovered C line came from. It stays
+        // quieter than selection so the user can still read operands.
+        const linked = std.mem.indexOfScalar(u64, session.hover_asm_addresses.items, line.address) != null;
+        if (linked)
+            batcher.quad(.{ .x = content_x, .y = y, .w = split.asm_w, .h = line_h }, linked_asm_color);
+        // Thicker than the header rule: these are the selected function's
+        // edges, with neighbour instructions readable on either side.
+        if (session.asm_first == index)
+            batcher.quad(.{ .x = content_x, .y = y, .w = split.asm_w, .h = 3 }, bound_color);
+        if (session.asm_last == index)
+            batcher.quad(.{ .x = content_x, .y = y + line_h - 3, .w = split.asm_w, .h = 3 }, bound_color);
+        var address_buf: [24]u8 = undefined;
+        const address = model.formatAddress(&address_buf, line.address);
+        _ = try drawText(arena, batcher, font, address, content_x, y + baselineOffset(session.options.font_px), address_color);
+        _ = try drawText(arena, batcher, font, line.text, content_x + addr_column, y + baselineOffset(session.options.font_px), if (in_function) (if (linked) linked_text_color else text_color) else context_color);
+    }
+    batcher.popScissor();
+}
+
+fn drawDecompilerPane(
+    session: *Session,
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    project: *model.Project,
+    split: ContentSplit,
+) !void {
+    // A separate surface, not another document: one quiet panel background
+    // and a single divider keep the two views readable at any split.
+    const divider_offset: f32 = if (split.placement == .right) 10 else 0;
+    batcher.quad(.{ .x = split.decomp_x - divider_offset, .y = split.decomp_y, .w = 1, .h = split.decomp_h }, border_color);
+    batcher.quad(.{ .x = split.decomp_x, .y = split.decomp_y, .w = split.decomp_w, .h = split.decomp_h }, panel_color);
+    if (split.placement == .bottom)
+        batcher.quad(.{ .x = split.decomp_x, .y = split.decomp_y, .w = split.decomp_w, .h = 1 }, border_color);
+
+    const header_y = split.decomp_y + contentHeaderBaseline(session.options.font_px);
+    const label = if (project.assembly_label.len != 0) project.assembly_label else "Decompiler";
+    batcher.pushScissor(.{ .x = split.decomp_x + 10, .y = split.decomp_y, .w = @max(0, split.decomp_w - 20), .h = lineHeight(session.options.font_px) * 2 });
+    var header_x = split.decomp_x + 10 + try drawText(arena, batcher, font, "C  ", split.decomp_x + 10, header_y, muted_color);
+    header_x += try drawText(arena, batcher, font, label, header_x, header_y, accent_color) + 16;
+    if (project.decompilation_address != 0) {
+        var address_buf: [24]u8 = undefined;
+        const address = model.formatAddress(&address_buf, project.decompilation_address);
+        header_x += try drawText(arena, batcher, font, address, header_x, header_y, address_color) + 16;
+    }
+    if (session.decompiling)
+        _ = try drawText(arena, batcher, font, "decompiling…", header_x, header_y, muted_color)
+    else if (session.decomp_error) |message|
+        _ = try drawText(arena, batcher, font, message, header_x, header_y, error_color);
+    batcher.popScissor();
+    batcher.quad(.{ .x = split.decomp_x + 10, .y = split.decomp_y + asmRowsTop(session.options.font_px) - 16, .w = @max(0, split.decomp_w - 20), .h = 1 }, border_color);
+
+    const rows_top = split.decomp_y + asmRowsTop(session.options.font_px);
+    const line_h = asmLineHeight(session.options.font_px);
+    const visible = decompVisibleRows(session.options.font_px, split);
+    const decompilation = if (project.decompilation) |*value| value else {
+        const hint = if (session.decompiling)
+            "Ghidra is reading the function…"
+        else if (session.decomp_error != null)
+            "Decompiler unavailable for this function."
+        else
+            "Click a function in the symbol list.";
+        batcher.pushScissor(.{ .x = split.decomp_x + 10, .y = rows_top, .w = @max(0, split.decomp_w - 20), .h = line_h });
+        _ = try drawText(arena, batcher, font, hint, split.decomp_x + 12, rows_top + 12, muted_color);
+        batcher.popScissor();
+        return;
+    };
+    if (session.decomp_scroll > decompilation.lineCount() -| visible)
+        session.decomp_scroll = decompilation.lineCount() -| visible;
+    const end = @min(decompilation.lineCount(), session.decomp_scroll + visible);
+    batcher.pushScissor(.{ .x = split.decomp_x + 2, .y = rows_top, .w = @max(0, split.decomp_w - 4), .h = @max(0, split.decomp_y + split.decomp_h - rows_top) });
+    for (session.decomp_scroll..end) |line_index| {
+        const y = rows_top + line_h * @as(f32, @floatFromInt(line_index - session.decomp_scroll));
+        const hovered = session.decomp_hover_line == line_index;
+        const cursor = session.decomp_cursor_line == line_index;
+        if (hovered or cursor)
+            batcher.quad(.{ .x = split.decomp_x + 2, .y = y, .w = @max(0, split.decomp_w - 4), .h = line_h }, if (cursor) selected_color else hover_color);
+        try drawDecompLine(arena, batcher, font, project, decompilation, line_index, split.decomp_x + 12, y + baselineOffset(session.options.font_px), split.decomp_w - 24);
+    }
+    batcher.popScissor();
+}
+
+fn drawDecompLine(
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    project: *const model.Project,
+    decompilation: *const model.Decompilation,
+    line_index: usize,
+    x: f32,
+    baseline: f32,
+    max_width: f32,
+) !void {
+    const range = decompilation.lineRange(line_index) orelse return;
+    var cursor = range.start;
+    var draw_x = x;
+    for (decompilation.annotations) |annotation| {
+        if (annotation.name.len == 0) continue;
+        const start = @max(annotation.start, range.start);
+        const end = @min(annotation.end, range.end);
+        if (start >= end) continue;
+        if (start < cursor) continue;
+        if (start > cursor) {
+            draw_x += try drawText(arena, batcher, font, decompilation.code[cursor..start], draw_x, baseline, text_color);
+            if (draw_x - x > max_width) return;
+        }
+        const name = project.decompTokenName(project.decompilation_address, annotation);
+        const color: [4]u8 = switch (annotation.kind) {
+            .function => accent_color,
+            .global => library_color,
+            .constant => address_color,
+            .local, .parameter, .other => text_color,
+        };
+        draw_x += try drawText(arena, batcher, font, name, draw_x, baseline, color);
+        cursor = end;
+        if (draw_x - x > max_width) return;
+    }
+    if (cursor < range.end)
+        _ = try drawText(arena, batcher, font, decompilation.code[cursor..range.end], draw_x, baseline, text_color);
 }
 
 fn drawPicker(
@@ -1904,7 +2616,7 @@ fn drawStatusBar(
     const hints = if (session.mode == .menu)
         "M-q projects · ↑/↓ · Enter open · Esc quit"
     else
-        "Tab symbols/strings · type filter · ↑/↓ select · Enter jump · Esc clear";
+        "click C links asm · M-x rename · Tab symbols/strings · wheel scroll · Esc back";
     var message_x = width - 16;
     if (session.status_len != 0) {
         const message_width = try textWidth(arena, font, session.statusText());
@@ -1913,10 +2625,15 @@ fn drawStatusBar(
         const available = width - 32 - @max(300.0, right_width + 24);
         message_x = @max(16, width - right_width - 24 - @min(message_width, @max(0.0, available)));
     }
-    // Big zoom can make both lines wider than the window; the message wins.
-    const hints_width = try textWidth(arena, font, hints);
-    if (16 + hints_width <= message_x - 12)
-        _ = try drawText(arena, batcher, font, hints, 16, baseline, muted_color);
+    if (session.renaming) |*rename| {
+        const prompt = try std.fmt.allocPrint(arena, "rename {s} → {s}▌", .{ rename.original, rename.text.items });
+        _ = try drawText(arena, batcher, font, prompt, 16, baseline, accent_color);
+    } else {
+        // Big zoom can make both lines wider than the window; the message wins.
+        const hints_width = try textWidth(arena, font, hints);
+        if (16 + hints_width <= message_x - 12)
+            _ = try drawText(arena, batcher, font, hints, 16, baseline, muted_color);
+    }
     if (session.status_len != 0) {
         const color = if (session.status_error) error_color else accent_color;
         _ = try drawText(arena, batcher, font, session.statusText(), message_x, baseline, color);
@@ -2053,6 +2770,26 @@ fn parseReply(allocator: std.mem.Allocator, reply: []const u8) !std.json.Parsed(
     return std.json.parseFromSlice(std.json.Value, allocator, reply, .{ .allocate = .alloc_always });
 }
 
+test "decompiler split follows landscape width and nested rows indent" {
+    try testing.expectEqual(DecompPlacement.right, decompPlacement(1280, 800));
+    try testing.expectEqual(DecompPlacement.right, decompPlacement(1920, 1080));
+    try testing.expectEqual(DecompPlacement.bottom, decompPlacement(900, 1200));
+    try testing.expectEqual(DecompPlacement.bottom, decompPlacement(760, 1400));
+    try testing.expectEqual(DecompPlacement.bottom, decompPlacement(960, 700));
+
+    const right = contentSplit(16, 1280, 800);
+    try testing.expectEqual(DecompPlacement.right, right.placement);
+    try testing.expect(right.decomp_x > right.asm_x + right.asm_w);
+    try testing.expect(right.decomp_x + right.decomp_w <= 1280 - 28 + 0.01);
+    const bottom = contentSplit(16, 760, 1400);
+    try testing.expectEqual(DecompPlacement.bottom, bottom.placement);
+    try testing.expect(bottom.decomp_y > bottom.asm_bottom);
+    try testing.expect(bottom.decomp_y + bottom.decomp_h <= 1400);
+
+    try testing.expect(rowIndentX(0, 16) < rowIndentX(1, 16));
+    try testing.expect(rowIndentX(1, 16) < rowIndentX(2, 16));
+}
+
 test "mouse row geometry agrees with picker, menu and sidebar layouts" {
     try testing.expectEqual(@as(?usize, 2), pickerRowForY(100, 20, 130, 5, 2));
     try testing.expectEqual(@as(?usize, 2), pickerRowForY(100, 20, 149.5, 5, 2));
@@ -2154,6 +2891,11 @@ test "session opens a real fixture and applies live control commands" {
     try testing.expect(header >= session.project.?.app_symbols.len);
     try testing.expect(session.rows.items[header].expanded);
     try testing.expect(session.rows.items.len > session.project.?.libraries.len + header);
+    try testing.expectEqual(@as(u8, 0), session.rows.items[header].depth);
+    for (session.rows.items[header + 1 .. header + 1 + session.project.?.libraries.len]) |row| {
+        try testing.expectEqual(RowKind.library, row.kind);
+        try testing.expectEqual(@as(u8, 1), row.depth);
+    }
     session.toggleLibraries();
     try testing.expect(!session.libraries_open);
     // The initial jump selects main and lands its disassembly.
@@ -2179,6 +2921,23 @@ test "session opens a real fixture and applies live control commands" {
         if (std.mem.eql(u8, row.name, "agent_main")) renamed_row = true;
     }
     try testing.expect(renamed_row);
+
+    const variable_reply = session.handleControl("{\"cmd\":\"rename-variable\",\"function\":\"agent_main\",\"variable\":\"value\",\"name\":\"total\"}");
+    defer allocator.free(variable_reply);
+    var variable = try parseReply(allocator, variable_reply);
+    defer variable.deinit();
+    try testing.expect(variable.value.object.get("ok").?.bool);
+    const main_address = session.project.?.findSymbol("agent_main").?.address;
+    try testing.expectEqualStrings("total", session.project.?.variableName(main_address, "value").?);
+    try testing.expectEqual(@as(usize, 1), session.project.?.variable_renames.count());
+
+    const address_reply = session.handleControl("{\"cmd\":\"rename\",\"address\":\"0x1234\",\"name\":\"global_state\"}");
+    defer allocator.free(address_reply);
+    var address = try parseReply(allocator, address_reply);
+    defer address.deinit();
+    try testing.expect(address.value.object.get("ok").?.bool);
+    try testing.expectEqualStrings("global_state", session.project.?.address_renames.get(0x1234).?);
+
     const meta_path = session.meta_path.?;
     try support.waitForPath(io, meta_path, 10_000);
     var renamed_on_disk = false;
@@ -2193,8 +2952,12 @@ test "session opens a real fixture and applies live control commands" {
             continue;
         };
         defer meta.deinit();
-        if (meta.value.renames.len != 0) {
+        if (meta.value.renames.len != 0 and meta.value.variables.len != 0 and meta.value.addresses.len != 0) {
             try testing.expectEqualStrings("agent_main", meta.value.renames[0].name);
+            try testing.expectEqual(@as(usize, 1), meta.value.variables.len);
+            try testing.expectEqualStrings("total", meta.value.variables[0].new_name);
+            try testing.expectEqual(@as(usize, 1), meta.value.addresses.len);
+            try testing.expectEqualStrings("global_state", meta.value.addresses[0].name);
             renamed_on_disk = true;
             break;
         }
@@ -2261,6 +3024,82 @@ test "session opens a real fixture and applies live control commands" {
     var bad_r = try parseReply(allocator, bad_rename);
     defer bad_r.deinit();
     try testing.expect(!bad_r.value.object.get("ok").?.bool);
+}
+
+test "decompiler hover links assembly and renames apply from the C pane" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const fixture = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(fixture);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const config = try std.fmt.allocPrint(allocator, "{s}/re", .{dir_buffer[0..len]});
+    defer allocator.free(config);
+    const socket_path = try std.fmt.allocPrint(allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer allocator.free(socket_path);
+    support.setEnv("NITRO_RE_CONFIG", config);
+    defer support.unsetEnv("NITRO_RE_CONFIG");
+
+    var session = try Session.init(allocator, io, .{ .control_path = socket_path });
+    defer session.deinit();
+    try session.openBinary(fixture);
+    try waitSessionAnalysis(&session);
+    try waitSessionAssembly(&session);
+    const main_address = session.project.?.findSymbol("main").?.address;
+
+    const json = try std.fmt.allocPrint(allocator,
+        \\{{"code":"int main()\n{{\n  int x;\n  x = helper();\n}}\n","annotations":[
+        \\{{"start":4,"end":8,"type":"function_name","name":"sym.main","offset":{d}}},
+        \\{{"start":19,"end":20,"type":"local_variable","name":"x"}},
+        \\{{"start":24,"end":25,"type":"local_variable","name":"x"}},
+        \\{{"start":24,"end":34,"type":"offset","offset":{d}}},
+        \\{{"start":28,"end":34,"type":"function_name","name":"sym.helper","offset":{d}}}]}}
+    , .{ main_address, main_address + 0x10, main_address });
+    defer allocator.free(json);
+    var decompilation = try model.parseDecompilation(allocator, json);
+    defer decompilation.deinit(allocator);
+    session.project.?.setDecompilation(main_address, decompilation);
+    decompilation = .{};
+
+    const split = contentSplit(16, 1280, 800);
+    try testing.expectEqual(DecompPlacement.right, split.placement);
+    const rows_top = split.decomp_y + asmRowsTop(16);
+    session.pointer = .{ split.decomp_x + 20, rows_top + asmLineHeight(16) * 3 + 2 };
+    session.refreshDecompHover(1280, 800);
+    try testing.expectEqual(@as(?usize, 3), session.decomp_hover_line);
+    try testing.expect(std.mem.indexOfScalar(u64, session.hover_asm_addresses.items, main_address + 0x10) != null);
+
+    // The hovered C line's local is selectable and renamable.
+    var local_index: ?usize = null;
+    for (session.project.?.decompilation.?.annotations, 0..) |annotation, index| {
+        if (annotation.kind == .local and std.mem.eql(u8, annotation.name, "x")) {
+            local_index = index;
+            break;
+        }
+    }
+    try testing.expect(local_index != null);
+    session.content_focus = .decompilation;
+    session.decomp_cursor_line = 2;
+    session.decomp_selected = .{ .line = 2, .annotation = local_index.? };
+    session.beginRename();
+    try testing.expect(session.renaming != null);
+    try testing.expectEqual(RenameKind.variable, session.renaming.?.kind);
+    try session.renaming.?.text.appendSlice(allocator, "count");
+    session.applyRename();
+    try testing.expectEqualStrings("count", session.project.?.variableName(main_address, "x").?);
+
+    // M-x in the assembly pane reaches the same symbol rename the agent uses.
+    session.content_focus = .assembly;
+    session.selection_address = main_address;
+    session.selection_library = null;
+    session.beginRename();
+    try session.renaming.?.text.appendSlice(allocator, "agent_main");
+    session.applyRename();
+    try testing.expect(session.project.?.findSymbol("agent_main") != null);
+    try testing.expectEqualStrings("agent_main", session.project.?.assembly_label);
 }
 
 test "sidebar tabs and the live filter drive symbols and strings" {

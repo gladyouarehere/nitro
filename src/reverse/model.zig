@@ -51,6 +51,183 @@ pub const AsmLine = struct {
     text: []u8,
 };
 
+/// Identifier kinds r2ghidra annotates. `other` covers address-only spans,
+/// syntax highlighting and anything a newer plugin adds.
+pub const DecompKind = enum { function, global, local, parameter, constant, other };
+
+pub const DecompAnnotation = struct {
+    /// Byte offsets into `Decompilation.code`.
+    start: usize,
+    end: usize,
+    /// Instruction/global address this span maps to, when the plugin knows it.
+    address: ?u64 = null,
+    kind: DecompKind = .other,
+    /// Identifier text as emitted by the decompiler (empty for address spans).
+    name: []u8 = &.{},
+
+    pub fn deinit(self: *DecompAnnotation, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+    }
+};
+
+pub const max_decompile_bytes: usize = 16 * 1024 * 1024;
+pub const max_decompile_annotations: usize = 400_000;
+
+/// One decompiled function plus the source-to-address annotations that make
+/// hover linking possible. Lines are derived from `line_starts`; annotations
+/// keep original code offsets even when the view substitutes renamed names.
+pub const Decompilation = struct {
+    code: []u8 = &.{},
+    annotations: []DecompAnnotation = &.{},
+    line_starts: []usize = &.{},
+
+    pub fn deinit(self: *Decompilation, allocator: std.mem.Allocator) void {
+        allocator.free(self.code);
+        for (self.annotations) |*annotation| annotation.deinit(allocator);
+        allocator.free(self.annotations);
+        allocator.free(self.line_starts);
+    }
+
+    pub fn lineCount(self: *const Decompilation) usize {
+        return self.line_starts.len;
+    }
+
+    pub fn lineRange(self: *const Decompilation, index: usize) ?struct { start: usize, end: usize } {
+        if (index >= self.line_starts.len) return null;
+        const start = self.line_starts[index];
+        const end = if (index + 1 < self.line_starts.len)
+            self.line_starts[index + 1] - 1
+        else
+            self.code.len;
+        return .{ .start = start, .end = end };
+    }
+
+    pub fn lineAt(self: *const Decompilation, offset: usize) usize {
+        var lo: usize = 0;
+        var hi: usize = self.line_starts.len;
+        while (lo + 1 < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.line_starts[mid] <= offset) lo = mid else hi = mid;
+        }
+        return lo;
+    }
+
+    /// Instruction addresses attached to one decompiled line.
+    pub fn appendLineAddresses(
+        self: *const Decompilation,
+        allocator: std.mem.Allocator,
+        line: usize,
+        out: *std.ArrayList(u64),
+    ) !void {
+        const range = self.lineRange(line) orelse return;
+        for (self.annotations) |annotation| {
+            const address = annotation.address orelse continue;
+            if (annotation.end <= range.start or annotation.start >= range.end) continue;
+            if (std.mem.indexOfScalar(u64, out.items, address) != null) continue;
+            try out.append(allocator, address);
+        }
+    }
+};
+
+/// Parse `pdgj` output. The plugin reports failures as `{"errors":[...]}`,
+/// which becomes `error.DecompilerUnavailable`; callers keep their own text.
+pub fn parseDecompilation(allocator: std.mem.Allocator, bytes: []const u8) !Decompilation {
+    if (bytes.len > max_decompile_bytes) return error.DecompilationTooLarge;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return error.InvalidDecompilation,
+    };
+    if (root.get("errors") != null) return error.NoFunction;
+    const code_value = root.get("code") orelse return error.InvalidDecompilation;
+    const code_text = switch (code_value) {
+        .string => |text| text,
+        else => return error.InvalidDecompilation,
+    };
+    const code = try allocator.dupe(u8, code_text);
+    errdefer allocator.free(code);
+
+    var annotations: std.ArrayList(DecompAnnotation) = .empty;
+    errdefer {
+        for (annotations.items) |*annotation| annotation.deinit(allocator);
+        annotations.deinit(allocator);
+    }
+    if (root.get("annotations")) |value| switch (value) {
+        .array => |array| for (array.items) |item| {
+            if (annotations.items.len >= max_decompile_annotations) break;
+            const object = switch (item) {
+                .object => |object| object,
+                else => continue,
+            };
+            const start = jsonUsize(object.get("start")) orelse continue;
+            const end = jsonUsize(object.get("end")) orelse continue;
+            if (start >= end or end > code.len) continue;
+            const kind_text = jsonString(object.get("type")) orelse "";
+            const kind: DecompKind = if (std.mem.eql(u8, kind_text, "function_name"))
+                .function
+            else if (std.mem.eql(u8, kind_text, "global_variable"))
+                .global
+            else if (std.mem.eql(u8, kind_text, "local_variable"))
+                .local
+            else if (std.mem.eql(u8, kind_text, "function_parameter"))
+                .parameter
+            else if (std.mem.eql(u8, kind_text, "constant_variable"))
+                .constant
+            else
+                .other;
+            const name_text = jsonString(object.get("name")) orelse "";
+            const address = jsonU64(object.get("offset"));
+            if (name_text.len == 0 and address == null) continue;
+            try annotations.append(allocator, .{
+                .start = start,
+                .end = end,
+                .address = address,
+                .kind = kind,
+                .name = try allocator.dupe(u8, name_text),
+            });
+        },
+        else => {},
+    };
+    std.mem.sort(DecompAnnotation, annotations.items, {}, struct {
+        fn lessThan(_: void, a: DecompAnnotation, b: DecompAnnotation) bool {
+            if (a.start != b.start) return a.start < b.start;
+            return a.end > b.end;
+        }
+    }.lessThan);
+
+    var starts: std.ArrayList(usize) = .empty;
+    errdefer starts.deinit(allocator);
+    try starts.append(allocator, 0);
+    for (code, 0..) |byte, index| {
+        if (byte == '\n') try starts.append(allocator, index + 1);
+    }
+    return .{
+        .code = code,
+        .annotations = try annotations.toOwnedSlice(allocator),
+        .line_starts = try starts.toOwnedSlice(allocator),
+    };
+}
+
+fn jsonString(value: ?std.json.Value) ?[]const u8 {
+    return switch (value orelse return null) {
+        .string => |text| text,
+        else => null,
+    };
+}
+
+fn jsonUsize(value: ?std.json.Value) ?usize {
+    const integer = jsonU64(value) orelse return null;
+    return std.math.cast(usize, integer);
+}
+
+fn jsonU64(value: ?std.json.Value) ?u64 {
+    return switch (value orelse return null) {
+        .integer => |integer| if (integer >= 0) @intCast(integer) else null,
+        else => null,
+    };
+}
+
 /// One printable run found by `strings`. `address` is the virtual address the
 /// disassembler uses, mapped from the file offset through the ELF sections.
 pub const StringEntry = struct {
@@ -81,7 +258,14 @@ pub const Project = struct {
     assembly: []AsmLine = &.{},
     assembly_label: []u8 = &.{},
     assembly_address: u64 = 0,
+    decompilation: ?Decompilation = null,
+    decompilation_address: u64 = 0,
     renames: std.StringHashMap([]u8),
+    /// Decompiler-only names for data symbols/globals the function index does
+    /// not carry, keyed by address.
+    address_renames: std.AutoHashMap(u64, []u8),
+    /// Local/parameter renames keyed by "<function address>\x00<name>".
+    variable_renames: std.StringHashMap([]u8),
 
     pub fn init(allocator: std.mem.Allocator, binary_path: []const u8) !Project {
         const path = try allocator.dupe(u8, binary_path);
@@ -92,6 +276,8 @@ pub const Project = struct {
             .binary_path = path,
             .display_name = name,
             .renames = std.StringHashMap([]u8).init(allocator),
+            .address_renames = std.AutoHashMap(u64, []u8).init(allocator),
+            .variable_renames = std.StringHashMap([]u8).init(allocator),
         };
     }
 
@@ -106,12 +292,22 @@ pub const Project = struct {
         for (self.strings) |*entry| entry.deinit(allocator);
         allocator.free(self.strings);
         self.clearAssembly();
+        self.clearDecompilation();
         var it = self.renames.iterator();
         while (it.next()) |entry| {
             allocator.free(entry.key_ptr.*);
             allocator.free(entry.value_ptr.*);
         }
         self.renames.deinit();
+        var address_it = self.address_renames.iterator();
+        while (address_it.next()) |entry| allocator.free(entry.value_ptr.*);
+        self.address_renames.deinit();
+        var variable_it = self.variable_renames.iterator();
+        while (variable_it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            allocator.free(entry.value_ptr.*);
+        }
+        self.variable_renames.deinit();
     }
 
     /// Replaces app symbols and libraries with worker-parsed values. The
@@ -169,6 +365,92 @@ pub const Project = struct {
         self.assembly = &.{};
         self.assembly_label = &.{};
         self.assembly_address = 0;
+    }
+
+    pub fn clearDecompilation(self: *Project) void {
+        if (self.decompilation) |*decompilation| decompilation.deinit(self.allocator);
+        self.decompilation = null;
+        self.decompilation_address = 0;
+    }
+
+    pub fn setDecompilation(self: *Project, address: u64, decompilation: Decompilation) void {
+        self.clearDecompilation();
+        self.decompilation = decompilation;
+        self.decompilation_address = address;
+    }
+
+    pub fn putAddressRename(self: *Project, address: u64, new_name: []const u8) !void {
+        const value = try self.allocator.dupe(u8, new_name);
+        errdefer self.allocator.free(value);
+        if (self.address_renames.fetchRemove(address)) |old| self.allocator.free(old.value);
+        try self.address_renames.put(address, value);
+    }
+
+    fn variableKey(buf: []u8, address: u64, name: []const u8) ?[]const u8 {
+        return std.fmt.bufPrint(buf, "{x}\x00{s}", .{ address, name }) catch null;
+    }
+
+    pub fn putVariableRename(self: *Project, address: u64, name: []const u8, new_name: []const u8) !void {
+        var key_buffer: [600]u8 = undefined;
+        const key_text = variableKey(&key_buffer, address, name) orelse return error.NameTooLong;
+        const key = try self.allocator.dupe(u8, key_text);
+        errdefer self.allocator.free(key);
+        const value = try self.allocator.dupe(u8, new_name);
+        errdefer self.allocator.free(value);
+        if (self.variable_renames.fetchRemove(key_text)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value);
+        }
+        try self.variable_renames.put(key, value);
+    }
+
+    pub fn variableName(self: *const Project, address: u64, name: []const u8) ?[]const u8 {
+        var key_buffer: [600]u8 = undefined;
+        const key = variableKey(&key_buffer, address, name) orelse return null;
+        return self.variable_renames.get(key);
+    }
+
+    pub fn displayForAddress(self: *const Project, address: u64) ?[]const u8 {
+        if (self.address_renames.get(address)) |renamed| return renamed;
+        for (self.app_symbols) |*symbol| {
+            if (symbol.address == address) return symbol.display_name;
+        }
+        for (self.libraries) |*library| for (library.symbols) |*symbol| {
+            if (symbol.address == address) return symbol.display_name;
+        };
+        return null;
+    }
+
+    /// What the decompiler should show for one annotated identifier.
+    pub fn decompTokenName(self: *const Project, function_address: u64, annotation: DecompAnnotation) []const u8 {
+        switch (annotation.kind) {
+            .function, .global => {
+                if (annotation.address) |address| {
+                    if (self.displayForAddress(address)) |name| return name;
+                }
+                return stripSymbolPrefix(annotation.name);
+            },
+            .local, .parameter => return self.variableName(function_address, annotation.name) orelse annotation.name,
+            .constant, .other => return annotation.name,
+        }
+    }
+
+    /// Whole decompiled function with every persisted rename applied; used by
+    /// the agent protocol so an outside LLM reads the same names as the window.
+    pub fn renderDecompilation(self: *const Project, allocator: std.mem.Allocator) ![]u8 {
+        const decompilation = self.decompilation orelse return allocator.dupe(u8, "");
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var cursor: usize = 0;
+        for (decompilation.annotations) |annotation| {
+            if (annotation.name.len == 0) continue;
+            if (annotation.start < cursor or annotation.end > decompilation.code.len) continue;
+            try out.appendSlice(allocator, decompilation.code[cursor..annotation.start]);
+            try out.appendSlice(allocator, self.decompTokenName(self.decompilation_address, annotation));
+            cursor = annotation.end;
+        }
+        try out.appendSlice(allocator, decompilation.code[cursor..]);
+        return out.toOwnedSlice(allocator);
     }
 
     /// Applies every persisted rename to freshly analysed symbols.
@@ -238,6 +520,19 @@ pub const Project = struct {
         }
         for (self.app_symbols) |*symbol| {
             if (symbol.address == address) return targetOf(symbol, null);
+        }
+        return null;
+    }
+
+    /// Calls in decompiled code can cross libraries; the annotation only gives
+    /// an address, so search every namespace before falling back to an address
+    /// rename.
+    pub fn targetAnywhere(self: *const Project, address: u64) ?Target {
+        if (self.targetByLocation(address, null)) |target| return target;
+        for (self.libraries, 0..) |*library, index| {
+            for (library.symbols) |*symbol| {
+                if (symbol.address == address) return targetOf(symbol, index);
+            }
         }
         return null;
     }
@@ -746,6 +1041,16 @@ pub fn libraryShortName(basename: []const u8) []const u8 {
     return basename;
 }
 
+/// r2ghidra names globals/functions with radare2 flag prefixes; the decompiler
+/// pane reads better without them when no analysed symbol owns the address.
+pub fn stripSymbolPrefix(name: []const u8) []const u8 {
+    const prefixes = [_][]const u8{ "sym.", "fcn.", "obj.", "loc.", "imp.", "reloc." };
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) return name[prefix.len..];
+    }
+    return name;
+}
+
 pub fn formatAddress(buf: []u8, address: u64) []const u8 {
     return std.fmt.bufPrint(buf, "0x{x:0>8}", .{address}) catch buf[0..0];
 }
@@ -1189,6 +1494,50 @@ test "rename updates aliases in app and libraries, persists, and validates input
     _ = try project.rename("sub_401000", "second_name");
     try testing.expectEqualStrings("second_name", project.app_symbols[0].display_name);
     try testing.expectEqualStrings("second_name", project.renames.get("sub_401000").?);
+}
+
+test "decompiler JSON maps source lines to addresses and applies overlay renames" {
+    const json =
+        \\{"code":"int main()\n{\n  int x;\n  x = helper();\n}\n","annotations":[
+        \\{"start":4,"end":8,"type":"function_name","name":"sym.main","offset":4096},
+        \\{"start":19,"end":20,"type":"local_variable","name":"x"},
+        \\{"start":24,"end":25,"type":"local_variable","name":"x"},
+        \\{"start":24,"end":34,"type":"offset","offset":4128},
+        \\{"start":28,"end":34,"type":"function_name","name":"sym.helper","offset":4352}]}
+    ;
+    var decompilation = try parseDecompilation(testing.allocator, json);
+    defer decompilation.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 6), decompilation.lineCount());
+    const line = decompilation.lineRange(3).?;
+    try testing.expectEqual(@as(usize, 22), line.start);
+    try testing.expectEqual(@as(usize, 37), line.end);
+
+    var addresses: std.ArrayList(u64) = .empty;
+    defer addresses.deinit(testing.allocator);
+    try decompilation.appendLineAddresses(testing.allocator, 3, &addresses);
+    try testing.expectEqual(@as(usize, 2), addresses.items.len);
+    try testing.expectEqual(@as(u64, 4128), addresses.items[0]);
+    try testing.expectEqual(@as(u64, 4352), addresses.items[1]);
+
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    var app = try testing.allocator.alloc(Symbol, 2);
+    app[0] = try testSymbol(testing.allocator, "main", 4096, 0x20);
+    app[1] = try testSymbol(testing.allocator, "helper", 4352, 0x20);
+    project.adopt(app, &.{});
+    project.setDecompilation(4096, decompilation);
+    decompilation = .{};
+    try project.putVariableRename(4096, "x", "count");
+    try testing.expect(try project.rename("helper", "parse_packet"));
+    const rendered = try project.renderDecompilation(testing.allocator);
+    defer testing.allocator.free(rendered);
+    try testing.expect(std.mem.indexOf(u8, rendered, "int main()") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "int count;") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "count = parse_packet();") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "helper") == null);
+
+    // Compiler rejection is distinct from a missing plugin.
+    try testing.expectError(error.NoFunction, parseDecompilation(testing.allocator, "{\"errors\":[\"No function\"]}"));
 }
 
 test "assembly relabel keeps lines while replacing only the display name" {

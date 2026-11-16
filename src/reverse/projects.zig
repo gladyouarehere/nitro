@@ -10,12 +10,18 @@ pub const version: u32 = 1;
 pub const max_meta_bytes: usize = 1024 * 1024;
 
 pub const Rename = struct { raw: []const u8, name: []const u8 };
+pub const AddressRename = struct { address: u64, name: []const u8 };
+pub const VariableRename = struct { address: u64, name: []const u8, new_name: []const u8 };
 
 pub const Meta = struct {
     version: u32 = version,
     name: []const u8,
     binary: []const u8,
     renames: []const Rename = &.{},
+    /// Decompiler-only symbol names keyed by address.
+    addresses: []const AddressRename = &.{},
+    /// Local/parameter names keyed by enclosing function address + original.
+    variables: []const VariableRename = &.{},
 };
 
 /// Owned menu row. Parsed JSON strings are duplicated so the parsed arena can
@@ -25,8 +31,12 @@ pub const Entry = struct {
     binary: []u8,
     json_path: []u8,
     renames: []OwnedRename,
+    addresses: []OwnedAddressRename,
+    variables: []OwnedVariableRename,
 
     pub const OwnedRename = struct { raw: []u8, name: []u8 };
+    pub const OwnedAddressRename = struct { address: u64, name: []u8 };
+    pub const OwnedVariableRename = struct { address: u64, name: []u8, new_name: []u8 };
 
     pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -37,10 +47,13 @@ pub const Entry = struct {
             allocator.free(rename.name);
         }
         allocator.free(self.renames);
-    }
-
-    pub fn meta(self: *const Entry, renames: []Rename) Meta {
-        return .{ .name = self.name, .binary = self.binary, .renames = renames };
+        for (self.addresses) |rename| allocator.free(rename.name);
+        allocator.free(self.addresses);
+        for (self.variables) |rename| {
+            allocator.free(rename.name);
+            allocator.free(rename.new_name);
+        }
+        allocator.free(self.variables);
     }
 };
 
@@ -103,6 +116,13 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(
         if (rename.raw.len == 0 or rename.name.len == 0 or rename.name.len > 512)
             return error.InvalidRename;
     }
+    for (parsed.value.addresses) |rename| {
+        if (rename.name.len == 0 or rename.name.len > 512) return error.InvalidRename;
+    }
+    for (parsed.value.variables) |rename| {
+        if (rename.name.len == 0 or rename.name.len > 512 or rename.new_name.len == 0 or rename.new_name.len > 512)
+            return error.InvalidRename;
+    }
     return parsed;
 }
 
@@ -150,11 +170,39 @@ pub fn listIn(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![
             };
             copied = index + 1;
         }
+        var addresses = try allocator.alloc(Entry.OwnedAddressRename, parsed.value.addresses.len);
+        errdefer allocator.free(addresses);
+        var addresses_copied: usize = 0;
+        errdefer for (addresses[0..addresses_copied]) |rename| allocator.free(rename.name);
+        for (parsed.value.addresses, 0..) |rename, index| {
+            addresses[index] = .{
+                .address = rename.address,
+                .name = try allocator.dupe(u8, rename.name),
+            };
+            addresses_copied = index + 1;
+        }
+        var variables = try allocator.alloc(Entry.OwnedVariableRename, parsed.value.variables.len);
+        errdefer allocator.free(variables);
+        var variables_copied: usize = 0;
+        errdefer for (variables[0..variables_copied]) |rename| {
+            allocator.free(rename.name);
+            allocator.free(rename.new_name);
+        };
+        for (parsed.value.variables, 0..) |rename, index| {
+            variables[index] = .{
+                .address = rename.address,
+                .name = try allocator.dupe(u8, rename.name),
+                .new_name = try allocator.dupe(u8, rename.new_name),
+            };
+            variables_copied = index + 1;
+        }
         try entries.append(allocator, .{
             .name = try allocator.dupe(u8, parsed.value.name),
             .binary = try allocator.dupe(u8, parsed.value.binary),
             .json_path = json_path,
             .renames = renames,
+            .addresses = addresses,
+            .variables = variables,
         });
     }
     std.mem.sort(Entry, entries.items, {}, entryLessThan);

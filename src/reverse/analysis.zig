@@ -59,14 +59,39 @@ pub const DisassemblyResult = struct {
     }
 };
 
+pub const DecompilationResult = struct {
+    token: u64,
+    label: []u8,
+    library_index: ?usize,
+    address: u64,
+    size: u64,
+    decompilation: model.Decompilation = .{},
+    err: ?[]u8 = null,
+
+    pub fn deinit(self: *DecompilationResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.label);
+        self.decompilation.deinit(allocator);
+        if (self.err) |message| allocator.free(message);
+    }
+};
+
 pub const Event = union(enum) {
     analysis: AnalysisResult,
     disassembly: DisassemblyResult,
+    decompilation: DecompilationResult,
 };
 
 const Request = union(enum) {
     analyze: struct { generation: u64, path: []u8 },
     disassemble: struct {
+        token: u64,
+        path: []u8,
+        label: []u8,
+        address: u64,
+        size: u64,
+        library_index: ?usize,
+    },
+    decompile: struct {
         token: u64,
         path: []u8,
         label: []u8,
@@ -84,6 +109,10 @@ fn freeRequest(allocator: std.mem.Allocator, request: Request) void {
             allocator.free(job.path);
             allocator.free(job.label);
         },
+        .decompile => |job| {
+            allocator.free(job.path);
+            allocator.free(job.label);
+        },
         .save => |job| {
             allocator.free(job.path);
             allocator.free(job.bytes);
@@ -94,15 +123,16 @@ fn freeRequest(allocator: std.mem.Allocator, request: Request) void {
 pub const Worker = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    environ: ?*const std.process.Environ.Map,
     requests: spsc.Spsc(Request, 8) = .{},
     results: spsc.Spsc(Event, 8) = .{},
     stop: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
 
-    pub fn create(allocator: std.mem.Allocator, io: std.Io) !*Worker {
+    pub fn create(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !*Worker {
         const self = try allocator.create(Worker);
         errdefer allocator.destroy(self);
-        self.* = .{ .allocator = allocator, .io = io };
+        self.* = .{ .allocator = allocator, .io = io, .environ = environ };
         self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
         return self;
     }
@@ -149,6 +179,27 @@ pub const Worker = struct {
         try self.requests.push(request);
     }
 
+    pub fn decompile(
+        self: *Worker,
+        token: u64,
+        path: []const u8,
+        label: []const u8,
+        address: u64,
+        size: u64,
+        library_index: ?usize,
+    ) !void {
+        const request: Request = .{ .decompile = .{
+            .token = token,
+            .path = try self.allocator.dupe(u8, path),
+            .label = try self.allocator.dupe(u8, label),
+            .address = address,
+            .size = size,
+            .library_index = library_index,
+        } };
+        errdefer freeRequest(self.allocator, request);
+        try self.requests.push(request);
+    }
+
     pub fn save(self: *Worker, path: []const u8, bytes: []const u8) !void {
         const request: Request = .{ .save = .{
             .path = try self.allocator.dupe(u8, path),
@@ -165,6 +216,10 @@ pub const Worker = struct {
                 owned.deinit(self.allocator);
             },
             .disassembly => |value| {
+                var owned = value;
+                owned.deinit(self.allocator);
+            },
+            .decompilation => |value| {
                 var owned = value;
                 owned.deinit(self.allocator);
             },
@@ -220,6 +275,27 @@ pub const Worker = struct {
                     self.allocator.free(job.path);
                     self.publish(.{ .disassembly = result });
                 },
+                .decompile => |job| {
+                    var result = DecompilationResult{
+                        .token = job.token,
+                        .label = job.label,
+                        .library_index = job.library_index,
+                        .address = job.address,
+                        .size = job.size,
+                    };
+                    result.decompilation = decompilePath(
+                        self.allocator,
+                        self.io,
+                        self.environ,
+                        job.path,
+                        job.address,
+                    ) catch |err| blk: {
+                        result.err = decompileErrorMessage(self.allocator, err);
+                        break :blk .{};
+                    };
+                    self.allocator.free(job.path);
+                    self.publish(.{ .decompilation = result });
+                },
                 .save => |job| {
                     projects.writeBytes(self.allocator, self.io, job.path, job.bytes) catch {};
                     self.allocator.free(job.path);
@@ -247,11 +323,23 @@ fn runTool(
     argv: []const []const u8,
     limit: usize,
 ) !Tool {
+    return runToolTimeout(allocator, io, argv, limit, 30 * std.time.ns_per_s, null);
+}
+
+fn runToolTimeout(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    limit: usize,
+    timeout_ns: u64,
+    environ: ?*const std.process.Environ.Map,
+) !Tool {
     const result = try std.process.run(allocator, io, .{
         .argv = argv,
         .stdout_limit = .limited(limit),
         .stderr_limit = .limited(1024 * 1024),
-        .timeout = .{ .duration = .{ .raw = .fromNanoseconds(30 * std.time.ns_per_s), .clock = .awake } },
+        .timeout = .{ .duration = .{ .raw = .fromNanoseconds(timeout_ns), .clock = .awake } },
+        .environ_map = environ,
     });
     return .{
         .stdout = result.stdout,
@@ -455,13 +543,59 @@ fn disassemblePath(
     return lines;
 }
 
+fn decompilePath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: ?*const std.process.Environ.Map,
+    path: []const u8,
+    address: u64,
+) !model.Decompilation {
+    // `aa` resolves call targets and argument types; the plugin's JSON form
+    // carries source-offset annotations the hover link needs.
+    const script = try std.fmt.allocPrint(allocator, "e scr.color=0; aa; s 0x{x}; pdgj", .{address});
+    defer allocator.free(script);
+    const argv = [_][]const u8{ "r2", "-q", "-e", "bin.cache=true", "-c", script, path };
+    const r2 = runToolTimeout(allocator, io, &argv, model.max_decompile_bytes, 120 * std.time.ns_per_s, environ) catch |err| switch (err) {
+        error.FileNotFound => return error.MissingR2,
+        else => return err,
+    };
+    defer r2.deinit(allocator);
+    if (!r2.success) {
+        std.debug.print("nitro re: r2 decompiler exited unsuccessfully: {s}\n", .{std.mem.trim(u8, r2.stderr, " \t\r\n")});
+        return error.DecompilerFailed;
+    }
+    const trimmed = std.mem.trim(u8, r2.stdout, " \t\r\n");
+    if (trimmed.len == 0) {
+        std.debug.print("nitro re: r2 decompiler produced no output: {s}\n", .{std.mem.trim(u8, r2.stderr, " \t\r\n")});
+        return error.DecompilerUnavailable;
+    }
+    return model.parseDecompilation(allocator, trimmed) catch |err| switch (err) {
+        error.NoFunction => return error.NoFunction,
+        error.DecompilationTooLarge => return error.DecompilationTooLarge,
+        else => return error.InvalidDecompilerOutput,
+    };
+}
+
+fn decompileErrorMessage(allocator: std.mem.Allocator, err: anyerror) ?[]u8 {
+    const text = switch (err) {
+        error.MissingR2 => "radare2 (r2) is required for decompilation",
+        error.DecompilerUnavailable => "Ghidra decompiler unavailable: install r2ghidra (sudo pacman -S r2ghidra)",
+        error.NoFunction => "the decompiler found no function at this address",
+        error.DecompilerFailed => "r2 decompilation failed",
+        error.InvalidDecompilerOutput => "r2 did not return decompiler JSON",
+        error.DecompilationTooLarge => "decompiled output exceeded the size limit",
+        else => "decompilation failed",
+    };
+    return std.fmt.allocPrint(allocator, "{s}", .{text}) catch null;
+}
+
 const testing = std.testing;
 
 test "worker analysis and targeted disassembly are safe to drive headless" {
     // /proc/self/exe is a real, unstripped ELF while tests run. Skip on hosts
     // without the binutils this feature requires.
     const io = testing.io;
-    var worker = try Worker.create(testing.allocator, io);
+    var worker = try Worker.create(testing.allocator, io, null);
     defer worker.destroy();
     worker.analyze(1, "/proc/self/exe") catch return;
     var got_analysis = false;
@@ -484,11 +618,35 @@ test "worker analysis and targeted disassembly are safe to drive headless" {
                 try testing.expect(result.lines.len != 0);
                 return;
             },
+            .decompilation => |value| {
+                var result = value;
+                result.deinit(testing.allocator);
+            },
         };
         std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
     }
     if (got_analysis) return error.DisassemblyTimedOut;
     return error.AnalysisTimedOut;
+}
+
+test "worker decompilation succeeds or reports a usable backend error" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var worker = try Worker.create(testing.allocator, io, null);
+    defer worker.destroy();
+    var analysis = waitAnalysis(testing.allocator, io, worker, 11, "/proc/self/exe", 30_000) catch return;
+    defer analysis.deinit(testing.allocator);
+    if (analysis.app_symbols.len == 0) return error.SkipZigTest;
+    const target = model.targetOf(&analysis.app_symbols[0], null);
+    try worker.decompile(9, "/proc/self/exe", target.display_name, target.address, target.size, null);
+    var result = try waitDecompilation(testing.allocator, io, worker, 9, 120_000);
+    defer result.deinit(testing.allocator);
+    if (result.err) |message| {
+        try testing.expect(message.len != 0);
+        return;
+    }
+    try testing.expect(result.decompilation.code.len != 0);
+    try testing.expect(result.decompilation.lineCount() > 0);
 }
 
 const support = @import("test_support.zig");
@@ -513,6 +671,10 @@ fn waitAnalysis(
                 return value;
             },
             .disassembly => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
+            .decompilation => |value| {
                 var stale = value;
                 stale.deinit(allocator);
             },
@@ -543,10 +705,45 @@ fn waitDisassembly(
                 var stale = value;
                 stale.deinit(allocator);
             },
+            .decompilation => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
         };
         std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
     }
     return error.DisassemblyTimedOut;
+}
+
+fn waitDecompilation(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    worker: *Worker,
+    token: u64,
+    timeout_ms: usize,
+) !DecompilationResult {
+    for (0..timeout_ms) |_| {
+        while (worker.poll()) |event| switch (event) {
+            .decompilation => |value| {
+                if (value.token != token) {
+                    var stale = value;
+                    stale.deinit(allocator);
+                    continue;
+                }
+                return value;
+            },
+            .analysis => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
+            .disassembly => |value| {
+                var stale = value;
+                stale.deinit(allocator);
+            },
+        };
+        std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    return error.DecompilationTimedOut;
 }
 
 fn findTestSymbol(symbols: []const model.Symbol, name: []const u8) ?*const model.Symbol {
@@ -777,7 +974,7 @@ test "worker reports missing files and persists metadata requests" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const allocator = testing.allocator;
     const io = testing.io;
-    var worker = try Worker.create(allocator, io);
+    var worker = try Worker.create(allocator, io, null);
     defer worker.destroy();
     var missing = try waitAnalysis(allocator, io, worker, 77, "/definitely/not/a/binary", 5000);
     defer missing.deinit(allocator);
@@ -816,7 +1013,7 @@ test "worker routes analysis and targeted disassembly with independent tokens" {
     const io = testing.io;
     const path = try support.requireFixture(allocator, "demo_debug");
     defer allocator.free(path);
-    var worker = try Worker.create(allocator, io);
+    var worker = try Worker.create(allocator, io, null);
     defer worker.destroy();
     var analysis_result = try waitAnalysis(allocator, io, worker, 42, path, 15_000);
     defer analysis_result.deinit(allocator);

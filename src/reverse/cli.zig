@@ -13,12 +13,16 @@ const usage =
     \\nitro re status|symbols [FILTER]     inspect the running window
     \\nitro re ctl '{"cmd":"libraries"}'    list linked libraries and their symbol counts
     \\nitro re goto SYMBOL|ADDRESS         jump the running window
+    \\nitro re decompile [SYMBOL]          print the Ghidra C for a function
+    \\nitro re disassembly [SYMBOL]        print the current Intel disassembly
     \\nitro re rename SYMBOL NEW_NAME      rename a function/symbol live
+    \\nitro re rename-var SYMBOL VAR NAME  rename a C local/parameter
     \\nitro re ctl '<json>'                send one raw JSON command
     \\
 ;
 
 pub const Rename = struct { symbol: []const u8, name: []const u8 };
+pub const RenameVariable = struct { function: []const u8, variable: []const u8, name: []const u8 };
 
 pub const Action = union(enum) {
     window: ui.Options,
@@ -28,14 +32,24 @@ pub const Action = union(enum) {
     status,
     symbols: []const u8,
     goto: []const u8,
+    decompile: []const u8,
+    disassembly: []const u8,
     rename: Rename,
+    rename_variable: RenameVariable,
     help,
 };
 
 pub const ParseError = error{InvalidUsage};
 
-pub fn runWindow(allocator: std.mem.Allocator, io: std.Io, options: ui.Options) !void {
-    const stats = try ui.run(allocator, io, options);
+pub fn runWindow(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: ?*const std.process.Environ.Map,
+    options: ui.Options,
+) !void {
+    var with_env = options;
+    with_env.environ = environ;
+    const stats = try ui.run(allocator, io, with_env);
     var buf: [256]u8 = undefined;
     std.debug.print("{s}\n", .{ui.formatStatsLine(&buf, stats)});
 }
@@ -72,9 +86,21 @@ pub fn parseArgs(args: []const []const u8) ParseError!Action {
         if (args.len != 2) return error.InvalidUsage;
         return .{ .goto = args[1] };
     }
+    if (std.mem.eql(u8, first, "decompile")) {
+        if (args.len > 2) return error.InvalidUsage;
+        return .{ .decompile = if (args.len == 2) args[1] else "" };
+    }
+    if (std.mem.eql(u8, first, "disassembly") or std.mem.eql(u8, first, "assembly")) {
+        if (args.len > 2) return error.InvalidUsage;
+        return .{ .disassembly = if (args.len == 2) args[1] else "" };
+    }
     if (std.mem.eql(u8, first, "rename")) {
         if (args.len != 3) return error.InvalidUsage;
         return .{ .rename = .{ .symbol = args[1], .name = args[2] } };
+    }
+    if (std.mem.eql(u8, first, "rename-var")) {
+        if (args.len != 4) return error.InvalidUsage;
+        return .{ .rename_variable = .{ .function = args[1], .variable = args[2], .name = args[3] } };
     }
     if (std.mem.eql(u8, first, "help") or std.mem.eql(u8, first, "--help")) {
         if (args.len != 1) return error.InvalidUsage;
@@ -127,7 +153,12 @@ fn parseWindowOptions(args: []const []const u8) ParseError!ui.Options {
     return options;
 }
 
-pub fn handle(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+pub fn handle(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: ?*const std.process.Environ.Map,
+    args: *std.process.Args.Iterator,
+) !void {
     var list: std.ArrayList([]const u8) = .empty;
     defer list.deinit(allocator);
     while (args.next()) |arg| list.append(allocator, arg) catch {
@@ -138,7 +169,7 @@ pub fn handle(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.
         printUsage();
     };
     switch (action) {
-        .window => |options| try runWindow(allocator, io, options),
+        .window => |options| try runWindow(allocator, io, environ, options),
         .projects => try printProjects(allocator, io),
         .open => |path| {
             const cwd = try std.process.currentPathAlloc(io, allocator);
@@ -158,6 +189,32 @@ pub fn handle(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.
         },
         .goto => |query| {
             const line = try std.json.Stringify.valueAlloc(allocator, .{ .cmd = "goto", .symbol = query }, .{});
+            defer allocator.free(line);
+            try sendAndPrint(allocator, io, line);
+        },
+        .decompile => |symbol| {
+            const first = if (symbol.len != 0)
+                try std.json.Stringify.valueAlloc(allocator, .{ .cmd = "decompile", .symbol = symbol }, .{})
+            else
+                try allocator.dupe(u8, "{\"cmd\":\"decompile\"}");
+            defer allocator.free(first);
+            try sendAndWait(allocator, io, first, "{\"cmd\":\"decompilation\"}", .decompilation);
+        },
+        .disassembly => |symbol| {
+            const first: ?[]u8 = if (symbol.len != 0)
+                try std.json.Stringify.valueAlloc(allocator, .{ .cmd = "goto", .symbol = symbol }, .{})
+            else
+                null;
+            defer if (first) |line| allocator.free(line);
+            try sendAndWait(allocator, io, first, "{\"cmd\":\"assembly\"}", .assembly);
+        },
+        .rename_variable => |rename| {
+            const line = try std.json.Stringify.valueAlloc(allocator, .{
+                .cmd = "rename-variable",
+                .function = rename.function,
+                .variable = rename.variable,
+                .name = rename.name,
+            }, .{});
             defer allocator.free(line);
             try sendAndPrint(allocator, io, line);
         },
@@ -187,6 +244,66 @@ fn sendAndPrint(allocator: std.mem.Allocator, io: std.Io, line: []const u8) !voi
     try writeStdout(io, "\n");
 }
 
+const WaitKind = enum { decompilation, assembly };
+
+/// The window answers immediately after queueing; these commands then poll it
+/// so an agent gets one complete JSON document instead of guessing when a
+/// worker will finish.
+fn sendAndWait(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    first: ?[]const u8,
+    poll_line: []const u8,
+    kind: WaitKind,
+) !void {
+    const path = try projects.defaultSocketPath(allocator);
+    defer allocator.free(path);
+    var response = control.request(allocator, io, path, first orelse poll_line) catch |err| {
+        std.debug.print("nitro re: no running reverse-engineering window ({s})\n", .{@errorName(err)});
+        return;
+    };
+    defer allocator.free(response);
+    for (0..2400) |_| {
+        if (try replyReady(allocator, response, kind)) break;
+        std.Io.sleep(io, .fromNanoseconds(50 * std.time.ns_per_ms), .awake) catch {};
+        const next = control.request(allocator, io, path, poll_line) catch |err| {
+            std.debug.print("nitro re: window stopped responding ({s})\n", .{@errorName(err)});
+            return;
+        };
+        allocator.free(response);
+        response = next;
+    }
+    try writeStdout(io, response);
+    try writeStdout(io, "\n");
+}
+
+fn replyReady(allocator: std.mem.Allocator, reply: []const u8, kind: WaitKind) !bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, reply, .{ .allocate = .alloc_always }) catch return true;
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |object| object,
+        else => return true,
+    };
+    if (root.get("ok")) |value| switch (value) {
+        .bool => |ok| if (!ok) return true,
+        else => {},
+    };
+    if (root.get("error")) |value| switch (value) {
+        .null => {},
+        else => return true,
+    };
+    return switch (kind) {
+        .decompilation => if (root.get("decompiling")) |value| switch (value) {
+            .bool => |decompiling| !decompiling,
+            else => true,
+        } else true,
+        .assembly => if (root.get("lines")) |value| switch (value) {
+            .array => |lines| lines.items.len > 0,
+            else => false,
+        } else false,
+    };
+}
+
 fn printProjects(allocator: std.mem.Allocator, io: std.Io) !void {
     const entries = try projects.list(allocator, io);
     defer projects.freeEntries(allocator, entries);
@@ -214,6 +331,8 @@ test "usage text names the live control commands" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "rename") != null);
     try std.testing.expect(std.mem.indexOf(u8, usage, "goto") != null);
     try std.testing.expect(std.mem.indexOf(u8, usage, "libraries") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "decompile") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "rename-var") != null);
 }
 
 test "CLI parser defaults to the project menu and accepts every window flag" {
@@ -280,6 +399,29 @@ test "CLI parser accepts all commands and aliases" {
         try testingExpectString("inspect_packet", action.rename.name);
     }
     {
+        const args = [_][]const u8{ "decompile", "main" };
+        try testingExpectString("main", (try parseArgs(&args)).decompile);
+    }
+    {
+        const args = [_][]const u8{"decompile"};
+        try testingExpectString("", (try parseArgs(&args)).decompile);
+    }
+    {
+        const args = [_][]const u8{ "disassembly", "packet_parse" };
+        try testingExpectString("packet_parse", (try parseArgs(&args)).disassembly);
+    }
+    {
+        const args = [_][]const u8{ "assembly", "packet_parse" };
+        try testingExpectString("packet_parse", (try parseArgs(&args)).disassembly);
+    }
+    {
+        const args = [_][]const u8{ "rename-var", "main", "value", "total" };
+        const action = try parseArgs(&args);
+        try testingExpectString("main", action.rename_variable.function);
+        try testingExpectString("value", action.rename_variable.variable);
+        try testingExpectString("total", action.rename_variable.name);
+    }
+    {
         const args = [_][]const u8{"help"};
         try std.testing.expectEqual(Action.help, std.meta.activeTag(try parseArgs(&args)));
     }
@@ -292,7 +434,7 @@ test "CLI parser rejects missing, extra and malformed arguments" {
     const bad_window_shape = [_][]const u8{ "--window", "1280" };
     const extra = [_][]const u8{ "status", "now" };
     const missing_rename = [_][]const u8{ "rename", "one" };
-    const unknown = [_][]const u8{"decompile"};
+    const unknown = [_][]const u8{"frobnicate"};
     const unknown_flag = [_][]const u8{"--decompile"};
     for ([_][]const []const u8{
         &missing_value,

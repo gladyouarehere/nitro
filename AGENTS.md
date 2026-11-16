@@ -122,8 +122,12 @@ nitro                                           # branch default: detached rever
 nitro run                                       # detached editor; returns immediately
 nitro re                                        # same reverse-engineering project menu
 nitro re --project PATH                         # open a binary in the RE surface
-nitro re projects|status|symbols [FILTER]|goto SYMBOL|rename SYMBOL NAME|open PATH|ctl JSON
+nitro re projects|status|symbols [FILTER]|goto SYMBOL|open PATH|ctl JSON
                                                 # JSON-lines control of the running RE window (live updates)
+nitro re decompile [SYMBOL]                     # complete Ghidra C via r2ghidra (right or bottom pane)
+nitro re disassembly [SYMBOL]                   # live targeted Intel disassembly JSON
+nitro re rename SYMBOL NAME | rename-var SYMBOL OLD NEW
+                                                # symbol/address and C local/parameter renames persist
 nitro .                                         # detached editor in the caller's current directory
 nitro myproject/src                             # open that directory as the startup workspace
 nitro myproject/src/main.c                       # open main.c; Explorer starts in src; Back opens myproject
