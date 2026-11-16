@@ -829,7 +829,7 @@ const Session = struct {
 
     fn pointerOverPicker(self: *const Session, width: f32, height: f32, px: f32, py: f32) ?usize {
         if (!self.picker.open) return null;
-        const rect = pickerRect(self, width, height);
+        const rect = pickerRect(self.options.font_px, self.picker.window().count, width, height);
         if (px < rect.x or px > rect.x + rect.w or py < rect.y or py > rect.y + rect.h) return null;
         const view = self.picker.window();
         return pickerRowForY(rect.y, lineHeight(self.options.font_px), py, view.count, view.first);
@@ -1192,17 +1192,25 @@ fn asmLineHeight(font_px: u32) f32 {
     return @round(@as(f32, @floatFromInt(font_px)) * 1.35);
 }
 
-fn pickerRect(session: *const Session, width: f32, height: f32) batcher_mod.Rect {
-    const line_h = lineHeight(session.options.font_px);
-    const rows = session.picker.window().count;
+fn pickerRect(font_px: u32, rows: usize, width: f32, height: f32) batcher_mod.Rect {
+    const line_h = lineHeight(font_px);
     const panel_w = @min(width - 96, @max(620.0, width * 0.56));
-    const panel_h = 2 * pickerPad() + line_h * (1 + @as(f32, @floatFromInt(rows)));
+    // Query + rows + footer, plus padding. The footer is a real line: leaving
+    // it out made it draw on top of the last row.
+    const wanted_h = 2 * pickerPad() + line_h * (2 + @as(f32, @floatFromInt(rows)));
+    const panel_h = @min(wanted_h, @max(line_h * 2, height - 48));
+    const max_y = @max(24, height - panel_h - statusHeight(font_px) - 8);
     return .{
         .x = @round((width - panel_w) * 0.5),
-        .y = @max(24, @round((height - panel_h) * 0.42)),
+        .y = std.math.clamp(@round((height - panel_h) * 0.42), 24, max_y),
         .w = panel_w,
         .h = panel_h,
     };
+}
+
+/// Baseline of the picker's footer line, which sits below the last result row.
+fn pickerFooterBaseline(rect: batcher_mod.Rect, font_px: u32) f32 {
+    return rect.y + rect.h - pickerPad() - lineHeight(font_px) + baselineOffset(font_px);
 }
 
 fn jsonString(value: ?std.json.Value) ?[]const u8 {
@@ -1501,7 +1509,7 @@ fn drawPicker(
     width: f32,
     height: f32,
 ) !void {
-    const rect = pickerRect(session, width, height);
+    const rect = pickerRect(session.options.font_px, session.picker.window().count, width, height);
     const line_h = lineHeight(session.options.font_px);
     const pad = pickerPad();
     batcher.quad(.{ .x = rect.x - 2, .y = rect.y - 2, .w = rect.w + 4, .h = rect.h + 4 }, border_color);
@@ -1544,7 +1552,7 @@ fn drawPicker(
     if (view.count == 0) {
         _ = try drawText(arena, batcher, font, "type a path", rect.x + pad, list_top + baselineOffset(session.options.font_px), muted_color);
     }
-    _ = try drawText(arena, batcher, font, if (session.picker_mode == .file) "Enter open · double-click open · Esc close" else "↑/↓ select · Enter open · double-click open · Esc close", rect.x + pad, rect.y + rect.h - pad + 2, muted_color);
+    _ = try drawText(arena, batcher, font, if (session.picker_mode == .file) "Enter open · double-click open · Esc close" else "↑/↓ select · Enter open · double-click open · Esc close", rect.x + pad, pickerFooterBaseline(rect, session.options.font_px), muted_color);
 }
 
 fn drawStatusBar(
@@ -1645,6 +1653,28 @@ test "Ctrl+= / Ctrl+- / Ctrl+0 resize the RE surface" {
     options.font_px = 20;
     try testing.expect(!applyZoom(&options, 16, .newline));
     try testing.expectEqual(@as(u32, 20), options.font_px);
+}
+
+test "picker panel reserves a footer line below the last row" {
+    const font_px: u32 = 20;
+    const line_h = lineHeight(font_px);
+    const rows: usize = 3;
+    const rect = pickerRect(font_px, rows, 800, 600);
+    // Query + rows + footer + padding.
+    try testing.expectEqual(2 * pickerPad() + line_h * (2 + @as(f32, @floatFromInt(rows))), rect.h);
+    const footer = pickerFooterBaseline(rect, font_px);
+    const last_row_bottom = rect.y + pickerPad() + line_h * (1 + @as(f32, @floatFromInt(rows)));
+    try testing.expect(footer > last_row_bottom);
+    // The footer's descender stays inside the panel.
+    try testing.expect(footer + (line_h - baselineOffset(font_px)) <= rect.y + rect.h);
+    // The panel never covers the status bar.
+    try testing.expect(rect.y + rect.h <= 600 - statusHeight(font_px) - 8);
+}
+
+test "picker panel stays on screen in a short window" {
+    const rect = pickerRect(20, 8, 800, 200);
+    try testing.expectEqual(@as(f32, 24), rect.y);
+    try testing.expect(rect.y + rect.h <= 200);
 }
 
 const support = @import("test_support.zig");

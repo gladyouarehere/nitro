@@ -1725,6 +1725,26 @@
 
 ## Log
 
+## 2026-11-16 — RE picker footer no longer overlaps the last row
+- Phase: n/a — Goal: reverse-engineering surface usability
+- Did: the M-q project/file picker sized its panel as query + rows + padding,
+  but drew a footer line inside that same space, so the footer sat on top of the
+  last result row (visible in the welcome-screen picker). The panel now reserves
+  a real footer line, the footer baseline is derived from the panel bottom, and
+  the panel is clamped to stay above the status bar and inside a short window.
+  `pickerRect` is pure (`font_px`, `rows`, `width`, `height`) so the geometry is
+  testable without a window.
+- Changed/deleted: `src/reverse/ui.zig` (picker rect/footer helpers + two tests),
+  `PROGRESS.md`.
+- Verified: `zig build test --summary all` — 796/798 pass, 2 skipped, including
+  `picker panel reserves a footer line below the last row` and
+  `picker panel stays on screen in a short window`. Real Vulkan capture with the
+  picker open (`/tmp/re-picker4.png`) shows the query row, result row and footer
+  on separate lines with no overlap.
+- Notes/deviations: the picker still shows up to `Picker.max_visible` (12) rows;
+  in a very short window the panel is clamped and rows can be clipped rather than
+  re-windowed. Not the reported case (normal window sizes), left as-is.
+
 ## 2026-11-16 — RE surface font zoom (Ctrl+= / Ctrl+- / Ctrl+0)
 - Phase: n/a — Goal: reverse-engineering surface usability
 - Did: the RE project menu and project view ignored the editor's zoom chords.
