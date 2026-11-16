@@ -127,8 +127,9 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   the line's first instruction when that row is off screen. Clicking an
   assembly instruction moves the C cursor to the line it was decompiled from,
   scrolls that line into view, and marks every instruction belonging to that C
-  line, so the two panes re-sync from either side. Without decompiled C for the
-  function the assembly pane keeps ordinary text selection only.
+  line, so the two panes re-sync from either side. An instruction with no C line
+  behind it (including when the function has no decompiled C) still tints itself
+  alone and clears the C selection, so the click never does nothing.
 - With the C pane focused, `x` looks up the selected identifier's cross
   references (`r2 axtj`, including calls and data references) and `d` jumps to
   its definition address. A single reference jumps immediately; several open

@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE unmapped assembly clicks select the instruction (2026-11-16).** Clicking an
+  assembly line whose address the decompiler never attributed to a C line now tints
+  that single instruction and clears the C selection, instead of quietly doing
+  nothing; the same holds when the function has no decompiled C. C-line matches
+  still tint every instruction of the line. `zig build test --summary all` is green
+  (23/23 steps, 826 pass, 2 skips).
 - **RE compact headers and address copy menus (2026-11-16).** Assembly and decompiler
   titles now sit in one compact band; the rule and first instruction/signature follow
   immediately, and r2ghidra's leading newline is trimmed with annotation offsets adjusted
@@ -1967,6 +1973,20 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — Unmapped assembly clicks select their instruction
+- Phase: 7 — Goal: Programs on the same stack (RE surface)
+- Did: `selectAssemblyLine` no longer bails out when `lineForAddress` finds no C
+  line (or when the function has no decompilation). It clears `decomp_cursor_line`
+  and `decomp_selected`, then puts the clicked address alone into
+  `linked_asm_addresses`, so the instruction gets the same tint used for matched
+  lines and the click is visible. Matched addresses behave as before.
+- Changed/deleted: `src/reverse/ui.zig`, `REVERSE_ENGINEERING.md`, `PROGRESS.md`.
+- Verified: `zig build test --summary all` — 23/23 steps, 826/828 tests passed
+  (2 skipped, 0 failed). New assertion in the decompiler fixture test clicks an
+  assembly instruction absent from the annotation set and checks the C selection
+  clears and exactly that address is linked.
+- Notes/deviations: none.
 
 ## 2026-11-16 — Compact RE panes and address copy menus
 - Phase: 7 — Goal: Programs on the same stack (RE surface)

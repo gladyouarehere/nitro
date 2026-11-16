@@ -2021,16 +2021,28 @@ const Session = struct {
     /// instruction was decompiled from and scrolls it into view.
     fn selectAssemblyLine(self: *Session, width: f32, height: f32, px: f32, py: f32) void {
         const project = if (self.project) |*value| value else return;
-        const decompilation = project.decompilation orelse return;
         const split = self.layout.contentSplit(self.options.font_px, width, height);
         const index = asmLineAt(split, self.options.font_px, self.asm_scroll, project.assembly.len, px, py) orelse return;
-        const line = decompilation.lineForAddress(project.assembly[index].address) orelse return;
-        self.decomp_cursor_line = line;
+        const address = project.assembly[index].address;
+        const line = if (project.decompilation) |decompilation|
+            decompilation.lineForAddress(address)
+        else
+            null;
+        const matched = line orelse {
+            // Instructions the decompiler never attributed to a C line still
+            // mark themselves, so a click is visible even with nothing to map.
+            self.decomp_cursor_line = null;
+            self.decomp_selected = null;
+            self.linked_asm_addresses.clearRetainingCapacity();
+            self.linked_asm_addresses.append(self.allocator, address) catch {};
+            return;
+        };
+        self.decomp_cursor_line = matched;
         self.decomp_selected = null;
         self.refreshLinkedAsmAddresses();
         const visible = decompVisibleRows(self.options.font_px, split);
-        if (line < self.decomp_scroll or line >= self.decomp_scroll + visible)
-            self.decomp_scroll = line -| 2;
+        if (matched < self.decomp_scroll or matched >= self.decomp_scroll + visible)
+            self.decomp_scroll = matched -| 2;
     }
 
     /// Renders one C line exactly as the pane draws it (renamed identifiers
@@ -4585,6 +4597,24 @@ test "decompiler selection links assembly and renames apply from the C pane" {
     try testing.expectEqual(@as(usize, 1), session.decomp_scroll);
     try testing.expect(std.mem.indexOfScalar(u64, session.linked_asm_addresses.items, main_address + 0x10) != null);
     try testing.expect(std.mem.indexOfScalar(u64, session.linked_asm_addresses.items, main_address) != null);
+
+    // An instruction the decompiler never attributed to a C line still marks
+    // itself, and clears the old C selection instead of leaving it stale.
+    var unmapped: ?usize = null;
+    for (session.project.?.assembly, 0..) |line, index| {
+        if (session.project.?.decompilation.?.lineForAddress(line.address) == null) {
+            unmapped = index;
+            break;
+        }
+    }
+    try testing.expect(unmapped != null);
+    session.decomp_cursor_line = 3;
+    session.asm_scroll = unmapped.? -| 1;
+    const unmapped_y = asmRowsTop(16) + asmLineHeight(16) * @as(f32, @floatFromInt(unmapped.? - session.asm_scroll)) + 1;
+    session.selectAssemblyLine(1280, 800, split.asm_x + 5, unmapped_y);
+    try testing.expectEqual(@as(?usize, null), session.decomp_cursor_line);
+    try testing.expectEqual(@as(usize, 1), session.linked_asm_addresses.items.len);
+    try testing.expectEqual(session.project.?.assembly[unmapped.?].address, session.linked_asm_addresses.items[0]);
 
     // The selected C line's local is selectable and renamable.
     var local_index: ?usize = null;
