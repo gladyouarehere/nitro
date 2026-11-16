@@ -3,9 +3,10 @@
 //! The editor and the reverse-engineering surface are whole programs with
 //! their own frame loop. The host runs each one on a fiber and parks it at
 //! the end of every frame, so an inactive mode keeps all of its state while
-//! the active mode owns the window, input, and GPU submission. The tab strip
-//! is drawn by the active mode (it owns the batcher/font) and its clicks are
-//! handled before the mode sees them.
+//! the active mode owns the window, input, and GPU submission. The top-right
+//! Programs menu is drawn by the active mode (it owns the batcher/font) and
+//! its clicks, hover and Shift+Alt shortcuts are handled before the mode sees
+//! them.
 //!
 //! Linux-only: the scheduler is POSIX ucontext. Elsewhere `available` is
 //! false and every entry point is a no-op, so callers stay platform-neutral.
@@ -38,6 +39,9 @@ pub const Mode = struct {
     outlines: []const outline.Curve = &.{},
     done: bool = false,
     failure: ?anyerror = null,
+    /// Host clock stamp of the last activation; the Shift+Alt shortcut for a
+    /// program returns to the tab with the newest stamp of that kind.
+    activated_at: u64 = 0,
 };
 
 pub const Surface = struct {
@@ -54,10 +58,12 @@ pub const Runners = struct {
     reverse: Runner,
 };
 
-pub const Pointer = enum { ignored, hover_changed, consumed };
+pub const Handled = enum { ignored, hover_changed, consumed };
+
+const Hit = union(enum) { button, row: usize };
 
 const max_tabs = 16;
-const tab_margin: f32 = 10;
+const menu_margin: f32 = 10;
 
 const tab_active: [4]u8 = .{ 0x2b, 0x33, 0x40, 255 };
 const tab_idle: [4]u8 = .{ 0x1b, 0x20, 0x28, 235 };
@@ -77,13 +83,16 @@ const Host = struct {
     surface: ?Surface = null,
     active_outlines: ?[]const outline.Curve = null,
     cwd: ?[]u8 = null,
-    tabs: [max_tabs]ui_batcher.Rect = undefined,
-    buttons: [2]ui_batcher.Rect = undefined,
+    menu_button: ui_batcher.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    menu_rows: [max_tabs]ui_batcher.Rect = undefined,
+    menu_open: bool = false,
     tab_count: usize = 0,
-    hover: ?usize = null,
+    hover_row: ?usize = null,
+    hover_button: bool = false,
+    activation_clock: u64 = 0,
     /// Bumped whenever the tab set or the active tab changes; the editor
     /// mixes it into its build fingerprint so a switch cannot leave a stale
-    /// strip on screen.
+    /// menu on screen.
     tab_epoch: u64 = 0,
 
     fn spawn(self: *Host, kind: Kind, open_path: ?[]const u8) bool {
@@ -108,7 +117,7 @@ const Host = struct {
         errdefer if (open) |path| self.allocator.free(path);
         const base = if (open) |path| std.fs.path.basename(path) else std.fs.path.basename(cwd);
         const label = try std.fmt.allocPrint(self.allocator, "{s}  {s}", .{
-            if (kind == .editor) "EDITOR" else "RE",
+            if (kind == .editor) "Editor" else "Reverse",
             if (base.len == 0) cwd else base,
         });
         errdefer self.allocator.free(label);
@@ -119,8 +128,35 @@ const Host = struct {
         errdefer fiber.destroy(self.allocator, mode_fiber);
         mode.fiber = mode_fiber;
         try self.modes.append(self.allocator, mode);
-        self.active = self.modes.items.len - 1;
-        self.tab_epoch +%= 1;
+        self.activateIndex(self.modes.items.len - 1);
+    }
+
+    fn activateIndex(self: *Host, index: usize) void {
+        self.activation_clock +%= 1;
+        self.modes.items[index].activated_at = self.activation_clock;
+        if (self.active != index) self.tab_epoch +%= 1;
+        self.active = index;
+    }
+
+    /// The tab a program's shortcut returns to: the most recently activated
+    /// one of that kind, or null when the program is not open yet.
+    fn lastOfKind(self: *const Host, kind: Kind) ?usize {
+        var found: ?usize = null;
+        for (self.modes.items, 0..) |mode, index| {
+            if (mode.kind != kind) continue;
+            if (found == null or mode.activated_at >= self.modes.items[found.?].activated_at)
+                found = index;
+        }
+        return found;
+    }
+
+    fn activateProgram(self: *Host, kind: Kind) void {
+        self.menu_open = false;
+        if (self.lastOfKind(kind)) |index| {
+            self.activateIndex(index);
+            return;
+        }
+        _ = self.spawn(kind, null);
     }
 
     fn remove(self: *Host, index: usize) void {
@@ -172,9 +208,13 @@ const Host = struct {
         if (self.cwd) |cwd| self.allocator.free(cwd);
     }
 
-    fn hitAt(self: *const Host, x: f32, y: f32) ?usize {
-        if (hitTest(self.tabs[0..self.tab_count], self.tab_count, x, y)) |index| return index;
-        return hitTest(self.buttons[0..2], self.tab_count, x, y);
+    fn hitAt(self: *const Host, x: f32, y: f32) ?Hit {
+        if (insideRect(self.menu_button, x, y)) return .button;
+        if (!self.menu_open) return null;
+        for (self.menu_rows[0..self.tab_count], 0..) |rect, index| {
+            if (insideRect(rect, x, y)) return .{ .row = index };
+        }
+        return null;
     }
 };
 
@@ -354,8 +394,13 @@ fn drawLabel(
     }
 }
 
-/// The right-edge tab column. The caller owns the batcher and font because
-/// the strip is part of that mode's frame (and its fingerprint).
+fn keybind(kind: Kind) []const u8 {
+    return if (kind == .editor) "Shift+Alt+E" else "Shift+Alt+R";
+}
+
+/// The top-right Programs menu. One button names the menu; opening it lists
+/// every live program, and the row its Shift+Alt shortcut returns to shows the
+/// shortcut on the row's right edge.
 pub fn draw(
     arena: std.mem.Allocator,
     batcher: *ui_batcher.Batcher,
@@ -370,64 +415,111 @@ pub fn draw(
         if (host.tab_count == 0) return;
         _ = height;
         font.setPixelHeight(@floatFromInt(font_px));
-        const tab_h = @max(@as(f32, 24), @as(f32, @floatFromInt(font_px)) * 1.9);
-        var widest: f32 = 96;
-        for (host.modes.items[0..host.tab_count]) |mode|
-            widest = @max(widest, textWidth(arena, font, mode.label) + 22);
-        const strip_w = @min(widest, @max(@as(f32, 120), width * 0.45));
-        const x = width - strip_w - tab_margin;
-        var y = tab_margin;
+        const row_h = @max(@as(f32, 24), @as(f32, @floatFromInt(font_px)) * 1.9);
+        const button_w = textWidth(arena, font, "Programs") + 26;
+        const button: ui_batcher.Rect = .{
+            .x = width - button_w - menu_margin,
+            .y = menu_margin,
+            .w = button_w,
+            .h = row_h,
+        };
+        host.menu_button = button;
+        const button_hot = host.menu_open or host.hover_button;
+        batcher.quad(button, if (button_hot) tab_hover else tab_idle);
+        drawLabel(arena, batcher, font, "Programs", button.x + 13, button.y + row_h * 0.68, if (button_hot) tab_text else tab_muted);
+        if (!host.menu_open) return;
+
+        var panel_w: f32 = 200;
+        for (host.modes.items[0..host.tab_count]) |mode| {
+            const row_w = textWidth(arena, font, mode.label) + textWidth(arena, font, keybind(mode.kind)) + 46;
+            panel_w = @max(panel_w, row_w);
+        }
+        panel_w = @min(panel_w, @max(@as(f32, 200), width - 2 * menu_margin));
+        const panel_x = width - panel_w - menu_margin;
+        const panel_y = button.y + row_h + 4;
+        const panel_h = row_h * @as(f32, @floatFromInt(host.tab_count)) + 8;
+        batcher.quad(.{ .x = panel_x, .y = panel_y, .w = panel_w, .h = panel_h }, tab_idle);
+        batcher.pushScissor(.{ .x = panel_x, .y = panel_y, .w = panel_w, .h = panel_h });
         for (host.modes.items[0..host.tab_count], 0..) |mode, index| {
-            const rect: ui_batcher.Rect = .{ .x = x, .y = y, .w = strip_w, .h = tab_h };
-            host.tabs[index] = rect;
+            const rect: ui_batcher.Rect = .{
+                .x = panel_x + 4,
+                .y = panel_y + 4 + row_h * @as(f32, @floatFromInt(index)),
+                .w = panel_w - 8,
+                .h = row_h,
+            };
+            host.menu_rows[index] = rect;
             const active = index == host.active;
-            batcher.quad(rect, if (active) tab_active else if (host.hover != null and host.hover.? == index) tab_hover else tab_idle);
-            if (active) batcher.quad(.{ .x = rect.x, .y = rect.y, .w = 3, .h = rect.h }, tab_accent);
-            batcher.pushScissor(.{ .x = rect.x + 8, .y = rect.y, .w = rect.w - 12, .h = rect.h });
-            drawLabel(arena, batcher, font, mode.label, rect.x + 12, rect.y + tab_h * 0.66, if (active) tab_text else tab_muted);
-            batcher.popScissor();
-            y += tab_h + 4;
+            if (active) {
+                batcher.quad(rect, tab_active);
+                batcher.quad(.{ .x = rect.x, .y = rect.y, .w = 3, .h = rect.h }, tab_accent);
+            } else if (host.hover_row == index) {
+                batcher.quad(rect, tab_hover);
+            }
+            drawLabel(arena, batcher, font, mode.label, rect.x + 10, rect.y + row_h * 0.68, if (active) tab_text else tab_muted);
+            if (host.lastOfKind(mode.kind) == index) {
+                const shortcut = keybind(mode.kind);
+                const shortcut_w = textWidth(arena, font, shortcut);
+                drawLabel(arena, batcher, font, shortcut, rect.x + rect.w - 10 - shortcut_w, rect.y + row_h * 0.68, tab_muted);
+            }
         }
-        const spawn_labels = [_][]const u8{ "+ editor", "+ reverse" };
-        for (spawn_labels, 0..) |label, index| {
-            const rect: ui_batcher.Rect = .{ .x = x, .y = y + 8 + @as(f32, @floatFromInt(index)) * (tab_h * 0.8 + 4), .w = strip_w, .h = tab_h * 0.8 };
-            host.buttons[index] = rect;
-            const hovered = host.hover != null and host.hover.? == host.tab_count + index;
-            batcher.quad(rect, if (hovered) tab_hover else tab_idle);
-            drawLabel(arena, batcher, font, label, rect.x + 12, rect.y + rect.h * 0.7, tab_muted);
-        }
+        batcher.popScissor();
     }
 }
 
-/// Pointer events in window coordinates. `scale` converts them to drawable
-/// pixels (the strip is laid out in drawable pixels).
-pub fn handlePointer(event: InputEvent, scale: f32) Pointer {
+fn insideRect(rect: ui_batcher.Rect, x: f32, y: f32) bool {
+    return x >= rect.x and x <= rect.x + rect.w and y >= rect.y and y <= rect.y + rect.h;
+}
+
+/// Window events before the mode sees them: the Programs menu owns its button,
+/// its open rows, and the two program shortcuts. `scale` converts logical
+/// pointer coordinates to the drawable pixels the menu is laid out in.
+pub fn handleEvent(event: InputEvent, scale: f32) Handled {
     if (comptime available) {
         const host = host_instance orelse return .ignored;
-        if (host.tab_count == 0) return .ignored;
         switch (event) {
+            .program_editor => {
+                host.activateProgram(.editor);
+                return .consumed;
+            },
+            .program_reverse => {
+                host.activateProgram(.reverse);
+                return .consumed;
+            },
             .mouse_motion => |mouse| {
-                const next = host.hitAt(mouse.x * scale, mouse.y * scale);
-                if (next == host.hover) return .ignored;
-                host.hover = next;
+                const hit = host.hitAt(mouse.x * scale, mouse.y * scale);
+                const row: ?usize = if (hit) |value| switch (value) {
+                    .button => null,
+                    .row => |index| index,
+                } else null;
+                const button = hit != null and std.meta.activeTag(hit.?) == .button;
+                if (row == host.hover_row and button == host.hover_button) return .ignored;
+                host.hover_row = row;
+                host.hover_button = button;
                 return .hover_changed;
             },
             .mouse_button_down => |mouse| {
                 if (mouse.button != 1) return .ignored;
-                const hit = host.hitAt(mouse.x * scale, mouse.y * scale) orelse return .ignored;
-                if (hit < host.tab_count) {
-                    if (host.active != hit) host.tab_epoch +%= 1;
-                    host.active = hit;
-                } else if (hit == host.tab_count) {
-                    _ = host.spawn(.editor, null);
-                } else {
-                    _ = host.spawn(.reverse, null);
+                if (host.hitAt(mouse.x * scale, mouse.y * scale)) |hit| {
+                    switch (hit) {
+                        .button => host.menu_open = !host.menu_open,
+                        .row => |index| {
+                            host.menu_open = false;
+                            host.activateIndex(index);
+                        },
+                    }
+                    return .consumed;
                 }
-                return .consumed;
+                if (host.menu_open) {
+                    // Clicking outside an open menu dismisses it without
+                    // acting on whatever the mode has underneath.
+                    host.menu_open = false;
+                    return .consumed;
+                }
             },
             .mouse_button_up => |mouse| {
                 if (mouse.button != 1) return .ignored;
-                if (host.hitAt(mouse.x * scale, mouse.y * scale) != null) return .consumed;
+                if (host.menu_open or host.hitAt(mouse.x * scale, mouse.y * scale) != null)
+                    return .consumed;
             },
             else => {},
         }
@@ -437,8 +529,7 @@ pub fn handlePointer(event: InputEvent, scale: f32) Pointer {
 
 fn hitTest(rects: []const ui_batcher.Rect, offset: usize, x: f32, y: f32) ?usize {
     for (rects, 0..) |rect, index| {
-        if (x >= rect.x and x <= rect.x + rect.w and y >= rect.y and y <= rect.y + rect.h)
-            return offset + index;
+        if (insideRect(rect, x, y)) return offset + index;
     }
     return null;
 }
@@ -478,6 +569,24 @@ test "host switches to a spawned mode and back after it finishes" {
     }, .editor);
     try testing.expectEqual(@as(usize, 1), ctx.editor_runs);
     try testing.expectEqual(@as(usize, 1), ctx.reverse_runs);
+}
+
+test "a program shortcut returns to the most recently activated tab of that kind" {
+    var host: Host = .{ .allocator = testing.allocator, .io = testing.io, .runners = undefined };
+    defer host.modes.deinit(testing.allocator);
+    var first = Mode{ .kind = .editor, .cwd = @constCast("a"), .label = @constCast("a") };
+    var second = Mode{ .kind = .editor, .cwd = @constCast("b"), .label = @constCast("b") };
+    var other = Mode{ .kind = .reverse, .cwd = @constCast("c"), .label = @constCast("c") };
+    try host.modes.append(testing.allocator, &first);
+    try host.modes.append(testing.allocator, &second);
+    try host.modes.append(testing.allocator, &other);
+    first.activated_at = 2;
+    second.activated_at = 5;
+    other.activated_at = 9;
+    try testing.expectEqual(@as(?usize, 1), host.lastOfKind(.editor));
+    try testing.expectEqual(@as(?usize, 2), host.lastOfKind(.reverse));
+    second.activated_at = 1;
+    try testing.expectEqual(@as(?usize, 0), host.lastOfKind(.editor));
 }
 
 test "tab hit testing follows the drawn rectangles" {

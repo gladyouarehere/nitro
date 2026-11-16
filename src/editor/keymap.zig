@@ -70,10 +70,11 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
         },
         c.SDLK_E => {
             if (alt and !ctrl) {
-                // M-e toggles the project file tree. Scheme evaluation remains
-                // available through the command palette.
-                if (shift or repeat or composition_len > 0) return null;
-                return .file_tree_toggle;
+                // M-e toggles the project file tree; Shift+Alt+E switches to
+                // the editor program in the mode host. Scheme evaluation
+                // remains available through the command palette.
+                if (repeat or composition_len > 0) return null;
+                return if (shift) .program_editor else .file_tree_toggle;
             }
             // Ctrl+E: request a streamed AI edit of the cursor's line.
             // Distinct from the ghost controls (Ctrl+Space/Tab/Escape) and
@@ -274,9 +275,10 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
         },
         c.SDLK_R => {
             if (alt and !ctrl) {
-                // M-r: open a raw Chez REPL terminal tab.
-                if (shift or repeat or composition_len > 0) return null;
-                return .scheme_repl;
+                // M-r opens a raw Chez REPL terminal tab; Shift+Alt+R switches
+                // to the reverse-engineering program in the mode host.
+                if (repeat or composition_len > 0) return null;
+                return if (shift) .program_reverse else .scheme_repl;
             }
             if (!ctrl or repeat or composition_len > 0) return null;
             return .redo;
@@ -629,6 +631,7 @@ test "scheme command mappings and script chords" {
     const none = c.SDL_KMOD_NONE;
     const alt = c.SDL_KMOD_ALT;
     const ctrl = c.SDL_KMOD_CTRL;
+    const shift = c.SDL_KMOD_SHIFT;
 
     try expectMap(c.SDLK_E, alt, false, 0, .file_tree_toggle);
     try expectMap(c.SDLK_B, alt, false, 0, .scheme_eval_buffer);
@@ -641,6 +644,13 @@ test "scheme command mappings and script chords" {
     try expectMap(c.SDLK_E, alt, false, 1, null);
     try expectMap(c.SDLK_E, alt | ctrl, false, 0, .edit_request);
     try expectMap(c.SDLK_D, none, false, 0, null);
+    // Shift+Alt+E / Shift+Alt+R switch programs in the mode host.
+    try expectMap(c.SDLK_E, alt | shift, false, 0, .program_editor);
+    try expectMap(c.SDLK_E, alt | shift, true, 0, null);
+    try expectMap(c.SDLK_R, alt | shift, false, 0, .program_reverse);
+    try expectMap(c.SDLK_R, alt | shift, true, 0, null);
+    try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_E, alt | shift, false, 0).?), std.meta.activeTag(scriptKey("S-A-e").?));
+    try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_R, alt | shift, false, 0).?), std.meta.activeTag(scriptKey("S-A-r").?));
 
     try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_E, alt, false, 0).?), std.meta.activeTag(scriptKey("M-e").?));
     try testing.expectEqual(std.meta.activeTag(mapKey(c.SDLK_B, alt, false, 0).?), std.meta.activeTag(scriptKey("M-b").?));

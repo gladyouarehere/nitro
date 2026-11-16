@@ -128,6 +128,10 @@ pub const InputEvent = union(enum) {
     /// tab, starting in the current mode's folder.
     editor_mode,
     reverse_mode,
+    /// Shift+Alt+E / Shift+Alt+R: switch to the most recently used editor or
+    /// reverse-engineering program, spawning it when none is open.
+    program_editor,
+    program_reverse,
     toggle_modal,
     toggle_line_numbers,
     palette,
@@ -424,6 +428,8 @@ pub const Harness = struct {
             // for them and the runner consumes them before this point.
             .editor_mode,
             .reverse_mode,
+            .program_editor,
+            .program_reverse,
             => {},
         }
         try self.refreshDisplay();

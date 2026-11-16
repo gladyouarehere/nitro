@@ -896,10 +896,13 @@ Linux-only) parked at the end of every frame, so inactive modes keep their full
 state. The first mode owns the window, renderer, and GPU sync objects; later
 modes borrow them and publish their font curve table, which the host re-uploads
 on switch. A mode calls `modes.park()` at the top of its frame loop (a no-op when
-not hosted). The editor's M-x `editor-mode` / `reverse-mode` commands — and the
-right-edge tab strip's `+ editor` / `+ reverse` rows — spawn a tab in the active
-mode's current folder; each tab's cwd is restored on switch, so a spawned tab
-starts where the other program was and then diverges independently.
+not hosted). A **Programs** menu at the window's top right lists every live
+program and its shortcut: `Shift+Alt+E` returns to the most recently used
+editor tab and `Shift+Alt+R` to the reverse-engineering one, spawning the
+program in the active mode's current folder when it is not open. The editor's
+M-x `editor-mode` / `reverse-mode` commands still spawn an additional tab.
+Each tab's cwd is restored on switch, so a spawned tab starts where the other
+program was and then diverges independently.
 `src/modes_setup.zig` holds the two runners, clears demo/capture/script inputs
 from spawned tabs, and inherits only a `--frames` budget so deterministic smokes
 terminate. Extra RE tabs leave the single control socket to the first window.

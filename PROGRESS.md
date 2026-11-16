@@ -1,6 +1,16 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Programs menu replaces the mode tab column (2026-11-16).** The window's top
+  right now has a compact **Programs** button; opening it lists every live
+  program with its folder, marks the active row, and right-aligns the shortcut
+  that returns to it: `Shift+Alt+E` for the most recently used editor tab and
+  `Shift+Alt+R` for the reverse-engineering one, spawning that program when it
+  is not open. The old right-edge column and its `+ editor` / `+ reverse` rows
+  are gone; `M-x editor-mode` / `reverse-mode` still spawn extra tabs.
+  `zig build test --summary all` is green (25/25 steps, 831 editor + 34 sidecar
+  passed, 2 skips); a real capture shows the open menu, and a scripted `S-A-r`
+  run spawned the RE program and returned to the editor.
 - **Live mode tabs: editor + reverse engineering in one window (2026-11-16).**
   A right-edge tab column holds whole programs, not views: `M-x editor-mode` /
   `reverse-mode` (or the column's `+ editor` / `+ reverse` rows) spawn a new tab
@@ -703,6 +713,32 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — Programs menu with Shift+Alt program shortcuts
+- Phase: 7 — Goal: Programs on the same stack (RE surface)
+- Did: replaced the right-edge tab column and its `+ editor` / `+ reverse`
+  spawn rows with a compact top-right **Programs** menu. It lists every live
+  program (`Editor  folder`, `Reverse  folder`), marks the active row, and
+  right-aligns the shortcut that returns to the most recently activated tab of
+  that kind. Added `Shift+Alt+E` / `Shift+Alt+R` to the editor keymap and a
+  host-level event hook both programs call before their own handlers; when a
+  program is not open, the shortcut spawns it in the active mode's folder.
+  Clicking outside an open menu dismisses it without acting on the content
+  underneath.
+- Changed/deleted: src/framework/modes.zig (menu drawing, hit tests, activation
+  stamps, shortcut handling), src/core/harness.zig (`program_editor` /
+  `program_reverse`), src/editor/keymap.zig (bindings and tests),
+  src/editor/run.zig and src/reverse/ui.zig (`handlePointer` -> `handleEvent`),
+  AGENTS.md, PROGRESS.md.
+- Verified: `zig build test --summary all` — 25/25 steps, 831 editor + 34
+  sidecar passed, 2 skips; a 2560x1600 Vulkan capture of the editor with the
+  menu open shows `Editor  menu-fixture  Shift+Alt+E`; `nitro run --frames 400
+  --script "wait:40|S-A-r|wait:40"` printed `nitro re: mode=menu ... frames=400`
+  and the editor's own 400-frame stats; a 1368x1752 RE capture shows the
+  Programs button replacing the old column.
+- Notes/deviations: the shortcut returns to the most recently **activated** tab
+  of a kind (stamped in the host), not the last spawned; extra tabs of one
+  program still come from M-x and remain selectable from the open menu.
 
 ## 2026-11-16 — RE pane titles centered in their header band
 - Phase: prototype — no roadmap checkbox

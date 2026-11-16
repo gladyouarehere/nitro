@@ -6991,7 +6991,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
             var event = events.items[event_index];
             if (hosted) {
-                switch (modes_mod.handlePointer(event, windowScale(&platform))) {
+                switch (modes_mod.handleEvent(event, windowScale(&platform))) {
                     .consumed => continue,
                     .hover_changed => force_redraw = true,
                     .ignored => {},

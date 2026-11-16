@@ -3196,7 +3196,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
         adapter.translate(frame.events, &translated_events);
         for (translated_events.items) |event| {
             if (hosted) {
-                switch (modes_mod.handlePointer(event, drawableScale(app.winPtr()))) {
+                switch (modes_mod.handleEvent(event, drawableScale(app.winPtr()))) {
                     .consumed => continue,
                     else => {},
                 }
