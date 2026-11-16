@@ -2833,13 +2833,16 @@ fn sidebarTabAt(font_px: u32, px: f32, py: f32) ?SidebarTab {
     return null;
 }
 
+/// The title line is centered in its band: the rule underneath sits as far
+/// below the text as the pane edge sits above it.
 fn contentHeaderBaseline(font_px: u32) f32 {
-    return lineHeight(font_px) * 0.25 + baselineOffset(font_px);
+    return headerPad(font_px) + baselineOffset(font_px);
 }
-/// One rule under the title, then the first row: the old header reserved more
-/// than two extra text lines before the function's first instruction.
 fn headerRuleY(font_px: u32) f32 {
-    return contentHeaderBaseline(font_px) + afterBaseline(font_px);
+    return 2 * headerPad(font_px) + lineHeight(font_px);
+}
+fn headerPad(font_px: u32) f32 {
+    return @round(@as(f32, @floatFromInt(font_px)) * 0.4);
 }
 fn asmRowsTop(font_px: u32) f32 {
     return headerRuleY(font_px) + lineHeight(font_px) * 0.45;
@@ -4092,6 +4095,17 @@ test "picker panel reserves a footer line below the last row" {
     try testing.expect(footer + (line_h - baselineOffset(font_px)) <= rect.y + rect.h);
     // The panel never covers the status bar.
     try testing.expect(rect.y + rect.h <= 600 - statusHeight(font_px) - 8);
+}
+
+test "assembly and decompiler titles are centered between the pane edge and their rule" {
+    for ([_]u32{ 8, 13, 16, 26, 48 }) |font_px| {
+        // The title's line box is one lineHeight tall, its baseline baselineOffset
+        // below the box top; the band leaves the same gap above and below it.
+        const box_top = contentHeaderBaseline(font_px) - baselineOffset(font_px);
+        const box_bottom = box_top + lineHeight(font_px);
+        try testing.expectApproxEqAbs(box_top, headerRuleY(font_px) - box_bottom, 0.001);
+        try testing.expect(asmRowsTop(font_px) > headerRuleY(font_px));
+    }
 }
 
 test "picker panel stays on screen in a short window" {

@@ -1,6 +1,13 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE pane titles centered in their header band (2026-11-16).** The assembly and
+  decompiler titles now have equal padding above and below: the rule under
+  `main <address>` no longer crowds the baseline, and the first instruction/signature
+  keeps one small gap below the rule. The shared band math keeps this font-relative.
+  `zig build test --summary all` is green (23/23 steps, 827 pass, 2 skips); a real
+  Vulkan capture at 1368x1752 measured title ink 18–39 with the rule at 58 in both
+  panes (previously the rule sat at 46, 8 px under the baseline).
 - **RE unmapped assembly clicks select the instruction (2026-11-16).** Clicking an
   assembly line whose address the decompiler never attributed to a C line now tints
   that single instruction and clears the C selection, instead of quietly doing
@@ -687,6 +694,22 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — RE pane titles centered in their header band
+- Phase: prototype — no roadmap checkbox
+- Did: gave the assembly and decompiler title band equal padding above and below, so
+  `main <address>` sits in the middle of its band instead of hugging the rule below it.
+  Both panes share `contentHeaderBaseline`/`headerRuleY`, so the change lands in both;
+  the first row keeps its own 0.45-line gap under the rule. Added a font-swept regression
+  test asserting the line box keeps the same gap above and below.
+- Changed/deleted: src/reverse/ui.zig (header metrics + centering test), PROGRESS.md.
+- Verified: `zig build test --summary all` → 23/23 steps, 827 editor + 34 sidecar tests
+  passed (2 skips); real Vulkan capture (1368x1752, `demo_debug`/`main`, font 26)
+  measured title ink rows 18–39 and the rule at 58 in both panes, versus ink 18–38 and
+  rule 46 before — the gaps are now 18 px above and 19 px below instead of 18/8.
+- Notes/deviations: `89977390` (unmapped assembly clicks) landed in the same file while
+  this work was in progress; the two changes are independent and the suite above ran on
+  both.
 
 ## 2026-11-16 — Hit-test sweeps cover the whole pointer domain
 - Phase: prototype — no roadmap checkbox
