@@ -198,6 +198,9 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
 - A history entry stores raw symbol name, address and library index, so a later rename
   updates the label without breaking the jump target. Forward history is truncated by a
   new jump, like a browser or vim jumplist.
+- Leaving a function records the decompiler line and clicked token on its entry, so
+  `C-o`/`C-u` returns to the line you were reading (highlighted, with `x`/`d` still
+  targeting that token) instead of the top of the function.
 - A revisit is served from the pane cache keyed by `(address, library)`: back/forward
   restores the parked disassembly and C instead of re-running radare2 or Ghidra.
 - History is session-only.

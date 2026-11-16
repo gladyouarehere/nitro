@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE jump history restores the decompiler line (2026-11-16).** Leaving a function
+  records the clicked C line and token on its jump entry; `C-o`/`C-u` returns to that
+  line highlighted, with `x`/`d` still targeting the same token. `zig build test
+  --summary all` is green (23/23 steps, 820 pass, 2 skips).
 - **RE pane focus owns keyboard input (2026-11-16).** Clicking the C or
   assembly pane moves typing focus there; printable keys, Backspace, Tab,
   arrows and Enter no longer edit or move the sidebar behind the click.
@@ -653,6 +657,21 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — RE jump history restores the decompiler line
+- Phase: prototype — no roadmap checkbox
+- Did: a jump entry now remembers the decompiler line and clicked token of the function
+  being left. `C-o`/`C-u` (and `M-o`/`M-u`) restore that line once the function's C is
+  available, from the pane cache or the worker, so the clicked line stays highlighted and
+  `x`/`d` still act on the same token instead of resetting to the function top.
+- Changed/deleted: `src/reverse/model.zig` (`Jump.decomp_line`/`decomp_annotation`,
+  `History.updatePosition`, new test), `src/reverse/ui.zig` (capture on `jumpTo`, record
+  before back/forward, `applyPendingDecompPosition` for cache and worker paths, new
+  fixture test), `REVERSE_ENGINEERING.md`, `PROGRESS.md`.
+- Verified: `zig build test --summary all` → 23/23 steps; the test binary ran 820 pass,
+  2 skips, 0 failed, including the new model and fixture tests.
+- Notes/deviations: the restored line scrolls to `line - 2`; the assembly pane still
+  lands on the function start, matching a fresh jump rather than the clicked instruction.
 
 ## 2026-11-16 — RE revisits reuse cached panes
 - Phase: prototype — no roadmap checkbox

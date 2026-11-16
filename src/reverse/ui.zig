@@ -248,6 +248,9 @@ const Session = struct {
     decomp_hover_line: ?usize = null,
     decomp_cursor_line: ?usize = null,
     decomp_selected: ?SelectedToken = null,
+    /// Line/token a history jump should restore once its decompilation lands.
+    pending_decomp_line: ?usize = null,
+    pending_decomp_annotation: ?usize = null,
     hover_asm_addresses: std.ArrayList(u64) = .empty,
     /// Cross references to the last queried identifier, and the file they
     /// were found in (needed to turn an instruction address back into a
@@ -381,6 +384,8 @@ const Session = struct {
         self.decomp_hover_line = null;
         self.decomp_cursor_line = null;
         self.decomp_selected = null;
+        self.pending_decomp_line = null;
+        self.pending_decomp_annotation = null;
         self.hover_asm_addresses.clearRetainingCapacity();
         self.freeXrefs();
         self.xref_token +%= 1;
@@ -576,6 +581,8 @@ const Session = struct {
                 if (result.err) |message| {
                     result.err = null;
                     self.decomp_error = message;
+                    self.pending_decomp_line = null;
+                    self.pending_decomp_annotation = null;
                     self.setStatus(true, message);
                     result.deinit(self.allocator);
                     continue;
@@ -586,6 +593,7 @@ const Session = struct {
                     self.decomp_scroll = 0;
                     self.decomp_cursor_line = null;
                     self.decomp_selected = null;
+                    self.applyPendingDecompPosition();
                     self.decomp_hover_line = null;
                     self.hover_asm_addresses.clearRetainingCapacity();
                     self.setStatusFmt(false, "{s} decompiled", .{result.label});
@@ -794,6 +802,8 @@ const Session = struct {
         // Park the outgoing panes under their own location before clearing;
         // the target may already be parked and can be installed below without
         // spawning radare2 or Ghidra again.
+        const leaving_line = self.decomp_cursor_line;
+        const leaving_annotation = if (self.decomp_selected) |selected| selected.annotation else null;
         self.project.?.stashPanes(.{
             .address = self.selection_address,
             .library = self.selection_library,
@@ -816,6 +826,8 @@ const Session = struct {
         self.decomp_hover_line = null;
         self.decomp_cursor_line = null;
         self.decomp_selected = null;
+        self.pending_decomp_line = null;
+        self.pending_decomp_annotation = null;
         self.hover_asm_addresses.clearRetainingCapacity();
         self.asm_focus_address = null;
         self.xref_token +%= 1;
@@ -864,7 +876,10 @@ const Session = struct {
             self.setStatusFmt(false, "{s} decompiled (cached)", .{target.display_name})
         else
             self.setStatusFmt(false, "loading {s}…", .{target.display_name});
-        if (record) self.history.record(target) catch {};
+        if (record) {
+            self.history.updatePosition(leaving_line, leaving_annotation);
+            self.history.record(target) catch {};
+        }
     }
 
     fn findRowFor(self: *const Session, target: model.Target) ?usize {
@@ -947,6 +962,7 @@ const Session = struct {
     }
 
     fn historyBack(self: *Session) void {
+        self.history.updatePosition(self.decomp_cursor_line, if (self.decomp_selected) |selected| selected.annotation else null);
         const jump = self.history.previous() orelse {
             self.setStatus(false, "start of jump history");
             return;
@@ -955,6 +971,7 @@ const Session = struct {
     }
 
     fn historyForward(self: *Session) void {
+        self.history.updatePosition(self.decomp_cursor_line, if (self.decomp_selected) |selected| selected.annotation else null);
         const jump = self.history.next() orelse {
             self.setStatus(false, "end of jump history");
             return;
@@ -966,10 +983,31 @@ const Session = struct {
         if (self.project) |*project| {
             if (project.targetByLocation(jump.address, jump.library_index)) |target| {
                 self.jumpTo(target, false);
+                self.pending_decomp_line = jump.decomp_line;
+                self.pending_decomp_annotation = jump.decomp_annotation;
+                self.applyPendingDecompPosition();
                 return;
             }
         }
         self.setStatus(true, "that jump is no longer in the analysed binary");
+    }
+
+    /// Restores a history jump's C line once its decompilation is available,
+    /// from the worker or the parked-pane cache.
+    fn applyPendingDecompPosition(self: *Session) void {
+        const line = self.pending_decomp_line orelse return;
+        const project = if (self.project) |*value| value else return;
+        const decompilation = project.decompilation orelse return;
+        self.pending_decomp_line = null;
+        const annotation = self.pending_decomp_annotation;
+        self.pending_decomp_annotation = null;
+        if (line >= decompilation.lineCount()) return;
+        self.decomp_cursor_line = line;
+        self.decomp_scroll = line -| 2;
+        if (annotation) |index| {
+            if (index < decompilation.annotations.len)
+                self.decomp_selected = .{ .line = line, .annotation = index };
+        }
     }
 
     fn toggleLibraries(self: *Session) void {
@@ -3795,6 +3833,56 @@ test "decompiler hover links assembly and renames apply from the C pane" {
         try testing.expectEqual(index -| 2, session.asm_scroll);
         break;
     }
+}
+
+test "jump history restores the clicked decompiler line" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const fixture = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(fixture);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const config = try std.fmt.allocPrint(allocator, "{s}/re", .{dir_buffer[0..len]});
+    defer allocator.free(config);
+    const socket_path = try std.fmt.allocPrint(allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer allocator.free(socket_path);
+    support.setEnv("NITRO_RE_CONFIG", config);
+    defer support.unsetEnv("NITRO_RE_CONFIG");
+
+    var session = try Session.init(allocator, io, .{ .control_path = socket_path });
+    defer session.deinit();
+    try session.openBinary(fixture);
+    try waitSessionAnalysis(&session);
+    const main_address = session.project.?.findSymbol("main").?.address;
+    const packet = session.project.?.findSymbol("packet_parse").?;
+
+    const json = try std.fmt.allocPrint(allocator,
+        \\{{"code":"int main()\n{{\n  int x;\n  x = helper();\n}}\n","annotations":[
+        \\{{"start":4,"end":8,"type":"function_name","name":"sym.main","offset":{d}}},
+        \\{{"start":19,"end":20,"type":"local_variable","name":"x"}}]}}
+    , .{main_address});
+    defer allocator.free(json);
+    var decompilation = try model.parseDecompilation(allocator, json);
+    session.project.?.setDecompilation(main_address, decompilation);
+    decompilation = .{};
+    session.selection_address = main_address;
+    session.selection_library = null;
+    session.decomp_cursor_line = 3;
+    session.decomp_selected = .{ .line = 3, .annotation = 1 };
+
+    // Leaving the function records the clicked line on its history entry.
+    session.jumpTo(packet, true);
+    try testing.expectEqual(@as(?usize, 3), session.history.items.items[0].decomp_line);
+    try testing.expectEqual(@as(?usize, 1), session.history.items.items[0].decomp_annotation);
+
+    // C-o returns to main and restores the line and token.
+    session.historyBack();
+    try testing.expectEqual(main_address, session.selection_address);
+    try testing.expectEqual(@as(?usize, 3), session.decomp_cursor_line);
+    try testing.expectEqual(@as(?usize, 1), session.decomp_selected.?.annotation);
 }
 
 test "sidebar tabs and the live filter drive symbols and strings" {

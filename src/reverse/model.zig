@@ -1336,6 +1336,9 @@ pub const Jump = struct {
     address: u64,
     size: u64,
     library_index: ?usize,
+    /// Decompiler line and token the user was on when leaving this function.
+    decomp_line: ?usize = null,
+    decomp_annotation: ?usize = null,
 
     fn deinit(self: *Jump, allocator: std.mem.Allocator) void {
         allocator.free(self.raw_name);
@@ -1381,6 +1384,14 @@ pub const History = struct {
             .library_index = target.library_index,
         });
         self.index = self.items.items.len - 1;
+    }
+
+    /// Remembers where the decompiler cursor was in the entry being left, so
+    /// back/forward restores the clicked line instead of the function top.
+    pub fn updatePosition(self: *History, line: ?usize, annotation: ?usize) void {
+        if (self.items.items.len == 0) return;
+        self.items.items[self.index].decomp_line = line;
+        self.items.items[self.index].decomp_annotation = annotation;
     }
 
     pub fn previous(self: *History) ?Jump {
@@ -1940,6 +1951,18 @@ test "jump history dedupes adjacent targets, truncates forward entries and clear
     history.clear();
     try testing.expectEqual(@as(usize, 0), history.items.items.len);
     try testing.expect(history.previous() == null);
+}
+
+test "jump history remembers the decompiler line of the entry being left" {
+    var history = History.init(testing.allocator);
+    defer history.deinit();
+    try history.record(.{ .raw_name = "a", .display_name = "a", .address = 0x10, .size = 4, .library_index = null });
+    try history.record(.{ .raw_name = "b", .display_name = "b", .address = 0x20, .size = 4, .library_index = null });
+    history.updatePosition(7, 3);
+    try testing.expectEqual(@as(?usize, 7), history.items.items[1].decomp_line);
+    try testing.expectEqual(@as(?usize, 3), history.items.items[1].decomp_annotation);
+    try testing.expectEqual(@as(?usize, null), history.previous().?.decomp_line);
+    try testing.expectEqual(@as(?usize, 7), history.next().?.decomp_line);
 }
 
 test "address formatting and hex parsing cover wide and malformed values" {
