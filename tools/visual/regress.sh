@@ -40,6 +40,20 @@ esac
 command -v magick >/dev/null || { echo "magick is required (crop + hash input)"; exit 2; }
 command -v hyprctl >/dev/null || { echo "hyprctl is required (workspace routing)"; exit 2; }
 [ -x "$NITRO" ] || { echo "missing $NITRO — run zig build -Doptimize=ReleaseFast first"; exit 2; }
+# The routing rule is compositor-global: while it exists it also catches a nitro
+# window the user launches, sending it to workspace 10 unfocusable (2026-11-16).
+# Never install it on top of a live window.
+if hyprctl clients -j 2>/dev/null | python3 -c '
+import json, sys
+try:
+    clients = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if any(c.get("class") == "nitro" for c in clients) else 1)
+'; then
+  echo "a nitro window is already open — refusing to install the compositor-global routing rule" >&2
+  exit 3
+fi
 
 # --- fixture ----------------------------------------------------------------
 # Deterministic content; "gamma" appears twice so the search scene has real
@@ -80,7 +94,38 @@ EOF
 install_rule() {
   hyprctl eval 'hl.window_rule({ match = { class = "^nitro$" }, workspace = "10 silent", no_focus = true, no_initial_focus = true, float = true, size = "1280 800" })' >/dev/null 2>&1
 }
-trap 'hyprctl reload >/dev/null 2>&1; hyprctl configerrors >/dev/null 2>&1' EXIT
+# Cleanup is not optional: the rule is compositor-global, so it must be dropped
+# on success, failure, and signals alike, and a window it caught must be
+# reported (it stays unfocusable on workspace 10 even after the rule is gone).
+cleanup_routing() {
+  status=$?
+  hyprctl reload >/dev/null 2>&1
+  hyprctl configerrors >/dev/null 2>&1
+  strays=$(hyprctl clients -j 2>/dev/null | python3 -c '
+import json, sys
+try:
+    clients = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for client in clients:
+    if client.get("class") != "nitro":
+        continue
+    workspace = client.get("workspace") or {}
+    name = str(workspace.get("name") or workspace.get("id"))
+    if name == "10":
+        print(client.get("pid", 0), name, client.get("title", ""))
+')
+  if [ -n "$strays" ]; then
+    echo "WARNING: nitro window(s) still parked on workspace 10 after cleanup:" >&2
+    echo "$strays" >&2
+    echo "close the smoke window with: hyprctl dispatch closewindow class:^nitro\$" >&2
+  fi
+  exit $status
+}
+trap cleanup_routing EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # --- scenes -----------------------------------------------------------------
 # The script column uses | as the action separator, so scenes are kept in two
