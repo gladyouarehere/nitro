@@ -220,6 +220,12 @@ SLEIGHHOME=/path/to/usr/lib/radare2/6.2.2/r2ghidra_sleigh \
 ./zig-out/bin/nitro re --project ./target
 ```
 
+The worker also auto-detects a user-local install at
+`$XDG_DATA_HOME/nitro/r2ghidra` (or `~/.local/share/nitro/r2ghidra`) containing
+`libcore_r2ghidra.so` and `r2ghidra_sleigh/`, and supplies
+`R2_LIBR_PLUGINS`/`SLEIGHHOME` to r2. An explicit `SLEIGHHOME` in the launch
+environment always wins.
+
 The decompiler request runs `aa` before `pdgj` on the analysis worker with a
 120-second bound; it never touches the frame thread. Binary analysis is
 read-only and never executes the target.

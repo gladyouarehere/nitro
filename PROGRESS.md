@@ -1816,7 +1816,10 @@
   `rename-variable`; CLI wrappers poll until the worker finishes so one command
   returns complete JSON. Also gave every nested sidebar row a shared `depth`/indent
   calculation (Linked libraries and their exports now step inward) and propagated the
-  launch environment into the worker so r2 sees `R2_LIBR_PLUGINS`/`SLEIGHHOME`.
+  launch environment into the worker so r2 sees `R2_LIBR_PLUGINS`/`SLEIGHHOME`;
+  when neither is set, the worker auto-detects a user-local
+  `~/.local/share/nitro/r2ghidra` install (the host now has the Arch package
+  unpacked there, so the pane works without root).
 - Changed/deleted: `src/reverse/model.zig` (Decompilation/annotations/line map,
   parse + overlay rendering, variable/address rename maps, tests),
   `src/reverse/analysis.zig` (decompile request/event, bounded r2 invocation,
@@ -1835,10 +1838,12 @@
   instruction lines, renamed `value`→`total` (visible as `uint32_t total;` and in
   uses), and renamed `main`→`main_agent` (visible in the C signature and status).
 - Notes/deviations: Ghidra is reached through r2ghidra because this host has no
-  standalone Ghidra install; `sudo pacman -S r2ghidra` is the normal install. A local
-  package can be used with `R2_LIBR_PLUGINS` + `SLEIGHHOME`; the environment now
-  reaches the worker. Local renames are a display overlay because r2ghidra ignores
-  `afvn` for Ghidra-generated names; re-running Ghidra re-applies the overlay. The
+  standalone Ghidra install; `sudo pacman -S r2ghidra` is the normal install. The
+  host currently uses the Arch package unpacked at
+  `~/.local/share/nitro/r2ghidra`, which the worker now auto-detects; explicit
+  `R2_LIBR_PLUGINS` + `SLEIGHHOME` still override it. Local renames are a display
+  overlay because r2ghidra ignores `afvn` for Ghidra-generated names; re-running
+  Ghidra re-applies the overlay. The
   pane still shows only one function and has no type/struct/comment editing.
 
 ## 2026-11-16 — RE sidebar tabs, live filter and strings list

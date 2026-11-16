@@ -124,8 +124,10 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
 - Installation: `sudo pacman -S r2ghidra` on Arch. A locally unpacked plugin
   also works by exporting `R2_LIBR_PLUGINS` and `SLEIGHHOME` (or
   `%SLEIGHHOME`) before launching `nitro re`; the worker inherits the launch
-  environment. Missing r2/r2ghidra is reported in the pane and through
-  `status.decompiler_error`, never as a blank pane.
+  environment. If neither is set, the worker auto-detects
+  `$XDG_DATA_HOME/nitro/r2ghidra` (`~/.local/share/nitro/r2ghidra`) containing
+  `libcore_r2ghidra.so` and `r2ghidra_sleigh/`. Missing r2/r2ghidra is reported
+  in the pane and through `status.decompiler_error`, never as a blank pane.
 
 ### Zoom
 
@@ -364,9 +366,7 @@ drive real fixture analysis, live `open`/`status`/`symbols`/`libraries`/`goto`/
 # unit tests: 806 pass, 2 environment/platform skips
 zig build test -Dsystem-install=false --summary all
 
-# real Vulkan window with locally unpacked r2ghidra (pacman package extracted)
-R2_LIBR_PLUGINS=/tmp/r2gh/usr/lib/radare2/6.2.2 \
-SLEIGHHOME=/tmp/r2gh/usr/lib/radare2/6.2.2/r2ghidra_sleigh \
+# real Vulkan window; the worker auto-detects ~/.local/share/nitro/r2ghidra
 ./zig-out/bin/nitro re --project .zig-cache/re-fixtures/demo_debug \
   --frames 320 --capture /tmp/re-decomp.png --capture-frame 300 --window 1280x800
 # exit 0: right-hand Ghidra C pane, indented library rows, "main decompiled"

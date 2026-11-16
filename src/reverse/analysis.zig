@@ -543,6 +543,37 @@ fn disassemblePath(
     return lines;
 }
 
+/// A user-local r2ghidra unpacked under `$XDG_DATA_HOME/nitro/r2ghidra` (or
+/// `~/.local/share/nitro/r2ghidra`) makes the pane work without root. An
+/// explicit SLEIGHHOME in the launch environment always wins.
+fn localGhidraEnvironment(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: ?*const std.process.Environ.Map,
+) !?std.process.Environ.Map {
+    const base = environ orelse return null;
+    if (base.get("SLEIGHHOME") != null) return null;
+    var owned_data: ?[]u8 = null;
+    defer if (owned_data) |owned| allocator.free(owned);
+    const data_home = base.get("XDG_DATA_HOME") orelse blk: {
+        const home = base.get("HOME") orelse return null;
+        owned_data = try std.fs.path.join(allocator, &.{ home, ".local/share" });
+        break :blk owned_data.?;
+    };
+    const root = try std.fs.path.join(allocator, &.{ data_home, "nitro", "r2ghidra" });
+    defer allocator.free(root);
+    const sleigh = try std.fs.path.join(allocator, &.{ root, "r2ghidra_sleigh" });
+    defer allocator.free(sleigh);
+    _ = std.Io.Dir.cwd().statFile(io, sleigh, .{}) catch return null;
+
+    var child = std.process.Environ.Map.init(allocator);
+    errdefer child.deinit();
+    try child.putAll(base);
+    try child.put("R2_LIBR_PLUGINS", root);
+    try child.put("SLEIGHHOME", sleigh);
+    return child;
+}
+
 fn decompilePath(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -550,12 +581,15 @@ fn decompilePath(
     path: []const u8,
     address: u64,
 ) !model.Decompilation {
+    var local_env = try localGhidraEnvironment(allocator, io, environ);
+    defer if (local_env) |*map| map.deinit();
+    const run_env = if (local_env) |*map| map else environ;
     // `aa` resolves call targets and argument types; the plugin's JSON form
     // carries source-offset annotations the hover link needs.
     const script = try std.fmt.allocPrint(allocator, "e scr.color=0; aa; s 0x{x}; pdgj", .{address});
     defer allocator.free(script);
     const argv = [_][]const u8{ "r2", "-q", "-e", "bin.cache=true", "-c", script, path };
-    const r2 = runToolTimeout(allocator, io, &argv, model.max_decompile_bytes, 120 * std.time.ns_per_s, environ) catch |err| switch (err) {
+    const r2 = runToolTimeout(allocator, io, &argv, model.max_decompile_bytes, 120 * std.time.ns_per_s, run_env) catch |err| switch (err) {
         error.FileNotFound => return error.MissingR2,
         else => return err,
     };
