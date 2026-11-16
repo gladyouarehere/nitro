@@ -163,7 +163,10 @@ fn rowLabelX(row: Row, font_px: u32) f32 {
     return rowIndentX(row.depth, font_px) + 18;
 }
 
-const ContentFocus = enum { assembly, decompilation };
+/// Which pane owns keyboard input. Clicking a pane moves it here; the sidebar
+/// owns the filter field, the C pane owns its x/d commands, and the assembly
+/// pane deliberately consumes no text.
+const Focus = enum { sidebar, assembly, decompilation };
 const SelectedToken = struct { line: usize, annotation: usize };
 const RenameKind = enum { symbol, address, variable };
 const RenameState = struct {
@@ -237,7 +240,7 @@ const Session = struct {
     asm_end: u64 = 0,
     asm_first: ?usize = null,
     asm_last: ?usize = null,
-    content_focus: ContentFocus = .assembly,
+    focus: Focus = .sidebar,
     decomp_token: u64 = 0,
     decompiling: bool = false,
     decomp_error: ?[]u8 = null,
@@ -364,6 +367,7 @@ const Session = struct {
         self.rows.clearRetainingCapacity();
         self.row_scroll = 0;
         self.cursor_row = 0;
+        self.focus = .sidebar;
         self.asm_scroll = 0;
         self.asm_end = 0;
         self.asm_first = null;
@@ -703,6 +707,17 @@ const Session = struct {
         }
         self.cursor_row = if (previous) |old| self.findRowLike(old) orelse 0 else 0;
         self.clampScroll();
+    }
+
+    /// Printable input belongs to whichever pane was clicked last. The C pane
+    /// owns x/d; the assembly pane has no text commands, so typing there
+    /// neither jumps nor leaks into the sidebar filter.
+    fn typeText(self: *Session, text: []const u8) void {
+        switch (self.focus) {
+            .sidebar => self.appendFilter(text),
+            .decompilation => _ = self.handleDecompCommand(text),
+            .assembly => {},
+        }
     }
 
     fn appendFilter(self: *Session, text: []const u8) void {
@@ -1374,21 +1389,21 @@ const Session = struct {
             .insert_text => |text| {
                 if (self.mode == .menu) {
                     if (text.len != 0 and (text[0] == 'n' or text[0] == 'o')) self.openProjectPicker();
-                } else if (!self.handleDecompCommand(text)) {
-                    self.appendFilter(text);
+                } else {
+                    self.typeText(text);
                 }
             },
-            .backspace => if (self.mode == .project) self.backspaceFilter(),
+            .backspace => if (self.mode == .project and self.focus == .sidebar) self.backspaceFilter(),
             // Tab flips between the symbol and string lists.
-            .completion_accept => if (self.mode == .project) {
+            .completion_accept => if (self.mode == .project and self.focus == .sidebar) {
                 self.switchTab(if (self.sidebar_tab == .symbols) .strings else .symbols);
             },
             .completion_dismiss => {
                 if (self.mode == .project) {
                     // Escape leaves the decompiler before it leaves the
                     // project, then clears the filter, then shows the menu.
-                    if (self.content_focus == .decompilation and self.filter.items.len == 0) {
-                        self.content_focus = .assembly;
+                    if (self.focus == .decompilation) {
+                        self.focus = .assembly;
                         self.decomp_selected = null;
                         self.decomp_cursor_line = null;
                         self.decomp_hover_line = null;
@@ -1408,13 +1423,13 @@ const Session = struct {
                 if (self.mode == .menu) {
                     self.menu_selected = if (self.menu_selected > 0) self.menu_selected - 1 else 0;
                     self.ensureMenuVisible();
-                } else self.moveCursor(-1);
+                } else if (self.focus == .sidebar) self.moveCursor(-1);
             },
             .cursor_down => {
                 if (self.mode == .menu) {
                     self.menu_selected = @min(self.menu_selected + 1, self.entries.len);
                     self.ensureMenuVisible();
-                } else self.moveCursor(1);
+                } else if (self.focus == .sidebar) self.moveCursor(1);
             },
             .newline => {
                 if (self.mode == .menu) {
@@ -1424,10 +1439,10 @@ const Session = struct {
                         const binary = self.entries[self.menu_selected - 1].binary;
                         self.openBinary(binary) catch |err| self.setStatusFmt(true, "could not open: {s}", .{@errorName(err)});
                     }
-                } else self.activateRow(self.cursor_row);
+                } else if (self.focus == .sidebar) self.activateRow(self.cursor_row);
             },
             .cursor_left => {
-                if (self.mode == .project and self.cursor_row < self.rows.items.len) {
+                if (self.mode == .project and self.focus == .sidebar and self.cursor_row < self.rows.items.len) {
                     const row = self.rows.items[self.cursor_row];
                     if (row.kind == .libraries_header and self.libraries_open) {
                         self.toggleLibraries();
@@ -1437,7 +1452,7 @@ const Session = struct {
                 }
             },
             .cursor_right => {
-                if (self.mode == .project and self.cursor_row < self.rows.items.len) {
+                if (self.mode == .project and self.focus == .sidebar and self.cursor_row < self.rows.items.len) {
                     const row = self.rows.items[self.cursor_row];
                     if (row.kind == .libraries_header and !self.libraries_open) {
                         self.toggleLibraries();
@@ -1618,7 +1633,7 @@ const Session = struct {
                     },
                     .project => {
                         if (px < self.layout.sidebarWidth(width, height, self.options.font_px)) {
-                            self.content_focus = .assembly;
+                            self.focus = .sidebar;
                             if (sidebarTabAt(self.options.font_px, px, py)) |tab| {
                                 self.switchTab(tab);
                                 return;
@@ -1632,7 +1647,7 @@ const Session = struct {
                         } else {
                             const split = self.layout.contentSplit(self.options.font_px, width, height);
                             if (pointerInDecomp(split, px, py)) {
-                                self.content_focus = .decompilation;
+                                self.focus = .decompilation;
                                 if (self.project) |*project| {
                                     if (project.decompilation) |*decomp| {
                                         if (decompLineAt(split, self.options.font_px, self.decomp_scroll, decomp.lineCount(), px, py)) |line| {
@@ -1649,7 +1664,7 @@ const Session = struct {
                                     }
                                 }
                             } else {
-                                self.content_focus = .assembly;
+                                self.focus = .assembly;
                                 self.selectAssemblyLine(width, height, px, py);
                             }
                         }
@@ -1841,7 +1856,7 @@ const Session = struct {
     /// The decompiler annotation commands act on: the clicked token, else the
     /// first identifier on the cursor line.
     fn decompAnnotationIndex(self: *Session) ?usize {
-        if (self.content_focus != .decompilation) return null;
+        if (self.focus != .decompilation) return null;
         const project = if (self.project) |*value| value else return null;
         const decompilation = project.decompilation orelse return null;
         if (self.decomp_selected) |selected| {
@@ -1854,7 +1869,7 @@ const Session = struct {
     /// x = cross references, d = definition. Only while the C pane owns focus,
     /// so ordinary typing in the sidebar still filters symbol names.
     fn handleDecompCommand(self: *Session, text: []const u8) bool {
-        if (text.len != 1 or self.content_focus != .decompilation) return false;
+        if (text.len != 1 or self.focus != .decompilation) return false;
         if (text[0] != 'x' and text[0] != 'd') return false;
         const index = self.decompAnnotationIndex() orelse {
             self.setStatus(true, "click a name in the decompiler first");
@@ -2737,8 +2752,9 @@ fn drawProject(
     const count = std.fmt.bufPrint(&count_buf, "{d}", .{total}) catch "0";
     _ = try drawText(arena, batcher, font, count, sidebar_w - 14 - try textWidth(arena, font, count), sidebar_header, accent_color);
 
-    // Typing always edits this field while a project is open, so it is the
-    // only focus target in the sidebar and needs no focus state.
+    // The filter only accepts typing while its sidebar owns focus; clicking a
+    // content pane moves keystrokes there.
+    const sidebar_focused = session.focus == .sidebar;
     const search = sidebarSearchRect(session.options.font_px, sidebar_w);
     batcher.quad(search, panel_color);
     batcher.quad(.{ .x = search.x, .y = search.y, .w = search.w, .h = 1 }, border_color);
@@ -2748,10 +2764,11 @@ fn drawProject(
     const query_x = search.x + 8 + try textWidth(arena, font, "> ");
     batcher.pushScissor(.{ .x = query_x, .y = search.y + 1, .w = @max(0, search.x + search.w - 8 - query_x), .h = search.h - 2 });
     if (session.filter.items.len == 0) {
-        _ = try drawText(arena, batcher, font, "type to filter", query_x, query_baseline, muted_color);
+        _ = try drawText(arena, batcher, font, if (sidebar_focused) "type to filter" else "click to filter", query_x, query_baseline, muted_color);
     } else {
         const query_width = try drawText(arena, batcher, font, session.filter.items, query_x, query_baseline, text_color);
-        batcher.quad(.{ .x = query_x + query_width + 1, .y = search.y + 5, .w = 1, .h = search.h - 10 }, accent_color);
+        if (sidebar_focused)
+            batcher.quad(.{ .x = query_x + query_width + 1, .y = search.y + 5, .w = 1, .h = search.h - 10 }, accent_color);
     }
     batcher.popScissor();
 
@@ -3699,7 +3716,7 @@ test "decompiler hover links assembly and renames apply from the C pane" {
         }
     }
     try testing.expect(local_index != null);
-    session.content_focus = .decompilation;
+    session.focus = .decompilation;
     session.decomp_cursor_line = 2;
     session.decomp_selected = .{ .line = 2, .annotation = local_index.? };
     session.beginRename();
@@ -3710,7 +3727,7 @@ test "decompiler hover links assembly and renames apply from the C pane" {
     try testing.expectEqualStrings("count", session.project.?.variableName(main_address, "x").?);
 
     // M-x in the assembly pane reaches the same symbol rename the agent uses.
-    session.content_focus = .assembly;
+    session.focus = .assembly;
     session.selection_address = main_address;
     session.selection_library = null;
     session.beginRename();
@@ -3729,7 +3746,7 @@ test "decompiler hover links assembly and renames apply from the C pane" {
     var definition = try model.parseDecompilation(allocator, definition_json);
     session.project.?.setDecompilation(main_address, definition);
     definition = .{};
-    session.content_focus = .decompilation;
+    session.focus = .decompilation;
     session.decomp_cursor_line = 2;
     session.decomp_selected = .{ .line = 2, .annotation = 0 };
     try testing.expect(session.handleDecompCommand("d"));
@@ -3836,6 +3853,50 @@ test "sidebar tabs and the live filter drive symbols and strings" {
     try testing.expectEqual(@as(?SidebarTab, .symbols), sidebarTabAt(16, first.x + 2, first.y + 2));
     try testing.expectEqual(@as(?SidebarTab, .strings), sidebarTabAt(16, second.x + 2, second.y + 2));
     try testing.expect(sidebarTabAt(16, 2, 2) == null);
+}
+
+test "content pane focus keeps typing out of the sidebar filter" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const fixture = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(fixture);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const config = try std.fmt.allocPrint(allocator, "{s}/re", .{dir_buffer[0..len]});
+    defer allocator.free(config);
+    const socket_path = try std.fmt.allocPrint(allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer allocator.free(socket_path);
+    support.setEnv("NITRO_RE_CONFIG", config);
+    defer support.unsetEnv("NITRO_RE_CONFIG");
+
+    var session = try Session.init(allocator, io, .{ .control_path = socket_path });
+    defer session.deinit();
+    try session.openBinary(fixture);
+    try waitSessionAnalysis(&session);
+    try testing.expectEqual(Focus.sidebar, session.focus);
+
+    session.typeText("packet");
+    try testing.expectEqualStrings("packet", session.filter.items);
+
+    // A click on the C pane moves typing there; ordinary letters can no
+    // longer edit the sidebar query behind the user's back.
+    session.focus = .decompilation;
+    session.typeText("z");
+    session.typeText("more");
+    try testing.expectEqualStrings("packet", session.filter.items);
+
+    // The assembly pane takes the text too and has no commands to run.
+    session.focus = .assembly;
+    session.typeText("q");
+    try testing.expectEqualStrings("packet", session.filter.items);
+
+    // Returning to the sidebar restores live filtering.
+    session.focus = .sidebar;
+    session.typeText("z");
+    try testing.expectEqualStrings("packetz", session.filter.items);
 }
 
 test "re-clicking the open symbol keeps its panes" {

@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE pane focus owns keyboard input (2026-11-16).** Clicking the C or
+  assembly pane moves typing focus there; printable keys, Backspace, Tab,
+  arrows and Enter no longer edit or move the sidebar behind the click.
+  Sidebar clicks (tabs, rows, search field) restore filtering, and a fresh
+  project starts with sidebar focus. `zig build test --summary all` is green
+  (23/23 steps, 820/822 tests, 2 skips).
 - **RE revisits reuse cached panes (2026-11-16).** Navigating away from a function parks
   its disassembly and Ghidra C in a bounded 8-entry session cache keyed by
   `(address, library)`; `C-o`/`C-u`, `M-o`/`M-u`, sidebar/picker jumps, definition jumps and
@@ -29,7 +35,7 @@
 - **Reverse-engineering prototype (2026-11-16).** `nitro re` (and this branch's bare
   `nitro`) opens a project menu over `~/.config/nitro/re/projects`, analyzes an executable
   or library with binutils on a worker, lists application functions with hover-only
-  addresses, a Symbols/Strings tab pair, an always-typing filter field (Escape clears it),
+  addresses, a Symbols/Strings tab pair, a sidebar-owned filter field (Escape clears it; content clicks stop keystrokes from reaching it),
   a **Strings** view of printable runs mapped to virtual addresses, and a default-expanded
   linked-libraries group whose libraries stay collapsed (nested rows share one indentation
   scheme), shows Intel/NASM-style targeted
@@ -1861,6 +1867,26 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — RE pane focus owns keyboard input
+- Phase: 7 — Goal: Programs on the same stack (RE surface)
+- Did: Replaced the implicit "typing always filters the sidebar" rule with a
+  real focus owner (`sidebar` / `assembly` / `decompilation`). Clicking a
+  sidebar tab, row or the search field focuses the filter; clicking the C or
+  assembly pane moves keyboard focus there. Printable input, Backspace, Tab
+  flipping, arrows and Enter now act only on the focused pane, so after a
+  decompiler/assembly click ordinary letters no longer mutate the symbol
+  filter behind the user's back. `x`/`d` still work in the C pane, the
+  assembly pane consumes no text, Escape leaves the C pane before clearing the
+  filter, and the unfocused search field reads "click to filter" without a
+  caret.
+- Changed/deleted: `src/reverse/ui.zig`, `REVERSE_ENGINEERING.md`,
+  `PROGRESS.md`.
+- Verified: `zig build test --summary all` — 23/23 steps, 820/822 tests passed
+  (2 skipped, 0 failed), including a new fixture test that types while the C
+  and assembly panes own focus and asserts the sidebar filter is untouched.
+- Notes/deviations: A freshly opened project starts with sidebar focus, so
+  first-open typing still filters immediately.
 
 ## 2026-11-16 — C/assembly click sync
 - Phase: 7 — Goal: Programs on the same stack (RE surface)

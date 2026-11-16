@@ -43,11 +43,14 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
 ### Symbol sidebar
 
 - The sidebar has two clickable tabs, **Symbols** and **Strings** (Tab also flips between
-  them). A search field sits below the tabs: while a project is open every printable
-  keystroke edits it, with no click or focus step first. It filters the active list
-  case-insensitively as you type (symbol display/raw names, or string text), and Escape
-  clears the filter before a second Escape returns to the project menu. A filtered symbol
-  search covers every library export even when its library folder is collapsed.
+  them while the sidebar owns focus). A search field sits below the tabs and owns typing by
+  default, and again after any sidebar click; every printable keystroke then edits it with
+  no separate focus step. It filters the active list case-insensitively as you type (symbol
+  display/raw names, or string text). Clicking the assembly or C pane moves keyboard focus
+  there, so plain letters never edit the filter behind the user's back; the unfocused field
+  reads **click to filter**. Escape leaves the C pane first, then clears the filter, then
+  returns to the project menu. A filtered symbol search covers every library export even
+  when its library folder is collapsed.
 - Application function symbols are listed in address order. Addresses are hidden to keep
   names legible; resting the pointer on a row for 350 ms reveals its address right-aligned,
   clipped so it never covers the name. Opening the function already shown (click, Enter or
