@@ -280,7 +280,7 @@ match).
   the two root signatures are separate PSO-level signatures (14+3 vs 20+1
   root params), mirroring the split Vulkan push blocks.
 
-## 7. Known issues and open work (2026-09-12)
+## 7. Known issues and open work (2026-09-12; reviewed 2026-11-16)
 
 Ordered by how much they matter, not by when they were found. Every "verified
 on this host" claim means Windows 11 build 26200, RTX 5070 (driver 32.0.16.1664)
@@ -349,7 +349,7 @@ and/or WARP — nothing else has ever run this backend.
    someone-notices is not a security posture.
 10. **Dynamic grammar packs and LSP unverified on Windows.** Runtime-dlopen'd
     tree-sitter grammars resolve to `%LOCALAPPDATA%\nitro\tree-sitter\*.dll`
-    and degrade to plain text when missing (C, Python, Scheme, and Clojure
+    and degrade to plain text when missing (C, C++, Python, Scheme, and Clojure
     highlighting are compiled in and work without DLLs); `tools/lsp/install.sh`
     is bash; no Windows language server has been driven through `lsp-check`.
 11. **AI streaming + persistence is only partially exercised on D3D12.**
@@ -361,26 +361,26 @@ and/or WARP — nothing else has ever run this backend.
     `morph`, `ghost`, and `stream` invariants pass. External-write follow,
     WAL recovery, and a live sidecar/provider request still need a dedicated
     Windows run.
-12. **Maintenance debt: hand-pinned COM declarations.** This host's
-    out-of-process translate-c crashes translating d3d12.h (access violation;
-    zig 0.16.0 toolchain bug — SDL3 headers translate fine), so dx12.zig
+12. **Maintenance debt: hand-pinned COM declarations.** On this host,
+    out-of-process translate-c crashed translating d3d12.h (access violation,
+    observed with Zig 0.16.0; SDL3 headers translated fine), so dx12.zig
     carries a hand-pinned namespace of ~600 declarations with hand-verified
     GUIDs and vtables. Adding a new D3D12/DXGI API means extending that
     namespace manually and checking every struct layout against the SDK
-    headers on disk. When zig 0.16.x fixes the translate-c crash, the pinned
-    namespace can be regenerated from @cImport.
-13. **Test coverage gap on Windows.** 33 tests SKIP on Windows (POSIX mode
+    headers on disk. Re-test on the current 0.17.0 toolchain (and any later
+    Zig) before regenerating the namespace from @cImport; until then it stays
+    hand-pinned.
+13. **Test coverage gap on Windows.** 33 tests skip on Windows (POSIX mode
     bits, `/bin/cat` spawn, symlink refusal). None of them have Windows-
     equivalent replacements: file-permission semantics, symlink handling and
     the cross-platform spawn path are untested there. A Linux-hosted GNU-ABI
     cross-build now type-checks and links both executables, but a Windows CI
     host is still required to execute `zig build test` for the D3D12 tree.
-14. **The terminal added after this branch diverged is Linux-PTY-only.** The
-    merged Windows build selects an explicit adapter that returns
-    `UnsupportedPlatform`, allowing the rest of the editor to run without
-    importing POSIX headers. A real Windows terminal needs a nonblocking
-    ConPTY owner with the same adapter contract; anonymous pipes on the frame
-    owner are not an acceptable substitute.
+14. **Windows ConPTY runtime verification is still pending.** The Windows
+    adapter (`src/editor/terminal_runtime_windows.zig`) owns a nonblocking
+    ConPTY session behind the same adapter contract, and the Windows build
+    cross-compiles it. Actual terminal I/O, resize and teardown have not run
+    on Windows hardware; see GOAL.md → Verification debt.
 
 ## Document image pipeline (2026-09-17)
 

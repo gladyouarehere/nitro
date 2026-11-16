@@ -1,5 +1,6 @@
-//! platform — thin SDL3 shell: window, input, text-events/IME (drives the
-//! headless core; decision #14 keeps this out of core).
+//! platform — generic SDL3 window: input events, IME, clipboard, pointer
+//! capture and display sizes. No editor types; `src/framework/` and
+//! `src/editor/input.zig` build on it.
 
 const std = @import("std");
 

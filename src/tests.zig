@@ -5,6 +5,7 @@ test {
     _ = @import("main.zig");
     _ = @import("core/root.zig");
     _ = @import("platform/root.zig");
+    _ = @import("framework/root.zig");
     _ = @import("buffer/root.zig");
     _ = @import("gpu/root.zig");
     _ = @import("text/root.zig");

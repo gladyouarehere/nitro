@@ -6,11 +6,17 @@
   or library with binutils on a worker, lists application functions with a pinned
   collapsible linked-libraries group, shows targeted disassembly, keeps C-o/C-u/M-o/M-u
   jump history, and accepts live JSON-lines agent commands (open/status/symbols/goto/rename)
-  over a 0600 Unix socket. 757/788 tests pass (31 skips), including real C/C++ fixtures
+  over a 0600 Unix socket. 759/790 tests pass (31 skips), including real C/C++ fixtures
   with PIE/RELRO/NOW/NX/stack-protector/fortify, stripped C and C++, non-PIE,
   a shared library and a `$ORIGIN`-linked executable; real Vulkan captures confirm
   menu, symbol list, assembly, persisted rename, and lazy libc disassembly. Branch
   `feature/reverse-engineering`; details in `REVERSE_ENGINEERING.md`.
+- **Reusable program layer (2026-11-16).** `src/platform/sdl.zig` is now a generic window
+  (`Window` + generic `Event`), editor input mapping lives in `editor/keymap.zig` +
+  `editor/input.zig`, and `src/framework/` exposes `App` (window + renderer + batcher + font +
+  pacing) with `nitro demo` as a complete sample program. The 3D graph view uses the generic
+  window directly. `zig build test` is green (22/22 steps); demo, editor typing and graph
+  smokes pass on native Wayland/Vulkan.
 - **Empty lines indent into their block (2026-10-31).** `o`/`O`/Enter on a blank C/C++
   line continues the innermost enclosing block's first code line instead of the outer
   column the empty line carries; Python and the other-language path continue the
@@ -603,6 +609,33 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-16 — Merge reusable program layer into the RE branch
+
+- Phase: prototype integration — no roadmap checkbox
+- Did: merged `origin/main` (reusable program layer, generic SDL window, framework
+  `App`/pacing/demo, docs audit) into `feature/reverse-engineering`. Ported the RE
+  view from the old `Platform`/`harness.InputEvent` pump to `framework.App` and
+  generic `platform.Window` events, translated through `editor/input.zig`; kept
+  the RE picker and jump-key semantics. Resolved `AGENTS.md`/`PROGRESS.md`/
+  `src/main.zig`/`src/platform/sdl.zig` conflicts by preserving both the upstream
+  program-layer documentation and the RE docs, and added the `demo` command to the
+  reserved dispatch list. No reverse analysis/socket logic changed.
+- Changed/deleted: `src/reverse/ui.zig` (framework App loop + `Window` types,
+  generic-event translation, new pacing), `src/main.zig`, `src/platform/sdl.zig`,
+  `AGENTS.md`, `PROGRESS.md`, `REVERSE_ENGINEERING.md`; upstream merge brought
+  `src/framework/`, `src/editor/{input,keymap}.zig`, graph/demo changes, and the
+  new reusable-window platform.
+- Verified: `zig build test -Dsystem-install=false --summary all` — 759 pass,
+  31 skips (790 total); Linux Debug build and `-Dtarget=x86_64-windows-gnu` both
+  succeed; `zig fmt --check` clean. Real Wayland/Vulkan smoke after the port:
+  `nitro re --project .zig-cache/re-fixtures/demo_debug --frames 260
+  --capture ... --window 1280x800` exits 0 with a 2560x1600 PNG, 19 symbols and
+  2 libraries; live `status` and `goto packet_parse` work over the socket.
+- Notes/deviations: the RE program intentionally imports `editor/input.zig` and
+  `editor/picker.zig` to preserve editor key/picker behavior; AGENTS §Program layer
+  records that exception. An untracked `src/editor/language_support_install.sh`
+  appeared from another session during the merge and was left untouched.
+
 ## 2026-11-16 — Reverse-engineering test suite and stripped recovery
 
 - Phase: prototype hardening — no roadmap checkbox
@@ -668,6 +701,86 @@
   plug in behind `analysis.zig` later. No decompiler, xrefs, data symbols, ASLR
   relocation, or history persistence yet. Analysis runs off the frame thread with
   bounded symbol/library caps; instruction text is fetched per selection.
+## 2026-11-16 — Stale-doc sweep (dependencies, D3D12 notes)
+
+- Phase: n/a — Goal: documentation accuracy
+- Did: corrected factual drift outside the framework docs. `DEPENDENCIES.md` no longer presents
+  Zig 0.16.0 linker failures as current (“Historical… resolved”), its pin policy now says SDL3,
+  Lua, tree-sitter, stb, MD4C and Vulkan-Headers are vendored (only platform/runtime packages are
+  system), the Phase 0 verification transcript is labeled historical, the toolchain paragraph names
+  all three Linux provisioners, and the Windows build lists all five built-in grammars. The D3D12
+  notes now mark the translate-c crash as observed on Zig 0.16.0 (re-test on 0.17 before
+  regenerating COM bindings), replace the stale “Windows terminal is Linux-PTY-only” item with the
+  shipped ConPTY adapter’s pending runtime verification, add C++ to the compiled grammars, and mark
+  the issue list reviewed. `AGENTS.md` adds `DEPENDENCIES.md` to its document table and names the
+  shared pacing module; `run.zig`’s header describes the generic window + input adapter.
+- Changed/deleted: `DEPENDENCIES.md`, `src/gpu/shaders/D3D12-NOTES.md`, `AGENTS.md`,
+  `src/editor/run.zig` (comments), `PROGRESS.md`.
+- Verified: an automated audit of every backticked source path in the project docs found only
+  package-relative vendor paths (not repo paths); `rg` sweep for old script names, Zig 0.16 as
+  current, `HANDOFF`, `DejaVuSans.ttf`, `--type "hello"` and `Platform.init` leaves only explicitly
+  historical text; `zig build -Dsystem-install=false` and
+  `zig build test -Dsystem-install=false --summary all` → 22/22 steps green.
+- Notes/deviations: user scratch `BUGS/` and `tasks.md` untouched; `PROGRESS.md` history keeps its
+  old references per the append-only rule. `DEPENDENCIES.md`’s Phase 0 host-package versions remain
+  as a dated record, not as build requirements.
+
+## 2026-11-16 — Documentation audit after the program-layer split
+
+- Phase: n/a — Goal: fresh-agent discoverability
+- Did: made the reusable layer findable from every entry point. `AGENTS.md` now says up front that
+  the window/renderer/text/UI stack is a program layer and points at `src/framework/root.zig` from
+  its Documents table. `README.md` gained a "Programs on the same stack" section and an `AGENTS.md`
+  entry in its docs list, and its scripted-typing example now starts with `i` because the editor
+  opens in Vim normal mode. Removed the stale 2026-09-04 `HANDOFF.md` (self-declared superseded;
+  it claimed Phase 2/3/4 status, Zig 0.16, old test counts and a DejaVu font path that no longer
+  exists). Updated module-root doc comments (`platform`, `core`, `gpu`, `editor`, and run.zig's
+  frame-loop step 1) to describe the generic window and the keymap/input adapter.
+- Changed/deleted: `AGENTS.md`, `README.md`, `src/platform/root.zig`, `src/core/root.zig`,
+  `src/gpu/root.zig`, `src/editor/root.zig`, `src/editor/run.zig` (doc comments), deleted
+  `HANDOFF.md`; `PROGRESS.md`.
+- Verified: `rg` finds no stale `HANDOFF` or `Platform.init` references in project docs (only
+  historical PROGRESS entries mention the old file); `zig build -Dsystem-install=false` and
+  `zig build test -Dsystem-install=false --summary all` → 22/22 steps green (comments only).
+- Notes/deviations: the user's scratch notes `BUGS/` and `tasks.md` were deliberately left
+  untouched. `PROGRESS.md` historical entries keep their old `HANDOFF.md` mentions per the
+  append-only rule.
+
+## 2026-11-16 — Reusable program layer (generic window + framework App + demo)
+
+- Phase: 7 — Programs on the same stack
+- Did: Split the editor-coupled SDL shell into a generic `platform.Window` that emits generic
+  `Event`s (keys, text, mouse, wheel, resize, display change, focus loss, close) and owns IME
+  composition, clipboard, pointer capture and display sizes. Moved the editor key table and
+  user-binding resolution to `editor/keymap.zig` and the window→`harness.InputEvent` adapter to
+  `editor/input.zig`; `run.zig` keeps its public API through re-exports. Added `src/framework/`:
+  `root.zig` (one public import), `app.zig` (window + renderer + font + heap-owned frame arena +
+  batcher; `begin`/`present`/`pace`, resize and device-loss recovery), `pacing.zig` (shared
+  `refreshPeriodNs`/`paceFrame`, moved out of run.zig) and `demo.zig` (`nitro demo`: animated
+  quads + text + optional framebuffer capture). Migrated `nitro graph` to the generic window and
+  events, removing its `completion_dismiss` Escape hack. Added the `demo` CLI and framework tests
+  to `src/tests.zig`.
+- Changed/deleted: `src/platform/sdl.zig` (rewritten generic; 1354 → 633 lines),
+  `src/editor/keymap.zig` (new, moved), `src/editor/input.zig` (new adapter + tests),
+  `src/framework/{root,app,pacing,demo}.zig` (new), `src/editor/run.zig` (adapter import,
+  composition accessor, pacing aliases), `src/editor/graph.zig`, `src/main.zig`, `src/tests.zig`,
+  `AGENTS.md`, `GOAL.md` (decision #20, architecture, Phase 7, revised widget-toolkit non-goal).
+- Verified: `zig build -Dsystem-install=false` ok; `zig build test -Dsystem-install=false
+  --summary all` → 22/22 steps green; `nitro demo --frames 90 --window 1280x800 --capture
+  /tmp/nitro-demo.png --capture-frame 60` → `demo frames=90`, 2560x1600 PNG (2x display),
+  visually verified; `nitro run --frames 80 --file /tmp/nitro-smoke.txt --type "ihello
+  framework" --capture /tmp/nitro-editor.png` → 80 frames, 16 input samples, file persisted
+  exactly `hello framework`; `nitro graph --frames 20
+  --dir src/framework --no-labels` → 20 frames, `depth_samples_passed=44620/frame(precise,n=18)`.
+  All smoke windows ran through the documented Hyprland routing rule, which was reloaded after.
+- Notes/deviations: `App` heap-owns its arena because a value-returned `ArenaAllocator` would
+  leave the batcher's allocator pointer dangling; `uploadOutlines` runs only at init and after
+  device loss (a second call returns `OutlinesAlreadyUploaded`). `--type` text into a document is
+  interpreted by the modal engine (vim starts in normal mode), so the smoke begins with `i` to
+  enter insert exactly as a user does. The 17k-line `run.zig` frame loop was not
+  split further: pacing was extracted, and the framework is the seam new programs should use
+  instead of copying that loop. Worktree `/home/user/nitro-framework`, branch
+  `refactor/reusable-framework`.
 
 ## 2026-10-31 — Installers say what they install
 - Phase: n/a — Goal: publication readiness

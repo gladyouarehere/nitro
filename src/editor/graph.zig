@@ -16,7 +16,6 @@ const math = @import("../core/math.zig");
 const mesh_mod = @import("../ui/mesh.zig");
 const batcher_mod = @import("../ui/batcher.zig");
 const platform_mod = @import("../platform/sdl.zig");
-const harness_mod = @import("../core/harness.zig");
 const renderer_mod = @import("../gpu/root.zig");
 const outline_mod = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
@@ -438,7 +437,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
     defer allocator.free(mesh.vertices);
     defer allocator.free(mesh.indices);
 
-    var platform = try platform_mod.Platform.init(allocator, null);
+    var platform = try platform_mod.Window.init(allocator, .{ .title = "nitro graph" });
     defer platform.deinit();
     var renderer = try renderer_mod.Renderer.init(allocator, platform.window(), .{ .depth = true });
     defer renderer.deinit();
@@ -455,7 +454,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
     var batcher = batcher_mod.Batcher.init(frame_arena.allocator());
     defer batcher.deinit();
 
-    var events: std.ArrayList(harness_mod.InputEvent) = .empty;
+    var events: std.ArrayList(platform_mod.Event) = .empty;
     defer events.deinit(allocator);
     var text_buf: std.ArrayList(u8) = .empty;
     defer text_buf.deinit(allocator);
@@ -481,10 +480,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
         text_buf.clearRetainingCapacity();
         const pumped = platform.pump(&events, &text_buf);
         if (pumped.quit) break;
-        // Escape (mapped to completion_dismiss) closes the view; there are no
-        // completions here, so the event has no other meaning in this loop.
         for (events.items) |event| {
-            if (event == .completion_dismiss)
+            if (event == .key_down and event.key_down.key == platform_mod.c.SDLK_ESCAPE)
                 return finish(&stats, samples[0..sample_count], &renderer);
         }
         if (pumped.resized) {

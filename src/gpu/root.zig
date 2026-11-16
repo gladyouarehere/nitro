@@ -2,7 +2,8 @@
 //!
 //! `backend` is the OS-appropriate renderer module — D3D12 on Windows,
 //! Vulkan elsewhere — and every consumer (src/editor/run.zig,
-//! src/editor/graph.zig) imports this file instead of a concrete backend.
+//! src/editor/graph.zig, src/framework/app.zig) imports this file instead of
+//! a concrete backend.
 //! Both backends present an identical public API: the `Renderer` struct with
 //! init/deinit/stats/outputStats/bindlessStats/analyticStats/recreate/
 //! uploadOutlines/uploadMesh/armCapture/captureFrame/captureExtent/

@@ -184,9 +184,13 @@ saving/reloading the binary.
 |`src/reverse/fixture_tests.zig`|Real-ELF protection/stripping/exports assertions|
 |`src/reverse/testdata/`|C/C++ fixture sources compiled by `tools/reverse/build-fixtures.sh`|
 
-Reused unchanged: `platform/sdl.zig` (plus a `logicalSize()` accessor), `gpu/root.zig`,
-`ui/batcher.zig`, `text/outline.zig`, `text/shape.zig`, `editor/picker.zig` (picker model,
-fuzzy ranking, background `FileScan`), `core/spsc.zig`, and the bundled/default font path.
+The view runs on the reusable program layer: `framework/app.zig` owns the window,
+renderer, analytic font, per-frame arena, batcher and pacing; `platform/sdl.zig`
+emits generic `Window`/`Event`s; `editor/input.zig` translates those events so the
+RE surface keeps the editor's C-o/C-u/M-o/M-u and M-q semantics. It also reuses
+`editor/picker.zig` (picker model, fuzzy ranking, background `FileScan`),
+`core/spsc.zig`, and the bundled/default font path. `nitro re` is therefore the
+second program on the framework after `nitro demo`.
 
 The RE surface uses a fixed sidebar/assembly split for the prototype, not the editor's
 `panes.PaneTree`. That is deliberate: adding new pane payload kinds would touch the
@@ -252,7 +256,7 @@ drive real fixture analysis, live `open`/`status`/`symbols`/`libraries`/`goto`/
 ## Verification performed
 
 ```sh
-# unit tests: 757 pass, 31 environment/platform skips
+# unit tests: 759 pass, 31 environment/platform skips
 zig build test -Dsystem-install=false --summary all
 
 # real optimized/debug Vulkan window, with the documented Hyprland smoke rule

@@ -8,12 +8,13 @@
 //! merge would need.
 const std = @import("std");
 const platform_mod = @import("../platform/sdl.zig");
-const renderer_mod = @import("../gpu/root.zig");
 const batcher_mod = @import("../ui/batcher.zig");
 const capture_mod = @import("../gpu/capture.zig");
 const outline_mod = @import("../text/outline.zig");
 const shape = @import("../text/shape.zig");
 const harness_mod = @import("../core/harness.zig");
+const framework_mod = @import("../framework/root.zig");
+const input_mod = @import("../editor/input.zig");
 const picker_mod = @import("../editor/picker.zig");
 const model = @import("model.zig");
 const analysis = @import("analysis.zig");
@@ -819,7 +820,7 @@ const Session = struct {
         return sidebarRowForY(64, row_h, height - statusHeight(self.options.font_px) - row_h - 4, self.row_scroll, self.rows.items.len, py);
     }
 
-    fn handleEvent(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Platform) void {
+    fn handleEvent(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Window) void {
         if (self.picker.open) {
             self.handlePickerEvent(event, platform);
             return;
@@ -922,7 +923,7 @@ const Session = struct {
         }
     }
 
-    fn handlePickerEvent(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Platform) void {
+    fn handlePickerEvent(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Window) void {
         switch (event) {
             .insert_text => |text| self.picker.insertText(text) catch {},
             .backspace => self.picker.backspace() catch {},
@@ -980,7 +981,7 @@ const Session = struct {
         }
     }
 
-    fn handleMouse(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Platform, width: f32, height: f32) void {
+    fn handleMouse(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Window, width: f32, height: f32) void {
         const scale = drawableScale(platform);
         switch (event) {
             .mouse_motion => |mouse| {
@@ -1129,7 +1130,7 @@ pub fn sidebarRowForY(top: f32, row_h: f32, bottom: f32, scroll: usize, count: u
     return row;
 }
 
-fn drawableScale(platform: *const platform_mod.Platform) f32 {
+fn drawableScale(platform: *const platform_mod.Window) f32 {
     const pixels = platform.pixelSize();
     const logical = platform.logicalSize();
     if (logical[0] == 0) return 1;
@@ -1197,16 +1198,16 @@ fn symbolDto(project: *const model.Project, target: model.Target) SymbolDto {
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
-    var platform = try platform_mod.Platform.init(allocator, options.window_size);
-    defer platform.deinit();
-    platform.pointer_hover = true;
-    var renderer = try renderer_mod.Renderer.init(allocator, platform.window(), .{});
-    defer renderer.deinit();
-    const font_bytes = try @import("../text/default_font.zig").read(allocator, io, options.font_path);
+    const font_bytes = try framework_mod.default_font.read(allocator, io, options.font_path);
     defer allocator.free(font_bytes);
-    var font = try outline_mod.Font.init(allocator, font_bytes, options.font_px);
-    defer font.deinit();
-    try renderer.uploadOutlines(font.curves);
+    var app = try framework_mod.App.init(allocator, .{
+        .title = "nitro re",
+        .window_size = options.window_size,
+        .font_bytes = font_bytes,
+        .font_px = options.font_px,
+    });
+    defer app.deinit();
+    app.window.pointer_hover = true;
 
     var session = try Session.init(allocator, io, options);
     defer session.deinit();
@@ -1214,77 +1215,60 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
         session.openBinary(path) catch |err| session.setStatusFmt(true, "could not open project: {s}", .{@errorName(err)});
     }
 
-    var frame_arena = std.heap.ArenaAllocator.init(allocator);
-    defer frame_arena.deinit();
-    var batcher = batcher_mod.Batcher.init(frame_arena.allocator());
-    defer batcher.deinit();
-    var events: std.ArrayList(harness_mod.InputEvent) = .empty;
-    defer events.deinit(allocator);
-    var text_buf: std.ArrayList(u8) = .empty;
-    defer text_buf.deinit(allocator);
+    var translated_events: std.ArrayList(harness_mod.InputEvent) = .empty;
+    defer translated_events.deinit(allocator);
 
     var stats: Stats = .{ .project = session.mode == .project };
     var captured_frame: i64 = -1;
     while (options.max_frames == null or stats.frames < options.max_frames.?) {
-        events.clearRetainingCapacity();
-        text_buf.clearRetainingCapacity();
-        // Block until input or a refresh period; a live agent command wakes
-        // this within one frame. Scripted captures still present exact frames.
-        platform.idle_wait_ms = 16;
-        const pumped = platform.pump(&events, &text_buf);
-        if (pumped.quit or session.quit) break;
-        if (pumped.resized) {
-            renderer.recreate() catch |err| switch (err) {
-                error.DeviceLost => try renderer.uploadOutlines(font.curves),
-                else => return err,
-            };
-        }
+        const frame = try app.begin();
+        if (frame.quit or session.quit) break;
 
         session.pollControl();
         session.pollAnalysis();
         session.pollFileScan();
 
-        const pixels = platform.pixelSize();
-        const width: f32 = @floatFromInt(@max(pixels[0], 1));
-        const height: f32 = @floatFromInt(@max(pixels[1], 1));
-        for (events.items) |event| {
+        // The generic window emits platform events; the editor adapter keeps
+        // C-o/C-u, M-o/M-u, M-q, arrows and mouse semantics identical.
+        translated_events.clearRetainingCapacity();
+        var adapter = input_mod.Platform{ .win = app.window };
+        adapter.translate(frame.events, &translated_events);
+        for (translated_events.items) |event| {
             switch (event) {
                 .mouse_motion, .mouse_button_down, .mouse_button_up, .mouse_wheel => {
-                    if (session.picker.open) session.handlePickerEvent(event, &platform) else session.handleMouse(event, &platform, width, height);
+                    if (session.picker.open)
+                        session.handlePickerEvent(event, &app.window)
+                    else
+                        session.handleMouse(event, &app.window, frame.width, frame.height);
                 },
-                else => session.handleEvent(event, &platform),
+                else => session.handleEvent(event, &app.window),
             }
         }
 
-        _ = frame_arena.reset(.retain_capacity);
-        const arena = frame_arena.allocator();
-        batcher.reset();
-        try drawFrame(&session, arena, &batcher, &font, width, height);
+        const arena = app.arena.allocator();
+        try drawFrame(&session, arena, &app.batcher, &app.font, frame.width, frame.height);
 
-        const batch = try batcher.finish();
         const capture_this_frame = if (options.capture_path != null)
             stats.frames == (options.capture_frame orelse (if (options.max_frames) |max| max - 1 else 0))
         else
             false;
-        if (capture_this_frame) try renderer.armCapture();
-        renderer.draw(batch, @as([4]f32, .{ 0.063, 0.075, 0.098, 1.0 })) catch |err| switch (err) {
-            error.DeviceLost => {
-                try renderer.uploadOutlines(font.curves);
-                continue;
-            },
+        if (capture_this_frame) try app.renderer.armCapture();
+        app.present(null) catch |err| switch (err) {
+            error.DeviceLost => continue,
             else => return err,
         };
         if (capture_this_frame) {
             const path = options.capture_path.?;
-            const pixels_out = try renderer.captureFrame(allocator);
-            defer allocator.free(pixels_out);
-            const extent = renderer.captureExtent();
-            const png = try capture_mod.encodePng(allocator, pixels_out, extent[0], extent[1]);
+            const pixels = try app.renderer.captureFrame(allocator);
+            defer allocator.free(pixels);
+            const extent = app.renderer.captureExtent();
+            const png = try capture_mod.encodePng(allocator, pixels, extent[0], extent[1]);
             defer allocator.free(png);
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
             captured_frame = @intCast(stats.frames);
         }
         stats.frames += 1;
+        app.window.idle_wait_ms = app.pace();
     }
     if (session.project) |*project| {
         stats.symbols = project.app_symbols.len;
