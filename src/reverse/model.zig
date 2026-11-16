@@ -167,7 +167,11 @@ pub fn parseDecompilation(allocator: std.mem.Allocator, bytes: []const u8) !Deco
         .string => |text| text,
         else => return error.InvalidDecompilation,
     };
-    const code = try allocator.dupe(u8, code_text);
+    // r2ghidra prefixes the function with a newline, which would otherwise
+    // leave an empty first row between the pane title and the signature.
+    var trim: usize = 0;
+    while (trim < code_text.len and (code_text[trim] == '\n' or code_text[trim] == '\r')) : (trim += 1) {}
+    const code = try allocator.dupe(u8, code_text[trim..]);
     errdefer allocator.free(code);
 
     var annotations: std.ArrayList(DecompAnnotation) = .empty;
@@ -182,8 +186,11 @@ pub fn parseDecompilation(allocator: std.mem.Allocator, bytes: []const u8) !Deco
                 .object => |object| object,
                 else => continue,
             };
-            const start = jsonUsize(object.get("start")) orelse continue;
-            const end = jsonUsize(object.get("end")) orelse continue;
+            const raw_start = jsonUsize(object.get("start")) orelse continue;
+            const raw_end = jsonUsize(object.get("end")) orelse continue;
+            if (raw_start >= raw_end or raw_end > code_text.len) continue;
+            const start = raw_start -| trim;
+            const end = raw_end -| trim;
             if (start >= end or end > code.len) continue;
             const kind_text = jsonString(object.get("type")) orelse "";
             const kind: DecompKind = if (std.mem.eql(u8, kind_text, "function_name"))
@@ -401,6 +408,10 @@ pub const Project = struct {
     app_symbols: []Symbol = &.{},
     libraries: []Library = &.{},
     strings: []StringEntry = &.{},
+    /// First `PT_LOAD` virtual address from the ELF program headers. Zero for
+    /// PIE/shared objects, where the tool-reported addresses are already
+    /// relative to the image base.
+    image_base: u64 = 0,
     assembly: []AsmLine = &.{},
     assembly_label: []u8 = &.{},
     assembly_address: u64 = 0,
@@ -1281,6 +1292,22 @@ pub const max_strings: usize = 100_000;
 /// `strings -t x` prints) into the virtual address objdump uses.
 pub const Section = struct { address: u64, offset: u64, size: u64, alloc: bool };
 
+/// First `PT_LOAD` virtual address from `readelf -l -W`; zero for PIE and
+/// shared objects, the link address for a non-PIE executable.
+pub fn parseImageBase(output: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimStart(u8, raw_line, " \t");
+        if (!std.mem.startsWith(u8, line, "LOAD")) continue;
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        _ = fields.next() orelse continue; // type
+        _ = fields.next() orelse continue; // offset
+        // readelf prints program-header addresses with a `0x` prefix.
+        return std.fmt.parseInt(u64, fields.next() orelse continue, 0) catch null;
+    }
+    return null;
+}
+
 /// `readelf -S -W` rows. The wide form keeps one section per line, so columns
 /// are stable; lines that are not section rows fail the hex fields.
 pub fn parseSections(allocator: std.mem.Allocator, output: []const u8) ![]Section {
@@ -1600,6 +1627,18 @@ test "strings map file offsets to loaded section addresses" {
     try testing.expectEqual(@as(usize, 1), strings.len);
     try testing.expectEqual(@as(u64, 0x2010), strings[0].address);
     try testing.expectEqualStrings("hello-world", strings[0].text);
+}
+
+test "program headers give the image base for relative address copies" {
+    const headers =
+        \\Program Headers:
+        \\  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+        \\  PHDR           0x000040 0x0000000000000040 0x0000000000000040 0x0002d8 0x0002d8 R   0x8
+        \\  LOAD           0x000000 0x0000000001000000 0x0000000001000000 0x000aac 0x000aac R   0x1000
+        \\  LOAD           0x000ab0 0x0000000001001ab0 0x0000000001001ab0 0x0006b0 0x0006b0 R E 0x1000
+    ;
+    try testing.expectEqual(@as(?u64, 0x1000000), parseImageBase(headers));
+    try testing.expectEqual(@as(?u64, null), parseImageBase("no program headers"));
 }
 
 test "readelf NEEDED names and ldconfig paths resolve without executing the binary" {
@@ -1934,6 +1973,23 @@ test "decompiler JSON maps source lines to addresses and applies overlay renames
 
     // Compiler rejection is distinct from a missing plugin.
     try testing.expectError(error.NoFunction, parseDecompilation(testing.allocator, "{\"errors\":[\"No function\"]}"));
+}
+
+test "leading decompiler newlines are trimmed with their annotations" {
+    const json =
+        \\{"code":"\n\nint f(void)\n{\n  return 0;\n}\n","annotations":[
+        \\{"start":2,"end":5,"type":"function_name","name":"sym.f","offset":4096},
+        \\{"start":21,"end":22,"type":"constant_variable","name":"0"}]}
+    ;
+    var decompilation = try parseDecompilation(testing.allocator, json);
+    defer decompilation.deinit(testing.allocator);
+    try testing.expectEqualStrings("int f(void)", decompilation.code[0..11]);
+    try testing.expect(std.mem.startsWith(u8, decompilation.code, "int f(void)"));
+    try testing.expectEqual(@as(usize, 5), decompilation.lineCount());
+    const first = decompilation.annotations[0];
+    try testing.expectEqual(@as(usize, 0), first.start);
+    try testing.expectEqual(@as(usize, 3), first.end);
+    try testing.expectEqual(@as(?usize, 0), decompilation.lineForAddress(4096));
 }
 
 test "type renames substitute code words, not comments or strings, and re-edit in place" {

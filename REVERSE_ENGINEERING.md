@@ -52,10 +52,12 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   reads **click to filter**. Escape leaves the C pane first, then clears the filter, then
   returns to the project menu. A filtered symbol search covers every library export even
   when its library folder is collapsed.
-- Application function symbols are listed in address order. Addresses are hidden to keep
-  names legible; resting the pointer on a row for 350 ms reveals its address right-aligned,
-  clipped so it never covers the name. Opening the function already shown (click, Enter or
-  the agent's `goto`) leaves its assembly and C panes untouched instead of refetching them.
+- Application function symbols are listed in address order. Addresses never crowd the
+  list; right-click a symbol or string to copy its relative or absolute address, each
+  shown beside the action in the menu. Relative is the address minus the ELF image base
+  (zero for PIE/shared objects, the first `PT_LOAD` address for non-PIE executables).
+  Opening the function already shown (click, Enter or the agent's `goto`) leaves its
+  assembly and C panes untouched instead of refetching them.
 - The **Linked libraries (N)** group starts expanded as the final section of the scroll
   list — header followed by its libraries. Each library is itself a collapsible folder
   (`▸`/`▾`) and stays collapsed, so the default view adds only one row per library; its
@@ -65,7 +67,7 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   tree idea rather than a second widget framework.
 - **Strings** lists printable runs from `strings -a -n 4 -t x`. Their file offsets are
   mapped through the ELF section headers (`readelf -S -W`) to virtual addresses, so the
-  hovered address matches the disassembler; runs in non-loaded sections (debug data) are
+  copied address matches the disassembler; runs in non-loaded sections (debug data) are
   omitted because they have no runtime address. Strings are reference data: Enter keeps
   the row selected instead of disassembling, since objdump only decodes code sections.
 - Symbols come from binutils:

@@ -81,20 +81,8 @@ const keyword_color: [4]u8 = .{ 0xc7, 0x92, 0xea, 255 };
 const type_color: [4]u8 = .{ 0x82, 0xcf, 0xd9, 255 };
 const number_color: [4]u8 = .{ 0xe5, 0xc0, 0x7b, 255 };
 const string_color: [4]u8 = .{ 0x9c, 0xd4, 0x8e, 255 };
-const hover_address_delay_ns: u64 = 350 * std.time.ns_per_ms;
-
 const line_height_scale: f32 = 1.45;
 const baseline_scale: f32 = 1.12;
-
-fn nowNs(io: std.Io) u64 {
-    return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
-}
-
-/// Symbol addresses are only useful on demand; reveal them once the pointer
-/// has rested on one row instead of crowding every name.
-fn hoverRevealed(now: u64, since: u64) bool {
-    return now -| since >= hover_address_delay_ns;
-}
 
 fn lineHeight(font_px: u32) f32 {
     return @round(@as(f32, @floatFromInt(font_px)) * line_height_scale);
@@ -215,7 +203,7 @@ const TextSelection = struct {
     }
 };
 
-const ContextAction = enum { rename, change_type, copy };
+const ContextAction = enum { rename, change_type, copy, copy_relative_address, copy_absolute_address };
 const ContextMenu = struct {
     x: f32,
     y: f32,
@@ -223,6 +211,8 @@ const ContextMenu = struct {
     h: f32,
     actions: [3]ContextAction = undefined,
     labels: [3][]const u8 = undefined,
+    /// Address shown right-aligned on the row; null for text actions.
+    addresses: [3]?u64 = .{ null, null, null },
     count: u8 = 0,
     /// Annotation index for `.rename`; also fingers the token for Copy.
     annotation: ?usize = null,
@@ -279,7 +269,6 @@ const Session = struct {
     hovered_divider: ?Divider = null,
     dragging_divider: ?Divider = null,
     hover: Hover = .{},
-    hover_since_ns: u64 = 0,
     wheel_rows: f32 = 0,
     selection_address: u64 = 0,
     selection_library: ?usize = null,
@@ -665,6 +654,7 @@ const Session = struct {
                         self.setStatus(true, "no symbols or strings found (stripped binary?)");
                         continue;
                     }
+                    project.image_base = result.image_base;
                     project.adopt(result.app_symbols, result.libraries);
                     result.app_symbols = &.{};
                     result.libraries = &.{};
@@ -1815,12 +1805,10 @@ const Session = struct {
                         self.hover.menu_row = self.menuRowAt(height, px, py);
                     },
                     .project => {
-                        const previous = self.hover.sidebar_row;
                         self.hover.sidebar_row = if (self.hovered_divider == null)
                             self.sidebarRowAt(width, height, px, py)
                         else
                             null;
-                        if (self.hover.sidebar_row != previous) self.hover_since_ns = nowNs(self.io);
                         self.hover.over_sidebar = px < self.layout.sidebarWidth(width, height, self.options.font_px);
                         const pinned = self.pinnedLibrariesRect(width, height);
                         self.hover.pinned_libraries = !self.libraries_open and px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h;
@@ -2255,13 +2243,44 @@ const Session = struct {
         menu.count += 1;
     }
 
+    fn pushContextAddressItem(menu: *ContextMenu, action: ContextAction, label: []const u8, address: u64) void {
+        if (menu.count >= menu.actions.len) return;
+        pushContextItem(menu, action, label);
+        menu.addresses[menu.count - 1] = address;
+    }
+
+    fn copyAddress(self: *Session, platform: *platform_mod.Window, address: u64) void {
+        var buffer: [24]u8 = undefined;
+        const text = model.formatAddress(&buffer, address);
+        if (platform.setClipboardText(text))
+            self.setStatusFmt(false, "copied {s}", .{text})
+        else
+            self.setStatus(true, "clipboard unavailable");
+    }
+
     /// Right-click targeting: an annotated identifier gets Rename, a type
     /// word gets Change type, and either gets Copy for the token under it.
     fn openContextMenu(self: *Session, width: f32, height: f32, px: f32, py: f32) void {
         self.closeContextMenu();
         const split = self.layout.contentSplit(self.options.font_px, width, height);
         var menu = ContextMenu{ .x = px, .y = py, .w = 0, .h = 0 };
-        if (pointerInDecomp(split, px, py)) {
+        if (px < self.layout.sidebarWidth(width, height, self.options.font_px)) {
+            const row_index = self.sidebarRowAt(width, height, px, py) orelse return;
+            const row = self.rows.items[row_index];
+            if (row.address == 0) return;
+            switch (row.kind) {
+                .app_symbol, .library_symbol, .string_entry => {},
+                .libraries_header, .library => return,
+            }
+            const project = if (self.project) |*value| value else return;
+            self.focus = .sidebar;
+            self.cursor_row = row_index;
+            // Library exports are reported relative to their own ELF image
+            // base (zero); the main binary's non-PIE base is parsed on open.
+            const base = if (row.library == null) project.image_base else 0;
+            pushContextAddressItem(&menu, .copy_relative_address, "Copy relative address", row.address -| base);
+            pushContextAddressItem(&menu, .copy_absolute_address, "Copy absolute address", row.address);
+        } else if (pointerInDecomp(split, px, py)) {
             self.focus = .decompilation;
             const project = if (self.project) |*value| value else return;
             const decompilation = if (project.decompilation) |*value| value else return;
@@ -2318,9 +2337,15 @@ const Session = struct {
             return;
         }
         const line_h = lineHeight(self.options.font_px);
-        var widest: usize = 0;
-        for (menu.labels[0..menu.count]) |label| widest = @max(widest, label.len);
-        menu.w = @max(160, @as(f32, @floatFromInt(widest)) * decompCellWidth(self.options.font_px) + 24);
+        const cell = decompCellWidth(self.options.font_px);
+        var widest: f32 = 0;
+        for (menu.labels[0..menu.count], 0..) |label, index| {
+            var row_width = @as(f32, @floatFromInt(label.len)) * cell;
+            // Room for the widest formatted u64 (`0x` plus 16 hex digits).
+            if (menu.addresses[index] != null) row_width += 16 + 18 * cell;
+            widest = @max(widest, row_width);
+        }
+        menu.w = @max(160, widest + 24);
         menu.h = @as(f32, @floatFromInt(menu.count)) * line_h + 8;
         const status_h = statusHeight(self.options.font_px);
         menu.x = std.math.clamp(px, 8.0, @max(8.0, width - menu.w - 8));
@@ -2355,6 +2380,9 @@ const Session = struct {
                 if (menu.type_name) |name| self.startRenameState(.type, 0, null, 0, name);
             },
             .copy => if (platform) |window| self.copySelection(window),
+            .copy_relative_address, .copy_absolute_address => {
+                if (menu.addresses[index]) |address| if (platform) |window| self.copyAddress(window, address);
+            },
         }
         self.closeContextMenu();
     }
@@ -2794,10 +2822,15 @@ fn sidebarTabAt(font_px: u32, px: f32, py: f32) ?SidebarTab {
 }
 
 fn contentHeaderBaseline(font_px: u32) f32 {
-    return lineHeight(font_px) * 0.5 + baselineOffset(font_px);
+    return lineHeight(font_px) * 0.25 + baselineOffset(font_px);
+}
+/// One rule under the title, then the first row: the old header reserved more
+/// than two extra text lines before the function's first instruction.
+fn headerRuleY(font_px: u32) f32 {
+    return contentHeaderBaseline(font_px) + afterBaseline(font_px);
 }
 fn asmRowsTop(font_px: u32) f32 {
-    return contentHeaderBaseline(font_px) + afterBaseline(font_px) + lineHeight(font_px) * 1.2;
+    return headerRuleY(font_px) + lineHeight(font_px) * 0.45;
 }
 fn asmVisibleRows(font_px: u32, split: ContentSplit) usize {
     const line_h = asmLineHeight(font_px);
@@ -3323,7 +3356,6 @@ fn drawProject(
     session.sidebar_visible = visible;
     if (session.row_scroll > session.rows.items.len -| visible) session.row_scroll = session.rows.items.len -| visible;
     const end = @min(session.rows.items.len, session.row_scroll + visible);
-    const now = nowNs(session.io);
     for (session.rows.items[session.row_scroll..end], session.row_scroll..) |row, index| {
         if (row.kind == .libraries_header and !session.libraries_open) continue;
         const y = top + row_h * @as(f32, @floatFromInt(index - session.row_scroll));
@@ -3334,21 +3366,7 @@ fn drawProject(
             const color = if (selected) selected_color else if (active) .{ 0x1f, 0x2b, 0x3a, 255 } else hover_color;
             batcher.quad(.{ .x = 4, .y = y - 2, .w = sidebar_w - 8, .h = row_h }, color);
         }
-        // Addresses stay out of the way until the pointer rests on a symbol;
-        // while shown, the name is clipped so the two never overlap.
-        const show_address = (row.kind == .app_symbol or row.kind == .library_symbol or row.kind == .string_entry) and
-            hovered and hoverRevealed(now, session.hover_since_ns);
-        var address_buf: [24]u8 = undefined;
-        var address_text: []const u8 = "";
-        var address_x: f32 = 0;
-        var name_right = sidebar_w - 8;
-        if (show_address) {
-            address_text = model.formatAddress(&address_buf, row.address);
-            const address_width = try textWidth(arena, font, address_text);
-            address_x = @max(16.0, sidebar_w - 16 - address_width);
-            name_right = @max(16.0, address_x - 12);
-        }
-        batcher.pushScissor(.{ .x = 8, .y = y, .w = @max(0, name_right - 8), .h = row_h });
+        batcher.pushScissor(.{ .x = 8, .y = y, .w = @max(0, sidebar_w - 16), .h = row_h });
         const indent = rowIndentX(row.depth, session.options.font_px);
         if (row.kind == .libraries_header or row.kind == .library) {
             const triangle = if (row.expanded) "▾" else "▸";
@@ -3366,9 +3384,6 @@ fn drawProject(
             _ = try drawText(arena, batcher, font, libraries_count, x + name_width + 10, y + baselineOffset(session.options.font_px), muted_color);
         }
         batcher.popScissor();
-        if (show_address) {
-            _ = try drawText(arena, batcher, font, address_text, address_x, y + baselineOffset(session.options.font_px), address_color);
-        }
     }
 
     // Collapsed, the linked-libraries group is pinned as the sidebar's last
@@ -3436,7 +3451,7 @@ fn drawAssemblyPane(
         _ = try drawText(arena, batcher, font, if (session.analyzing) "Analyzing…" else "Select a symbol", content_x, header_y, muted_color);
     }
     const asm_top = asmRowsTop(session.options.font_px);
-    batcher.quad(.{ .x = content_x, .y = asm_top - 16, .w = split.asm_w, .h = 1 }, border_color);
+    batcher.quad(.{ .x = content_x, .y = headerRuleY(session.options.font_px), .w = split.asm_w, .h = 1 }, border_color);
 
     const asm_bottom = split.asm_bottom;
     const line_h = asmLineHeight(session.options.font_px);
@@ -3516,7 +3531,7 @@ fn drawDecompilerPane(
     else if (session.decomp_error) |message|
         _ = try drawText(arena, batcher, font, message, header_x, header_y, error_color);
     batcher.popScissor();
-    batcher.quad(.{ .x = split.decomp_x + 10, .y = split.decomp_y + asmRowsTop(session.options.font_px) - 16, .w = @max(0, split.decomp_w - 20), .h = 1 }, border_color);
+    batcher.quad(.{ .x = split.decomp_x + 10, .y = split.decomp_y + headerRuleY(session.options.font_px), .w = @max(0, split.decomp_w - 20), .h = 1 }, border_color);
 
     const rows_top = split.decomp_y + asmRowsTop(session.options.font_px);
     const line_h = asmLineHeight(session.options.font_px);
@@ -3795,15 +3810,22 @@ fn drawContextMenu(
         const hovered = session.context_hover == index;
         if (hovered)
             batcher.quad(.{ .x = menu.x + 2, .y = row_y, .w = menu.w - 4, .h = line_h }, selected_color);
+        const baseline = row_y + baselineOffset(session.options.font_px);
         _ = try drawText(
             arena,
             batcher,
             font,
             label,
             menu.x + 10,
-            row_y + baselineOffset(session.options.font_px),
+            baseline,
             if (hovered) accent_color else text_color,
         );
+        if (menu.addresses[index]) |address| {
+            var address_buf: [24]u8 = undefined;
+            const text = model.formatAddress(&address_buf, address);
+            const width = try textWidth(arena, font, text);
+            _ = try drawText(arena, batcher, font, text, menu.x + menu.w - 10 - width, baseline, address_color);
+        }
     }
 }
 
@@ -3988,14 +4010,6 @@ fn drawText(
 }
 
 const testing = std.testing;
-
-test "symbol addresses stay hidden until the hover delay elapses" {
-    try testing.expect(!hoverRevealed(hover_address_delay_ns - 1, 0));
-    try testing.expect(hoverRevealed(hover_address_delay_ns, 0));
-    try testing.expect(hoverRevealed(hover_address_delay_ns * 3, 0));
-    // A timestamp that appears to go backwards never reveals early.
-    try testing.expect(!hoverRevealed(10, hover_address_delay_ns));
-}
 
 test "C-o/C-u and M-o/M-u map to jump history in the RE surface" {
     try testing.expectEqual(.back, jumpActionFor(.{ .terminal_control = 15 }));
@@ -4829,6 +4843,40 @@ test "sidebar tabs and the live filter drive symbols and strings" {
     session.clearFilter();
     try testing.expectEqual(@as(usize, 0), session.filter.items.len);
     try testing.expect(session.rows.items.len >= session.project.?.app_symbols.len);
+
+    // Right-clicking a symbol offers both address forms and shows the value
+    // on the row; hover no longer reveals addresses.
+    const first_symbol = session.rows.items[0];
+    try testing.expectEqual(RowKind.app_symbol, first_symbol.kind);
+    try testing.expect(first_symbol.address != 0);
+    const relative = first_symbol.address / 2;
+    session.project.?.image_base = first_symbol.address - relative;
+    const row_y = sidebarRowsTop(16) + 1;
+    session.openContextMenu(1280, 800, 40, row_y);
+    try testing.expect(session.context_menu != null);
+    const menu = session.context_menu.?;
+    try testing.expectEqual(@as(u8, 2), menu.count);
+    try testing.expectEqual(ContextAction.copy_relative_address, menu.actions[0]);
+    try testing.expectEqual(ContextAction.copy_absolute_address, menu.actions[1]);
+    try testing.expectEqualStrings("Copy relative address", menu.labels[0]);
+    try testing.expectEqualStrings("Copy absolute address", menu.labels[1]);
+    try testing.expectEqual(@as(?u64, relative), menu.addresses[0]);
+    try testing.expectEqual(@as(?u64, first_symbol.address), menu.addresses[1]);
+    try testing.expect(menu.w > 160);
+    session.closeContextMenu();
+    session.project.?.image_base = 0;
+
+    // A right-click on a non-address row (the libraries folder) is inert.
+    var folder_y: ?f32 = null;
+    for (session.rows.items, 0..) |row, index| {
+        if (row.kind != .library) continue;
+        folder_y = sidebarRowsTop(16) + lineHeight(16) * @as(f32, @floatFromInt(index - session.row_scroll)) + 1;
+        break;
+    }
+    if (folder_y) |y| {
+        session.openContextMenu(1280, 800, 40, y);
+        try testing.expect(session.context_menu == null);
+    }
 
     // The strings tab reuses the same field to filter string text.
     session.switchTab(.strings);

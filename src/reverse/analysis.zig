@@ -29,6 +29,7 @@ pub const AnalysisResult = struct {
     app_symbols: []model.Symbol = &.{},
     libraries: []model.Library = &.{},
     strings: []model.StringEntry = &.{},
+    image_base: u64 = 0,
     err: ?[]u8 = null,
 
     pub fn deinit(self: *AnalysisResult, allocator: std.mem.Allocator) void {
@@ -462,9 +463,13 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
     // Strings are display data; the section table turns `strings -t x` file
     // offsets into the virtual addresses the disassembler reports.
     var sections: []model.Section = &.{};
-    if (runTool(allocator, io, &.{ "readelf", "-S", "-W", path }, max_tool_metadata_bytes)) |section_tool| {
+    var image_base: u64 = 0;
+    if (runTool(allocator, io, &.{ "readelf", "-S", "-W", "-l", path }, max_tool_metadata_bytes)) |section_tool| {
         defer section_tool.deinit(allocator);
-        if (section_tool.success) sections = model.parseSections(allocator, section_tool.stdout) catch &.{};
+        if (section_tool.success) {
+            sections = model.parseSections(allocator, section_tool.stdout) catch &.{};
+            image_base = model.parseImageBase(section_tool.stdout) orelse 0;
+        }
     } else |_| {}
     defer allocator.free(sections);
 
@@ -564,6 +569,7 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
         .app_symbols = app_symbols,
         .libraries = libraries,
         .strings = strings,
+        .image_base = image_base,
     };
 }
 

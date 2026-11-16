@@ -1,6 +1,14 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE compact headers and address copy menus (2026-11-16).** Assembly and decompiler
+  titles now sit in one compact band; the rule and first instruction/signature follow
+  immediately, and r2ghidra's leading newline is trimmed with annotation offsets adjusted
+  so the C signature starts at the top. Symbol/string rows no longer reveal addresses on
+  hover; right-clicking one opens **Copy relative address** and **Copy absolute address**
+  with the value shown right-aligned in the menu (relative subtracts the ELF image base,
+  zero for PIE/shared objects). `zig build test --summary all` is green (23/23 steps,
+  826 pass, 2 skips); a real Vulkan capture verified the compact `parse_header` panes.
 - **RE text selection, token menus, type overlays and shared project files (2026-11-16).**
   Assembly and Ghidra C panes accept mouse drag selections and `Ctrl+C` copies the
   rendered text (address padding included for assembly). Right-clicking a decompiler
@@ -1959,6 +1967,27 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — Compact RE panes and address copy menus
+- Phase: 7 — Goal: Programs on the same stack (RE surface)
+- Did: Tightened the assembly and decompiler title bands (`contentHeaderBaseline`,
+  `headerRuleY`, `asmRowsTop`) so the rule and the first instruction/signature follow
+  the title instead of leaving two extra text lines; both panes now share the same
+  geometry. Trimmed r2ghidra's leading newline from decompiled code and shifted every
+  annotation offset by the trimmed prefix, so the first C line is the signature. Removed
+  the 350 ms hover address reveal and its timer. Right-clicking a sidebar symbol, library
+  export or string now opens a context menu with **Copy relative address** and **Copy
+  absolute address**, each row showing its formatted value right-aligned; relative
+  subtracts the ELF image base parsed from the first `PT_LOAD` (`readelf -S -W -l`).
+- Changed/deleted: `src/reverse/ui.zig`, `src/reverse/model.zig`,
+  `src/reverse/analysis.zig`, `REVERSE_ENGINEERING.md`, `PROGRESS.md`.
+- Verified: `zig build test --summary all` — 23/23 steps, 826/828 tests passed
+  (2 skipped, 0 failed), including new program-header, leading-newline and sidebar
+  address-menu tests. Real Vulkan capture at 1280x800 of `demo_debug` after a live
+  `goto parse_header` shows the compact title/first-row bands in both panes.
+- Notes/deviations: For PIE/shared objects the image base is zero, so relative and
+  absolute addresses are equal (link-time semantics); non-PIE executables differ by the
+  parsed load address. Library exports use their own ELF base (zero).
 
 ## 2026-11-16 — C/assembly linkage follows the selection
 - Phase: 7 — Goal: Programs on the same stack (RE surface)
