@@ -12,7 +12,8 @@
   or library with binutils on a worker, lists application functions with a pinned
   collapsible linked-libraries group, shows targeted disassembly, keeps C-o/C-u/M-o/M-u
   jump history, and accepts live JSON-lines agent commands (open/status/symbols/goto/rename)
-  over a 0600 Unix socket. 793/824 tests pass (31 skips), including real C/C++ fixtures
+  over a 0600 Unix socket. `Ctrl+=`/`Ctrl+-`/`Ctrl+0` scale the whole surface (menu,
+  sidebar, assembly, picker). 793/824 tests pass (31 skips), including real C/C++ fixtures
   with PIE/RELRO/NOW/NX/stack-protector/fortify, stripped C and C++, non-PIE,
   a shared library and a `$ORIGIN`-linked executable; real Vulkan captures confirm
   menu, symbol list, assembly, persisted rename, and lazy libc disassembly. Branch
@@ -1723,6 +1724,26 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-16 — RE surface font zoom (Ctrl+= / Ctrl+- / Ctrl+0)
+- Phase: n/a — Goal: reverse-engineering surface usability
+- Did: the RE project menu and project view ignored the editor's zoom chords.
+  `Session.handleEvent` now applies `.font_increase`/`.font_decrease`/`.font_reset`
+  (and the `_all` variants) to `options.font_px` before the picker branch, so the
+  menu, sidebar, assembly pane and picker all scale together. `drawFrame` pushes
+  the live size into the outline font with `Font.setPixelHeight` (zero allocations,
+  no atlas). Steps use the editor's 1.125 cadence, clamped 8–96 px; `Ctrl+0`
+  returns to the startup/`--font-px` size. Session-only, like the rest of the RE
+  prototype's presentation.
+- Changed/deleted: `src/reverse/ui.zig` (zoom helper + handler + per-frame font
+  scale + test), `REVERSE_ENGINEERING.md` (Zoom section), `PROGRESS.md`.
+- Verified: `zig build test --summary all` — 794/796 pass, 2 skipped (includes the
+  new `Ctrl+= / Ctrl+- / Ctrl+0 resize the RE surface` test). Real Vulkan captures
+  at 1280x800: default 16 px and `--font-px 32` both render the menu with text and
+  row geometry scaled (`/tmp/re-zoom.png`, `/tmp/re-zoom32.png`).
+- Notes/deviations: the RE CLI has no `--script` injection, so the key path is
+  covered by the unit test plus the shared editor keymap; the capture proves the
+  render side of the same `font_px` variable. Zoom is not persisted to disk.
 
 ## 2026-10-31 — Debian ReleaseFast build fix (dbus headers, host glibc pin)
 - Phase: n/a — Goal: host build portability

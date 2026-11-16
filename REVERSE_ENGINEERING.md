@@ -72,6 +72,14 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
 - Clicking a function or library function in the sidebar jumps to its first instruction.
   Goto identifiers and `0x...` addresses are accepted by the agent CLI.
 
+### Zoom
+
+- `Ctrl+=` / `Ctrl+-` / `Ctrl+0` scale the whole surface (menu, sidebar, assembly,
+  picker) on the same 1.125 cadence as the editor's pane zoom, clamped to 8–96 px.
+  `Ctrl+0` returns to the startup/`--font-px` size. There is no pane tree here, so
+  the editor's `_all` variants mean the same thing. Zoom is a scale change on exact
+  outlines (`Font.setPixelHeight`), not an atlas rebake, and is session-only.
+
 ### Jump history
 
 - `C-o` and `M-o` go back; `C-u` and `M-u` go forward. This surface assigns those existing

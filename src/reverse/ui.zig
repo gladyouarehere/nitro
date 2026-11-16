@@ -73,6 +73,30 @@ fn baselineOffset(font_px: u32) f32 {
     return @round(@as(f32, @floatFromInt(font_px)) * baseline_scale);
 }
 
+const min_font_px: u32 = 8;
+const max_font_px: u32 = 96;
+
+/// Same 1.125 cadence as the editor's pane zoom, in whole pixels.
+fn steppedFontPx(current: u32, direction: i32) u32 {
+    if (direction == 0) return current;
+    const factor: f32 = if (direction > 0) 1.125 else 1.0 / 1.125;
+    var next: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(current)) * factor));
+    if (next == current) next = if (direction > 0) current + 1 else current -| 1;
+    return std.math.clamp(next, min_font_px, max_font_px);
+}
+
+/// Applies a zoom chord to the live font size; false for every other event.
+fn applyZoom(options: *Options, base_font_px: u32, event: harness_mod.InputEvent) bool {
+    const direction: i32 = switch (event) {
+        .font_increase, .font_increase_all => 1,
+        .font_decrease, .font_decrease_all => -1,
+        .font_reset, .font_reset_all => 0,
+        else => return false,
+    };
+    options.font_px = if (direction == 0) base_font_px else steppedFontPx(options.font_px, direction);
+    return true;
+}
+
 const Mode = enum { menu, project };
 const PickerMode = enum { none, project, file };
 const RowKind = enum { app_symbol, libraries_header, library, library_symbol };
@@ -91,6 +115,8 @@ const Session = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     options: Options,
+    /// Ctrl+0 returns to this size; `options.font_px` is the live size.
+    base_font_px: u32 = 16,
     mode: Mode = .menu,
     cwd: [:0]u8,
     entries: []projects.Entry = &.{},
@@ -144,6 +170,7 @@ const Session = struct {
             .allocator = allocator,
             .io = io,
             .options = options,
+            .base_font_px = options.font_px,
             .cwd = cwd,
             .picker = picker,
             .analysis = worker,
@@ -820,7 +847,14 @@ const Session = struct {
         return sidebarRowForY(64, row_h, height - statusHeight(self.options.font_px) - row_h - 4, self.row_scroll, self.rows.items.len, py);
     }
 
+    /// Ctrl+= / Ctrl+- / Ctrl+0 scale the whole RE surface. There is no pane
+    /// tree here, so the `_all` variants mean the same thing.
+    fn handleZoom(self: *Session, event: harness_mod.InputEvent) bool {
+        return applyZoom(&self.options, self.base_font_px, event);
+    }
+
     fn handleEvent(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Window) void {
+        if (self.handleZoom(event)) return;
         if (self.picker.open) {
             self.handlePickerEvent(event, platform);
             return;
@@ -1287,6 +1321,8 @@ fn drawFrame(
     width: f32,
     height: f32,
 ) !void {
+    // Zoom is a scale change on exact outlines: no atlas, no re-upload.
+    font.setPixelHeight(@floatFromInt(session.options.font_px));
     batcher.quad(.{ .x = 0, .y = 0, .w = width, .h = height }, background);
     if (session.mode == .menu) try drawMenu(session, arena, batcher, font, width, height) else try drawProject(session, arena, batcher, font, width, height);
     if (session.picker.open) try drawPicker(session, arena, batcher, font, width, height);
@@ -1582,6 +1618,33 @@ test "C-o/C-u and M-o/M-u map to jump history in the RE surface" {
     try testing.expectEqual(.back, jumpActionFor(.buffer_history_previous));
     try testing.expectEqual(.forward, jumpActionFor(.run_last_shell_command));
     try testing.expectEqual(.none, jumpActionFor(.newline));
+}
+
+test "Ctrl+= / Ctrl+- / Ctrl+0 resize the RE surface" {
+    var options = Options{ .font_px = 16 };
+    try testing.expect(applyZoom(&options, 16, .font_increase));
+    try testing.expectEqual(@as(u32, 18), options.font_px);
+    try testing.expect(applyZoom(&options, 16, .font_decrease));
+    try testing.expectEqual(@as(u32, 16), options.font_px);
+    try testing.expect(applyZoom(&options, 16, .font_increase_all));
+    try testing.expectEqual(@as(u32, 18), options.font_px);
+    try testing.expect(applyZoom(&options, 16, .font_reset_all));
+    try testing.expectEqual(@as(u32, 16), options.font_px);
+    // Reset returns to the CLI/startup size, not a hardcoded default.
+    options.font_px = 40;
+    try testing.expect(applyZoom(&options, 24, .font_reset));
+    try testing.expectEqual(@as(u32, 24), options.font_px);
+    // Clamped, and never a no-op step.
+    options.font_px = min_font_px;
+    try testing.expect(applyZoom(&options, 16, .font_decrease));
+    try testing.expectEqual(min_font_px, options.font_px);
+    options.font_px = max_font_px;
+    try testing.expect(applyZoom(&options, 16, .font_increase));
+    try testing.expectEqual(max_font_px, options.font_px);
+    // Other events are not swallowed.
+    options.font_px = 20;
+    try testing.expect(!applyZoom(&options, 16, .newline));
+    try testing.expectEqual(@as(u32, 20), options.font_px);
 }
 
 const support = @import("test_support.zig");
