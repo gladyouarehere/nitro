@@ -5,8 +5,9 @@ separate view loop, not a rewrite of the editor; ordinary editing (`nitro run`, 
 is unchanged.
 
 **One sentence:** open an executable or shared library, browse its functions and linked
-libraries, read targeted disassembly plus Ghidra C, rename symbols/locals, and let an
-external agent fetch either view or rename things live over a JSON-lines socket.
+libraries, read targeted disassembly plus Ghidra C, select/copy text, rename
+symbols/locals and type spellings, and let an external agent fetch either view or rename
+things live over a JSON-lines socket.
 
 ## Entry points
 
@@ -133,15 +134,28 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   hit. Accepting one jumps to the containing function and scrolls the assembly
   pane to the exact call/reference instruction. `x`/`d` are ignored while the
   sidebar owns typing, so they still filter symbol names there.
-- Identifier rendering and renaming:
+- Text is selectable in both panes: drag with the left button, press
+  `Ctrl+C` to copy, and `Escape` to clear. Selection uses the rendered text
+  (post-rename, post-type-substitution); assembly rows include the address
+  column and its padding. Selection is document-relative, so scrolling does
+  not move it.
+- Identifier rendering and editing:
   - functions/globals resolve through the analysed symbols, so an existing
     sidebar rename immediately changes call sites and the function header;
   - data/global identifiers with no function-index entry get an address-keyed
     rename overlay;
-  - locals and parameters get a function-address + original-name overlay.
-  Click a line (or move the cursor line with a click) and press `M-x` to edit
-  the name; Enter applies, Escape cancels. All three overlays persist in the
-  project JSON and are applied to the agent's `decompilation` output too.
+  - locals and parameters get a function-address + original-name overlay;
+  - type words (`undefined4`, `uint32_t`, `struct packet`, a lone typedef) get
+    a project-wide spelling overlay applied to raw C segments only, never to
+    strings, comments or annotated identifiers.
+  Right-click an identifier for **Rename function / parameter / variable /
+  symbol** (or `M-x` with a clicked token); right-click a type word for
+  **Change type**. Either opens a small modal field with the old value fully
+  selected; typing replaces it, Escape cancels, Enter applies. A type edit is
+  accepted only when the text parses as a C type spelling (`const char *`,
+  `unsigned long`, `struct foo *`, `uint8_t[16]`, a typedef name), and changing
+  a displayed replacement updates the existing overlay instead of chaining it.
+  All overlays are applied to the agent's `decompilation` output too.
 - Installation: `sudo pacman -S r2ghidra` on Arch. A locally unpacked plugin
   also works by exporting `R2_LIBR_PLUGINS` and `SLEIGHHOME` (or
   `%SLEIGHHOME`) before launching `nitro re`; the worker inherits the launch
@@ -313,16 +327,28 @@ saving/reloading the binary.
 
 ## Persistence
 
-- One JSON file per binary, keyed by SHA-256 of the absolute binary path:
-  `.../nitro/re/projects/<sha256>.json`. `NITRO_RE_CONFIG` overrides the `re`
-  root directory (used by the session tests to keep a temp registry).
-- Contents: version, display name, absolute binary path, rename overlay (`raw` → display).
-  Symbol data is always re-derived on open; an executable changing on disk cannot be shown
-  through a stale parse.
-- Rename writes happen on the analysis worker (atomic temp + fsync + rename), not on the
-  frame thread. A new project is persisted at open.
-- No instruction edits, comments, or history are persisted in this prototype. There is no
-  autosave of decompiler state because there is no decompiler state yet.
+- Two files hold the same overlays:
+  - the config registry at `.../nitro/re/projects/<sha256>.json`, keyed by SHA-256 of the
+    absolute binary path (`NITRO_RE_CONFIG` overrides the `re` root; tests use a temp
+    registry);
+  - a hidden project file beside the binary, `.<binary-basename>.nitro-re.json`
+    (`.tool.nitro-re.json` for `tool`). It carries no absolute path, so a repository or
+    archive can be handed to someone else and keep its names. The registry loads first,
+    then the local file overrides it key by key; the registry also supplies the menu's
+    project list.
+- Contents: version, display name, absolute binary path (registry only), and the overlay
+  lists: symbol renames (`raw` → display), address-keyed globals, function-scoped
+  local/parameter names, and type spellings. Entries are sorted before encoding so a
+  committed file produces stable diffs.
+- Symbol, string and decompiler data are always re-derived on open; a changed executable
+  cannot be shown through a stale parse. The overlays are applied when that analysis lands.
+- Writes happen on the analysis worker (atomic temp + fsync + rename), never on the frame
+  thread; after the worker stops, shutdown drains any queued saves so a rename followed by
+  an immediate close is not lost. A new project's registry entry is written at open; the local file is written only
+  when at least one overlay exists, so merely opening a system binary does not create files
+  next to it. A read-only binary directory falls back to the registry alone.
+- No instruction edits, comments, undo history, jump history or raw Ghidra text are
+  persisted. Type changes are display overlays, not r2ghidra type-database edits.
 
 ## Architecture / files
 
@@ -359,12 +385,13 @@ interaction set is stable.
 
 - **Decompiler scope.** Each function request spawns one `r2` process and runs `aa`
   before `pdgj`; large binaries pay that analysis cost per jump. The pane is read-only
-  apart from renames — there is no type editor, struct layout editor, or comment editor
-  yet. Local renames are a display overlay keyed by function address + original name, so
-  they survive reanalysis but do not rewrite r2's variable metadata. Address/global
-  renames affect the C pane; objdump operand text is not rewritten with variable names.
-  If r2ghidra is missing, the pane and `decompiler_error` say so instead of falling back
-  to misleading pseudo-C.
+  apart from rename and type-spelling overlays — there is no struct layout editor,
+  aggregate-field editor or comment editor yet. Local renames and type changes are display
+  overlays (function address + original name for locals/parameters, emitted spelling for
+  types), so they survive reanalysis but do not rewrite r2's variable or type metadata.
+  Address/global renames affect the C pane; objdump operand text is not rewritten with
+  variable names. If r2ghidra is missing, the pane and `decompiler_error` say so instead of
+  falling back to misleading pseudo-C.
 - **Cross references are radare2 `axtj` results, not a call graph.** `x` resolves the
   identifier's address and lists callers/data references with the instruction each one
   came from; several hit the picker, a single hit jumps straight there. There is no
@@ -380,8 +407,8 @@ interaction set is stable.
 - **No true NASM printer.** binutils has no NASM dialect; `-M intel` gives Intel operand
   order and bracketed memory operands, but keeps GAS spellings such as `DWORD PTR [rax]`.
   ndisasm cannot map virtual addresses or symbols without a separate ELF lookup.
-- **No rename undo.** Rename again or edit the project JSON (symbols are re-derived; raw
-  names in the overlay are authoritative).
+- **No rename/type undo.** Rename or change the type again, or edit either overlay JSON
+  (symbols are re-derived; raw names in the overlay are authoritative).
 - **No idle-frame fingerprint.** The surface presents at roughly 60 Hz while open. Input
   arrives immediately through SDL's wake path, but an untouched window still burns frames.
 - **Single default socket.** Use `--control PATH`/`NITRO_RE_SOCKET` for isolated instances.
@@ -447,4 +474,6 @@ The captured frames confirm: project menu and existing-project row; symbol list 
 addresses; indented linked-libraries children; assembly header/instructions; libc
 disassembly with a `libc` tag; and the Ghidra C pane with recovered types at 1280x800.
 Session tests cover hover source-address extraction, C-pane variable rename, address
-rename persistence, and the landscape/portrait split decision.
+rename persistence, the landscape/portrait split decision, right-click menu contents,
+type-spelling validation and substitution, selection highlight emission through the frame
+batcher, and a `.tool.nitro-re.json` write/reload round trip on a copied binary.

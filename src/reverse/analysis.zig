@@ -156,7 +156,17 @@ pub const Worker = struct {
     pub fn destroy(self: *Worker) void {
         self.stop.store(true, .release);
         if (self.thread) |thread| thread.join();
-        while (self.requests.pop()) |request| freeRequest(self.allocator, request);
+        // The worker exits between requests; a rename queued immediately
+        // before close must still reach disk. Saves are small and this is
+        // shutdown, so drain them synchronously instead of dropping them.
+        while (self.requests.pop()) |request| switch (request) {
+            .save => |job| {
+                projects.writeBytes(self.allocator, self.io, job.path, job.bytes) catch {};
+                self.allocator.free(job.path);
+                self.allocator.free(job.bytes);
+            },
+            else => freeRequest(self.allocator, request),
+        };
         while (self.results.pop()) |event| self.freeEvent(event);
         self.allocator.destroy(self);
     }

@@ -62,6 +62,14 @@ pub fn requireFixture(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
     return try fixture(allocator, name) orelse error.SkipZigTest;
 }
 
+/// Tests share one fixture directory, so a rename written by one test would
+/// otherwise be loaded by the next. Delete the hidden overlay around a test.
+pub fn clearLocalMeta(io: std.Io, allocator: std.mem.Allocator, binary: []const u8) void {
+    const path = @import("projects.zig").localPath(allocator, binary) catch return;
+    defer allocator.free(path);
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+}
+
 /// Runs a tool and captures both streams. Bounded so a malformed fixture cannot
 /// make the test process allocate without limit.
 pub fn runTool(

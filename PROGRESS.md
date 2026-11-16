@@ -1,6 +1,16 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE text selection, token menus, type overlays and shared project files (2026-11-16).**
+  Assembly and Ghidra C panes accept mouse drag selections and `Ctrl+C` copies the
+  rendered text (address padding included for assembly). Right-clicking a decompiler
+  identifier opens Rename (function/parameter/variable/symbol) and Copy; right-clicking a
+  type word opens Change type. Rename and type edits use a small modal field that starts
+  with the old value fully selected, replaces it on the first keystroke, cancels on Escape,
+  and refuses invalid C type spellings on Enter. Symbol/local/address/type overlays are
+  now mirrored into `.BINARY.nitro-re.json` beside the binary (no absolute paths) so the
+  names travel with a project; the binary's directory copy wins over the XDG registry.
+  `zig build test --summary all` is green (23/23 steps, 825 pass, 2 skips).
 - **RE C/assembly linkage follows selection, not hover (2026-11-16).** Clicking a
   decompiler line tints every assembly instruction at that line's addresses and the
   tint survives pointer motion; clicking an assembly instruction marks all asm lines
@@ -663,6 +673,39 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — RE text selection, token menus, type overlays and shared project files
+- Phase: prototype — no roadmap checkbox
+- Did: made the assembly and Ghidra C panes text-selectable with mouse drag; `Ctrl+C`
+  copies the rendered selection (renames and type substitutions included). Added a
+  right-click context menu: annotated identifiers offer Rename function/parameter/variable/
+  symbol and Copy, type words offer Change type, and assembly words offer Copy. Added a
+  centered modal editor for both actions: the old value is fully selected until the first
+  keystroke, Escape cancels, Enter applies, and type edits must parse as a C type spelling.
+  Added a persistent type overlay (`undefined4` → `int`) applied to the pane, copied text
+  and the agent's `decompilation` reply. Persisted every overlay (symbols, addresses,
+  locals/parameters, types) to a hidden `.BINARY.nitro-re.json` beside the analyzed binary,
+  with no absolute path and sorted entries; the local file overrides the XDG registry key
+  by key, so a renamed project can be committed or handed to someone else. Shared
+  fixture tests delete that file around each session so they stay isolated.
+- Changed/deleted: `src/reverse/analysis.zig` (drain queued saves on worker shutdown),
+  `src/reverse/model.zig` (type overlay map + substitution, tests),
+  `src/reverse/projects.zig` (`TypeRename`, local path, `decodeLocal`, tests),
+  `src/reverse/ui.zig` (selection/copy, context menu, modal editor, type validation,
+  local metadata load/save, render-path test, fixture cleanup), `src/reverse/test_support.zig`
+  (fixture overlay cleanup), `REVERSE_ENGINEERING.md`, `PROGRESS.md`.
+- Verified: `zig build test --summary all` → 23/23 steps; 825 pass, 2 skips, 0 failed,
+  including the new token-menu/type/render/persistence tests. `zig build
+  -Dsystem-install=false`; scripted Vulkan capture of the real fixture at 1280x800
+  (`mode=project symbols=19 libraries=2 frames=1800 captured_frame=1799`) confirmed the
+  panes still render and the C pane shows the recovered types.
+- Notes/deviations: "analysis work" means the user-authored overlays, not raw binutils/
+  r2/ghidra output: symbols, disassembly and decompilation are still re-derived on open so
+  a changed binary is never shown through a stale parse. Type changes are display
+  overlays keyed by emitted spelling, not r2ghidra type-database edits; struct layout and
+  comments remain out of scope. The local file is written only when at least one overlay
+  exists, so merely opening a system binary does not create files next to it. `Ctrl+C`
+  in a pane with no selection is a no-op.
 
 ## 2026-11-16 — RE jump history restores the decompiler line
 - Phase: prototype — no roadmap checkbox

@@ -416,6 +416,9 @@ pub const Project = struct {
     address_renames: std.AutoHashMap(u64, []u8),
     /// Local/parameter renames keyed by "<function address>\x00<name>".
     variable_renames: std.StringHashMap([]u8),
+    /// Decompiler type spellings keyed by the name originally emitted by
+    /// r2ghidra. Applied to raw code segments only, never to identifiers.
+    type_renames: std.StringHashMap([]u8),
 
     pub fn init(allocator: std.mem.Allocator, binary_path: []const u8) !Project {
         const path = try allocator.dupe(u8, binary_path);
@@ -428,6 +431,7 @@ pub const Project = struct {
             .renames = std.StringHashMap([]u8).init(allocator),
             .address_renames = std.AutoHashMap(u64, []u8).init(allocator),
             .variable_renames = std.StringHashMap([]u8).init(allocator),
+            .type_renames = std.StringHashMap([]u8).init(allocator),
         };
     }
 
@@ -462,6 +466,12 @@ pub const Project = struct {
             allocator.free(entry.value_ptr.*);
         }
         self.variable_renames.deinit();
+        var type_it = self.type_renames.iterator();
+        while (type_it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            allocator.free(entry.value_ptr.*);
+        }
+        self.type_renames.deinit();
     }
 
     /// Replaces app symbols and libraries with worker-parsed values. The
@@ -649,6 +659,102 @@ pub const Project = struct {
         return self.variable_renames.get(key);
     }
 
+    /// Stores a type spelling. `name` may be the emitted type (`undefined4`)
+    /// or the replacement currently displayed (`int`), so changing a type a
+    /// second time updates the existing overlay instead of chaining it.
+    pub fn putTypeRename(self: *Project, name: []const u8, new_name: []const u8) !void {
+        const trimmed = std.mem.trim(u8, name, " \t\r\n");
+        if (trimmed.len == 0 or trimmed.len > 512 or new_name.len == 0 or new_name.len > 512)
+            return error.InvalidTypeName;
+        if (self.type_renames.fetchRemove(trimmed)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value);
+            const key = try self.allocator.dupe(u8, trimmed);
+            errdefer self.allocator.free(key);
+            const value = try self.allocator.dupe(u8, new_name);
+            errdefer self.allocator.free(value);
+            try self.type_renames.put(key, value);
+            return;
+        }
+        var found: ?*[]u8 = null;
+        var value_it = self.type_renames.valueIterator();
+        while (value_it.next()) |value| {
+            if (std.mem.eql(u8, value.*, trimmed)) {
+                found = value;
+                break;
+            }
+        }
+        if (found) |value| {
+            const replacement = try self.allocator.dupe(u8, new_name);
+            self.allocator.free(value.*);
+            value.* = replacement;
+            return;
+        }
+        const key = try self.allocator.dupe(u8, trimmed);
+        errdefer self.allocator.free(key);
+        const value = try self.allocator.dupe(u8, new_name);
+        errdefer self.allocator.free(value);
+        try self.type_renames.put(key, value);
+    }
+
+    pub fn typeName(self: *const Project, name: []const u8) ?[]const u8 {
+        return self.type_renames.get(name);
+    }
+
+    /// Appends decompiler C text with type spellings substituted. Strings and
+    /// comments are copied verbatim so prose and literals are never rewritten.
+    pub fn appendRenamedCode(
+        self: *const Project,
+        allocator: std.mem.Allocator,
+        out: *std.ArrayList(u8),
+        code: []const u8,
+    ) !void {
+        if (self.type_renames.count() == 0) {
+            try out.appendSlice(allocator, code);
+            return;
+        }
+        var i: usize = 0;
+        var run_start: usize = 0;
+        while (i < code.len) {
+            const ch = code[i];
+            if (ch == '/' and i + 1 < code.len and code[i + 1] == '/') {
+                i = if (std.mem.indexOfScalarPos(u8, code, i + 2, '\n')) |end| end + 1 else code.len;
+                continue;
+            }
+            if (ch == '/' and i + 1 < code.len and code[i + 1] == '*') {
+                i = if (std.mem.indexOfPos(u8, code, i + 2, "*/")) |close| close + 2 else code.len;
+                continue;
+            }
+            if (ch == '"' or ch == '\'') {
+                i += 1;
+                while (i < code.len) : (i += 1) {
+                    if (code[i] == '\\') {
+                        i += 1;
+                        continue;
+                    }
+                    if (code[i] == ch) {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (ch == '_' or std.ascii.isAlphabetic(ch)) {
+                const start = i;
+                i += 1;
+                while (i < code.len and (code[i] == '_' or std.ascii.isAlphanumeric(code[i]))) i += 1;
+                if (self.type_renames.get(code[start..i])) |replacement| {
+                    try out.appendSlice(allocator, code[run_start..start]);
+                    try out.appendSlice(allocator, replacement);
+                    run_start = i;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        try out.appendSlice(allocator, code[run_start..]);
+    }
+
     pub fn displayForAddress(self: *const Project, address: u64) ?[]const u8 {
         if (self.address_renames.get(address)) |renamed| return renamed;
         for (self.app_symbols) |*symbol| {
@@ -684,11 +790,11 @@ pub const Project = struct {
         for (decompilation.annotations) |annotation| {
             if (annotation.name.len == 0) continue;
             if (annotation.start < cursor or annotation.end > decompilation.code.len) continue;
-            try out.appendSlice(allocator, decompilation.code[cursor..annotation.start]);
+            try self.appendRenamedCode(allocator, &out, decompilation.code[cursor..annotation.start]);
             try out.appendSlice(allocator, self.decompTokenName(self.decompilation_address, annotation));
             cursor = annotation.end;
         }
-        try out.appendSlice(allocator, decompilation.code[cursor..]);
+        try self.appendRenamedCode(allocator, &out, decompilation.code[cursor..]);
         return out.toOwnedSlice(allocator);
     }
 
@@ -1828,6 +1934,31 @@ test "decompiler JSON maps source lines to addresses and applies overlay renames
 
     // Compiler rejection is distinct from a missing plugin.
     try testing.expectError(error.NoFunction, parseDecompilation(testing.allocator, "{\"errors\":[\"No function\"]}"));
+}
+
+test "type renames substitute code words, not comments or strings, and re-edit in place" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    try project.putTypeRename("undefined4", "int");
+    var rendered: std.ArrayList(u8) = .empty;
+    defer rendered.deinit(testing.allocator);
+    try project.appendRenamedCode(
+        testing.allocator,
+        &rendered,
+        "undefined4 value; // undefined4 here\nundefined4 next;\nchar *s = \"undefined4\";",
+    );
+    try testing.expectEqualStrings(
+        "int value; // undefined4 here\nint next;\nchar *s = \"undefined4\";",
+        rendered.items,
+    );
+
+    // Changing the displayed `int` updates the original overlay instead of
+    // adding an unreachable second layer.
+    try project.putTypeRename("int", "uint32_t");
+    rendered.clearRetainingCapacity();
+    try project.appendRenamedCode(testing.allocator, &rendered, "undefined4 value; int typed;");
+    try testing.expectEqualStrings("uint32_t value; int typed;", rendered.items);
+    try testing.expectEqualStrings("uint32_t", project.typeName("undefined4").?);
 }
 
 test "xref JSON parses radare2 rows, string addresses and duplicate rows" {

@@ -12,16 +12,20 @@ pub const max_meta_bytes: usize = 1024 * 1024;
 pub const Rename = struct { raw: []const u8, name: []const u8 };
 pub const AddressRename = struct { address: u64, name: []const u8 };
 pub const VariableRename = struct { address: u64, name: []const u8, new_name: []const u8 };
+pub const TypeRename = struct { name: []const u8, new_name: []const u8 };
 
 pub const Meta = struct {
     version: u32 = version,
     name: []const u8,
-    binary: []const u8,
+    /// Empty in the project-local file, which travels with the binary.
+    binary: []const u8 = "",
     renames: []const Rename = &.{},
     /// Decompiler-only symbol names keyed by address.
     addresses: []const AddressRename = &.{},
     /// Local/parameter names keyed by enclosing function address + original.
     variables: []const VariableRename = &.{},
+    /// Decompiler type spellings keyed by the original emitted name.
+    types: []const TypeRename = &.{},
 };
 
 /// Owned menu row. Parsed JSON strings are duplicated so the parsed arena can
@@ -33,10 +37,12 @@ pub const Entry = struct {
     renames: []OwnedRename,
     addresses: []OwnedAddressRename,
     variables: []OwnedVariableRename,
+    types: []OwnedTypeRename,
 
     pub const OwnedRename = struct { raw: []u8, name: []u8 };
     pub const OwnedAddressRename = struct { address: u64, name: []u8 };
     pub const OwnedVariableRename = struct { address: u64, name: []u8, new_name: []u8 };
+    pub const OwnedTypeRename = struct { name: []u8, new_name: []u8 };
 
     pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -54,6 +60,11 @@ pub const Entry = struct {
             allocator.free(rename.new_name);
         }
         allocator.free(self.variables);
+        for (self.types) |rename| {
+            allocator.free(rename.name);
+            allocator.free(rename.new_name);
+        }
+        allocator.free(self.types);
     }
 };
 
@@ -90,6 +101,17 @@ pub fn jsonPathIn(allocator: std.mem.Allocator, dir: []const u8, binary: []const
     return std.fmt.allocPrint(allocator, "{s}/{s}.json", .{ dir, hex });
 }
 
+/// Hidden per-binary overlay beside the binary, so a project can be committed
+/// or handed to someone else and keep its names. (The config registry still
+/// lists projects for the menu; this file wins when it exists.)
+pub fn localPath(allocator: std.mem.Allocator, binary: []const u8) ![]u8 {
+    const dir = std.fs.path.dirname(binary) orelse ".";
+    const base = std.fs.path.basename(binary);
+    const name = try std.fmt.allocPrint(allocator, ".{s}.nitro-re.json", .{base});
+    defer allocator.free(name);
+    return std.fs.path.join(allocator, &.{ dir, name });
+}
+
 pub fn defaultSocketPath(allocator: std.mem.Allocator) ![]u8 {
     if (std.c.getenv("NITRO_RE_SOCKET")) |path| {
         if (path[0] != 0) return allocator.dupe(u8, std.mem.span(path));
@@ -106,11 +128,22 @@ pub fn encode(allocator: std.mem.Allocator, meta: Meta) ![]u8 {
 }
 
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Meta) {
+    return decodeMeta(allocator, bytes, true);
+}
+
+/// Project-local files travel with the binary, so they carry no absolute
+/// path; everything else follows the registry's validation.
+pub fn decodeLocal(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Meta) {
+    return decodeMeta(allocator, bytes, false);
+}
+
+fn decodeMeta(allocator: std.mem.Allocator, bytes: []const u8, require_absolute_binary: bool) !std.json.Parsed(Meta) {
     if (bytes.len > max_meta_bytes) return error.MetaTooLarge;
     var parsed = try std.json.parseFromSlice(Meta, allocator, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer parsed.deinit();
     if (parsed.value.version != version) return error.UnsupportedMetaVersion;
-    if (parsed.value.binary.len == 0 or parsed.value.binary[0] != '/') return error.InvalidBinaryPath;
+    if (require_absolute_binary and (parsed.value.binary.len == 0 or parsed.value.binary[0] != '/'))
+        return error.InvalidBinaryPath;
     if (parsed.value.name.len == 0 or parsed.value.name.len > 512) return error.InvalidProjectName;
     for (parsed.value.renames) |rename| {
         if (rename.raw.len == 0 or rename.name.len == 0 or rename.name.len > 512)
@@ -120,6 +153,10 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(
         if (rename.name.len == 0 or rename.name.len > 512) return error.InvalidRename;
     }
     for (parsed.value.variables) |rename| {
+        if (rename.name.len == 0 or rename.name.len > 512 or rename.new_name.len == 0 or rename.new_name.len > 512)
+            return error.InvalidRename;
+    }
+    for (parsed.value.types) |rename| {
         if (rename.name.len == 0 or rename.name.len > 512 or rename.new_name.len == 0 or rename.new_name.len > 512)
             return error.InvalidRename;
     }
@@ -196,6 +233,20 @@ pub fn listIn(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![
             };
             variables_copied = index + 1;
         }
+        var types = try allocator.alloc(Entry.OwnedTypeRename, parsed.value.types.len);
+        errdefer allocator.free(types);
+        var types_copied: usize = 0;
+        errdefer for (types[0..types_copied]) |rename| {
+            allocator.free(rename.name);
+            allocator.free(rename.new_name);
+        };
+        for (parsed.value.types, 0..) |rename, index| {
+            types[index] = .{
+                .name = try allocator.dupe(u8, rename.name),
+                .new_name = try allocator.dupe(u8, rename.new_name),
+            };
+            types_copied = index + 1;
+        }
         try entries.append(allocator, .{
             .name = try allocator.dupe(u8, parsed.value.name),
             .binary = try allocator.dupe(u8, parsed.value.binary),
@@ -203,6 +254,7 @@ pub fn listIn(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![
             .renames = renames,
             .addresses = addresses,
             .variables = variables,
+            .types = types,
         });
     }
     std.mem.sort(Entry, entries.items, {}, entryLessThan);
@@ -266,13 +318,35 @@ test "metadata round-trips through the project registry" {
     const json_path = try std.fs.path.join(testing.allocator, &.{ dir, "projects", "demo.json" });
     defer testing.allocator.free(json_path);
     const renames = [_]Rename{.{ .raw = "sub_401000", .name = "inspect_packet" }};
-    try save(testing.allocator, io, json_path, .{ .name = "demo", .binary = binary, .renames = &renames });
+    const types = [_]TypeRename{.{ .name = "undefined4", .new_name = "int" }};
+    try save(testing.allocator, io, json_path, .{
+        .name = "demo",
+        .binary = binary,
+        .renames = &renames,
+        .types = &types,
+    });
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, json_path, testing.allocator, .limited(max_meta_bytes));
     defer testing.allocator.free(bytes);
     var parsed = try decode(testing.allocator, bytes);
     defer parsed.deinit();
     try testing.expectEqualStrings("demo", parsed.value.name);
     try testing.expectEqualStrings("inspect_packet", parsed.value.renames[0].name);
+    try testing.expectEqualStrings("int", parsed.value.types[0].new_name);
+}
+
+test "local overlays live beside the binary and carry no absolute path" {
+    const allocator = testing.allocator;
+    const path = try localPath(allocator, "/home/user/project/tool");
+    defer allocator.free(path);
+    try testing.expectEqualStrings("/home/user/project/.tool.nitro-re.json", path);
+    const json =
+        \\{"version":1,"name":"tool","binary":"","types":[{"name":"undefined4","new_name":"int"}]}
+    ;
+    var parsed = try decodeLocal(allocator, json);
+    defer parsed.deinit();
+    try testing.expectEqualStrings("int", parsed.value.types[0].new_name);
+    // The registry still requires a machine-usable absolute path.
+    try testing.expectError(error.InvalidBinaryPath, decodeError(json));
 }
 
 test "library short names group versioned sonames" {
