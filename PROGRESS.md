@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Lazy language support (2026-11-16).** Setup installs no language tooling.
+  The first file of a language runs a worker check and asks **Yes / No / Never**
+  (Never is persisted); M-x `install language support` installs the current
+  file's language or opens a language picker when no typed file is open.
+  764/795 tests pass (31 skips); real Vulkan captures verified the picker,
+  the first-open prompt, and a C/C++ system-tool toast.
 - **Reusable program layer (2026-11-16).** `src/platform/sdl.zig` is now a generic window
   (`Window` + generic `Event`), editor input mapping lives in `editor/keymap.zig` +
   `editor/input.zig`, and `src/framework/` exposes `App` (window + renderer + batcher + font +
@@ -598,6 +604,45 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — Lazy language support
+- Phase: 6.1 — Goal: Lazy language support
+- Did: distro provisioners now install only editor prerequisites (compiler/make,
+  curl/tar/xz, Node/npm, ctags); they no longer fetch servers, grammars,
+  toolchains, Babashka or Chez. The first file of a language runs
+  `language_support_install.sh --check` on a worker and presents a centered
+  **Yes / No / Never** prompt; Yes installs only that language, No skips the
+  session, and Never persists in `nitro/language-support/declined`. M-x
+  `install language support` installs the current file's language, or opens a
+  fuzzy language picker when no typed file is open. Managed installs cover npm
+  servers, ZLS, lua-language-server, Babashka, Chez, rustup's rust-analyzer,
+  and managed tree-sitter grammars; Python/Go/Zig reuse their existing workers
+  behind the prompt. An installed grammar repaints open buffers and restarts
+  the LSP for the current file.
+- Changed/deleted: added `src/editor/language_support.zig`,
+  `src/editor/language_support_install.sh`; modified `src/editor/run.zig`,
+  `src/editor/palette.zig`, `src/editor/picker.zig`, `src/core/harness.zig`,
+  `src/tests.zig`, `install_arch_dependencies.sh`, `install_fedora_dependencies.sh`,
+  `install_debian_dependencies.sh`, `AGENTS.md`, `README.md`, `EXTENDING.md`,
+  `DEPENDENCIES.md`, `GOAL.md`, `PROGRESS.md`; removed
+  `tools/fedora/install-language-support.sh` and
+  `tools/debian/install-language-support.sh`.
+- Verified: `zig build test -Dsystem-install=false --summary all` — 764/795
+  tests pass (31 skips). `bash -n` passes for every changed shell script.
+  Isolated `language_support_install.sh --check` matrix returned the expected
+  kinds (`python`, `go`, `zig`, `scheme`, `clojure`, `markdown`, `lua`,
+  `shellscript`, `javascript`, `typescript`, `json`, `yaml` → 1; `c` and `rust`
+  → 2; unknown → 2) without downloads. Real Wayland/Vulkan captures: the M-x
+  language picker listed all 22 catalog rows, the first-open Scheme prompt
+  rendered Yes/No/Never with No selected, and a C file's command produced
+  "C/C++ support needs clangd and clang-format from your distribution".
+  Interactive prompt capture used a temporary build with the scripted-run
+  suppression removed; the final binary keeps that suppression so
+  `--frames` goldens stay host-independent.
+- Notes/deviations: automatic prompts are interactive-only by design. C/C++ is
+  system-owned (`clangd`/`clang-format` are not downloaded by Nitro); Rust only
+  auto-installs rust-analyzer through rustup. The manual bulk installers under
+  `tools/lsp`, `tools/languages`, and `tools/go` remain for tests and dev.
 
 ## 2026-11-16 — Stale-doc sweep (dependencies, D3D12 notes)
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Provision Fedora to build and run Nitro, including all shipped language tools.
-# Zig is already supplied by the user; this script never installs or replaces it.
+# Provision Fedora to build and run Nitro. Language support is not installed
+# here: Nitro checks a language on first open, asks once, and installs only what
+# the user accepts into $XDG_DATA_HOME/nitro (or via M-x "install language
+# support"). Zig is supplied by the user; this script never installs/replaces it.
 # SDL3, Lua, Vulkan headers, and the built-in tree-sitter grammars are vendored.
 set -euo pipefail
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-readonly SCRIPT_DIR
 readonly ZIG_VERSION='0.17.0'
 readonly -a PKGS_CORE=(
   glibc-devel pkgconf-pkg-config
@@ -18,18 +18,14 @@ readonly -a PKGS_CORE=(
   poppler-utils file xdg-utils openssh-clients
 )
 readonly -a PKGS_DEV=(glslang vulkan-validation-layers vulkan-tools)
+# Generic prerequisites for the first-open installers: a C compiler and make
+# build managed grammars and Chez; curl/tar/xz fetch pinned archives; Node/npm
+# install the language-server bundle. ctags powers tags navigation, not LSP.
 readonly -a PKGS_TOOLS=(
-  clang clang-tools-extra make curl tar xz gzip
+  clang make curl tar xz gzip
   # File provides select Fedora's default versioned Node/npm packages and
   # their unversioned launchers, instead of imposing another Node version.
-  /usr/bin/node /usr/bin/npm black ruff ShellCheck
-  golang gopls rust cargo rustfmt rust-analyzer ctags
-)
-# Fedora ships these as source crates, not loadable parser libraries. The
-# Fedora helper compiles their packaged C sources and matching queries.
-readonly -a PKGS_GRAMMARS=(
-  rust-tree-sitter-bash-devel rust-tree-sitter-javascript-devel
-  rust-tree-sitter-lua-devel rust-tree-sitter-rust-devel
+  /usr/bin/node /usr/bin/npm ctags
 )
 readonly -a PKGS_IME=(fcitx5 fcitx5-configtool fcitx5-gtk fcitx5-qt)
 
@@ -40,13 +36,13 @@ Usage: ./install_fedora_dependencies.sh [OPTIONS]
   --yes, -y         Accept DNF's package installation prompt
   --with-ime        Also install fcitx5 and its GTK/Qt integrations
   --no-driver       Keep the existing Vulkan driver packages
-  --with-lsp        Compatibility flag; language tooling is always included
-  --with-languages  Compatibility flag; language tooling is always included
+  --with-lsp        Compatibility flag; language support installs on first open
+  --with-languages  Compatibility flag; language support installs on first open
   --help, -h        Show this help
 
 Run as your normal user; only DNF uses sudo. Requires Zig 0.17.0 on PATH.
-Managed servers, grammars, Babashka, and Chez use $XDG_DATA_HOME/nitro
-(default ~/.local/share/nitro). Zig is never installed or replaced.
+Managed language support uses $XDG_DATA_HOME/nitro (default ~/.local/share/nitro).
+Zig is never installed or replaced.
 EOF
 }
 info() { printf '==> %s\n' "$*"; }
@@ -86,7 +82,7 @@ else
   die "put your existing Zig $ZIG_VERSION on PATH before running this script"
 fi
 
-pkgs=("${PKGS_CORE[@]}" "${PKGS_DEV[@]}" "${PKGS_TOOLS[@]}" "${PKGS_GRAMMARS[@]}")
+pkgs=("${PKGS_CORE[@]}" "${PKGS_DEV[@]}" "${PKGS_TOOLS[@]}")
 nvidia=0
 if (( want_driver )); then
   # Mesa supplies the AMD/Intel ICDs and lavapipe fallback on Fedora. Preserve
@@ -137,14 +133,6 @@ else
   info 'all RPM packages already present'
 fi
 
-language_args=()
-if (( check_only )); then language_args+=(--check); fi
-# Keep this order: npm ci recreates node_modules, so the Fedora helper installs
-# its Lua server launcher afterwards.
-for installer in tools/lsp/install.sh tools/languages/install.sh tools/go/install.sh tools/fedora/install-language-support.sh; do
-  if ! "$SCRIPT_DIR/$installer" "${language_args[@]}"; then fail=1; fi
-done
-
 probe() {
   local label=$1 out
   shift
@@ -177,7 +165,7 @@ probe 'Vulkan loader' sh -c '/sbin/ldconfig -p | grep "libvulkan.so.1"'
 probe 'Vulkan ICD' vulkan_icds
 probe 'validation layer' test -r /usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json
 probe 'glslangValidator' glslangValidator --version
-for tool in clang clangd clang-format node npm black ruff shellcheck go gopls cargo rustfmt rust-analyzer ctags pdfinfo pdftoppm file; do
+for tool in clang make curl node npm ctags pdfinfo pdftoppm file; do
   probe "$tool" command -v "$tool"
 done
 

@@ -51,6 +51,9 @@ pub const InputEvent = union(enum) {
     lsp_status,
     lsp_restart,
     lsp_mode,
+    /// M-x "install language support": current file's language, or a
+    /// language picker when no typed file is open.
+    install_language_support,
     tags_mode,
     tags_generate,
     tags_reload,
@@ -316,6 +319,7 @@ pub const Harness = struct {
             .lsp_status,
             .lsp_restart,
             .lsp_mode,
+            .install_language_support,
             .tags_mode,
             .tags_generate,
             .tags_reload,

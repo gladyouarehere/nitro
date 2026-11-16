@@ -14,7 +14,8 @@ Vulkan loader and driver at runtime. The SDL3, Lua, tree-sitter, MD4C and font
 sources are vendored and pinned.
 
 ```sh
-# Arch, Fedora or Debian: installs toolchain deps and language tooling
+# Arch, Fedora or Debian: installs editor build prerequisites only;
+# language support installs on first open after one prompt
 ./install_arch_dependencies.sh     # or install_fedora_dependencies.sh, install_debian_dependencies.sh
 
 zig build                          # builds; native Linux also installs to /usr/local
@@ -85,7 +86,8 @@ a `ctags` index for definitions without an LSP, and a 3D codebase graph
 
 **Language intelligence.** Hand-rolled LSP client with diagnostics, hover,
 completion, definitions, references and document symbols, plus tree-sitter
-highlighting. Missing servers and grammars install themselves on first open.
+highlighting. The first file of a language offers to install its support;
+`M-x install language support` does the same on demand.
 
 **AI.** A crash-isolated Zig sidecar speaks JSON-lines over stdio to OpenAI,
 Anthropic, OpenRouter or a local llama.cpp server. Browser OAuth login, ghost-text
@@ -127,7 +129,9 @@ layer", with `src/framework/demo.zig` as the reference.
 
 Files are matched by extension. A language gets its language server, its
 tree-sitter grammar, or both. When a grammar is unavailable the file stays
-editable as plain text and every server feature still works.
+editable as plain text and every server feature still works. Nothing is
+downloaded at editor install time: opening the first file of a language offers
+**Yes / No / Never** to install only that language's support.
 
 | Language | Extensions | Language server | Highlighting |
 |---|---|---|---|

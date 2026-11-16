@@ -459,6 +459,10 @@ the reason it was left. Ordered roughly by how often a user would hit it.
 - [x] Straightforward notebook outputs: remove experiment/inspection controls and automatic
       namespace snapshots, add click-to-copy, and allow final-cell result expressions without
       unused-expression warnings while retaining real Python errors (2026-10-13).
+- [x] Lazy language support: setup installs no language tooling; the first file of a
+      language checks on a worker and prompts **Yes / No / Never** (Never persists),
+      and M-x `install language support` installs the current file's language or opens
+      the full language picker when no typed file is open (2026-11-16).
 
 ### Phase 7 — Programs on the same stack
 

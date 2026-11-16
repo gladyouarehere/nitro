@@ -15,6 +15,7 @@ test {
     _ = @import("editor/python_modules.zig");
     _ = @import("editor/go_tools.zig");
     _ = @import("editor/grammar_tools.zig");
+    _ = @import("editor/language_support.zig");
     _ = @import("lsp/root.zig");
     _ = @import("ai/root.zig");
     _ = @import("ai/client.zig");
