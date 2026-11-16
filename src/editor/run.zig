@@ -1,9 +1,9 @@
 //! editor/run — interactive view, latency overlay, and durable file sessions.
 //!
-//! Owns the real window loop: SDL platform -> headless harness -> per-frame
-//! arena layout -> quad batch -> Vulkan present, plus the honest latency
-//! overlay. File-backed sessions feed immutable rope snapshots to the
-//! persistence worker; the frame thread only queues snapshots and drains
+//! Owns the real window loop: generic window -> editor input adapter ->
+//! headless harness -> per-frame arena layout -> quad batch -> Vulkan present,
+//! plus the honest latency overlay. File-backed sessions feed immutable rope
+//! snapshots to the persistence worker; the frame thread only queues snapshots and drains
 //! acknowledgements. Motion is presentation-only: critically damped springs
 //! animate document scroll and caret geometry here without entering the
 //! deterministic editor core.

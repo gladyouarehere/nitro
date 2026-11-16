@@ -599,6 +599,30 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-16 — Stale-doc sweep (dependencies, D3D12 notes)
+
+- Phase: n/a — Goal: documentation accuracy
+- Did: corrected factual drift outside the framework docs. `DEPENDENCIES.md` no longer presents
+  Zig 0.16.0 linker failures as current (“Historical… resolved”), its pin policy now says SDL3,
+  Lua, tree-sitter, stb, MD4C and Vulkan-Headers are vendored (only platform/runtime packages are
+  system), the Phase 0 verification transcript is labeled historical, the toolchain paragraph names
+  all three Linux provisioners, and the Windows build lists all five built-in grammars. The D3D12
+  notes now mark the translate-c crash as observed on Zig 0.16.0 (re-test on 0.17 before
+  regenerating COM bindings), replace the stale “Windows terminal is Linux-PTY-only” item with the
+  shipped ConPTY adapter’s pending runtime verification, add C++ to the compiled grammars, and mark
+  the issue list reviewed. `AGENTS.md` adds `DEPENDENCIES.md` to its document table and names the
+  shared pacing module; `run.zig`’s header describes the generic window + input adapter.
+- Changed/deleted: `DEPENDENCIES.md`, `src/gpu/shaders/D3D12-NOTES.md`, `AGENTS.md`,
+  `src/editor/run.zig` (comments), `PROGRESS.md`.
+- Verified: an automated audit of every backticked source path in the project docs found only
+  package-relative vendor paths (not repo paths); `rg` sweep for old script names, Zig 0.16 as
+  current, `HANDOFF`, `DejaVuSans.ttf`, `--type "hello"` and `Platform.init` leaves only explicitly
+  historical text; `zig build -Dsystem-install=false` and
+  `zig build test -Dsystem-install=false --summary all` → 22/22 steps green.
+- Notes/deviations: user scratch `BUGS/` and `tasks.md` untouched; `PROGRESS.md` history keeps its
+  old references per the append-only rule. `DEPENDENCIES.md`’s Phase 0 host-package versions remain
+  as a dated record, not as build requirements.
+
 ## 2026-11-16 — Documentation audit after the program-layer split
 
 - Phase: n/a — Goal: fresh-agent discoverability

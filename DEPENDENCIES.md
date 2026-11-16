@@ -1,4 +1,4 @@
-# DEPENDENCIES — Phase 0 (measured on this machine, CachyOS x86_64)
+# DEPENDENCIES — host requirements (measured on CachyOS x86_64; Linux and Windows builds)
 
 ## Windows x64 — self-contained build
 
@@ -13,8 +13,9 @@ not required.
 
 SDL 3.4.14 headers, x64 import library, and redistributable `SDL3.dll` are
 vendored under `vendor/SDL3-windows-3.4.14/`; the install step places the DLL
-beside `nitro.exe` and `sidecar.exe`. Lua 5.4.9, stb, tree-sitter, and all four
-built-in grammars and MD4C 0.5.2 compile from the existing vendored sources. The signed DXIL
+beside `nitro.exe` and `sidecar.exe`. Lua 5.4.9, stb, tree-sitter, and all five
+built-in grammars (C, C++, Python, Scheme, Clojure) plus MD4C 0.5.2 compile
+from the existing vendored sources. The signed DXIL
 shader blobs are committed under `src/gpu/shaders/`, so DXC and Graphics Tools
 are not build requirements. D3D12, DXGI, Kernel32, User32, GDI32, and Winsock
 are operating-system components. In other words: PowerShell plus a normal
@@ -69,8 +70,9 @@ test steps do not update the system installation.
 ## Zig toolchain
 
 The supported toolchain is **Zig 0.17.0** (`zig version`), installed on this
-host at `~/langs/zig-x86_64-linux-0.17.0/zig`. The package manifest and both
-Linux provisioners require this version; the Windows bootstrap pins it too.
+host at `~/langs/zig-x86_64-linux-0.17.0/zig`. The package manifest and the
+Linux provisioners (Arch, Fedora, Debian) require this version; the Windows
+bootstrap pins it too.
 The official Linux x86_64 archive is
 `https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz`, with
 SHA-256 `1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026`
@@ -83,16 +85,14 @@ paths; custom prefixes and `DESTDIR` are checked in the installer. Configuration
 has no binary-deletion side effects, and `zig build test` retains local binaries.
 Use `-Doptimize=fast` for optimized builds.
 
-**Measured linker caveat (zig 0.16.0 + GCC 16 host):** linking any C library
-(`-lc -lSDL3 -lvulkan`, even hello-world) fails: Zig's self-hosted ELF linker
-dies on GCC 16's `crt1.o` `.sframe` section (`unhandled relocation type
-R_X86_64_PC64`), and `-flld` (zig's lld path) segfaults `build-exe` (exit 139);
-`zig cc -fuse-ld=gold/bfd` hits the same sframe error. **Working workaround,
-verified:** cross-target against zig's bundled glibc stubs —
-`zig build-exe hello.zig -lc -lSDL3 -lvulkan -target x86_64-linux-gnu.6.1 -L/usr/lib -isystem /usr/include`
-builds, links real `libSDL3.so.0` (DT_NEEDED verified via `readelf -d`), and
-runs (`SDL_GetNumVideoDrivers()` → 6). Phase 1 build.zig should use this
-target/linker recipe; revisit when zig or GCC updates fix the sframe relocation.
+**Historical linker caveat (Zig 0.16.0 + GCC 16 host; resolved):** linking any C library
+(`-lc -lSDL3 -lvulkan`, even hello-world) failed: Zig's self-hosted ELF linker
+died on GCC 16's `crt1.o` `.sframe` section (`unhandled relocation type
+R_X86_64_PC64`), and `-flld` (zig's lld path) segfaulted `build-exe` (exit 139);
+`zig cc -fuse-ld=gold/bfd` hit the same sframe error. The shipped build instead
+pins the default target's glibc version so Zig substitutes its bundled glibc
+(see the historical linker section below and PROGRESS.md 2026-09-04/2026-10-31); the current
+0.17.0 toolchain builds normally.
 
 ## SDL3
 
@@ -238,15 +238,15 @@ Some historical outline/shape comparison fixtures still require Arch's
 
 ## Pin policy
 
-Everything is pinned by hash per GOAL.md risk #10. In Phase 0, system
-packages are acceptable with recorded versions (this document is that
-record: sdl3 3.4.14, vulkan-icd-loader 1.4.357, tree-sitter 0.26.9, zig
-0.16.0); a rebuild of this machine or a contributor on a different distro
-re-resolves through the pinned-tarball fallbacks described per section. The
-`vendor/` already hosts the Vulkan-Headers tree and the tree-sitter runtime
-plus C/C++/Python/Scheme/Clojure grammars, all pinned by SHA-256 in
-`vendor/VENDOR.md`; `stb_truetype` is also vendored. There is no
-package-manager coupling for these compiled dependencies.
+Everything is pinned by hash per GOAL.md risk #10. System packages are limited
+to the platform/runtime set (Vulkan loader and ICDs, X11/Wayland libraries,
+Poppler, DBus, and the DejaVu face historical tests use); SDL3, Lua,
+tree-sitter, stb, MD4C, Vulkan-Headers and the bundled font are vendored and
+recorded with SHA-256 in `vendor/VENDOR.md`. The supported toolchain is Zig
+0.17.0. The Phase 0 host-package versions below (sdl3 3.4.14,
+vulkan-icd-loader 1.4.357, tree-sitter 0.26.9) remain only as that host’s
+historical record; a different machine re-resolves through the pinned-tarball
+fallbacks per section.
 
 ## Resolution commands
 
@@ -298,7 +298,7 @@ NVIDIA caveat: `nvidia-utils` ships the Vulkan ICD but **not** the kernel
 module; the matching module package (`nvidia-open-dkms`, `nvidia-dkms`, …) is
 kernel/distro dependent. The script warns when the module is not loaded.
 
-## Known issue: C linking on this host (Phase 1 gate)
+## Historical: C linking on this host (Phase 1 gate — resolved)
 
 Native `linkLibC` fails on this host: Zig 0.16.0's self-hosted ELF linker dies on GCC 16's
 `crt1.o` `.sframe` section (`R_X86_64_PC64` unhandled); `-flld` segfaults (transcript below).
@@ -321,7 +321,10 @@ loader resolves platform references at runtime. SDL3 and Lua 5.4 are vendored,
 the Vulkan loader and Wayland/X11 libraries are dlopened, and the resulting
 ReleaseFast binary has only glibc and libm in its `DT_NEEDED` list.
 
-## Verification transcript
+## Historical verification transcript (Zig 0.16.0, 2026-09-04)
+
+Kept as the evidence behind the linker notes above. The current 0.17.0
+toolchain builds and links normally.
 
 ```
 $ zig version

@@ -15,6 +15,7 @@ viewers, simulations and games use it instead of forking the editor loop. See **
 | `PROGRESS.md` | Living log: everything done/changed/deleted, newest first. Append-only.               |
 | `AGENTS.md`   | This file. Entry point + workflow rules.                                              |
 | `EXTENDING.md`| User-facing extension API: settings, commands, keys, events, languages.               |
+| `DEPENDENCIES.md` | Host packages, toolchain pin, linker notes, and per-platform build requirements.  |
 | `src/framework/root.zig` | Reusable program API (`Window`, `Renderer`, `Batcher`, `Font`, `App`). See §Program layer. |
 
 ## Rules for every agent session
@@ -630,6 +631,7 @@ Frame pacing (2026-09-08): skipping identical frames fixes idle, not motion.
 MAILBOX never blocks the presenter, so anything animating — a moving caret, a
 blink, an insert expanding — rendered as fast as the GPU allowed: ~2200 fps
 while typing, 18 frames for every one a 120Hz display can show. `paceFrame`
+(`src/framework/pacing.zig`, shared by the editor and `App`)
 advances a running target by one refresh period and returns the wait that gets
 there. It has to come off that target and not off the frame just finished: a
 frame's duration already CONTAINS the previous wait, so pacing against it
