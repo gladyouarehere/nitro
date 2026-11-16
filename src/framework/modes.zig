@@ -4,9 +4,9 @@
 //! their own frame loop. The host runs each one on a fiber and parks it at
 //! the end of every frame, so an inactive mode keeps all of its state while
 //! the active mode owns the window, input, and GPU submission. The top-right
-//! Programs menu is drawn by the active mode (it owns the batcher/font) and
-//! its clicks, hover and Shift+Alt shortcuts are handled before the mode sees
-//! them.
+//! menu bar (Programs / Running) is drawn by the active mode (it owns the
+//! batcher/font) and its clicks, hover and Shift+Alt shortcuts are handled
+//! before the mode sees them.
 //!
 //! Linux-only: the scheduler is POSIX ucontext. Elsewhere `available` is
 //! false and every entry point is a no-op, so callers stay platform-neutral.
@@ -34,6 +34,7 @@ pub const Mode = struct {
     cwd: []u8,
     /// Binary/project the mode was spawned from (RE), if any.
     open: ?[]u8 = null,
+    /// Folder shown in the Running menu to tell instances apart.
     label: []u8,
     fiber: ?*fiber.Fiber = null,
     outlines: []const outline.Curve = &.{},
@@ -60,10 +61,13 @@ pub const Runners = struct {
 
 pub const Handled = enum { ignored, hover_changed, consumed };
 
-const Hit = union(enum) { button, row: usize };
+const Menu = enum { none, programs, running };
+const Hit = union(enum) { top: Menu, row: usize };
 
 const max_tabs = 16;
 const menu_margin: f32 = 10;
+/// Programs lists every program (open or not); Running lists the live tabs.
+const program_rows = 2;
 
 const tab_active: [4]u8 = .{ 0x2b, 0x33, 0x40, 255 };
 const tab_idle: [4]u8 = .{ 0x1b, 0x20, 0x28, 235 };
@@ -71,6 +75,7 @@ const tab_hover: [4]u8 = .{ 0x24, 0x2b, 0x36, 245 };
 const tab_text: [4]u8 = .{ 0xe8, 0xe8, 0xec, 255 };
 const tab_muted: [4]u8 = .{ 0x8a, 0x93, 0xa3, 255 };
 const tab_accent: [4]u8 = .{ 0x7a, 0xb8, 0xf0, 255 };
+const tab_border: [4]u8 = .{ 0x3c, 0x46, 0x58, 255 };
 
 const Host = struct {
     allocator: std.mem.Allocator,
@@ -83,12 +88,13 @@ const Host = struct {
     surface: ?Surface = null,
     active_outlines: ?[]const outline.Curve = null,
     cwd: ?[]u8 = null,
-    menu_button: ui_batcher.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
-    menu_rows: [max_tabs]ui_batcher.Rect = undefined,
-    menu_open: bool = false,
+    programs_button: ui_batcher.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    running_button: ui_batcher.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    menu_rows: [max_tabs + program_rows]ui_batcher.Rect = undefined,
+    menu: Menu = .none,
+    hover_menu: Menu = .none,
     tab_count: usize = 0,
     hover_row: ?usize = null,
-    hover_button: bool = false,
     activation_clock: u64 = 0,
     /// Bumped whenever the tab set or the active tab changes; the editor
     /// mixes it into its build fingerprint so a switch cannot leave a stale
@@ -116,10 +122,7 @@ const Host = struct {
         const open = if (open_path) |path| try self.allocator.dupe(u8, path) else null;
         errdefer if (open) |path| self.allocator.free(path);
         const base = if (open) |path| std.fs.path.basename(path) else std.fs.path.basename(cwd);
-        const label = try std.fmt.allocPrint(self.allocator, "{s}  {s}", .{
-            if (kind == .editor) "Editor" else "Reverse",
-            if (base.len == 0) cwd else base,
-        });
+        const label = try self.allocator.dupe(u8, if (base.len == 0) cwd else base);
         errdefer self.allocator.free(label);
         const mode = try self.allocator.create(Mode);
         errdefer self.allocator.destroy(mode);
@@ -150,8 +153,16 @@ const Host = struct {
         return found;
     }
 
+    /// A program row or its shortcut. The program already in front gets a new
+    /// instance; any other program is brought forward, spawning it when none
+    /// is open.
     fn activateProgram(self: *Host, kind: Kind) void {
-        self.menu_open = false;
+        self.menu = .none;
+        self.hover_row = null;
+        if (self.active < self.modes.items.len and self.modes.items[self.active].kind == kind) {
+            _ = self.spawn(kind, null);
+            return;
+        }
         if (self.lastOfKind(kind)) |index| {
             self.activateIndex(index);
             return;
@@ -209,12 +220,29 @@ const Host = struct {
     }
 
     fn hitAt(self: *const Host, x: f32, y: f32) ?Hit {
-        if (insideRect(self.menu_button, x, y)) return .button;
-        if (!self.menu_open) return null;
-        for (self.menu_rows[0..self.tab_count], 0..) |rect, index| {
+        if (insideRect(self.programs_button, x, y)) return .{ .top = .programs };
+        if (insideRect(self.running_button, x, y)) return .{ .top = .running };
+        const count = switch (self.menu) {
+            .none => 0,
+            .programs => program_rows,
+            .running => self.tab_count,
+        };
+        for (self.menu_rows[0..count], 0..) |rect, index| {
             if (insideRect(rect, x, y)) return .{ .row = index };
         }
         return null;
+    }
+
+    fn clickMenuRow(self: *Host, index: usize) void {
+        switch (self.menu) {
+            .programs => self.activateProgram(if (index == 0) .editor else .reverse),
+            .running => {
+                self.menu = .none;
+                self.hover_row = null;
+                if (index < self.modes.items.len) self.activateIndex(index);
+            },
+            .none => {},
+        }
     }
 };
 
@@ -398,9 +426,40 @@ fn keybind(kind: Kind) []const u8 {
     return if (kind == .editor) "Shift+Alt+E" else "Shift+Alt+R";
 }
 
-/// The top-right Programs menu. One button names the menu; opening it lists
-/// every live program, and the row its Shift+Alt shortcut returns to shows the
-/// shortcut on the row's right edge.
+fn kindTitle(kind: Kind) []const u8 {
+    return if (kind == .editor) "Editor" else "Reverse";
+}
+
+fn menuRow(panel: ui_batcher.Rect, row_h: f32, index: usize) ui_batcher.Rect {
+    return .{
+        .x = panel.x + 4,
+        .y = panel.y + 4 + row_h * @as(f32, @floatFromInt(index)),
+        .w = panel.w - 8,
+        .h = row_h,
+    };
+}
+
+/// A menu-bar button: its border and chevron say a menu opens here.
+fn drawMenuButton(
+    arena: std.mem.Allocator,
+    batcher: *ui_batcher.Batcher,
+    font: *outline.Font,
+    rect: ui_batcher.Rect,
+    label: []const u8,
+    open: bool,
+    hovered: bool,
+) void {
+    batcher.quad(rect, if (open) tab_active else if (hovered) tab_hover else tab_idle);
+    batcher.quad(.{ .x = rect.x, .y = rect.y, .w = rect.w, .h = 1 }, tab_border);
+    batcher.quad(.{ .x = rect.x, .y = rect.y + rect.h - 1, .w = rect.w, .h = 1 }, tab_border);
+    batcher.quad(.{ .x = rect.x, .y = rect.y, .w = 1, .h = rect.h }, tab_border);
+    batcher.quad(.{ .x = rect.x + rect.w - 1, .y = rect.y, .w = 1, .h = rect.h }, tab_border);
+    drawLabel(arena, batcher, font, label, rect.x + 10, rect.y + rect.h * 0.68, tab_text);
+}
+
+/// The top-right menu bar. "Programs" always lists both programs and their
+/// shortcuts; "Running" lists every live tab. Each button opens its own
+/// dropdown, and clicking the open button closes it.
 pub fn draw(
     arena: std.mem.Allocator,
     batcher: *ui_batcher.Batcher,
@@ -416,53 +475,96 @@ pub fn draw(
         _ = height;
         font.setPixelHeight(@floatFromInt(font_px));
         const row_h = @max(@as(f32, 24), @as(f32, @floatFromInt(font_px)) * 1.9);
-        const button_w = textWidth(arena, font, "Programs") + 26;
-        const button: ui_batcher.Rect = .{
-            .x = width - button_w - menu_margin,
+        const button_gap: f32 = 6;
+        const programs_label = "Programs ▾";
+        const running_label = "Running ▾";
+        const programs_w = textWidth(arena, font, programs_label) + 20;
+        const running_w = textWidth(arena, font, running_label) + 20;
+        const running_button: ui_batcher.Rect = .{
+            .x = width - running_w - menu_margin,
             .y = menu_margin,
-            .w = button_w,
+            .w = running_w,
             .h = row_h,
         };
-        host.menu_button = button;
-        const button_hot = host.menu_open or host.hover_button;
-        batcher.quad(button, if (button_hot) tab_hover else tab_idle);
-        drawLabel(arena, batcher, font, "Programs", button.x + 13, button.y + row_h * 0.68, if (button_hot) tab_text else tab_muted);
-        if (!host.menu_open) return;
-
-        var panel_w: f32 = 200;
-        for (host.modes.items[0..host.tab_count]) |mode| {
-            const row_w = textWidth(arena, font, mode.label) + textWidth(arena, font, keybind(mode.kind)) + 46;
-            panel_w = @max(panel_w, row_w);
+        const programs_button: ui_batcher.Rect = .{
+            .x = running_button.x - button_gap - programs_w,
+            .y = menu_margin,
+            .w = programs_w,
+            .h = row_h,
+        };
+        host.programs_button = programs_button;
+        host.running_button = running_button;
+        drawMenuButton(arena, batcher, font, programs_button, programs_label, host.menu == .programs, host.hover_menu == .programs);
+        drawMenuButton(arena, batcher, font, running_button, running_label, host.menu == .running, host.hover_menu == .running);
+        const panel_y = menu_margin + row_h + 4;
+        const active_kind: ?Kind = if (host.active < host.modes.items.len) host.modes.items[host.active].kind else null;
+        switch (host.menu) {
+            .none => return,
+            .programs => {
+                var panel_w: f32 = 190;
+                for ([_]Kind{ .editor, .reverse }) |kind| {
+                    panel_w = @max(panel_w, textWidth(arena, font, kindTitle(kind)) + textWidth(arena, font, keybind(kind)) + 46);
+                }
+                panel_w = @min(panel_w, @max(@as(f32, 160), width - 2 * menu_margin));
+                const panel: ui_batcher.Rect = .{
+                    .x = width - panel_w - menu_margin,
+                    .y = panel_y,
+                    .w = panel_w,
+                    .h = row_h * program_rows + 8,
+                };
+                batcher.quad(panel, tab_idle);
+                batcher.pushScissor(panel);
+                for ([_]Kind{ .editor, .reverse }, 0..) |kind, index| {
+                    const rect = menuRow(panel, row_h, index);
+                    host.menu_rows[index] = rect;
+                    const active = active_kind == kind;
+                    if (active) {
+                        batcher.quad(rect, tab_active);
+                        batcher.quad(.{ .x = rect.x, .y = rect.y, .w = 3, .h = rect.h }, tab_accent);
+                    } else if (host.hover_row == index) {
+                        batcher.quad(rect, tab_hover);
+                    }
+                    const baseline = rect.y + row_h * 0.68;
+                    drawLabel(arena, batcher, font, kindTitle(kind), rect.x + 10, baseline, if (active) tab_text else tab_muted);
+                    const shortcut = keybind(kind);
+                    const shortcut_w = textWidth(arena, font, shortcut);
+                    drawLabel(arena, batcher, font, shortcut, rect.x + rect.w - 10 - shortcut_w, baseline, tab_muted);
+                }
+                batcher.popScissor();
+            },
+            .running => {
+                var panel_w: f32 = 190;
+                for (host.modes.items[0..host.tab_count]) |mode| {
+                    var buf: [192]u8 = undefined;
+                    const text = std.fmt.bufPrint(&buf, "{s}  {s}", .{ kindTitle(mode.kind), mode.label }) catch mode.label;
+                    panel_w = @max(panel_w, textWidth(arena, font, text) + 30);
+                }
+                panel_w = @min(panel_w, @max(@as(f32, 160), width - 2 * menu_margin));
+                const panel: ui_batcher.Rect = .{
+                    .x = width - panel_w - menu_margin,
+                    .y = panel_y,
+                    .w = panel_w,
+                    .h = row_h * @as(f32, @floatFromInt(host.tab_count)) + 8,
+                };
+                batcher.quad(panel, tab_idle);
+                batcher.pushScissor(panel);
+                for (host.modes.items[0..host.tab_count], 0..) |mode, index| {
+                    const rect = menuRow(panel, row_h, index);
+                    host.menu_rows[index] = rect;
+                    const active = index == host.active;
+                    if (active) {
+                        batcher.quad(rect, tab_active);
+                        batcher.quad(.{ .x = rect.x, .y = rect.y, .w = 3, .h = rect.h }, tab_accent);
+                    } else if (host.hover_row == index) {
+                        batcher.quad(rect, tab_hover);
+                    }
+                    var buf: [192]u8 = undefined;
+                    const text = std.fmt.bufPrint(&buf, "{s}  {s}", .{ kindTitle(mode.kind), mode.label }) catch mode.label;
+                    drawLabel(arena, batcher, font, text, rect.x + 10, rect.y + row_h * 0.68, if (active) tab_text else tab_muted);
+                }
+                batcher.popScissor();
+            },
         }
-        panel_w = @min(panel_w, @max(@as(f32, 200), width - 2 * menu_margin));
-        const panel_x = width - panel_w - menu_margin;
-        const panel_y = button.y + row_h + 4;
-        const panel_h = row_h * @as(f32, @floatFromInt(host.tab_count)) + 8;
-        batcher.quad(.{ .x = panel_x, .y = panel_y, .w = panel_w, .h = panel_h }, tab_idle);
-        batcher.pushScissor(.{ .x = panel_x, .y = panel_y, .w = panel_w, .h = panel_h });
-        for (host.modes.items[0..host.tab_count], 0..) |mode, index| {
-            const rect: ui_batcher.Rect = .{
-                .x = panel_x + 4,
-                .y = panel_y + 4 + row_h * @as(f32, @floatFromInt(index)),
-                .w = panel_w - 8,
-                .h = row_h,
-            };
-            host.menu_rows[index] = rect;
-            const active = index == host.active;
-            if (active) {
-                batcher.quad(rect, tab_active);
-                batcher.quad(.{ .x = rect.x, .y = rect.y, .w = 3, .h = rect.h }, tab_accent);
-            } else if (host.hover_row == index) {
-                batcher.quad(rect, tab_hover);
-            }
-            drawLabel(arena, batcher, font, mode.label, rect.x + 10, rect.y + row_h * 0.68, if (active) tab_text else tab_muted);
-            if (host.lastOfKind(mode.kind) == index) {
-                const shortcut = keybind(mode.kind);
-                const shortcut_w = textWidth(arena, font, shortcut);
-                drawLabel(arena, batcher, font, shortcut, rect.x + rect.w - 10 - shortcut_w, rect.y + row_h * 0.68, tab_muted);
-            }
-        }
-        batcher.popScissor();
     }
 }
 
@@ -470,9 +572,9 @@ fn insideRect(rect: ui_batcher.Rect, x: f32, y: f32) bool {
     return x >= rect.x and x <= rect.x + rect.w and y >= rect.y and y <= rect.y + rect.h;
 }
 
-/// Window events before the mode sees them: the Programs menu owns its button,
-/// its open rows, and the two program shortcuts. `scale` converts logical
-/// pointer coordinates to the drawable pixels the menu is laid out in.
+/// Window events before the mode sees them: the menu bar owns its two
+/// buttons, their open rows, and the program shortcuts. `scale` converts
+/// logical pointer coordinates to the drawable pixels the menu is laid out in.
 pub fn handleEvent(event: InputEvent, scale: f32) Handled {
     if (comptime available) {
         const host = host_instance orelse return .ignored;
@@ -487,38 +589,42 @@ pub fn handleEvent(event: InputEvent, scale: f32) Handled {
             },
             .mouse_motion => |mouse| {
                 const hit = host.hitAt(mouse.x * scale, mouse.y * scale);
+                const top: Menu = if (hit) |value| switch (value) {
+                    .top => |menu| menu,
+                    .row => .none,
+                } else .none;
                 const row: ?usize = if (hit) |value| switch (value) {
-                    .button => null,
                     .row => |index| index,
+                    .top => null,
                 } else null;
-                const button = hit != null and std.meta.activeTag(hit.?) == .button;
-                if (row == host.hover_row and button == host.hover_button) return .ignored;
+                if (top == host.hover_menu and row == host.hover_row) return .ignored;
+                host.hover_menu = top;
                 host.hover_row = row;
-                host.hover_button = button;
                 return .hover_changed;
             },
             .mouse_button_down => |mouse| {
                 if (mouse.button != 1) return .ignored;
                 if (host.hitAt(mouse.x * scale, mouse.y * scale)) |hit| {
                     switch (hit) {
-                        .button => host.menu_open = !host.menu_open,
-                        .row => |index| {
-                            host.menu_open = false;
-                            host.activateIndex(index);
+                        .top => |menu| {
+                            host.menu = if (host.menu == menu) .none else menu;
+                            host.hover_row = null;
                         },
+                        .row => |index| host.clickMenuRow(index),
                     }
                     return .consumed;
                 }
-                if (host.menu_open) {
+                if (host.menu != .none) {
                     // Clicking outside an open menu dismisses it without
                     // acting on whatever the mode has underneath.
-                    host.menu_open = false;
+                    host.menu = .none;
+                    host.hover_row = null;
                     return .consumed;
                 }
             },
             .mouse_button_up => |mouse| {
                 if (mouse.button != 1) return .ignored;
-                if (host.menu_open or host.hitAt(mouse.x * scale, mouse.y * scale) != null)
+                if (host.menu != .none or host.hitAt(mouse.x * scale, mouse.y * scale) != null)
                     return .consumed;
             },
             else => {},

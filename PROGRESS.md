@@ -1,16 +1,18 @@
 # PROGRESS — nitro work log
 
 ## Current Status
-- **Programs menu replaces the mode tab column (2026-11-16).** The window's top
-  right now has a compact **Programs** button; opening it lists every live
-  program with its folder, marks the active row, and right-aligns the shortcut
-  that returns to it: `Shift+Alt+E` for the most recently used editor tab and
-  `Shift+Alt+R` for the reverse-engineering one, spawning that program when it
-  is not open. The old right-edge column and its `+ editor` / `+ reverse` rows
-  are gone; `M-x editor-mode` / `reverse-mode` still spawn extra tabs.
-  `zig build test --summary all` is green (25/25 steps, 831 editor + 34 sidecar
-  passed, 2 skips); a real capture shows the open menu, and a scripted `S-A-r`
-  run spawned the RE program and returned to the editor.
+- **Menu bar lists all programs and running instances (2026-11-17).** The
+  window's top right has two bordered, chevroned menus. **Programs** always
+  lists Editor and Reverse with their shortcuts (`Shift+Alt+E` /
+  `Shift+Alt+R`): clicking a row, or pressing its shortcut, switches to the
+  most recently used tab of that kind, spawns it when it is not open, and
+  spawns another instance when that program is already in front. **Running**
+  lists every live tab by program and folder, and clicking one activates it.
+  The old tab column and `+ editor` / `+ reverse` rows are gone; `M-x
+  editor-mode` / `reverse-mode` still spawn extra tabs. `zig build test
+  --summary all` is green (25/25 steps, 831 editor + 34 sidecar passed,
+  2 skips); real captures show both menus, scripted clicks spawned a second
+  editor and switched to a new RE tab.
 - **Live mode tabs: editor + reverse engineering in one window (2026-11-16).**
   A right-edge tab column holds whole programs, not views: `M-x editor-mode` /
   `reverse-mode` (or the column's `+ editor` / `+ reverse` rows) spawn a new tab
@@ -713,6 +715,32 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-17 — Program menu lists both programs; Running lists instances
+- Phase: 7 — Goal: Programs on the same stack (RE surface)
+- Did: split the single Programs dropdown into a two-button menu bar
+  (Programs, Running): bordered buttons with a `▾` chevron. Programs always
+  lists Editor and Reverse with their shortcuts, even when a program is not
+  open; activating the program already in front spawns another instance, while
+  the other program is brought forward (spawned when absent). Running lists
+  every live tab by program and folder and activates the clicked one. Mode
+  labels now store only the folder; program rows are bare program names.
+  Ad-hoc smoke routing now uses pid-scoped Lua dispatch
+  (`hl.dsp.window.move({ workspace = "10", follow = false, window = "pid:..." })`)
+  with no compositor-global rule at all; `regress.sh` keeps the pinned-size
+  rule with its preflight and signal-safe cleanup.
+- Changed/deleted: src/framework/modes.zig, tools/visual/with-routing.sh,
+  AGENTS.md, PROGRESS.md.
+- Verified: `zig build test --summary all` — 25/25 steps, 831 editor + 34
+  sidecar passed, 2 skips; 2766x1752 captures show Programs (Editor/Reverse
+  with shortcuts) and Running (Editor  menu-fixture); scripted Programs→Editor
+  clicks ran two editor tabs, Programs→Reverse ran `nitro re: mode=menu ...
+  frames=260`; with the user's nitro window open, only the smoke window moved
+  to workspace 10 and the user's window stayed put.
+- Notes/deviations: row text and shortcuts are font-relative; Running appends
+  the folder only to tell instances apart. `hl.dsp.window.resize` only affects
+  layout targets, so the pid-routing wrapper cannot pin a tiled window's size;
+  size-pinned goldens keep the rule-based pin.
 
 ## 2026-11-16 — Smoke routing always cleans up after itself
 - Phase: prototype — tooling
