@@ -4154,6 +4154,15 @@ test "mouse row geometry agrees with picker, menu and sidebar layouts" {
     try testing.expectEqual(@as(usize, 0), clampRowScroll(9, 3, 20));
     try testing.expectEqual(@as(usize, 5), clampRowScroll(9, 25, 20));
     try testing.expectEqual(@as(usize, 0), clampRowScroll(0, 0, 20));
+
+    // Sweep every pointer position over and around the panels: each hit test
+    // must answer null or a real row, never convert a negative offset.
+    var py: f32 = -120;
+    while (py <= 520) : (py += 0.5) {
+        if (pickerRowForY(100, 20, py, 5, 2)) |row| try testing.expect(row >= 2 and row < 7);
+        if (menuRowForY(20, 100, 400, 0, 3, py)) |row| try testing.expect(row <= 3);
+        if (sidebarRowForY(64, 20, 300, 3, 20, py)) |row| try testing.expect(row >= 3 and row < 23);
+    }
 }
 
 test "menu and file picker remain usable with keyboard and mouse state" {
@@ -4639,6 +4648,15 @@ test "decompiler selection links assembly and renames apply from the C pane" {
     const opened = session.context_menu.?;
     try testing.expectEqual(@as(?usize, null), session.contextRowAt(opened.x + 5, opened.y + 1));
     try testing.expectEqual(@as(?usize, 0), session.contextRowAt(opened.x + 5, opened.y + 5));
+    // Same sweep at the Session level: the menu's whole rect (padding, rows,
+    // border) must answer null or a row that exists.
+    var sy: f32 = opened.y - 10;
+    while (sy <= opened.y + opened.h + 10) : (sy += 0.5) {
+        var sx: f32 = opened.x - 10;
+        while (sx <= opened.x + opened.w + 10) : (sx += 7.5) {
+            if (session.contextRowAt(sx, sy)) |row| try testing.expect(row < session.context_menu.?.count);
+        }
+    }
     session.runContextAction(0, null);
     try testing.expect(session.renaming != null);
     try testing.expectEqual(RenameKind.variable, session.renaming.?.kind);

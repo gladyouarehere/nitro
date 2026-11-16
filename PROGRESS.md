@@ -674,6 +674,18 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-16 — Hit-test sweeps cover the whole pointer domain
+- Phase: prototype — no roadmap checkbox
+- Did: swept every pointer→row hit test across its panel's full rectangle (padding, rows,
+  borders, and outside), asserting null or an existing row. This is the whole input domain of
+  the geometry, so a negative-offset conversion now fails a test instead of aborting the editor.
+- Changed/deleted: src/reverse/ui.zig (pure-helper sweep in "mouse row geometry agrees…";
+  Session context-menu sweep in the decompiler rename test).
+- Verified: `zig build test --summary all` → 825 passed, 2 skipped.
+- Notes/deviations: `editor/tree_context.zig` already had the same `y < rect.y + 4` guard, which
+  is why the Explorer menu never had this abort; the reverse menu was the only hit test without
+  it. Other pointer conversions are text columns and already guard `px < text_x`.
+
 ## 2026-11-16 — RE context menu hit test no longer aborts on its top padding
 - Phase: prototype — no roadmap checkbox
 - Did: fixed a process abort on right-click in the decompiler/assembly panes. The menu opens at
