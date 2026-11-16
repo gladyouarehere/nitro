@@ -156,6 +156,7 @@ nitro --no-ui-state                             # ignore saved UI choices and di
 ./zig-out/bin/nitro . --no-session                    # start fresh; neither read nor update directory session metadata
 tools/visual/regress.sh [--update] [--one SCENE]        # golden-frame visual regression: 8 deterministic scenes on a generated /tmp fixture,
                                                         #   crops live regions (perf strip, clock) and hashes the band vs tools/visual/golden/*.png
+tools/visual/with-routing.sh W H -- COMMAND              # one smoke window in agent-only compositor space; always drops the global rule
 ./zig-out/bin/nitro run --frames 900 --zoom 2.75 --type "…"  # fractional analytic-outline zoom smoke
 ./zig-out/bin/nitro run --frames 900 --hdr auto --type "…"   # scRGB HDR swapchain when the surface offers one (silently SDR otherwise)
 ./zig-out/bin/nitro run --frames 900 --hdr on --sdr-white 400 --type "…"  # HDR required (errors instead of presenting SDR); SDR white at 400 nits
@@ -804,6 +805,17 @@ current view. Host specifics (Hyprland 0.56.2, Lua config):
 — a rule requesting `"0 silent"` parses cleanly but the client is silently placed on workspace 1
 and no workspace 0 is ever created (the first attempt hit exactly that), hence 10. The rule
 matches the window class `nitro`; renaming the binary changes the class and would bypass it.
+
+Cleanup is part of the run (2026-11-16 incident): a lingering routing rule put a user-launched
+nitro on workspace 10/`0` unfocusable, where it could not be closed. Never hand-roll the
+`hl.window_rule` eval in an ad-hoc smoke — use
+`tools/visual/with-routing.sh W H -- command...`, which refuses to install the global rule while
+any nitro window is open, always runs `hyprctl reload` on normal exit, failure, and
+`INT`/`TERM`/`HUP`, and reports any nitro window still parked on workspace 10 afterwards.
+`tools/visual/regress.sh` applies the same preflight and cleanup. After any manual batch, verify
+with `hyprctl clients -j` that no class-`nitro` window sits on workspace 10; a window routed
+while the rule was live stays unfocusable even after the rule is dropped, so close it with
+`hyprctl dispatch closewindow class:^nitro$` (only the smoke window, never the user's editor).
 
 Device-loss fault injection for the editor binary (risk #5): `NITRO_FAULT_DEVICE_LOST=<frame>` fires
 a real VK_ERROR_DEVICE_LOST on that frame; `NITRO_FAULT_DEVICE_LOST_SITE=fence|acquire|submit|present`

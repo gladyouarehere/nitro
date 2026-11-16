@@ -714,6 +714,27 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-16 — Smoke routing always cleans up after itself
+- Phase: prototype — tooling
+- Did: added `tools/visual/with-routing.sh`, the supported way for an agent
+  smoke to install the compositor-global nitro routing rule: it refuses while
+  any nitro window is open, reloads the compositor on exit, failure, and
+  INT/TERM/HUP, and reports any nitro window still parked on workspace 10.
+  `tools/visual/regress.sh` gained the same preflight and signal-safe cleanup.
+  AGENTS.md records the 2026-11-16 incident (a routing rule left a
+  user-launched window on the bar's `0` slot, unfocusable) and the required
+  post-batch check, and lists the wrapper under Commands.
+- Changed/deleted: tools/visual/with-routing.sh (new), tools/visual/regress.sh,
+  AGENTS.md, PROGRESS.md.
+- Verified: `bash -n` both scripts; with a live nitro window the wrapper and
+  the regression preflight refuse with exit 3; a wrapped 240-frame RE run was
+  routed to workspace 10 unfocused at 640x480, and after the wrapper exited
+  `hyprctl clients` had no nitro window left on workspace 10; a fresh window
+  then mapped focused and exited normally.
+- Notes/deviations: the rule is compositor-global only while the wrapped
+  command runs, so a user launch during a batch can still be caught; the
+  wrapper reports it and the post-batch check closes only that smoke window.
+
 ## 2026-11-16 — Programs menu with Shift+Alt program shortcuts
 - Phase: 7 — Goal: Programs on the same stack (RE surface)
 - Did: replaced the right-edge tab column and its `+ editor` / `+ reverse`
