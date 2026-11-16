@@ -1893,6 +1893,26 @@
 
 ## Log
 
+## 2026-11-16 — C/assembly linkage follows the selection
+- Phase: 7 — Goal: Programs on the same stack (RE surface)
+- Did: Removed the hover-driven cross-highlight entirely. `decomp_hover_line`
+  and the pointer recomputation are gone; `linked_asm_addresses` is rebuilt
+  only when the C selection changes (C click, assembly click, history restore,
+  decompilation arrival). Clicking a C line tints every assembly instruction at
+  its annotations, and clicking an assembly instruction now moves the C cursor
+  to its decompiled line and marks every instruction of that C line. Without
+  decompiled C the list stays empty, so assembly clicks keep ordinary text
+  selection.
+- Changed/deleted: `src/reverse/ui.zig`, `REVERSE_ENGINEERING.md`,
+  `PROGRESS.md`.
+- Verified: `zig build test --summary all` — 23/23 steps, 821/823 tests passed
+  (2 skipped, 0 failed); the decompiler fixture test asserts hover links
+  nothing, selection links both directions, and no-decompilation clears it.
+  The commit itself was rebuilt and tested in a detached worktree
+  (854/856 tests, 2 skipped).
+- Notes/deviations: Right-click selection lives in uncommitted context-menu
+  work; its refresh call stays in the worktree and will land with that feature.
+
 ## 2026-11-16 — RE pane focus owns keyboard input
 - Phase: 7 — Goal: Programs on the same stack (RE surface)
 - Did: Replaced the implicit "typing always filters the sidebar" rule with a
