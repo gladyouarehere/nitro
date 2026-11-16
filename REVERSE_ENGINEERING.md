@@ -50,7 +50,8 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   search covers every library export even when its library folder is collapsed.
 - Application function symbols are listed in address order. Addresses are hidden to keep
   names legible; resting the pointer on a row for 350 ms reveals its address right-aligned,
-  clipped so it never covers the name.
+  clipped so it never covers the name. Opening the function already shown (click, Enter or
+  the agent's `goto`) leaves its assembly and C panes untouched instead of refetching them.
 - The **Linked libraries (N)** group starts expanded as the final section of the scroll
   list — header followed by its libraries. Each library is itself a collapsible folder
   (`▸`/`▾`) and stays collapsed, so the default view adds only one row per library; its

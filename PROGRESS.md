@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE symbol re-click is a no-op (2026-11-16).** Selecting the function that is already
+  open no longer clears and refetches identical assembly/decompilation panes, so the surface
+  stops flickering; a failed decompile still retries, and jump history gains no duplicate.
+  `zig build test --summary all` is green (23/23 steps, 810 pass, 2 skips).
 - **Lazy language support (2026-11-16).** Setup installs no language tooling.
   The first file of a language runs a worker check and asks **Yes / No / Never**
   (Never is persisted); M-x `install language support` installs the current
@@ -628,6 +632,22 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — RE symbol re-click keeps its panes
+- Phase: prototype — no roadmap checkbox
+- Did: `Session.jumpTo` now returns immediately when the requested target is the function
+  already selected and its decompilation is loaded or in flight. Clicking that symbol in the
+  sidebar, pressing Enter on it, accepting it from a picker, or `goto`ting it leaves assembly
+  and C bytes untouched (no teardown/flicker) and records no duplicate jump. A failed
+  decompile (`decomp_error`) still retries.
+- Changed/deleted: `src/reverse/ui.zig` (`jumpTo` guard; new test
+  `re-clicking the open symbol keeps its panes`), `REVERSE_ENGINEERING.md` (one line).
+- Verified: `zig build test --summary all` → 23/23 steps, 810 pass, 2 skips; the new test
+  fails if the guard is removed (it observes cleared `decompilation`, bumped disasm/decomp
+  tokens). Earlier full run with the guard but a malformed test JSON reported only that
+  test failing; fixed the escape and re-ran green.
+- Notes/deviations: the guard keys on `selection_address` + `selection_library`, so the same
+  address under a different library still reloads.
 
 ## 2026-11-16 — RE symbol/assembly readability
 - Phase: prototype — no roadmap checkbox

@@ -742,6 +742,12 @@ const Session = struct {
 
     fn jumpTo(self: *Session, target: model.Target, record: bool) void {
         if (self.project == null) return;
+        // Re-picking the function already on screen must not tear it down and
+        // refetch identical panes; only a failed decompile is worth retrying.
+        if (self.selection_address == target.address and
+            self.selection_library == target.library_index and
+            (self.decompiling or self.project.?.decompilation != null))
+            return;
         // Never leave the previous function's instructions or C under a new
         // header while the worker fetches the requested range.
         self.project.?.clearAssembly();
@@ -3548,4 +3554,46 @@ test "sidebar tabs and the live filter drive symbols and strings" {
     try testing.expectEqual(@as(?SidebarTab, .symbols), sidebarTabAt(16, first.x + 2, first.y + 2));
     try testing.expectEqual(@as(?SidebarTab, .strings), sidebarTabAt(16, second.x + 2, second.y + 2));
     try testing.expect(sidebarTabAt(16, 2, 2) == null);
+}
+
+test "re-clicking the open symbol keeps its panes" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const fixture = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(fixture);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const config = try std.fmt.allocPrint(allocator, "{s}/re", .{dir_buffer[0..len]});
+    defer allocator.free(config);
+    const socket_path = try std.fmt.allocPrint(allocator, "{s}/control.sock", .{dir_buffer[0..len]});
+    defer allocator.free(socket_path);
+    support.setEnv("NITRO_RE_CONFIG", config);
+    defer support.unsetEnv("NITRO_RE_CONFIG");
+
+    var session = try Session.init(allocator, io, .{ .control_path = socket_path });
+    defer session.deinit();
+    try session.openBinary(fixture);
+    try waitSessionAnalysis(&session);
+    try waitSessionAssembly(&session);
+
+    // Startup selects `main`; settle it as a fully loaded function.
+    const main = session.project.?.findSymbol("main").?;
+    try testing.expectEqual(main.address, session.selection_address);
+    var decompilation = try model.parseDecompilation(allocator, "{\"code\":\"int main() {}\",\"annotations\":[]}");
+    session.project.?.setDecompilation(main.address, decompilation);
+    decompilation = .{};
+    session.decompiling = false;
+    const row = session.findRowFor(main).?;
+    const disasm_token = session.disasm_token;
+    const decomp_token = session.decomp_token;
+
+    session.activateRow(row);
+
+    try testing.expectEqual(disasm_token, session.disasm_token);
+    try testing.expectEqual(decomp_token, session.decomp_token);
+    try testing.expectEqual(main.address, session.project.?.decompilation_address);
+    try testing.expect(!session.decompiling);
 }
