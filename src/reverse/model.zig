@@ -374,6 +374,26 @@ pub const Target = struct {
     library_index: ?usize,
 };
 
+/// One function's address namespace: equal virtual addresses in the analysed
+/// file and a shared library are different functions.
+pub const CodeLocation = struct {
+    address: u64,
+    library: ?usize,
+
+    pub fn eql(a: CodeLocation, b: CodeLocation) bool {
+        return a.address == b.address and a.library == b.library;
+    }
+};
+
+/// Revisits are a session cache, not an archive: navigation only needs the
+/// last few functions. The count bound caps the worst case at
+/// `max_cached_panes * max_decompile_bytes` (8 x 16 MiB); typical entries are
+/// a few KiB.
+pub const max_cached_panes: usize = 8;
+
+const CachedAssembly = struct { location: CodeLocation, lines: []AsmLine };
+const CachedDecompilation = struct { location: CodeLocation, value: Decompilation };
+
 pub const Project = struct {
     allocator: std.mem.Allocator,
     binary_path: []u8,
@@ -386,6 +406,10 @@ pub const Project = struct {
     assembly_address: u64 = 0,
     decompilation: ?Decompilation = null,
     decompilation_address: u64 = 0,
+    /// Panes parked on navigation away. A revisit moves them back into the
+    /// active fields, so no second r2/Ghidra run is needed.
+    assembly_cache: std.ArrayList(CachedAssembly) = .empty,
+    decompilation_cache: std.ArrayList(CachedDecompilation) = .empty,
     renames: std.StringHashMap([]u8),
     /// Decompiler-only names for data symbols/globals the function index does
     /// not carry, keyed by address.
@@ -419,6 +443,10 @@ pub const Project = struct {
         allocator.free(self.strings);
         self.clearAssembly();
         self.clearDecompilation();
+        for (self.assembly_cache.items) |entry| self.freeAssemblyLines(entry.lines);
+        self.assembly_cache.deinit(allocator);
+        for (self.decompilation_cache.items) |*entry| entry.value.deinit(allocator);
+        self.decompilation_cache.deinit(allocator);
         var it = self.renames.iterator();
         while (it.next()) |entry| {
             allocator.free(entry.key_ptr.*);
@@ -485,12 +513,16 @@ pub const Project = struct {
     }
 
     pub fn clearAssembly(self: *Project) void {
-        for (self.assembly) |line| self.allocator.free(line.text);
-        self.allocator.free(self.assembly);
+        self.freeAssemblyLines(self.assembly);
         self.allocator.free(self.assembly_label);
         self.assembly = &.{};
         self.assembly_label = &.{};
         self.assembly_address = 0;
+    }
+
+    fn freeAssemblyLines(self: *Project, lines: []AsmLine) void {
+        for (lines) |line| self.allocator.free(line.text);
+        self.allocator.free(lines);
     }
 
     pub fn clearDecompilation(self: *Project) void {
@@ -503,6 +535,87 @@ pub const Project = struct {
         self.clearDecompilation();
         self.decompilation = decompilation;
         self.decompilation_address = address;
+    }
+
+    fn freeCachedDecompilation(self: *Project, entry: CachedDecompilation) void {
+        var value = entry.value;
+        value.deinit(self.allocator);
+    }
+
+    fn takeCachedAssembly(self: *Project, location: CodeLocation) ?CachedAssembly {
+        for (self.assembly_cache.items, 0..) |entry, index| {
+            if (!entry.location.eql(location)) continue;
+            return self.assembly_cache.orderedRemove(index);
+        }
+        return null;
+    }
+
+    fn takeCachedDecompilation(self: *Project, location: CodeLocation) ?CachedDecompilation {
+        for (self.decompilation_cache.items, 0..) |entry, index| {
+            if (!entry.location.eql(location)) continue;
+            return self.decompilation_cache.orderedRemove(index);
+        }
+        return null;
+    }
+
+    /// Parks both panes of the function being left. A later `C-o`/`C-u`
+    /// revisit takes them back instead of spawning radare2 again.
+    pub fn stashPanes(self: *Project, location: CodeLocation) void {
+        self.stashAssembly(location);
+        self.stashDecompilation(location);
+    }
+
+    pub fn stashAssembly(self: *Project, location: CodeLocation) void {
+        if (self.assembly.len == 0 or self.assembly_address != location.address) return;
+        const lines = self.assembly;
+        self.assembly = &.{};
+        self.assembly_address = 0;
+        self.allocator.free(self.assembly_label);
+        self.assembly_label = &.{};
+        if (self.takeCachedAssembly(location)) |old| self.freeAssemblyLines(old.lines);
+        if (self.assembly_cache.items.len >= max_cached_panes) {
+            const oldest = self.assembly_cache.orderedRemove(0);
+            self.freeAssemblyLines(oldest.lines);
+        }
+        self.assembly_cache.append(self.allocator, .{
+            .location = location,
+            .lines = lines,
+        }) catch self.freeAssemblyLines(lines);
+    }
+
+    pub fn stashDecompilation(self: *Project, location: CodeLocation) void {
+        const value = self.decompilation orelse return;
+        if (self.decompilation_address != location.address) return;
+        self.decompilation = null;
+        self.decompilation_address = 0;
+        if (self.takeCachedDecompilation(location)) |old| self.freeCachedDecompilation(old);
+        if (self.decompilation_cache.items.len >= max_cached_panes) {
+            self.freeCachedDecompilation(self.decompilation_cache.orderedRemove(0));
+        }
+        self.decompilation_cache.append(self.allocator, .{
+            .location = location,
+            .value = value,
+        }) catch self.freeCachedDecompilation(.{ .location = location, .value = value });
+    }
+
+    /// Installs a parked disassembly under the current display name. False
+    /// means this session never loaded the function.
+    pub fn restoreAssembly(self: *Project, location: CodeLocation, label: []const u8) !bool {
+        const entry = self.takeCachedAssembly(location) orelse return false;
+        self.clearAssembly();
+        self.assembly = entry.lines;
+        self.assembly_address = entry.location.address;
+        errdefer self.clearAssembly();
+        self.assembly_label = try self.allocator.dupe(u8, label);
+        return true;
+    }
+
+    /// Installs a parked decompilation. Raw decompiler output is cached;
+    /// persisted renames are applied at render time, so names stay current.
+    pub fn restoreDecompilation(self: *Project, location: CodeLocation) bool {
+        const entry = self.takeCachedDecompilation(location) orelse return false;
+        self.setDecompilation(entry.location.address, entry.value);
+        return true;
     }
 
     pub fn putAddressRename(self: *Project, address: u64, new_name: []const u8) !void {
@@ -1755,6 +1868,55 @@ test "assembly relabel keeps lines while replacing only the display name" {
     try testing.expectEqualStrings("new_name", project.assembly_label);
     try testing.expectEqual(@as(usize, 1), project.assembly.len);
     try testing.expectEqual(@as(u64, 0x1000), project.assembly_address);
+}
+
+test "revisiting a function restores its panes instead of refetching them" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+
+    var decompilation = try parseDecompilation(testing.allocator, "{\"code\":\"int f(void) { return 1; }\\n\"}");
+    project.setDecompilation(0x1000, decompilation);
+    decompilation = .{};
+    const lines = try testing.allocator.alloc(AsmLine, 1);
+    lines[0] = .{ .address = 0x1000, .text = try testing.allocator.dupe(u8, "ret") };
+    try project.setAssembly("f", 0x1000, lines);
+
+    const main = CodeLocation{ .address = 0x1000, .library = null };
+    project.stashPanes(main);
+    try testing.expect(project.decompilation == null);
+    try testing.expectEqual(@as(usize, 0), project.assembly.len);
+
+    // The same virtual address in a library is a different function.
+    try testing.expect(!project.restoreDecompilation(.{ .address = 0x1000, .library = 0 }));
+    try testing.expect(!(try project.restoreAssembly(.{ .address = 0x1000, .library = 0 }, "lib_f")));
+
+    try testing.expect(project.restoreDecompilation(main));
+    try testing.expectEqual(@as(u64, 0x1000), project.decompilation_address);
+    try testing.expect(std.mem.indexOf(u8, project.decompilation.?.code, "return 1") != null);
+    try testing.expect(try project.restoreAssembly(main, "renamed_f"));
+    try testing.expectEqualStrings("renamed_f", project.assembly_label);
+    try testing.expectEqual(@as(u64, 0x1000), project.assembly_address);
+    try testing.expectEqual(@as(usize, 1), project.assembly.len);
+
+    // A hit consumes the entry: the view owns the panes again.
+    try testing.expect(!project.restoreDecompilation(main));
+    try testing.expect(!(try project.restoreAssembly(main, "f")));
+}
+
+test "pane cache keeps the newest revisits and evicts the oldest" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    for (0..max_cached_panes + 1) |index| {
+        const address = 0x1000 + @as(u64, @intCast(index)) * 0x10;
+        var decompilation = try parseDecompilation(testing.allocator, "{\"code\":\"int f(void) {}\\n\"}");
+        project.setDecompilation(address, decompilation);
+        decompilation = .{};
+        project.stashDecompilation(.{ .address = address, .library = null });
+    }
+    try testing.expectEqual(max_cached_panes, project.decompilation_cache.items.len);
+    try testing.expect(!project.restoreDecompilation(.{ .address = 0x1000, .library = null }));
+    const newest = 0x1000 + @as(u64, @intCast(max_cached_panes)) * 0x10;
+    try testing.expect(project.restoreDecompilation(.{ .address = newest, .library = null }));
 }
 
 test "jump history dedupes adjacent targets, truncates forward entries and clears" {

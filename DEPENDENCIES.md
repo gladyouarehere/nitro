@@ -230,6 +230,12 @@ The decompiler request runs `aa` before `pdgj` on the analysis worker with a
 120-second bound; it never touches the frame thread. Binary analysis is
 read-only and never executes the target.
 
+The RE surface caches every reusable navigation result: each function's
+disassembly and decompilation is parked under `(address, library)` in a bounded
+8-entry session cache, so jump history and other revisits never spawn `r2` or
+run `aa`/Ghidra again; only a first visit pays that cost. New RE panes and
+queries must follow the same rule instead of recomputing on every return.
+
 ## stb_truetype
 
 VENDORED (2026-09-04): `vendor/stb/stb_truetype.h`, fetched from nothings/stb

@@ -144,6 +144,22 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   `libcore_r2ghidra.so` and `r2ghidra_sleigh/`. Missing r2/r2ghidra is reported
   in the pane and through `status.decompiler_error`, never as a blank pane.
 
+### Revisit cache
+
+- Navigating away from a function parks its disassembly and Ghidra C under
+  `(address, library)`. The same bounded session cache serves `C-o`/`C-u`, `M-o`/`M-u`,
+  sidebar and picker jumps, definition jumps and agent `goto`. A hit installs both panes
+  synchronously: no radare2 process, no `aa`, and no pane-clearing flicker. `decompiling`
+  is false on a hit, so `decompilation` polling returns the cached function immediately.
+- The cache holds the last `max_cached_panes` (8) functions per pane and evicts the oldest.
+  It is session-scoped and starts empty when a binary is reopened. Raw decompiler output is
+  cached; persisted symbol/global/local renames are applied at render time, so cached panes
+  always show current names. Cached disassembly is relabelled from the jump target, so a
+  rename also updates the assembly header on return.
+- Performance rule for this surface: anything an RE view would otherwise recompute on a
+  return visit must be cached and reused, with a bounded size and an explicit key. New panes
+  and queries follow this rule instead of adding another blocking call.
+
 ### Pane layout
 
 - The sidebar's right edge and the C pane's assembly-side divider (left when the
@@ -179,6 +195,8 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
 - A history entry stores raw symbol name, address and library index, so a later rename
   updates the label without breaking the jump target. Forward history is truncated by a
   new jump, like a browser or vim jumplist.
+- A revisit is served from the pane cache keyed by `(address, library)`: back/forward
+  restores the parked disassembly and C instead of re-running radare2 or Ghidra.
 - History is session-only.
 
 ## Agent / external CLI control

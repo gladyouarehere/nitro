@@ -1,6 +1,11 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE revisits reuse cached panes (2026-11-16).** Navigating away from a function parks
+  its disassembly and Ghidra C in a bounded 8-entry session cache keyed by
+  `(address, library)`; `C-o`/`C-u`, `M-o`/`M-u`, sidebar/picker jumps, definition jumps and
+  agent `goto` restore both panes synchronously, so a revisit spawns no radare2 and runs no
+  `aa`/decompiler. `zig build test --summary all` is green (23/23 steps, 819 pass, 2 skips).
 - **Bidirectional C/assembly click sync (2026-11-16).** Clicking a decompiler line
   scrolls the assembly pane to that line's first instruction when it is off screen;
   clicking an assembly instruction moves the C cursor to its decompiled line and
@@ -642,6 +647,32 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-16 — RE revisits reuse cached panes
+- Phase: prototype — no roadmap checkbox
+- Did: navigation now caches every viewed function's disassembly and Ghidra C. Leaving a
+  function parks both panes in a bounded 8-entry session cache keyed by
+  `(address, library)`; `C-o`/`C-u`, `M-o`/`M-u`, sidebar/picker jumps, definition jumps and
+  agent `goto` install them synchronously, so a revisit spawns no radare2 process and runs no
+  `aa`/decompiler. Cached decompiler output keeps current renames at render time; cached
+  disassembly is relabelled from the jump target. A cross-reference or definition jump into
+  an already-visible/cached function now scrolls to the target instruction immediately
+  instead of waiting for a worker result that would never arrive. `decompiling` stays false
+  on a hit, so agent `decompilation` polling returns the function at once.
+- Changed/deleted: `src/reverse/model.zig` (`CodeLocation`, `max_cached_panes`, stash/restore
+  pane caches, shared assembly deallocation; two new tests), `src/reverse/ui.zig`
+  (`jumpTo` parks and restores panes, shared `applyAssemblyExtent` and focus helpers, updated
+  cache-hit focus assertions), `REVERSE_ENGINEERING.md` (Revisit cache section + jump-history
+  note), `AGENTS.md`, `DEPENDENCIES.md`, `PROGRESS.md`.
+- Verified: `zig test src/reverse/model.zig` → 24/24 pass (new cache-hit, namespace and
+  eviction tests); `zig build test --summary all` → 23/23 steps, 819 pass, 2 skips. The real
+  fixture decompiler test now observes a cached revisit (`!decompiling`, restored
+  `decompilation_address`) after the jump-history/xref path.
+- Notes/deviations: cache is session-only and starts empty when a binary is reopened; each
+  pane holds the last 8 functions. Raw decompiler output is cached, so renames stay live.
+  Cross-reference results remain transient; the documented rule is that any new RE pane or
+  query must cache reusable results under an explicit key and a bounded size instead of
+  recomputing on every return.
 
 ## 2026-11-16 — RE symbol re-click keeps its panes
 - Phase: prototype — no roadmap checkbox

@@ -462,6 +462,49 @@ const Session = struct {
         }
     }
 
+    /// Marks the requested function's rows inside the neighbouring context
+    /// and applies a pending cross-reference focus. Shared by a worker result
+    /// and a cache hit so both land identically.
+    fn applyAssemblyExtent(self: *Session, address: u64, size: u64) usize {
+        const project = if (self.project) |*value| value else return 0;
+        self.asm_end = address + model.instructionExtent(size);
+        self.asm_first = null;
+        self.asm_last = null;
+        for (project.assembly, 0..) |line, index| {
+            if (line.address < address or line.address >= self.asm_end) continue;
+            if (self.asm_first == null) self.asm_first = index;
+            self.asm_last = index;
+        }
+        self.asm_scroll = if (self.asm_first) |first| first -| 1 else 0;
+        _ = self.applyPendingAsmFocus();
+        return if (self.asm_first != null and self.asm_last != null)
+            self.asm_last.? - self.asm_first.? + 1
+        else
+            0;
+    }
+
+    /// Scrolls to `address` immediately when its disassembly is already on
+    /// screen (a cache hit or the same function); otherwise leaves the focus
+    /// for the worker result to apply. Consuming it always clears the field.
+    fn applyPendingAsmFocus(self: *Session) bool {
+        const focus = self.asm_focus_address orelse return false;
+        self.asm_focus_address = null;
+        const project = if (self.project) |*value| value else return false;
+        for (project.assembly, 0..) |line, index| {
+            if (line.address != focus) continue;
+            self.asm_scroll = index -| 2;
+            return true;
+        }
+        return false;
+    }
+
+    fn focusAssembly(self: *Session, address: u64) void {
+        self.asm_focus_address = address;
+        const project = if (self.project) |*value| value else return;
+        if (project.assembly_address != self.selection_address) return;
+        _ = self.applyPendingAsmFocus();
+    }
+
     fn pollAnalysis(self: *Session) void {
         while (self.analysis.poll()) |event| switch (event) {
             .analysis => |value| {
@@ -512,27 +555,7 @@ const Session = struct {
                     result.lines = &.{};
                     // The worker also returns neighbouring instructions; mark
                     // which of them belong to the function that was requested.
-                    self.asm_end = result.address + model.instructionExtent(result.size);
-                    self.asm_first = null;
-                    self.asm_last = null;
-                    for (project.assembly, 0..) |line, index| {
-                        if (line.address < result.address or line.address >= self.asm_end) continue;
-                        if (self.asm_first == null) self.asm_first = index;
-                        self.asm_last = index;
-                    }
-                    self.asm_scroll = if (self.asm_first) |first| first -| 1 else 0;
-                    if (self.asm_focus_address) |focus| {
-                        for (project.assembly, 0..) |line, index| {
-                            if (line.address != focus) continue;
-                            self.asm_scroll = index -| 2;
-                            break;
-                        }
-                        self.asm_focus_address = null;
-                    }
-                    const own = if (self.asm_first != null and self.asm_last != null)
-                        self.asm_last.? - self.asm_first.? + 1
-                    else
-                        0;
+                    const own = self.applyAssemblyExtent(result.address, result.size);
                     self.setStatusFmt(false, "{s}  {d} instructions", .{ result.label, own });
                 }
                 result.deinit(self.allocator);
@@ -753,6 +776,13 @@ const Session = struct {
             self.selection_library == target.library_index and
             (self.decompiling or self.project.?.decompilation != null))
             return;
+        // Park the outgoing panes under their own location before clearing;
+        // the target may already be parked and can be installed below without
+        // spawning radare2 or Ghidra again.
+        self.project.?.stashPanes(.{
+            .address = self.selection_address,
+            .library = self.selection_library,
+        });
         // Never leave the previous function's instructions or C under a new
         // header while the worker fetches the requested range.
         self.project.?.clearAssembly();
@@ -776,31 +806,49 @@ const Session = struct {
         self.xref_token +%= 1;
         self.disasm_token +%= 1;
         self.decomp_token +%= 1;
+        const location = model.CodeLocation{ .address = target.address, .library = target.library_index };
+        var restored_assembly = false;
+        var restored_decompilation = false;
         if (self.project) |*project| {
-            self.analysis.disassemble(
-                self.disasm_token,
-                project.assemblyPath(target),
-                target.display_name,
-                target.address,
-                target.size,
-                target.library_index,
-            ) catch {
-                self.setStatus(true, "could not queue disassembly");
-                return;
-            };
-            self.analysis.decompile(
-                self.decomp_token,
-                project.assemblyPath(target),
-                target.display_name,
-                target.address,
-                target.size,
-                target.library_index,
-            ) catch {
+            restored_assembly = project.restoreAssembly(location, target.display_name) catch false;
+            if (project.restoreDecompilation(location)) {
+                restored_decompilation = true;
                 self.decompiling = false;
-                self.setStatus(true, "could not queue decompilation");
-            };
+            }
         }
-        self.setStatusFmt(false, "loading {s}…", .{target.display_name});
+        if (restored_assembly) _ = self.applyAssemblyExtent(target.address, target.size);
+        if (self.project) |*project| {
+            if (!restored_assembly) {
+                self.analysis.disassemble(
+                    self.disasm_token,
+                    project.assemblyPath(target),
+                    target.display_name,
+                    target.address,
+                    target.size,
+                    target.library_index,
+                ) catch {
+                    self.setStatus(true, "could not queue disassembly");
+                    return;
+                };
+            }
+            if (!restored_decompilation) {
+                self.analysis.decompile(
+                    self.decomp_token,
+                    project.assemblyPath(target),
+                    target.display_name,
+                    target.address,
+                    target.size,
+                    target.library_index,
+                ) catch {
+                    self.decompiling = false;
+                    self.setStatus(true, "could not queue decompilation");
+                };
+            }
+        }
+        if (restored_decompilation)
+            self.setStatusFmt(false, "{s} decompiled (cached)", .{target.display_name})
+        else
+            self.setStatusFmt(false, "loading {s}…", .{target.display_name});
         if (record) self.history.record(target) catch {};
     }
 
@@ -1875,7 +1923,7 @@ const Session = struct {
                 .library_index = self.selection_library,
             }, true);
         }
-        self.asm_focus_address = address;
+        self.focusAssembly(address);
     }
 
     fn jumpToXref(self: *Session, xref: *const model.Xref) void {
@@ -1906,7 +1954,7 @@ const Session = struct {
             };
         };
         self.jumpTo(resolved, true);
-        self.asm_focus_address = xref.from;
+        self.focusAssembly(xref.from);
         var address_buffer: [24]u8 = undefined;
         self.setStatusFmt(false, "reference at {s}", .{model.formatAddress(&address_buffer, xref.from)});
     }
@@ -3717,7 +3765,13 @@ test "decompiler hover links assembly and renames apply from the C pane" {
     session.acceptPicker();
     try testing.expect(!session.picker.open);
     try testing.expectEqual(main_address, session.selection_address);
-    try testing.expectEqual(@as(?u64, main_address + 0x20), session.asm_focus_address);
+    // main's panes were parked when `d` jumped away; the revisit is a cache
+    // hit, so the focus is consumed immediately instead of waiting for a
+    // worker result that will never arrive.
+    try testing.expectEqual(@as(?u64, null), session.asm_focus_address);
+    try testing.expect(!session.decompiling);
+    try testing.expectEqual(@as(u64, main_address), session.project.?.decompilation_address);
+    try testing.expect(session.project.?.decompilation != null);
     try waitSessionAssembly(&session);
     for (session.project.?.assembly, 0..) |line, index| {
         if (line.address != main_address + 0x20) continue;

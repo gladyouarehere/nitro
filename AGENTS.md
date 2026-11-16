@@ -125,6 +125,8 @@ nitro re --project PATH                         # open a binary in the RE surfac
 nitro re projects|status|symbols [FILTER]|goto SYMBOL|open PATH|ctl JSON
                                                 # JSON-lines control of the running RE window (live updates)
 nitro re decompile [SYMBOL]                     # complete Ghidra C via r2ghidra (right or bottom pane)
+                                                #   revisits reuse a bounded (address, library) pane cache
+                                                #   cache anything reusable: no repeat r2/Ghidra work
 nitro re disassembly [SYMBOL]                   # live targeted Intel disassembly JSON
 nitro re rename SYMBOL NAME | rename-var SYMBOL OLD NEW
                                                 # symbol/address and C local/parameter renames persist
