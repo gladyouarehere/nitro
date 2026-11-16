@@ -35,7 +35,8 @@ Deterministic, self-terminating runs are part of the workflow. They capture a
 real frame, so claims are checkable:
 
 ```sh
-./zig-out/bin/nitro run --frames 300 --type "hello" --capture out.png
+# The editor starts in Vim normal mode; `i` enters insert, then types.
+./zig-out/bin/nitro run --frames 300 --type "ihello" --capture out.png
 ./zig-out/bin/nitro run --frames 1600 --file foo.c --edit "…" --edit-all --edit-decisions ar
 ```
 
@@ -106,6 +107,22 @@ that stays crisp at any zoom.
 | 154-byte multiline AI stream, frame p99 | 0.34 ms |
 | Idle CPU, blink settled | 1.2% of one core, no redraws at all |
 
+## Programs on the same stack
+
+The window, GPU renderer, analytic text and UI batcher are a reusable layer, not
+editor internals. `src/framework/root.zig` exposes the generic `Window` (input
+events, IME, clipboard), `Renderer`, `Batcher`, `Font`/`shape`, springs, frame
+pacing, and an `App` that wires them together. `nitro demo` is a complete program
+on it:
+
+```sh
+./zig-out/bin/nitro demo --frames 300 --capture demo.png
+```
+
+The editor, the 3D graph view and the demo share those modules. New tools,
+viewers, simulations and games should too; start at `AGENTS.md` → "Program
+layer", with `src/framework/demo.zig` as the reference.
+
 ## Languages
 
 Files are matched by extension. A language gets its language server, its
@@ -148,6 +165,7 @@ list, a server argv and a tree-sitter grammar path. See `EXTENDING.md`.
 
 ## Docs and license
 
+`AGENTS.md` (agent handbook: rules, commands, layout, program layer) ·
 `GOAL.md` (vision, decisions, roadmap) · `PROGRESS.md` (measured work log) ·
 `EXTENDING.md` (settings, commands, keys, languages) · `vendor/VENDOR.md` (pinned
 dependencies).

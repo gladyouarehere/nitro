@@ -599,6 +599,27 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-16 — Documentation audit after the program-layer split
+
+- Phase: n/a — Goal: fresh-agent discoverability
+- Did: made the reusable layer findable from every entry point. `AGENTS.md` now says up front that
+  the window/renderer/text/UI stack is a program layer and points at `src/framework/root.zig` from
+  its Documents table. `README.md` gained a "Programs on the same stack" section and an `AGENTS.md`
+  entry in its docs list, and its scripted-typing example now starts with `i` because the editor
+  opens in Vim normal mode. Removed the stale 2026-09-04 `HANDOFF.md` (self-declared superseded;
+  it claimed Phase 2/3/4 status, Zig 0.16, old test counts and a DejaVu font path that no longer
+  exists). Updated module-root doc comments (`platform`, `core`, `gpu`, `editor`, and run.zig's
+  frame-loop step 1) to describe the generic window and the keymap/input adapter.
+- Changed/deleted: `AGENTS.md`, `README.md`, `src/platform/root.zig`, `src/core/root.zig`,
+  `src/gpu/root.zig`, `src/editor/root.zig`, `src/editor/run.zig` (doc comments), deleted
+  `HANDOFF.md`; `PROGRESS.md`.
+- Verified: `rg` finds no stale `HANDOFF` or `Platform.init` references in project docs (only
+  historical PROGRESS entries mention the old file); `zig build -Dsystem-install=false` and
+  `zig build test -Dsystem-install=false --summary all` → 22/22 steps green (comments only).
+- Notes/deviations: the user's scratch notes `BUGS/` and `tasks.md` were deliberately left
+  untouched. `PROGRESS.md` historical entries keep their old `HANDOFF.md` mentions per the
+  append-only rule.
+
 ## 2026-11-16 — Reusable program layer (generic window + framework App + demo)
 
 - Phase: 7 — Programs on the same stack

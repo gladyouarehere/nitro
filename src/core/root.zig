@@ -1,4 +1,5 @@
-//! core — main loop, time, frame arena, SPSC rings, math (incl. camera math for future 3D).
+//! core — headless harness (input queue → editor core → display list), SPSC
+//! rings, and math (incl. camera math for the 3D pass).
 
 const std = @import("std");
 

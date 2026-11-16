@@ -4,6 +4,9 @@
 Mission: make Cursor look like software from 20 years ago. Fluid streaming AI edits, <5ms p99 input-to-photon,
 every layer owned by us. Full context: **GOAL.md** (what to build, why, decisions), **PROGRESS.md** (what exists).
 
+The window, renderer, text and UI stack is also a reusable program layer (`src/framework/`): new tools,
+viewers, simulations and games use it instead of forking the editor loop. See **§Program layer** below.
+
 ## Documents — where to find what
 
 | File          | Purpose                                                                              |
@@ -12,6 +15,7 @@ every layer owned by us. Full context: **GOAL.md** (what to build, why, decision
 | `PROGRESS.md` | Living log: everything done/changed/deleted, newest first. Append-only.               |
 | `AGENTS.md`   | This file. Entry point + workflow rules.                                              |
 | `EXTENDING.md`| User-facing extension API: settings, commands, keys, events, languages.               |
+| `src/framework/root.zig` | Reusable program API (`Window`, `Renderer`, `Batcher`, `Font`, `App`). See §Program layer. |
 
 ## Rules for every agent session
 

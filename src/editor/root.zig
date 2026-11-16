@@ -1,5 +1,6 @@
-//! editor — view model, commands, staging, highlighting, persistence, and
-//! the 3D codebase-graph view.
+//! editor — view model, commands, staging, highlighting, persistence, the
+//! editor keymap/input adapter (`keymap.zig`, `input.zig`), and the 3D
+//! codebase-graph view.
 
 const std = @import("std");
 

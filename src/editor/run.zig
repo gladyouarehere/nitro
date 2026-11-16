@@ -11,8 +11,9 @@
 //! ---------------------------------------------------------------------------
 //! Frame loop
 //! ---------------------------------------------------------------------------
-//! 1. platform.pump: SDL events -> harness input events (text bytes copied
-//!    into `text_buf`; insert events borrow slices of it until applied).
+//! 1. input.pump: generic window events -> harness input events through the
+//!    editor keymap (text bytes copied into `text_buf`; insert events borrow
+//!    slices of it until applied).
 //!    Every appended event is pushed to the harness and applied via
 //!    harness.run(). Any input event resets the caret blink timer.
 //! 2. Stream/staging driver (only with `RunOptions.stream_demo`, the Phase 2
