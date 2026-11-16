@@ -674,6 +674,18 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-16 — RE context menu hit test no longer aborts on its top padding
+- Phase: prototype — no roadmap checkbox
+- Did: fixed a process abort on right-click in the decompiler/assembly panes. The menu opens at
+  the click point, and `contextRowAt` converted the negative row produced by the menu's 4px top
+  padding to `usize`, so the first mouse motion inside the menu (or a click on that padding)
+  panicked with `integerPartOutOfBounds`.
+- Changed/deleted: src/reverse/ui.zig (`Session.contextRowAt` returns null above the first row;
+  regression assertions in the decompiler rename test).
+- Verified: `zig build test --summary all` → 825 passed, 2 skipped.
+- Notes/deviations: coredumps 370781/371602 pinned the panic to `reverse.ui.Session.contextRowAt`
+  reached from `Session.handleMouse`.
+
 ## 2026-11-16 — RE text selection, token menus, type overlays and shared project files
 - Phase: prototype — no roadmap checkbox
 - Did: made the assembly and Ghidra C panes text-selectable with mouse drag; `Ctrl+C`

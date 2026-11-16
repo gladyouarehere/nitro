@@ -2331,7 +2331,9 @@ const Session = struct {
     fn contextRowAt(self: *const Session, px: f32, py: f32) ?usize {
         const menu = self.context_menu orelse return null;
         if (px < menu.x or px > menu.x + menu.w or py < menu.y or py > menu.y + menu.h) return null;
-        const row: usize = @intFromFloat(@floor((py - menu.y - 4) / lineHeight(self.options.font_px)));
+        const top = menu.y + 4; // padding above the first row: no row, and never a negative one
+        if (py < top) return null;
+        const row: usize = @intFromFloat(@floor((py - top) / lineHeight(self.options.font_px)));
         if (row >= menu.count) return null;
         return row;
     }
@@ -4632,6 +4634,11 @@ test "decompiler selection links assembly and renames apply from the C pane" {
     try testing.expect(session.context_menu != null);
     try testing.expectEqual(ContextAction.rename, session.context_menu.?.actions[0]);
     try testing.expectEqualStrings("Rename variable", session.context_menu.?.labels[0]);
+    // The menu opens under the pointer; its padding must hit no row, not a
+    // negative one (usize conversion used to abort the process).
+    const opened = session.context_menu.?;
+    try testing.expectEqual(@as(?usize, null), session.contextRowAt(opened.x + 5, opened.y + 1));
+    try testing.expectEqual(@as(?usize, 0), session.contextRowAt(opened.x + 5, opened.y + 5));
     session.runContextAction(0, null);
     try testing.expect(session.renaming != null);
     try testing.expectEqual(RenameKind.variable, session.renaming.?.kind);
