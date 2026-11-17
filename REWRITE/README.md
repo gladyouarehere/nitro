@@ -69,7 +69,7 @@ target repo's commit hash, like this:
 
 ### Phase A: split, with zero behaviour change
 
-- [ ] **S-A1** Create nitrostack from history (01 §S-A1)
+- [x] **S-A1** Create nitrostack from history (01 §S-A1) (2026-11-17, nitrostack@92a402d3)
 - [ ] **S-A2** nitrostack standalone build and exported module (01 §S-A2)
 - [ ] **S-A3** Public API root, window app id, and dropping the mode host (01 §S-A3)
 - [ ] **S-A4** `nitrostack-demo` as an external consumer (01 §S-A4)
