@@ -16,7 +16,7 @@ viewers, simulations and games use it instead of forking the editor loop. See **
 | `AGENTS.md`   | This file. Entry point + workflow rules.                                              |
 | `EXTENDING.md`| User-facing extension API: settings, commands, keys, events, languages.               |
 | `DEPENDENCIES.md` | Host packages, toolchain pin, linker notes, and per-platform build requirements.  |
-| `REVERSE_ENGINEERING.md` | Prototype RE surface, project/menu model, symbol and assembly view, jump keys, live agent socket and CLI. |
+| `REVERSE_ENGINEERING.md` | Prototype RE surface, project/menu model, symbol and assembly view, jump keys, live agent socket and CLI. Rule: every RE operation where undo makes sense must be undone by C-o/M-o and redone by C-u/M-u (§Jump history). |
 | `src/framework/root.zig` | Reusable program API (`Window`, `Renderer`, `Batcher`, `Font`, `App`). See §Program layer. |
 
 ## Rules for every agent session

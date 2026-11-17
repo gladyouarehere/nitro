@@ -401,6 +401,11 @@ what goes wrong today.
 - Word marks join the same timeline: `C-o` first undoes the `h`/`H` changes made at the
   current history entry (newest first, colors restored), then jumps back; `C-u` redoes
   them before jumping forward. A new jump drops undone mark changes, like forward history.
+- **Rule for new features:** every operation where undo makes sense (marks, renames,
+  type changes, layout/tab changes and the like) joins this timeline, so `C-o`/`M-o`
+  undo it and `C-u`/`M-u` redo it, following the `MarkEdit` pattern in `ui.zig`.
+  Pure navigation stays as plain jumps; read-only actions (copy, previews) are not
+  recorded.
 - History is session-only.
 
 ## Agent / external CLI control
