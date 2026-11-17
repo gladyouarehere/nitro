@@ -421,10 +421,14 @@ pub const Project = struct {
     /// active fields, so no second r2/Ghidra run is needed.
     assembly_cache: std.ArrayList(CachedAssembly) = .empty,
     decompilation_cache: std.ArrayList(CachedDecompilation) = .empty,
-    renames: std.StringHashMap([]u8),
-    /// Decompiler-only names for data symbols/globals the function index does
-    /// not carry, keyed by portable image name + address.
+    /// Every function/global name, keyed by portable image name + address,
+    /// so equal raw names in different images or translation units never
+    /// rename each other.
     address_renames: std.StringHashMap([]u8),
+    /// Metadata v1/v2 named functions by raw name in every image. Resolved
+    /// into `address_renames` when analysis lands; unmatched ones are kept
+    /// and saved again so a changed binary does not lose them.
+    legacy_renames: std.StringHashMap([]u8),
     /// Local/parameter renames keyed by image + function address + original name.
     variable_renames: std.StringHashMap([]u8),
     /// Decompiler type spellings keyed by the name originally emitted by
@@ -439,8 +443,8 @@ pub const Project = struct {
             .allocator = allocator,
             .binary_path = path,
             .display_name = name,
-            .renames = std.StringHashMap([]u8).init(allocator),
             .address_renames = std.StringHashMap([]u8).init(allocator),
+            .legacy_renames = std.StringHashMap([]u8).init(allocator),
             .variable_renames = std.StringHashMap([]u8).init(allocator),
             .type_renames = std.StringHashMap([]u8).init(allocator),
         };
@@ -462,30 +466,19 @@ pub const Project = struct {
         self.assembly_cache.deinit(allocator);
         for (self.decompilation_cache.items) |*entry| entry.value.deinit(allocator);
         self.decompilation_cache.deinit(allocator);
-        var it = self.renames.iterator();
+        freeOverlays(allocator, &self.address_renames);
+        freeOverlays(allocator, &self.legacy_renames);
+        freeOverlays(allocator, &self.variable_renames);
+        freeOverlays(allocator, &self.type_renames);
+    }
+
+    fn freeOverlays(allocator: std.mem.Allocator, map: *std.StringHashMap([]u8)) void {
+        var it = map.iterator();
         while (it.next()) |entry| {
             allocator.free(entry.key_ptr.*);
             allocator.free(entry.value_ptr.*);
         }
-        self.renames.deinit();
-        var address_it = self.address_renames.iterator();
-        while (address_it.next()) |entry| {
-            allocator.free(entry.key_ptr.*);
-            allocator.free(entry.value_ptr.*);
-        }
-        self.address_renames.deinit();
-        var variable_it = self.variable_renames.iterator();
-        while (variable_it.next()) |entry| {
-            allocator.free(entry.key_ptr.*);
-            allocator.free(entry.value_ptr.*);
-        }
-        self.variable_renames.deinit();
-        var type_it = self.type_renames.iterator();
-        while (type_it.next()) |entry| {
-            allocator.free(entry.key_ptr.*);
-            allocator.free(entry.value_ptr.*);
-        }
-        self.type_renames.deinit();
+        map.deinit();
     }
 
     /// Replaces app symbols and libraries with worker-parsed values. The
@@ -521,11 +514,10 @@ pub const Project = struct {
         self.assembly_label = replacement;
     }
 
-    /// Stores a rename without needing the symbol to be loaded yet. Project
-    /// restore uses this before analysis so the parser result is painted with
-    /// the saved names the moment it arrives.
-    pub fn putRename(self: *Project, raw: []const u8, new_name: []const u8) !void {
-        try self.putOverlay(&self.renames, raw, new_name);
+    /// Restores a metadata v1/v2 raw-name rename; `applyRenames` resolves it
+    /// to image+address names once analysis lands.
+    pub fn putLegacyRename(self: *Project, raw: []const u8, new_name: []const u8) !void {
+        try self.putOverlay(&self.legacy_renames, raw, new_name);
     }
 
     pub fn clearAssembly(self: *Project) void {
@@ -646,14 +638,41 @@ pub const Project = struct {
             std.fmt.bufPrint(buf, "{s}\x00{x}", .{ library orelse "", address }) catch null;
     }
 
+    pub const OverlayKey = struct { library: ?[]const u8, address: u64, name: []const u8 };
+
+    /// Inverse of `overlayKey`, for serialisation. `name` is empty for
+    /// address renames.
+    pub fn parseOverlayKey(key: []const u8) ?OverlayKey {
+        const first = std.mem.indexOfScalar(u8, key, 0) orelse return null;
+        const rest = key[first + 1 ..];
+        const second = std.mem.indexOfScalar(u8, rest, 0);
+        return .{
+            .library = if (first == 0) null else key[0..first],
+            .address = std.fmt.parseInt(u64, if (second) |end| rest[0..end] else rest, 16) catch return null,
+            .name = if (second) |end| rest[end + 1 ..] else "",
+        };
+    }
+
+    /// Names a function or global. Loaded symbols at that address in that
+    /// image (aliases included) show the new name immediately.
     pub fn putAddressRename(self: *Project, address: u64, new_name: []const u8, library: ?usize) !void {
         try self.restoreAddressRename(address, new_name, self.libraryIdentity(library));
+        const symbols = if (library) |index| self.libraries[index].symbols else self.app_symbols;
+        for (symbols) |*symbol| {
+            if (symbol.address == address) self.refreshDisplay(symbol, library);
+        }
     }
 
     pub fn restoreAddressRename(self: *Project, address: u64, new_name: []const u8, library: ?[]const u8) !void {
         var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
         const key = overlayKey(&buffer, address, library, null) orelse return error.NameTooLong;
         try self.putOverlay(&self.address_renames, key, new_name);
+    }
+
+    fn addressName(self: *const Project, address: u64, library: ?usize) ?[]const u8 {
+        var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
+        const key = overlayKey(&buffer, address, self.libraryIdentity(library), null) orelse return null;
+        return self.address_renames.get(key);
     }
 
     pub fn putVariableRename(self: *Project, address: u64, name: []const u8, new_name: []const u8, library: ?usize) !void {
@@ -780,9 +799,7 @@ pub const Project = struct {
     }
 
     pub fn displayForAddress(self: *const Project, address: u64, library: ?usize) ?[]const u8 {
-        var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
-        const key = overlayKey(&buffer, address, self.libraryIdentity(library), null) orelse return null;
-        if (self.address_renames.get(key)) |renamed| return renamed;
+        if (self.addressName(address, library)) |renamed| return renamed;
         if (self.targetByLocation(address, library)) |target| return target.display_name;
         return null;
     }
@@ -821,12 +838,35 @@ pub const Project = struct {
 
     /// Applies every persisted rename to freshly analysed symbols.
     pub fn applyRenames(self: *Project) void {
-        for (self.app_symbols) |*symbol| self.refreshDisplay(symbol);
-        for (self.libraries) |*library| for (library.symbols) |*symbol| self.refreshDisplay(symbol);
+        if (self.legacy_renames.count() != 0) self.resolveLegacyRenames();
+        for (self.app_symbols) |*symbol| self.refreshDisplay(symbol, null);
+        for (self.libraries, 0..) |*library, index| for (library.symbols) |*symbol| self.refreshDisplay(symbol, index);
     }
 
-    fn refreshDisplay(self: *Project, symbol: *Symbol) void {
-        const desired = self.renames.get(symbol.raw_name) orelse symbol.raw_name;
+    /// A legacy raw-name rename applied to every image; give each matching
+    /// symbol its own address name (existing address names win), then drop
+    /// the resolved raw keys.
+    fn resolveLegacyRenames(self: *Project) void {
+        for (self.app_symbols) |symbol| self.resolveLegacy(symbol, null);
+        for (self.libraries, 0..) |library, index| for (library.symbols) |symbol| self.resolveLegacy(symbol, index);
+        for (self.app_symbols) |symbol| self.dropLegacy(symbol.raw_name);
+        for (self.libraries) |library| for (library.symbols) |symbol| self.dropLegacy(symbol.raw_name);
+    }
+
+    fn resolveLegacy(self: *Project, symbol: Symbol, library: ?usize) void {
+        const name = self.legacy_renames.get(symbol.raw_name) orelse return;
+        if (self.addressName(symbol.address, library) != null) return;
+        self.restoreAddressRename(symbol.address, name, self.libraryIdentity(library)) catch {};
+    }
+
+    fn dropLegacy(self: *Project, raw: []const u8) void {
+        const entry = self.legacy_renames.fetchRemove(raw) orelse return;
+        self.allocator.free(entry.key);
+        self.allocator.free(entry.value);
+    }
+
+    fn refreshDisplay(self: *Project, symbol: *Symbol, library: ?usize) void {
+        const desired = self.addressName(symbol.address, library) orelse symbol.raw_name;
         if (std.mem.eql(u8, symbol.display_name, desired)) return;
         const replacement = self.allocator.dupe(u8, desired) catch return;
         self.allocator.free(symbol.display_name);
@@ -834,26 +874,12 @@ pub const Project = struct {
     }
 
     /// Renames by current display name, raw name, or address. The first match
-    /// in the analysed binary wins; library symbols are the fallback.
+    /// in the analysed binary wins; library symbols are the fallback. Only
+    /// that image's symbols at the matched address change.
     pub fn rename(self: *Project, query: []const u8, new_name: []const u8) !bool {
         if (new_name.len == 0 or new_name.len > 512) return false;
         const found = self.findSymbol(query) orelse return false;
-        const raw = found.raw_name;
-        try self.putRename(raw, new_name);
-        for (self.app_symbols) |*symbol| {
-            if (std.mem.eql(u8, symbol.raw_name, raw)) {
-                const replacement = try self.allocator.dupe(u8, new_name);
-                self.allocator.free(symbol.display_name);
-                symbol.display_name = replacement;
-            }
-        }
-        for (self.libraries) |*library| for (library.symbols) |*symbol| {
-            if (std.mem.eql(u8, symbol.raw_name, raw)) {
-                const replacement = try self.allocator.dupe(u8, new_name);
-                self.allocator.free(symbol.display_name);
-                symbol.display_name = replacement;
-            }
-        };
+        try self.putAddressRename(found.address, new_name, found.library_index);
         return true;
     }
 
@@ -1906,9 +1932,9 @@ test "findSymbol prefers exact app names, versioned library names, addresses and
     try testing.expect(project.findSymbol("   ") == null);
 }
 
-test "rename updates aliases in app and libraries, persists, and validates input" {
+fn aliasProject() !Project {
     var project = try Project.init(testing.allocator, "/tmp/demo");
-    defer project.deinit();
+    errdefer project.deinit();
     var app = try testing.allocator.alloc(Symbol, 2);
     app[0] = try testSymbol(testing.allocator, "sub_401000", 0x401000, 0x20);
     app[1] = try testSymbol(testing.allocator, "sub_401000_alias", 0x401000, 0x20);
@@ -1921,10 +1947,18 @@ test "rename updates aliases in app and libraries, persists, and validates input
         .symbols = lib_symbols,
     };
     project.adopt(app, libs);
+    return project;
+}
+
+test "rename names one image's address, including aliases, and validates input" {
+    var project = try aliasProject();
+    defer project.deinit();
     try testing.expect(try project.rename("sub_401000", "inspect_packet"));
     try testing.expectEqualStrings("inspect_packet", project.app_symbols[0].display_name);
-    try testing.expectEqualStrings("inspect_packet", project.libraries[0].symbols[0].display_name);
-    try testing.expectEqualStrings("inspect_packet", project.renames.get("sub_401000").?);
+    try testing.expectEqualStrings("inspect_packet", project.app_symbols[1].display_name);
+    // Same raw name in another image is a different function.
+    try testing.expectEqualStrings("sub_401000", project.libraries[0].symbols[0].display_name);
+    try testing.expectEqualStrings("inspect_packet", project.displayForAddress(0x401000, null).?);
     try testing.expect(!(try project.rename("missing", "x")));
     try testing.expect(!(try project.rename("inspect_packet", "")));
     const long_name = try testing.allocator.alloc(u8, 513);
@@ -1933,7 +1967,24 @@ test "rename updates aliases in app and libraries, persists, and validates input
     try testing.expect(!(try project.rename("inspect_packet", long_name)));
     _ = try project.rename("sub_401000", "second_name");
     try testing.expectEqualStrings("second_name", project.app_symbols[0].display_name);
-    try testing.expectEqualStrings("second_name", project.renames.get("sub_401000").?);
+    try testing.expectEqual(@as(u32, 1), project.address_renames.count());
+}
+
+test "legacy raw-name renames resolve per image and keep unmatched names" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    try project.putLegacyRename("sub_401000", "old_name");
+    try project.putLegacyRename("gone_from_binary", "kept");
+    var fresh = try aliasProject();
+    defer fresh.deinit();
+    project.adopt(fresh.app_symbols, fresh.libraries);
+    fresh.app_symbols = &.{};
+    fresh.libraries = &.{};
+    for (project.app_symbols) |symbol| try testing.expectEqualStrings("old_name", symbol.display_name);
+    try testing.expectEqualStrings("old_name", project.libraries[0].symbols[0].display_name);
+    try testing.expectEqual(@as(u32, 2), project.address_renames.count());
+    try testing.expectEqualStrings("kept", project.legacy_renames.get("gone_from_binary").?);
+    try testing.expectEqual(@as(u32, 1), project.legacy_renames.count());
 }
 
 test "decompiler JSON maps source lines to addresses and applies overlay renames" {

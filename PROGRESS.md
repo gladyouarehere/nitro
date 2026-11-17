@@ -1,6 +1,15 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE persistence restructured (2026-11-17).** Function names are now keyed
+  by image + address (metadata v3), so an equal raw name in another library or
+  a second `static` helper is no longer renamed with it; v1/v2 raw-name renames
+  migrate losslessly when analysis lands. Saves left the 8-slot analysis queue
+  for a coalescing writer task, so renames are no longer refused or held behind
+  a 120 s Ghidra run. An unreadable overlay (e.g. a merge conflict) is reported
+  and never overwritten. Load/serialisation moved from `ui.zig` into
+  `projects.zig`; the menu reads registry headers only. `zig build test
+  --summary all`: 25/25 steps, 862/864 passed (2 skips).
 - **Two-day audit: runtime, RE and language-support fixes (2026-11-17).** All
   36 commits since 2026-11-15 were reviewed. The host now owns the shared
   window/renderer until every program has closed. Native window close goes
@@ -725,6 +734,42 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-17 — RE persistence: address-keyed names, dedicated writer, safe loads
+- Phase: 7 — Goal: Programs on the same stack (RE surface)
+- Did: reviewed the RE storage design and fixed what did not scale or was wrong.
+  (1) Symbol renames were keyed by raw name only and applied to every image:
+  renaming `init` in the binary renamed `init` in every library, and two
+  `static helper` functions shared one name. All function/global names now live
+  in the image+address `addresses` overlay; `Project.renames` is gone, replaced
+  by a `legacy_renames` table that resolves v1/v2 records into per-image address
+  names on `adopt` and keeps unmatched ones for re-saving. Interactive and
+  agent address renames call `putAddressRename` directly instead of re-resolving
+  a raw name (which could hit a different symbol/image). (2) Saves shared the
+  8-slot analysis request ring: a burst of renames during a 120 s decompile
+  failed with "changes remain in memory" and nothing reached disk until r2
+  finished. A second task with a mutex-guarded path→bytes map now writes them
+  immediately, newest bytes win, and `destroy` awaits it to drain. (3) A
+  registry/local file that failed to parse was silently ignored and then
+  overwritten by the next rename; it is now reported and left untouched for the
+  session. (4) Moved overlay load and sorted serialisation out of `ui.zig`
+  (`projects.load`, `projects.Snapshot`); `Entry` is name/binary/path only and
+  the menu no longer deep-copies every project's overlays. (5) Metadata cap
+  1 MiB → 64 MiB (≈11k names fit in 1 MiB; agents bulk-rename stripped binaries).
+- Changed/deleted: `src/reverse/model.zig`, `src/reverse/projects.zig`,
+  `src/reverse/ui.zig`, `src/reverse/analysis.zig`, `REVERSE_ENGINEERING.md`.
+- Verified: `zig build test -Dsystem-install=false --summary all` → 25/25 steps,
+  862/864 passed (2 skips), including new tests for per-image renames, legacy
+  migration, snapshot/load round trip, unreadable-file rejection, and a session
+  that opens a conflicted `.tool.nitro-re.json`, saves a rename to the registry,
+  and leaves the conflicted file byte-identical. `nitro re projects` lists the
+  three existing v1 registry files.
+- Notes/deviations: metadata v3 is refused by older builds on purpose (they
+  would drop function names). Address keys do not survive rebuilding the target
+  binary, matching how local/parameter names already behaved. Each rename still
+  encodes the whole overlay on the frame thread (≈ms at 10k names); the writer
+  only coalesces disk writes. The registry and local file still both hold the
+  full overlay by design (local = shareable, registry = works for read-only dirs).
 
 ## 2026-11-17 — Program menu lists both programs; Running lists instances
 - Phase: 7 — Goal: Programs on the same stack (RE surface)

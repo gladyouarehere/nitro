@@ -468,150 +468,62 @@ const Session = struct {
                 break;
             }
         }
-        if (matched_entry) |index| {
-            for (self.entries[index].renames) |rename| project.putRename(rename.raw, rename.name) catch {};
-            for (self.entries[index].addresses) |rename|
-                project.restoreAddressRename(rename.address, rename.name, rename.library) catch {};
-            for (self.entries[index].variables) |rename|
-                project.restoreVariableRename(rename.address, rename.name, rename.new_name, rename.library) catch {};
-            for (self.entries[index].types) |rename|
-                project.restoreTypeRename(rename.name, rename.new_name) catch {};
-        }
-        // The shared file is applied last so it wins for keys present in both.
-        const local_meta_path = try projects.localPath(self.allocator, absolute);
-        errdefer self.allocator.free(local_meta_path);
-        if (std.Io.Dir.cwd().readFileAlloc(self.io, local_meta_path, self.allocator, .limited(projects.max_meta_bytes))) |bytes| {
-            defer self.allocator.free(bytes);
-            if (projects.decodeLocal(self.allocator, bytes)) |parsed| {
-                defer parsed.deinit();
-                for (parsed.value.renames) |rename| project.putRename(rename.raw, rename.name) catch {};
-                for (parsed.value.addresses) |rename|
-                    project.restoreAddressRename(rename.address, rename.name, rename.library) catch {};
-                for (parsed.value.variables) |rename|
-                    project.restoreVariableRename(rename.address, rename.name, rename.new_name, rename.library) catch {};
-                for (parsed.value.types) |rename|
-                    project.restoreTypeRename(rename.name, rename.new_name) catch {};
-            } else |_| {}
-        } else |_| {}
-        const meta_path = if (matched_entry) |index|
+        var meta_path: ?[]u8 = if (matched_entry) |index|
             try self.allocator.dupe(u8, self.entries[index].json_path)
         else
             try projects.jsonPathFor(self.allocator, absolute);
-        self.generation +%= 1;
-        self.analysis.analyze(self.generation, absolute) catch |err| {
-            self.allocator.free(meta_path);
-            return err;
+        errdefer if (meta_path) |path| self.allocator.free(path);
+        var local_meta_path: ?[]u8 = try projects.localPath(self.allocator, absolute);
+        errdefer if (local_meta_path) |path| self.allocator.free(path);
+        // Registry first, then the shared file so it wins for keys present in
+        // both. A file that exists but cannot be read is never overwritten:
+        // a merge conflict in a committed overlay must not be replaced by
+        // whatever this session happens to hold.
+        var unreadable: ?anyerror = null;
+        projects.load(self.allocator, self.io, &project, meta_path.?, false) catch |err| {
+            std.log.warn("RE project metadata {s} unreadable: {s}", .{ meta_path.?, @errorName(err) });
+            unreadable = err;
+            self.allocator.free(meta_path.?);
+            meta_path = null;
         };
+        projects.load(self.allocator, self.io, &project, local_meta_path.?, true) catch |err| {
+            std.log.warn("RE project metadata {s} unreadable: {s}", .{ local_meta_path.?, @errorName(err) });
+            unreadable = err;
+            self.allocator.free(local_meta_path.?);
+            local_meta_path = null;
+        };
+        self.generation +%= 1;
+        try self.analysis.analyze(self.generation, absolute);
         self.meta_path = meta_path;
         self.local_meta_path = local_meta_path;
         self.project = project;
         self.mode = .project;
         self.analyzing = true;
         modes_mod.setCwd(std.fs.path.dirname(absolute) orelse absolute);
-        self.setStatusFmt(false, "analyzing {s}…", .{std.fs.path.basename(absolute)});
         self.closePicker();
+        if (unreadable) |err| {
+            self.setStatusFmt(true, "project metadata unreadable ({s}); it will not be overwritten", .{@errorName(err)});
+            return;
+        }
+        self.setStatusFmt(false, "analyzing {s}…", .{std.fs.path.basename(absolute)});
         if (matched_entry == null) self.persistMeta() catch self.setStatus(true, "Project save failed; changes remain in memory");
     }
 
     fn persistMeta(self: *Session) !void {
-        const path = self.meta_path orelse return;
-        if (self.project) |*project| {
-            var renames: std.ArrayList(projects.Rename) = .empty;
-            defer renames.deinit(self.allocator);
-            var it = project.renames.iterator();
-            while (it.next()) |entry| {
-                try renames.append(self.allocator, .{ .raw = entry.key_ptr.*, .name = entry.value_ptr.* });
-            }
-            var addresses: std.ArrayList(projects.AddressRename) = .empty;
-            defer addresses.deinit(self.allocator);
-            var address_it = project.address_renames.iterator();
-            while (address_it.next()) |entry| {
-                const separator = std.mem.indexOfScalar(u8, entry.key_ptr.*, 0) orelse continue;
-                const address = std.fmt.parseInt(u64, entry.key_ptr.*[separator + 1 ..], 16) catch continue;
-                try addresses.append(self.allocator, .{
-                    .address = address,
-                    .name = entry.value_ptr.*,
-                    .library = if (separator == 0) null else entry.key_ptr.*[0..separator],
-                });
-            }
-            var variables: std.ArrayList(projects.VariableRename) = .empty;
-            defer variables.deinit(self.allocator);
-            var variable_it = project.variable_renames.iterator();
-            while (variable_it.next()) |entry| {
-                const separator = std.mem.indexOfScalar(u8, entry.key_ptr.*, 0) orelse continue;
-                const address_end = std.mem.indexOfScalarPos(u8, entry.key_ptr.*, separator + 1, 0) orelse continue;
-                const address = std.fmt.parseInt(u64, entry.key_ptr.*[separator + 1 .. address_end], 16) catch continue;
-                try variables.append(self.allocator, .{
-                    .address = address,
-                    .name = entry.key_ptr.*[address_end + 1 ..],
-                    .new_name = entry.value_ptr.*,
-                    .library = if (separator == 0) null else entry.key_ptr.*[0..separator],
-                });
-            }
-            var types: std.ArrayList(projects.TypeRename) = .empty;
-            defer types.deinit(self.allocator);
-            var type_it = project.type_renames.iterator();
-            while (type_it.next()) |entry| {
-                try types.append(self.allocator, .{
-                    .name = entry.key_ptr.*,
-                    .new_name = entry.value_ptr.*,
-                });
-            }
-            std.mem.sort(projects.Rename, renames.items, {}, struct {
-                fn less(_: void, a: projects.Rename, b: projects.Rename) bool {
-                    return std.mem.lessThan(u8, a.raw, b.raw);
-                }
-            }.less);
-            std.mem.sort(projects.AddressRename, addresses.items, {}, struct {
-                fn less(_: void, a: projects.AddressRename, b: projects.AddressRename) bool {
-                    const library_order = std.mem.order(u8, a.library orelse "", b.library orelse "");
-                    if (library_order != .eq) return library_order == .lt;
-                    return a.address < b.address;
-                }
-            }.less);
-            std.mem.sort(projects.VariableRename, variables.items, {}, struct {
-                fn less(_: void, a: projects.VariableRename, b: projects.VariableRename) bool {
-                    const library_order = std.mem.order(u8, a.library orelse "", b.library orelse "");
-                    if (library_order != .eq) return library_order == .lt;
-                    if (a.address != b.address) return a.address < b.address;
-                    const order = std.mem.order(u8, a.name, b.name);
-                    if (order != .eq) return order == .lt;
-                    return std.mem.lessThan(u8, a.new_name, b.new_name);
-                }
-            }.less);
-            std.mem.sort(projects.TypeRename, types.items, {}, struct {
-                fn less(_: void, a: projects.TypeRename, b: projects.TypeRename) bool {
-                    return std.mem.lessThan(u8, a.name, b.name);
-                }
-            }.less);
-            const meta = projects.Meta{
-                .name = project.display_name,
-                .binary = project.binary_path,
-                .renames = renames.items,
-                .addresses = addresses.items,
-                .variables = variables.items,
-                .types = types.items,
-            };
-            const bytes = try projects.encode(self.allocator, meta);
+        const project = if (self.project) |*value| value else return;
+        var snapshot = try projects.Snapshot.init(self.allocator, project);
+        defer snapshot.deinit(self.allocator);
+        if (self.meta_path) |path| {
+            const bytes = try snapshot.toJson(self.allocator, project.display_name, project.binary_path);
             defer self.allocator.free(bytes);
             try self.analysis.save(path, bytes);
-            const has_overlays = renames.items.len + addresses.items.len + variables.items.len + types.items.len != 0;
-            if (has_overlays) {
-                if (self.local_meta_path) |local_path| {
-                    const local_meta = projects.Meta{
-                        .name = project.display_name,
-                        .binary = "",
-                        .renames = renames.items,
-                        .addresses = addresses.items,
-                        .variables = variables.items,
-                        .types = types.items,
-                    };
-                    const local_bytes = try projects.encode(self.allocator, local_meta);
-                    defer self.allocator.free(local_bytes);
-                    try self.analysis.save(local_path, local_bytes);
-                }
-            }
         }
+        // Merely opening a system binary must not create files next to it.
+        if (self.local_meta_path) |path| if (!snapshot.isEmpty()) {
+            const bytes = try snapshot.toJson(self.allocator, project.display_name, "");
+            defer self.allocator.free(bytes);
+            try self.analysis.save(path, bytes);
+        };
     }
 
     /// Marks the requested function's rows inside the neighbouring context
@@ -1435,7 +1347,7 @@ const Session = struct {
                 if (project.targetByLocation(address, null)) |found| {
                     const old_copy = self.allocator.dupe(u8, found.display_name) catch return self.errorReply("out of memory");
                     defer self.allocator.free(old_copy);
-                    if (!(project.rename(found.raw_name, name) catch false)) return self.errorReply("rename rejected");
+                    project.putAddressRename(address, name, null) catch return self.errorReply("rename rejected");
                     self.rebuildRows();
                     if (project.assembly_address == address) {
                         if (project.targetByLocation(address, null)) |current|
@@ -2763,54 +2675,41 @@ const Session = struct {
             self.cancelRename();
             return;
         }
-        var applied = false;
         switch (rename.kind) {
-            .symbol => {
-                if (project.targetByLocation(rename.address, rename.library)) |target| {
-                    applied = project.rename(target.raw_name, new_name) catch false;
-                    if (applied and project.assembly_address == rename.address) {
-                        if (project.targetByLocation(rename.address, rename.library)) |current|
-                            project.relabelAssembly(current.display_name) catch {};
-                    }
-                }
-            },
-            .address => {
+            .symbol, .address => {
                 project.putAddressRename(rename.address, new_name, rename.library) catch {
                     self.setStatus(true, "rename rejected");
                     return;
                 };
-                applied = true;
+                if (project.assembly_address == rename.address) {
+                    if (project.targetByLocation(rename.address, rename.library)) |current|
+                        project.relabelAssembly(current.display_name) catch {};
+                }
             },
             .variable => {
                 project.putVariableRename(rename.function_address, rename.original, new_name, rename.library) catch {
                     self.setStatus(true, "rename rejected");
                     return;
                 };
-                applied = true;
             },
             .type => {
                 project.putTypeRename(rename.original, new_name) catch {
                     self.setStatus(true, "rename rejected");
                     return;
                 };
-                applied = true;
             },
         }
-        if (applied) {
-            self.selection = null;
-            self.rebuildRows();
-            self.persistMeta() catch {
-                self.setStatus(true, "Project save failed; changes remain in memory");
-                self.cancelRename();
-                return;
-            };
-            if (rename.kind == .type)
-                self.setStatusFmt(false, "type {s} → {s}", .{ rename.original, new_name })
-            else
-                self.setStatusFmt(false, "renamed {s} → {s}", .{ rename.original, new_name });
-        } else {
-            self.setStatus(true, "rename rejected");
-        }
+        self.selection = null;
+        self.rebuildRows();
+        self.persistMeta() catch {
+            self.setStatus(true, "Project save failed; changes remain in memory");
+            self.cancelRename();
+            return;
+        };
+        if (rename.kind == .type)
+            self.setStatusFmt(false, "type {s} → {s}", .{ rename.original, new_name })
+        else
+            self.setStatusFmt(false, "renamed {s} → {s}", .{ rename.original, new_name });
         self.cancelRename();
     }
 
@@ -4572,7 +4471,7 @@ test "session opens a real fixture and applies live control commands" {
     defer renamed.deinit();
     try testing.expect(renamed.value.object.get("ok").?.bool);
     try testing.expect(session.project.?.findSymbol("agent_main") != null);
-    try testing.expect(session.project.?.renames.get("main") != null);
+    try testing.expectEqualStrings("agent_main", session.project.?.displayForAddress(session.project.?.findSymbol("agent_main").?.address, null).?);
     try testing.expectEqualStrings("agent_main", session.project.?.assembly_label);
     var renamed_row = false;
     for (session.rows.items) |row| {
@@ -4610,12 +4509,14 @@ test "session opens a real fixture and applies live control commands" {
             continue;
         };
         defer meta.deinit();
-        if (meta.value.renames.len != 0 and meta.value.variables.len != 0 and meta.value.addresses.len != 0) {
-            try testing.expectEqualStrings("agent_main", meta.value.renames[0].name);
+        if (meta.value.variables.len != 0 and meta.value.addresses.len == 2) {
+            try testing.expectEqual(@as(usize, 0), meta.value.renames.len);
             try testing.expectEqual(@as(usize, 1), meta.value.variables.len);
             try testing.expectEqualStrings("total", meta.value.variables[0].new_name);
-            try testing.expectEqual(@as(usize, 1), meta.value.addresses.len);
-            try testing.expectEqualStrings("global_state", meta.value.addresses[0].name);
+            var names: [2][]const u8 = .{ meta.value.addresses[0].name, meta.value.addresses[1].name };
+            if (meta.value.addresses[0].address == 0x1234) std.mem.swap([]const u8, &names[0], &names[1]);
+            try testing.expectEqualStrings("agent_main", names[0]);
+            try testing.expectEqualStrings("global_state", names[1]);
             renamed_on_disk = true;
             break;
         }
@@ -4783,22 +4684,45 @@ test "renames persist in a hidden project file and reload from it" {
         defer session.deinit();
         try session.openBinary(binary);
         try waitSessionAnalysis(&session);
-        if (session.project) |*project| try project.putRename("main", "agent_main") else return error.NoProject;
+        if (session.project) |*project| try testing.expect(try project.rename("main", "agent_main")) else return error.NoProject;
         try session.persistMeta();
         try support.waitForPath(io, local_path, 2_000);
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, local_path, allocator, .limited(projects.max_meta_bytes));
         defer allocator.free(bytes);
         var parsed = try projects.decodeLocal(allocator, bytes);
         defer parsed.deinit();
-        try testing.expectEqualStrings("agent_main", parsed.value.renames[0].name);
+        try testing.expectEqualStrings("agent_main", parsed.value.addresses[0].name);
     }
     {
         var session = try Session.init(allocator, io, .{ .control_path = socket_path });
         defer session.deinit();
         try session.openBinary(binary);
         try waitSessionAnalysis(&session);
-        try testing.expectEqualStrings("agent_main", session.project.?.renames.get("main").?);
+        try testing.expect(session.project.?.findSymbol("agent_main") != null);
     }
+    // A conflicted shared file is reported and left exactly as it is.
+    const conflict = "<<<<<<< ours\n{}\n=======\n";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = local_path, .data = conflict });
+    {
+        var session = try Session.init(allocator, io, .{ .control_path = socket_path });
+        defer session.deinit();
+        try session.openBinary(binary);
+        try testing.expect(session.status_error);
+        try testing.expect(session.local_meta_path == null);
+        try waitSessionAnalysis(&session);
+        try testing.expect(try session.project.?.rename("main", "after_conflict"));
+        try session.persistMeta();
+        const registry = session.meta_path.?;
+        for (0..2_000) |_| {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, registry, allocator, .limited(projects.max_meta_bytes));
+            defer allocator.free(bytes);
+            if (std.mem.indexOf(u8, bytes, "after_conflict") != null) break;
+            std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+        } else return error.RegistryNotSaved;
+    }
+    const kept = try std.Io.Dir.cwd().readFileAlloc(io, local_path, allocator, .limited(1024));
+    defer allocator.free(kept);
+    try testing.expectEqualStrings(conflict, kept);
 }
 
 test "decompiler selection links assembly and renames apply from the C pane" {

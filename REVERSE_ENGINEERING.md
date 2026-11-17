@@ -279,10 +279,11 @@ with `analyzing: true`; poll `status` or `symbols` until `analyzing` is false.
   because decompilation is asynchronous.
 - `assembly` (alias `disassembly`) → current targeted disassembly as
   `lines: [{address, text}]`.
-- `rename` → updates every alias with that raw name, redraws the sidebar immediately,
-  relabels the assembly header if it is the current symbol, and persists the overlay.
-  With `address` instead of `symbol`, renames a decompiler-discovered
-  data/global identifier by address.
+- `rename` → names the matched symbol's address in its own image (aliases at that address
+  follow; an equal raw name in another library or translation unit does not), redraws the
+  sidebar immediately, relabels the assembly header if it is the current symbol, and
+  persists the overlay. With `address` instead of `symbol`, names that main-binary
+  address, symbol or decompiler-discovered global alike.
 - `rename-variable` → stores a function-address-scoped local/parameter rename;
   the next `decompilation` reply and the window show the new name.
 
@@ -337,25 +338,41 @@ saving/reloading the binary.
   - a hidden project file beside the binary, `.<binary-basename>.nitro-re.json`
     (`.tool.nitro-re.json` for `tool`). It carries no absolute path, so a repository or
     archive can be handed to someone else and keep its names. The registry loads first,
-    then the local file overrides it key by key; the registry also supplies the menu's
-    project list.
-- Contents: version, display name, absolute binary path (registry only), and the overlay
-  lists: symbol renames (`raw` → display), address-keyed globals, function-scoped
-  local/parameter names, and type spellings. Symbol, global and local overlays
-  include the library basename (absent for the main binary), so equal addresses
-  in different images cannot rename each other. Version 2 files load legacy
-  version 1 overlays as main-binary-only; older Nitro versions cannot read
-  version 2. Entries are sorted before encoding for stable diffs.
+    then the local file overrides it key by key.
+- The project menu reads only each registry file's `version`/`name`/`binary`; overlays
+  are parsed when a project opens. All load/serialisation code lives in
+  `src/reverse/projects.zig` (`load`, `Snapshot`); the UI only decides when to save.
+- Contents (metadata version 3): display name, absolute binary path (registry only), and
+  the overlay lists. Keys are what makes each overlay stable:
+
+  |List|Key|Meaning|
+  |---|---|---|
+  |`addresses`|library basename (absent = main binary) + image-relative address|every function and global name|
+  |`variables`|library + function address + original decompiler name|local/parameter names|
+  |`types`|original emitted spelling|project-wide type spelling|
+  |`renames`|raw symbol name|version 1/2 only; see below|
+
+  Entries are sorted before encoding for stable diffs. A file is capped at 64 MiB.
+- Migration: versions 1 and 2 named functions by raw name in **every** image. They load
+  into a legacy table that is resolved when analysis lands — each symbol with that raw
+  name gets its own `addresses` entry (an existing address name wins), exactly the names
+  the old version displayed. Raw names that match nothing in the current binary are kept
+  and written back under `renames`, so a changed binary loses nothing. Older Nitro builds
+  refuse version 3 files instead of silently dropping their names.
 - Symbol, string and decompiler data are always re-derived on open; a changed executable
-  cannot be shown through a stale parse. The overlays are applied when that analysis lands.
-- Writes happen on the analysis worker (atomic temp + fsync + rename), never on the frame
-  thread; after the worker stops, shutdown drains any queued saves so a rename followed by
-  an immediate close is not lost. A new project's registry entry is written at open; the local file is written only
-  when at least one overlay exists, so merely opening a system binary does not create files
-  next to it. A read-only binary directory falls back to the registry alone.
-  Queue and allocation failures report that changes remain in memory instead
-  of claiming they were saved; asynchronous disk failures also show a status
-  error and log the failing path.
+  cannot be shown through a stale parse. Address keys follow the binary: rebuilding it
+  moves functions, as it already did for local/parameter names.
+- A file that exists but cannot be read (syntax error, merge conflict markers, over the
+  cap) is reported in the status line and log and is **never overwritten** for that
+  session; the other file keeps saving.
+- Writes run on a dedicated writer task beside the analysis worker (atomic temp + fsync +
+  rename), never on the frame thread, and never queue behind a running r2/Ghidra request.
+  Pending bytes are coalesced per path, so a burst of agent renames writes only the newest
+  state. Shutdown waits for the writer to drain, so a rename followed by an immediate
+  close is not lost. A new project's registry entry is written at open; the local file is
+  written only when at least one overlay exists, so merely opening a system binary does
+  not create files next to it. A read-only binary directory falls back to the registry
+  alone; asynchronous disk failures show a status error and log the failing path.
 - No instruction edits, comments, undo history, jump history or raw Ghidra text are
   persisted. Type changes are display overlays, not r2ghidra type-database edits.
 
@@ -364,8 +381,8 @@ saving/reloading the binary.
 |File|Role|
 |---|---|
 |`src/reverse/model.zig`|Owned symbol/library/assembly model, nm/objdump/readelf parsers, renames, jump history|
-|`src/reverse/analysis.zig`|Worker thread: binutils capture, nm/objdump header fallback, per-symbol disassembly, r2 decompilation and cross references, metadata writes|
-|`src/reverse/projects.zig`|XDG project registry, atomic metadata save, socket path|
+|`src/reverse/analysis.zig`|Worker thread: binutils capture, nm/objdump header fallback, per-symbol disassembly, r2 decompilation and cross references; separate coalescing metadata writer|
+|`src/reverse/projects.zig`|XDG project registry, overlay load/serialisation (`load`, `Snapshot`), atomic metadata write, socket path|
 |`src/reverse/control.zig`|Unix socket accept loop, SPSC command/reply handoff, blocking CLI client|
 |`src/reverse/ui.zig`|Project menu, mouse+keyboard picker, symbol sidebar, assembly pane, jump keys, control dispatch|
 |`src/reverse/cli.zig`|`nitro re` window options, CLI wrappers, project listing|
@@ -417,7 +434,7 @@ interaction set is stable.
   order and bracketed memory operands, but keeps GAS spellings such as `DWORD PTR [rax]`.
   ndisasm cannot map virtual addresses or symbols without a separate ELF lookup.
 - **No rename/type undo.** Rename or change the type again, or edit either overlay JSON
-  (symbols are re-derived; raw names in the overlay are authoritative).
+  (symbols are re-derived; address keys in the overlay are authoritative).
 - **No idle-frame fingerprint.** The surface presents at roughly 60 Hz while open. Input
   arrives immediately through SDL's wake path, but an untouched window still burns frames.
 - **Single default socket.** Use `--control PATH`/`NITRO_RE_SOCKET` for isolated instances.

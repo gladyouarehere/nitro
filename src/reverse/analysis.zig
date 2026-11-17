@@ -115,7 +115,6 @@ const Request = union(enum) {
         library_index: ?usize,
     },
     xrefs: struct { token: u64, path: []u8, address: u64 },
-    save: struct { path: []u8, bytes: []u8 },
 };
 
 fn freeRequest(allocator: std.mem.Allocator, request: Request) void {
@@ -130,10 +129,6 @@ fn freeRequest(allocator: std.mem.Allocator, request: Request) void {
             allocator.free(job.label);
         },
         .xrefs => |job| allocator.free(job.path),
-        .save => |job| {
-            allocator.free(job.path);
-            allocator.free(job.bytes);
-        },
     }
 }
 
@@ -144,31 +139,40 @@ pub const Worker = struct {
     requests: spsc.Spsc(Request, 8) = .{},
     results: spsc.Spsc(Event, 8) = .{},
     stop: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
     save_failed: std.atomic.Value(bool) = .init(false),
+    group: std.Io.Group = .init,
+    /// Metadata writes run on their own task: never queued behind a
+    /// 120 s Ghidra run, never refused by a full request ring, and a burst
+    /// of renames to one path collapses into its newest bytes.
+    save_group: std.Io.Group = .init,
+    save_mutex: std.Io.Mutex = .init,
+    pending_saves: std.StringArrayHashMapUnmanaged([]u8) = .empty,
 
     pub fn create(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !*Worker {
         const self = try allocator.create(Worker);
         errdefer allocator.destroy(self);
         self.* = .{ .allocator = allocator, .io = io, .environ = environ };
-        self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+        try self.save_group.concurrent(io, saverMain, .{self});
+        errdefer {
+            self.stop.store(true, .release);
+            self.save_group.cancel(io);
+        }
+        try self.group.concurrent(io, workerMain, .{self});
         return self;
     }
 
     pub fn destroy(self: *Worker) void {
         self.stop.store(true, .release);
-        if (self.thread) |thread| thread.join();
-        // The worker exits between requests; a rename queued immediately
-        // before close must still reach disk. Saves are small and this is
-        // shutdown, so drain them synchronously instead of dropping them.
-        while (self.requests.pop()) |request| switch (request) {
-            .save => |job| {
-                self.writeSave(job.path, job.bytes);
-                self.allocator.free(job.path);
-                self.allocator.free(job.bytes);
-            },
-            else => freeRequest(self.allocator, request),
-        };
+        self.group.cancel(self.io);
+        // The saver drains every pending write before it exits.
+        self.save_group.await(self.io) catch self.save_group.cancel(self.io);
+        while (self.pending_saves.pop()) |job| {
+            self.writeSave(job.key, job.value);
+            self.allocator.free(job.key);
+            self.allocator.free(job.value);
+        }
+        self.pending_saves.deinit(self.allocator);
+        while (self.requests.pop()) |request| freeRequest(self.allocator, request);
         while (self.results.pop()) |event| self.freeEvent(event);
         self.allocator.destroy(self);
     }
@@ -253,15 +257,41 @@ pub const Worker = struct {
         try self.requests.push(request);
     }
 
+    /// Replaces any not-yet-written bytes for `path`.
     pub fn save(self: *Worker, path: []const u8, bytes: []const u8) !void {
-        const owned_path = try self.allocator.dupe(u8, path);
-        errdefer self.allocator.free(owned_path);
-        const request: Request = .{ .save = .{
-            .path = owned_path,
-            .bytes = try self.allocator.dupe(u8, bytes),
-        } };
-        errdefer self.allocator.free(request.save.bytes);
-        try self.requests.push(request);
+        const owned = try self.allocator.dupe(u8, bytes);
+        errdefer self.allocator.free(owned);
+        self.save_mutex.lockUncancelable(self.io);
+        defer self.save_mutex.unlock(self.io);
+        const entry = try self.pending_saves.getOrPut(self.allocator, path);
+        if (entry.found_existing) {
+            self.allocator.free(entry.value_ptr.*);
+        } else {
+            entry.key_ptr.* = self.allocator.dupe(u8, path) catch |err| {
+                self.pending_saves.swapRemoveAt(entry.index);
+                return err;
+            };
+        }
+        entry.value_ptr.* = owned;
+    }
+
+    fn saverMain(self: *Worker) std.Io.Cancelable!void {
+        while (true) {
+            // Read before taking the lock: a save published before `stop`
+            // is then guaranteed to be visible below.
+            const stopping = self.stop.load(.acquire);
+            self.save_mutex.lockUncancelable(self.io);
+            const job = self.pending_saves.pop();
+            self.save_mutex.unlock(self.io);
+            if (job) |pending| {
+                self.writeSave(pending.key, pending.value);
+                self.allocator.free(pending.key);
+                self.allocator.free(pending.value);
+                continue;
+            }
+            if (stopping) return;
+            try std.Io.sleep(self.io, .fromNanoseconds(5 * std.time.ns_per_ms), .awake);
+        }
     }
 
     fn freeEvent(self: *Worker, event: Event) void {
@@ -297,10 +327,10 @@ pub const Worker = struct {
         self.freeEvent(value);
     }
 
-    fn workerMain(self: *Worker) void {
+    fn workerMain(self: *Worker) std.Io.Cancelable!void {
         while (!self.stop.load(.acquire)) {
             const request = self.requests.pop() orelse {
-                std.Io.sleep(self.io, .fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
+                try std.Io.sleep(self.io, .fromNanoseconds(2 * std.time.ns_per_ms), .awake);
                 continue;
             };
             switch (request) {
@@ -370,11 +400,6 @@ pub const Worker = struct {
                     self.allocator.free(job.path);
                     self.publish(.{ .xrefs = result });
                 },
-                .save => |job| {
-                    self.writeSave(job.path, job.bytes);
-                    self.allocator.free(job.path);
-                    self.allocator.free(job.bytes);
-                },
             }
         }
     }
@@ -408,6 +433,7 @@ fn runToolTimeout(
     timeout_ns: u64,
     environ: ?*const std.process.Environ.Map,
 ) !Tool {
+    try io.checkCancel();
     const result = try std.process.run(allocator, io, .{
         .argv = argv,
         .stdout_limit = .limited(limit),
@@ -442,7 +468,10 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
     defer nm.deinit(allocator);
     var nm_symbols: []model.Symbol = &.{};
     if (nm.success and nm.stdout.len != 0) nm_symbols = try model.parseNm(allocator, nm.stdout);
-    defer allocator.free(nm_symbols);
+    defer {
+        for (nm_symbols) |*symbol| symbol.deinit(allocator);
+        allocator.free(nm_symbols);
+    }
 
     // A normal binary's nm table is authoritative and much cheaper than
     // asking objdump for every instruction header. Stripped files fall back
@@ -456,8 +485,13 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
             defer nm_d.deinit(allocator);
             if (nm_d.success and nm_d.stdout.len != 0)
                 dynamic = model.parseNmLimit(allocator, nm_d.stdout, model.max_symbols) catch &.{};
-        } else |_| {}
-        defer allocator.free(dynamic);
+        } else |err| {
+            if (err == error.Canceled) return err;
+        }
+        defer {
+            for (dynamic) |*symbol| symbol.deinit(allocator);
+            allocator.free(dynamic);
+        }
 
         const objdump_argv = [_][]const u8{ "objdump", "-d", "-C", "--no-show-raw-insn", path };
         if (runTool(allocator, io, &objdump_argv, max_objdump_bytes)) |objdump| {
@@ -488,7 +522,9 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
             sections = model.parseSections(allocator, section_tool.stdout) catch &.{};
             image_base = model.parseImageBase(section_tool.stdout) orelse 0;
         }
-    } else |_| {}
+    } else |err| {
+        if (err == error.Canceled) return err;
+    }
     defer allocator.free(sections);
 
     var strings: []model.StringEntry = &.{};
@@ -499,7 +535,9 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
     if (runTool(allocator, io, &.{ "strings", "-a", "-n", "4", "-t", "x", path }, max_strings_bytes)) |strings_tool| {
         defer strings_tool.deinit(allocator);
         if (strings_tool.success) strings = model.parseStrings(allocator, strings_tool.stdout, sections) catch &.{};
-    } else |_| {}
+    } else |err| {
+        if (err == error.Canceled) return err;
+    }
 
     // NEEDED sonames plus the ldconfig cache, not `ldd`: analysing a
     // potentially hostile binary must never execute its loader.
@@ -508,7 +546,9 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
     if (runTool(allocator, io, &readelf_argv, max_tool_metadata_bytes)) |readelf| {
         defer readelf.deinit(allocator);
         if (readelf.success) needed = try model.parseReadelfNeeded(allocator, readelf.stdout);
-    } else |_| {}
+    } else |err| {
+        if (err == error.Canceled) return err;
+    }
     defer {
         for (needed) |lib| {
             allocator.free(lib.name);
@@ -521,7 +561,9 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
     if (runTool(allocator, io, &ldconfig_argv, max_tool_metadata_bytes)) |ldconfig| {
         defer ldconfig.deinit(allocator);
         if (ldconfig.success) cache = try model.parseLdconfig(allocator, ldconfig.stdout);
-    } else |_| {}
+    } else |err| {
+        if (err == error.Canceled) return err;
+    }
     defer {
         for (cache) |lib| {
             allocator.free(lib.name);
@@ -557,7 +599,10 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
                     sibling_path = candidate_path;
                     resolved = sibling_path.?;
                 } else allocator.free(candidate_path);
-            } else |_| allocator.free(candidate_path);
+            } else |err| {
+                allocator.free(candidate_path);
+                if (err == error.Canceled) return err;
+            }
         }
         const library_path = resolved orelse lib.name;
         var symbols: []model.Symbol = &.{};
@@ -567,7 +612,9 @@ fn analyzePath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Anal
                 defer nm_d.deinit(allocator);
                 if (nm_d.success and nm_d.stdout.len != 0)
                     symbols = model.parseNmLimit(allocator, nm_d.stdout, max_library_symbols) catch &.{};
-            } else |_| {}
+            } else |err| {
+                if (err == error.Canceled) return err;
+            }
         }
         try list.append(allocator, .{
             .name = try allocator.dupe(u8, model.libraryShortName(lib.name)),
@@ -647,7 +694,10 @@ fn localGhidraEnvironment(
     defer allocator.free(root);
     const sleigh = try std.fs.path.join(allocator, &.{ root, "r2ghidra_sleigh" });
     defer allocator.free(sleigh);
-    _ = std.Io.Dir.cwd().statFile(io, sleigh, .{}) catch return null;
+    _ = std.Io.Dir.cwd().statFile(io, sleigh, .{}) catch |err| {
+        if (err == error.Canceled) return err;
+        return null;
+    };
 
     var child = std.process.Environ.Map.init(allocator);
     errdefer child.deinit();
@@ -1271,4 +1321,101 @@ test "worker routes analysis and targeted disassembly with independent tokens" {
     try testing.expectEqual(@as(u64, 7), disassembly_result.token);
     try testing.expectEqualStrings("packet_parse", disassembly_result.label);
     try testing.expect(disassembly_result.lines.len > 4);
+}
+
+test "worker destruction cancels running tools and preserves queued saves" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const host_io = testing.io;
+    const Job = enum { analyze, optional_analysis, stripped_analysis, disassemble, decompile, xrefs };
+    for (std.enums.values(Job)) |job| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const directory_len = try tmp.dir.realPath(host_io, &directory_buffer);
+        const directory = directory_buffer[0..directory_len];
+        const marker = try std.fs.path.join(allocator, &.{ directory, "running" });
+        defer allocator.free(marker);
+        const save_path = try std.fs.path.join(allocator, &.{ directory, "project.json" });
+        defer allocator.free(save_path);
+        const script =
+            \\#!/bin/sh
+            \\printf 'partial stdout\n'
+            \\printf 'partial stderr\n' >&2
+            \\printf '%s\n' "$$" > "$NITRO_RE_CANCEL_MARKER"
+            \\exec /bin/sleep 30
+            \\
+        ;
+        for ([_][]const u8{ "nm", "objdump", "readelf", "r2" }) |name| {
+            try tmp.dir.writeFile(host_io, .{
+                .sub_path = name,
+                .data = if (job == .optional_analysis and std.mem.eql(u8, name, "nm"))
+                    "#!/bin/sh\nprintf '0000000000001000 0000000000000020 T main\\n'\n"
+                else if (job == .stripped_analysis and std.mem.eql(u8, name, "nm"))
+                    "#!/bin/sh\nif [ \"$1\" = -D ]; then printf '0000000000001000 0000000000000020 T main\\n'; fi\n"
+                else
+                    script,
+                .flags = .{ .permissions = .fromMode(0o700) },
+            });
+        }
+        // A private IO backend resolves tools against its own PATH, never the test process's.
+        var environ = std.process.Environ.Map.init(allocator);
+        defer environ.deinit();
+        try environ.put("PATH", directory);
+        try environ.put("NITRO_RE_CANCEL_MARKER", marker);
+        const block = try environ.createPosixBlock(allocator, .{});
+        defer block.deinit(allocator);
+        var threaded = std.Io.Threaded.init(allocator, .{ .environ = .{ .block = block } });
+        defer threaded.deinit();
+        const io = threaded.io();
+        const worker = try Worker.create(allocator, io, &environ);
+        var destroyed = false;
+        defer if (!destroyed) worker.destroy();
+        switch (job) {
+            .analyze, .optional_analysis, .stripped_analysis => try worker.analyze(1, "/proc/self/exe"),
+            .disassemble => try worker.disassemble(2, "/proc/self/exe", "main", 0x1000, 32, null),
+            .decompile => try worker.decompile(3, "/proc/self/exe", "main", 0x1000, 32, null),
+            .xrefs => try worker.xrefs(4, "/proc/self/exe", 0x1000),
+        }
+        // The child itself publishes its PID only after writing both output streams.
+        var pid: ?u32 = null;
+        for (0..5000) |_| {
+            const bytes = tmp.dir.readFileAlloc(host_io, "running", allocator, .limited(64)) catch |err| {
+                if (err != error.FileNotFound) return err;
+                try std.Io.sleep(host_io, .fromMilliseconds(1), .awake);
+                continue;
+            };
+            defer allocator.free(bytes);
+            pid = std.fmt.parseInt(u32, std.mem.trim(u8, bytes, " \t\r\n"), 10) catch null;
+            if (pid != null) break;
+            try std.Io.sleep(host_io, .fromMilliseconds(1), .awake);
+        }
+        const running_pid = pid orelse return error.ToolDidNotStart;
+        const proc_path = try std.fmt.allocPrint(allocator, "/proc/{d}", .{running_pid});
+        defer allocator.free(proc_path);
+        _ = try std.Io.Dir.cwd().statFile(host_io, proc_path, .{});
+        // procfs reports size 0, so readFileAlloc sees empty comm; the exe link is exact.
+        const exe_path = try std.fmt.allocPrint(allocator, "{s}/exe", .{proc_path});
+        defer allocator.free(exe_path);
+        var sleeping = false;
+        for (0..5000) |_| {
+            var exe_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const exe_len = try std.Io.Dir.cwd().readLink(host_io, exe_path, &exe_buffer);
+            sleeping = std.mem.eql(u8, std.fs.path.basename(exe_buffer[0..exe_len]), "sleep");
+            if (sleeping) break;
+            try std.Io.sleep(host_io, .fromMilliseconds(1), .awake);
+        }
+        try testing.expect(sleeping);
+        try worker.save(save_path, "{\"rename\":\"kept on close\"}");
+        const start = std.Io.Timestamp.now(host_io, .awake);
+        worker.destroy();
+        destroyed = true;
+        const elapsed = start.durationTo(std.Io.Timestamp.now(host_io, .awake));
+        try testing.expect(elapsed.toNanoseconds() < 2 * std.time.ns_per_s);
+        // A zombie retains /proc/PID: absence proves the child was reaped as well as killed.
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(host_io, proc_path, .{}));
+        const saved = try tmp.dir.readFileAlloc(host_io, "project.json", allocator, .limited(128));
+        defer allocator.free(saved);
+        try testing.expectEqualStrings("{\"rename\":\"kept on close\"}", saved);
+    }
 }

@@ -5,10 +5,14 @@
 //! overlay and the menu entry; symbol data is always re-derived from the
 //! binary so a changed executable is never shown through a stale parse.
 const std = @import("std");
+const model = @import("model.zig");
 
-pub const version: u32 = 2;
-pub const max_meta_bytes: usize = 1024 * 1024;
+pub const version: u32 = 3;
+/// Thousands of names (an agent bulk-renaming a stripped binary) must fit.
+pub const max_meta_bytes: usize = 64 * 1024 * 1024;
 
+/// Version 1/2 raw-name rename; read for migration, written back only
+/// while unresolved.
 pub const Rename = struct { raw: []const u8, name: []const u8 };
 pub const AddressRename = struct { address: u64, name: []const u8, library: ?[]const u8 = null };
 pub const VariableRename = struct { address: u64, name: []const u8, new_name: []const u8, library: ?[]const u8 = null };
@@ -20,55 +24,24 @@ pub const Meta = struct {
     /// Empty in the project-local file, which travels with the binary.
     binary: []const u8 = "",
     renames: []const Rename = &.{},
-    /// Decompiler-only symbol names keyed by address.
-    /// Image-relative names; absent library identity migrates to the main binary.
+    /// Function and global names keyed by image + image-relative address;
+    /// absent library identity means the main binary.
     addresses: []const AddressRename = &.{},
     variables: []const VariableRename = &.{},
     /// Decompiler type spellings keyed by the original emitted name.
     types: []const TypeRename = &.{},
 };
 
-/// Owned menu row. Parsed JSON strings are duplicated so the parsed arena can
-/// be released immediately.
+/// Owned menu row. Overlays are read only when the project is opened.
 pub const Entry = struct {
     name: []u8,
     binary: []u8,
     json_path: []u8,
-    renames: []OwnedRename,
-    addresses: []OwnedAddressRename,
-    variables: []OwnedVariableRename,
-    types: []OwnedTypeRename,
-
-    pub const OwnedRename = struct { raw: []u8, name: []u8 };
-    pub const OwnedAddressRename = struct { address: u64, name: []u8, library: ?[]u8 = null };
-    pub const OwnedVariableRename = struct { address: u64, name: []u8, new_name: []u8, library: ?[]u8 = null };
-    pub const OwnedTypeRename = struct { name: []u8, new_name: []u8 };
 
     pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         allocator.free(self.binary);
         allocator.free(self.json_path);
-        for (self.renames) |rename| {
-            allocator.free(rename.raw);
-            allocator.free(rename.name);
-        }
-        allocator.free(self.renames);
-        for (self.addresses) |rename| {
-            allocator.free(rename.name);
-            if (rename.library) |library| allocator.free(library);
-        }
-        allocator.free(self.addresses);
-        for (self.variables) |rename| {
-            allocator.free(rename.name);
-            allocator.free(rename.new_name);
-            if (rename.library) |library| allocator.free(library);
-        }
-        allocator.free(self.variables);
-        for (self.types) |rename| {
-            allocator.free(rename.name);
-            allocator.free(rename.new_name);
-        }
-        allocator.free(self.types);
     }
 };
 
@@ -145,10 +118,7 @@ fn decodeMeta(allocator: std.mem.Allocator, bytes: []const u8, require_absolute_
     if (bytes.len > max_meta_bytes) return error.MetaTooLarge;
     var parsed = try std.json.parseFromSlice(Meta, allocator, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer parsed.deinit();
-    if (parsed.value.version != 1 and parsed.value.version != version) return error.UnsupportedMetaVersion;
-    if (require_absolute_binary and (parsed.value.binary.len == 0 or parsed.value.binary[0] != '/'))
-        return error.InvalidBinaryPath;
-    if (parsed.value.name.len == 0 or parsed.value.name.len > 512) return error.InvalidProjectName;
+    try validateHeader(parsed.value.version, parsed.value.name, parsed.value.binary, require_absolute_binary);
     for (parsed.value.renames) |rename| {
         if (rename.raw.len == 0 or rename.name.len == 0 or rename.name.len > 512)
             return error.InvalidRename;
@@ -169,11 +139,120 @@ fn decodeMeta(allocator: std.mem.Allocator, bytes: []const u8, require_absolute_
     return parsed;
 }
 
+fn validateHeader(file_version: u32, name: []const u8, binary: []const u8, require_absolute_binary: bool) !void {
+    if (file_version == 0 or file_version > version) return error.UnsupportedMetaVersion;
+    if (require_absolute_binary and (binary.len == 0 or binary[0] != '/'))
+        return error.InvalidBinaryPath;
+    if (name.len == 0 or name.len > 512) return error.InvalidProjectName;
+}
+
 fn validateLibraryIdentity(library: ?[]const u8) !void {
     const name = library orelse return;
     if (name.len == 0 or name.len > 512 or std.mem.indexOfAny(u8, name, "/\\\x00") != null or
         std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidLibraryIdentity;
 }
+
+/// Reads one overlay file into `project`. A missing file is an empty
+/// overlay; any other failure is returned so the caller can refuse to
+/// overwrite a file it could not read.
+pub fn load(allocator: std.mem.Allocator, io: std.Io, project: *model.Project, path: []const u8, local: bool) !void {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_meta_bytes)) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer allocator.free(bytes);
+    var parsed = try decodeMeta(allocator, bytes, !local);
+    defer parsed.deinit();
+    const meta = parsed.value;
+    for (meta.renames) |rename| try project.putLegacyRename(rename.raw, rename.name);
+    for (meta.addresses) |rename| try project.restoreAddressRename(rename.address, rename.name, rename.library);
+    for (meta.variables) |rename| try project.restoreVariableRename(rename.address, rename.name, rename.new_name, rename.library);
+    for (meta.types) |rename| try project.restoreTypeRename(rename.name, rename.new_name);
+}
+
+/// Sorted view of a project's overlays, borrowed from its maps. Sorting
+/// keeps committed project files diffable.
+pub const Snapshot = struct {
+    renames: std.ArrayList(Rename) = .empty,
+    addresses: std.ArrayList(AddressRename) = .empty,
+    variables: std.ArrayList(VariableRename) = .empty,
+    types: std.ArrayList(TypeRename) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, project: *const model.Project) !Snapshot {
+        var self: Snapshot = .{};
+        errdefer self.deinit(allocator);
+        var legacy_it = project.legacy_renames.iterator();
+        while (legacy_it.next()) |entry|
+            try self.renames.append(allocator, .{ .raw = entry.key_ptr.*, .name = entry.value_ptr.* });
+        var address_it = project.address_renames.iterator();
+        while (address_it.next()) |entry| {
+            const key = model.Project.parseOverlayKey(entry.key_ptr.*) orelse continue;
+            try self.addresses.append(allocator, .{ .address = key.address, .name = entry.value_ptr.*, .library = key.library });
+        }
+        var variable_it = project.variable_renames.iterator();
+        while (variable_it.next()) |entry| {
+            const key = model.Project.parseOverlayKey(entry.key_ptr.*) orelse continue;
+            try self.variables.append(allocator, .{
+                .address = key.address,
+                .name = key.name,
+                .new_name = entry.value_ptr.*,
+                .library = key.library,
+            });
+        }
+        var type_it = project.type_renames.iterator();
+        while (type_it.next()) |entry|
+            try self.types.append(allocator, .{ .name = entry.key_ptr.*, .new_name = entry.value_ptr.* });
+        std.mem.sort(Rename, self.renames.items, {}, struct {
+            fn less(_: void, a: Rename, b: Rename) bool {
+                return std.mem.lessThan(u8, a.raw, b.raw);
+            }
+        }.less);
+        std.mem.sort(AddressRename, self.addresses.items, {}, struct {
+            fn less(_: void, a: AddressRename, b: AddressRename) bool {
+                const library_order = std.mem.order(u8, a.library orelse "", b.library orelse "");
+                if (library_order != .eq) return library_order == .lt;
+                return a.address < b.address;
+            }
+        }.less);
+        std.mem.sort(VariableRename, self.variables.items, {}, struct {
+            fn less(_: void, a: VariableRename, b: VariableRename) bool {
+                const library_order = std.mem.order(u8, a.library orelse "", b.library orelse "");
+                if (library_order != .eq) return library_order == .lt;
+                if (a.address != b.address) return a.address < b.address;
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.less);
+        std.mem.sort(TypeRename, self.types.items, {}, struct {
+            fn less(_: void, a: TypeRename, b: TypeRename) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.less);
+        return self;
+    }
+
+    pub fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
+        self.renames.deinit(allocator);
+        self.addresses.deinit(allocator);
+        self.variables.deinit(allocator);
+        self.types.deinit(allocator);
+    }
+
+    pub fn isEmpty(self: *const Snapshot) bool {
+        return self.renames.items.len + self.addresses.items.len + self.variables.items.len + self.types.items.len == 0;
+    }
+
+    /// `binary` is the absolute path for the registry, empty for the local file.
+    pub fn toJson(self: *const Snapshot, allocator: std.mem.Allocator, name: []const u8, binary: []const u8) ![]u8 {
+        return encode(allocator, .{
+            .name = name,
+            .binary = binary,
+            .renames = self.renames.items,
+            .addresses = self.addresses.items,
+            .variables = self.variables.items,
+            .types = self.types.items,
+        });
+    }
+};
 
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {
     return std.mem.lessThan(u8, a.name, b.name);
@@ -196,98 +275,23 @@ pub fn listIn(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![
         for (entries.items) |*entry| entry.deinit(allocator);
         entries.deinit(allocator);
     }
+    // The menu needs only the header; overlay arrays are skipped unallocated.
+    const Header = struct { version: u32 = version, name: []const u8, binary: []const u8 = "" };
     var it = dir.iterate();
     while (try it.next(io)) |file| {
         if (file.kind != .file or !std.mem.endsWith(u8, file.name, ".json")) continue;
         const bytes = dir.readFileAlloc(io, file.name, allocator, .limited(max_meta_bytes)) catch continue;
         defer allocator.free(bytes);
-        var parsed = decode(allocator, bytes) catch continue;
+        const parsed = std.json.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true }) catch continue;
         defer parsed.deinit();
+        validateHeader(parsed.value.version, parsed.value.name, parsed.value.binary, true) catch continue;
         const json_path = try std.fs.path.join(allocator, &.{ dir_path, file.name });
         errdefer allocator.free(json_path);
-        var renames = try allocator.alloc(Entry.OwnedRename, parsed.value.renames.len);
-        errdefer allocator.free(renames);
-        var copied: usize = 0;
-        errdefer for (renames[0..copied]) |rename| {
-            allocator.free(rename.raw);
-            allocator.free(rename.name);
-        };
-        for (parsed.value.renames, 0..) |rename, index| {
-            const raw = try allocator.dupe(u8, rename.raw);
-            errdefer allocator.free(raw);
-            renames[index] = .{
-                .raw = raw,
-                .name = try allocator.dupe(u8, rename.name),
-            };
-            copied = index + 1;
-        }
-        var addresses = try allocator.alloc(Entry.OwnedAddressRename, parsed.value.addresses.len);
-        errdefer allocator.free(addresses);
-        var addresses_copied: usize = 0;
-        errdefer for (addresses[0..addresses_copied]) |rename| {
-            allocator.free(rename.name);
-            if (rename.library) |library| allocator.free(library);
-        };
-        for (parsed.value.addresses, 0..) |rename, index| {
-            const name = try allocator.dupe(u8, rename.name);
-            errdefer allocator.free(name);
-            addresses[index] = .{
-                .address = rename.address,
-                .name = name,
-                .library = if (rename.library) |library| try allocator.dupe(u8, library) else null,
-            };
-            addresses_copied = index + 1;
-        }
-        var variables = try allocator.alloc(Entry.OwnedVariableRename, parsed.value.variables.len);
-        errdefer allocator.free(variables);
-        var variables_copied: usize = 0;
-        errdefer for (variables[0..variables_copied]) |rename| {
-            allocator.free(rename.name);
-            allocator.free(rename.new_name);
-            if (rename.library) |library| allocator.free(library);
-        };
-        for (parsed.value.variables, 0..) |rename, index| {
-            const name = try allocator.dupe(u8, rename.name);
-            errdefer allocator.free(name);
-            const new_name = try allocator.dupe(u8, rename.new_name);
-            errdefer allocator.free(new_name);
-            variables[index] = .{
-                .address = rename.address,
-                .name = name,
-                .new_name = new_name,
-                .library = if (rename.library) |library| try allocator.dupe(u8, library) else null,
-            };
-            variables_copied = index + 1;
-        }
-        var types = try allocator.alloc(Entry.OwnedTypeRename, parsed.value.types.len);
-        errdefer allocator.free(types);
-        var types_copied: usize = 0;
-        errdefer for (types[0..types_copied]) |rename| {
-            allocator.free(rename.name);
-            allocator.free(rename.new_name);
-        };
-        for (parsed.value.types, 0..) |rename, index| {
-            const name = try allocator.dupe(u8, rename.name);
-            errdefer allocator.free(name);
-            types[index] = .{
-                .name = name,
-                .new_name = try allocator.dupe(u8, rename.new_name),
-            };
-            types_copied = index + 1;
-        }
         const name = try allocator.dupe(u8, parsed.value.name);
         errdefer allocator.free(name);
         const binary = try allocator.dupe(u8, parsed.value.binary);
         errdefer allocator.free(binary);
-        try entries.append(allocator, .{
-            .name = name,
-            .binary = binary,
-            .json_path = json_path,
-            .renames = renames,
-            .addresses = addresses,
-            .variables = variables,
-            .types = types,
-        });
+        try entries.append(allocator, .{ .name = name, .binary = binary, .json_path = json_path });
     }
     std.mem.sort(Entry, entries.items, {}, entryLessThan);
     return entries.toOwnedSlice(allocator);
@@ -382,7 +386,6 @@ test "local overlays live beside the binary and carry no absolute path" {
 }
 
 test "library short names group versioned sonames" {
-    const model = @import("model.zig");
     try testing.expectEqualStrings("libc", model.libraryShortName("libc.so.6"));
     try testing.expectEqualStrings("libSDL3", model.libraryShortName("libSDL3.so.0.2.16"));
     try testing.expectEqualStrings("loader", model.libraryShortName("loader"));
@@ -454,9 +457,45 @@ test "registry lists only valid project files sorted by name" {
     try testing.expectEqualStrings("alpha", entries[0].name);
     try testing.expectEqualStrings("zeta", entries[1].name);
     try testing.expect(std.mem.endsWith(u8, entries[0].json_path, "alpha.json"));
-    try testing.expectEqualStrings("renamed_z", entries[1].renames[0].name);
-    try testing.expectEqualStrings("libdemo.so.1", entries[1].addresses[0].library.?);
-    try testing.expectEqualStrings("libdemo.so.1", entries[1].variables[0].library.?);
+}
+
+test "project overlays round-trip through snapshot and load" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const path = try std.fmt.allocPrint(allocator, "{s}/registry.json", .{dir_buffer[0..len]});
+    defer allocator.free(path);
+
+    var source = try model.Project.init(allocator, "/bin/demo");
+    defer source.deinit();
+    try source.putLegacyRename("unresolved_raw", "kept");
+    try source.restoreAddressRename(0x2000, "library_global", "libdemo.so.1");
+    try source.restoreAddressRename(0x1000, "main_function", null);
+    try source.restoreVariableRename(0x1000, "x", "count", "libdemo.so.1");
+    try source.restoreTypeRename("undefined4", "int");
+    var snapshot = try Snapshot.init(allocator, &source);
+    defer snapshot.deinit(allocator);
+    const bytes = try snapshot.toJson(allocator, "demo", "/bin/demo");
+    defer allocator.free(bytes);
+    try writeBytes(allocator, io, path, bytes);
+
+    var restored = try model.Project.init(allocator, "/bin/demo");
+    defer restored.deinit();
+    try load(allocator, io, &restored, path, false);
+    try testing.expectEqualStrings("kept", restored.legacy_renames.get("unresolved_raw").?);
+    try testing.expectEqualStrings("main_function", restored.displayForAddress(0x1000, null).?);
+    try testing.expectEqual(@as(u32, 2), restored.address_renames.count());
+    try testing.expectEqual(@as(u32, 1), restored.variable_renames.count());
+    try testing.expectEqualStrings("int", restored.typeName("undefined4").?);
+    // Main-binary names sort before library names.
+    try testing.expect(snapshot.addresses.items[0].library == null);
+
+    // An unreadable file is reported, never treated as empty.
+    try tmp.dir.writeFile(io, .{ .sub_path = "registry.json", .data = "<<<<<<< conflict" });
+    try testing.expectError(error.SyntaxError, load(allocator, io, &restored, path, false));
 }
 
 test "project JSON paths are stable, private and content-addressed" {
@@ -540,7 +579,7 @@ test "overlay image identities round trip and legacy records remain main only" {
     var parsed = try decode(allocator, bytes);
     defer parsed.deinit();
     try testing.expect(parsed.value.addresses[0].library == null);
-    try testing.expectEqual(@as(u32, 2), parsed.value.version);
+    try testing.expectEqual(version, parsed.value.version);
     try testing.expectEqualStrings("libdemo.so.1", parsed.value.addresses[1].library.?);
     try testing.expectEqualStrings("libdemo.so.1", parsed.value.variables[0].library.?);
     var legacy = try decode(allocator,
