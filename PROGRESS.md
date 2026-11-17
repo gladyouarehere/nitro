@@ -768,6 +768,15 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-17 — RE focus outline: softer color, more padding
+- Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
+- Did: user feedback: outline too blue and tight. `focus_ring_color` is now a
+  slate grey at lower alpha; padding 6 → 9px.
+- Changed/deleted: `src/reverse/ui.zig`.
+- Verified: `zig build test --summary all` → 25/25, 881/883 (2 skipped);
+  with-routing capture with (temporarily forced) assembly focus.
+- Notes/deviations: none.
+
 ## 2026-11-17 — RE focus outline sits outside pane content
 - Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
 - Did: user report: the focus outline touched addresses/words. `drawFocusRing`

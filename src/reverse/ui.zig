@@ -96,7 +96,7 @@ const hover_word_color: [4]u8 = .{ 0x6a, 0x76, 0x8a, 0x60 };
 const clicked_word_color: [4]u8 = .{ 0x8a, 0xb4, 0xf8, 0x2c };
 const clicked_word_line_color: [4]u8 = .{ 0x8a, 0xb4, 0xf8, 0xd0 };
 /// Outline of the pane keyboard commands act on.
-const focus_ring_color: [4]u8 = .{ 0x7a, 0xb8, 0xf0, 0x90 };
+const focus_ring_color: [4]u8 = .{ 0x6a, 0x78, 0x8c, 0x70 };
 /// Same rest delay as the editor's hover highlight.
 const hover_delay_s: f32 = 0.35;
 /// Decompiler C syntax colors. Identifiers keep their semantic annotation
@@ -5300,7 +5300,7 @@ fn drawProject(
 /// drawn in the gap around the pane so it never touches text.
 fn drawFocusRing(session: *const Session, batcher: *batcher_mod.Batcher, width: f32, height: f32) void {
     const pane = session.paneRect(session.focus, width, height);
-    const pad: f32 = 6;
+    const pad: f32 = 9;
     const x0 = @max(0, pane.x - pad);
     const y0 = @max(0, pane.y - pad);
     const x1 = @min(width, pane.x + pane.w + pad);
