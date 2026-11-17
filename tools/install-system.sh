@@ -5,11 +5,13 @@ umask 022
 
 # The build configurer cannot observe these maker-time paths in Zig 0.17.
 # Custom prefixes and DESTDIR staging must never trigger an automatic install.
+automatic=false
 if [[ ${1:-} == --if-default-prefix ]]; then
   [[ $# -ge 5 ]] || { echo 'missing automatic-install arguments' >&2; exit 2; }
   if [[ -n ${DESTDIR:-} || $(realpath -m -- "$2") != "$(realpath -m -- "$3")" ]]; then
     exit 0
   fi
+  automatic=true
   shift 3
 fi
 
@@ -33,6 +35,16 @@ done
 [[ -f "$desktop_source" ]] || { echo "missing desktop entry: $desktop_source" >&2; exit 1; }
 [[ -f "$launcher_source" ]] || { echo "missing terminal launcher: $launcher_source" >&2; exit 1; }
 [[ -f "$font_license_source" ]] || { echo "missing bundled font license: $font_license_source" >&2; exit 1; }
+
+# `zig build` must update the Nitro that `nitro` actually starts: another
+# installation earlier on PATH (e.g. ~/.local) would otherwise keep running an
+# old build while this prefix correctly reports "up to date".
+if [[ $automatic == true ]] && active=$(type -P nitro); then
+  active_prefix=$(realpath -m -- "$(dirname -- "$active")/..")
+  if [[ $active_prefix != "$prefix" && -x "$active_prefix/lib/nitro/nitro" ]]; then
+    bash "$script_path" "$nitro_source" "$sidecar_source" "$active_prefix"
+  fi
+fi
 
 # Repeating an unchanged build needs neither writes nor another sudo prompt.
 if [[ -x "$lib_dir/nitro" && -x "$lib_dir/sidecar" ]] &&

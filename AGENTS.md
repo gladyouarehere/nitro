@@ -259,6 +259,10 @@ is installed beside the editor as `JetBrainsMonoNerdFont-OFL.txt`, including
 local and Windows build artifacts. Compilation stays unprivileged;
 only the completed installation step uses sudo, and unchanged builds skip that
 step's writes and password prompt. `-Dsystem-prefix=PATH` changes this destination.
+When `nitro` on PATH resolves to another Nitro installation (for example a
+`~/.local` one from `tools/install-system.sh … ~/.local` earlier on PATH), the
+automatic install refreshes that installation first, so `zig build && nitro`
+always starts the new build.
 Explicit `-Dtarget`, custom `--prefix`, and `DESTDIR` disable automatic system
 installation unless `-Dsystem-install=true` is passed; system installation is
 supported only for native Linux targets. The installed `nitro` launcher detaches bare and positional file/directory

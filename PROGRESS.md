@@ -1,6 +1,9 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **`zig build` refreshes the `nitro` on PATH (2026-11-17).** A user install
+  earlier on PATH than `/usr/local` (here `~/.local`) is refreshed by the
+  automatic install step too, instead of silently shadowing the new build.
 - **RE word highlights (2026-11-17).** Resting on a word in the assembly or C
   pane tints its visible occurrences; `h` marks it per function in the next free
   of six colors (again to unmark), saved in project metadata `highlights`.
@@ -2312,6 +2315,25 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-17 — `zig build` refreshes the installation `nitro` on PATH starts
+- Phase: 7 — Goal: build/install tooling fix (user report)
+- Did: user ran `zig build && nitro` and got the old build while the step printed
+  "up to date". That message was true for `/usr/local`, but `type -P nitro` was
+  `~/.local/bin/nitro`, a 07:47 per-user install earlier on PATH. The automatic
+  install (`--if-default-prefix`) now also refreshes the Nitro installation that
+  `nitro` on PATH resolves to (`PREFIX/bin/nitro` with `PREFIX/lib/nitro/nitro`),
+  as the invoking user, before the main install and its possible sudo handoff.
+  Explicit `install-system.sh A B PREFIX` stays exact.
+- Changed/deleted: `tools/install-system.sh`, `tools/test-install-system.sh` (decoy
+  PATH entry for automatic calls so fake binaries never reach a real installation;
+  new PATH-active refresh check), `AGENTS.md`.
+- Verified: `bash tools/test-install-system.sh` passed; `~/.local/lib/nitro/nitro`
+  hash unchanged by the test run. `zig build` then printed `Installed Nitro:
+  /home/user/.local/bin/nitro` and `/usr/local … up to date`; zig-out, `/usr/local` and
+  `~/.local` editor binaries share sha256 `e780f203…`.
+- Notes/deviations: only the first `nitro` on PATH is considered; a non-installation
+  (e.g. `zig-out/bin` on PATH) is ignored.
 
 ## 2026-11-17 — RE hover word highlights and persistent `h` marks
 - Phase: 7 — Goal: Programs on the same stack (RE surface feature)
