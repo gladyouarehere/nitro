@@ -17,6 +17,8 @@ pub const Rename = struct { raw: []const u8, name: []const u8 };
 pub const AddressRename = struct { address: u64, name: []const u8, library: ?[]const u8 = null };
 pub const VariableRename = struct { address: u64, name: []const u8, new_name: []const u8, library: ?[]const u8 = null };
 pub const TypeRename = struct { name: []const u8, new_name: []const u8 };
+/// `h` word mark: `name` is the displayed word inside the function at `address`.
+pub const Highlight = struct { address: u64, name: []const u8, color: u8, library: ?[]const u8 = null };
 
 pub const Meta = struct {
     version: u32 = version,
@@ -30,6 +32,7 @@ pub const Meta = struct {
     variables: []const VariableRename = &.{},
     /// Decompiler type spellings keyed by the original emitted name.
     types: []const TypeRename = &.{},
+    highlights: []const Highlight = &.{},
 };
 
 /// Owned menu row. Overlays are read only when the project is opened.
@@ -136,6 +139,11 @@ fn decodeMeta(allocator: std.mem.Allocator, bytes: []const u8, require_absolute_
         if (rename.name.len == 0 or rename.name.len > 512 or rename.new_name.len == 0 or rename.new_name.len > 512)
             return error.InvalidRename;
     }
+    for (parsed.value.highlights) |mark| {
+        try validateLibraryIdentity(mark.library);
+        if (mark.name.len == 0 or mark.name.len > 512 or mark.color >= model.highlight_colors)
+            return error.InvalidHighlight;
+    }
     return parsed;
 }
 
@@ -168,6 +176,7 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, project: *model.Project, p
     for (meta.addresses) |rename| try project.restoreAddressRename(rename.address, rename.name, rename.library);
     for (meta.variables) |rename| try project.restoreVariableRename(rename.address, rename.name, rename.new_name, rename.library);
     for (meta.types) |rename| try project.restoreTypeRename(rename.name, rename.new_name);
+    for (meta.highlights) |mark| try project.restoreHighlight(mark.address, mark.name, mark.color, mark.library);
 }
 
 /// Sorted view of a project's overlays, borrowed from its maps. Sorting
@@ -177,6 +186,7 @@ pub const Snapshot = struct {
     addresses: std.ArrayList(AddressRename) = .empty,
     variables: std.ArrayList(VariableRename) = .empty,
     types: std.ArrayList(TypeRename) = .empty,
+    highlights: std.ArrayList(Highlight) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, project: *const model.Project) !Snapshot {
         var self: Snapshot = .{};
@@ -202,6 +212,11 @@ pub const Snapshot = struct {
         var type_it = project.type_renames.iterator();
         while (type_it.next()) |entry|
             try self.types.append(allocator, .{ .name = entry.key_ptr.*, .new_name = entry.value_ptr.* });
+        var mark_it = project.highlights.iterator();
+        while (mark_it.next()) |entry| {
+            const key = model.Project.parseOverlayKey(entry.key_ptr.*) orelse continue;
+            try self.highlights.append(allocator, .{ .address = key.address, .name = key.name, .color = entry.value_ptr.*, .library = key.library });
+        }
         std.mem.sort(Rename, self.renames.items, {}, struct {
             fn less(_: void, a: Rename, b: Rename) bool {
                 return std.mem.lessThan(u8, a.raw, b.raw);
@@ -227,6 +242,14 @@ pub const Snapshot = struct {
                 return std.mem.lessThan(u8, a.name, b.name);
             }
         }.less);
+        std.mem.sort(Highlight, self.highlights.items, {}, struct {
+            fn less(_: void, a: Highlight, b: Highlight) bool {
+                const library_order = std.mem.order(u8, a.library orelse "", b.library orelse "");
+                if (library_order != .eq) return library_order == .lt;
+                if (a.address != b.address) return a.address < b.address;
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.less);
         return self;
     }
 
@@ -235,10 +258,11 @@ pub const Snapshot = struct {
         self.addresses.deinit(allocator);
         self.variables.deinit(allocator);
         self.types.deinit(allocator);
+        self.highlights.deinit(allocator);
     }
 
     pub fn isEmpty(self: *const Snapshot) bool {
-        return self.renames.items.len + self.addresses.items.len + self.variables.items.len + self.types.items.len == 0;
+        return self.renames.items.len + self.addresses.items.len + self.variables.items.len + self.types.items.len + self.highlights.items.len == 0;
     }
 
     /// `binary` is the absolute path for the registry, empty for the local file.
@@ -250,6 +274,7 @@ pub const Snapshot = struct {
             .addresses = self.addresses.items,
             .variables = self.variables.items,
             .types = self.types.items,
+            .highlights = self.highlights.items,
         });
     }
 };
@@ -476,6 +501,7 @@ test "project overlays round-trip through snapshot and load" {
     try source.restoreAddressRename(0x1000, "main_function", null);
     try source.restoreVariableRename(0x1000, "x", "count", "libdemo.so.1");
     try source.restoreTypeRename("undefined4", "int");
+    try source.restoreHighlight(0x1000, "count", 3, null);
     var snapshot = try Snapshot.init(allocator, &source);
     defer snapshot.deinit(allocator);
     const bytes = try snapshot.toJson(allocator, "demo", "/bin/demo");
@@ -490,6 +516,8 @@ test "project overlays round-trip through snapshot and load" {
     try testing.expectEqual(@as(u32, 2), restored.address_renames.count());
     try testing.expectEqual(@as(u32, 1), restored.variable_renames.count());
     try testing.expectEqualStrings("int", restored.typeName("undefined4").?);
+    try testing.expectEqual(@as(?u8, 3), restored.highlightColor(0x1000, "count", null));
+    try testing.expectEqual(@as(?u8, null), restored.highlightColor(0x2000, "count", null));
     // Main-binary names sort before library names.
     try testing.expect(snapshot.addresses.items[0].library == null);
 

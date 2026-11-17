@@ -401,6 +401,9 @@ pub const max_cached_panes: usize = 8;
 const CachedAssembly = struct { location: CodeLocation, lines: []AsmLine };
 const CachedDecompilation = struct { location: CodeLocation, value: Decompilation };
 
+/// Palette slots for `h` word marks; the UI owns the actual colors.
+pub const highlight_colors: u8 = 6;
+
 pub const Project = struct {
     allocator: std.mem.Allocator,
     binary_path: []u8,
@@ -434,6 +437,9 @@ pub const Project = struct {
     /// Decompiler type spellings keyed by the name originally emitted by
     /// r2ghidra. Applied to raw code segments only, never to identifiers.
     type_renames: std.StringHashMap([]u8),
+    /// `h` word marks keyed like `variable_renames` (image + function address
+    /// + displayed word); the value is a palette slot below `highlight_colors`.
+    highlights: std.StringHashMapUnmanaged(u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, binary_path: []const u8) !Project {
         const path = try allocator.dupe(u8, binary_path);
@@ -470,6 +476,9 @@ pub const Project = struct {
         freeOverlays(allocator, &self.legacy_renames);
         freeOverlays(allocator, &self.variable_renames);
         freeOverlays(allocator, &self.type_renames);
+        var marks = self.highlights.keyIterator();
+        while (marks.next()) |key| allocator.free(key.*);
+        self.highlights.deinit(allocator);
     }
 
     fn freeOverlays(allocator: std.mem.Allocator, map: *std.StringHashMap([]u8)) void {
@@ -704,6 +713,52 @@ pub const Project = struct {
         var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
         const key = overlayKey(&buffer, address, self.libraryIdentity(library), name) orelse return null;
         return self.variable_renames.get(key);
+    }
+
+    pub fn highlightColor(self: *const Project, address: u64, word: []const u8, library: ?usize) ?u8 {
+        var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
+        const key = overlayKey(&buffer, address, self.libraryIdentity(library), word) orelse return null;
+        return self.highlights.get(key);
+    }
+
+    /// Marks `word` inside one function with the first palette slot that
+    /// function does not use yet, or removes its mark. Null means removed.
+    pub fn toggleHighlight(self: *Project, address: u64, word: []const u8, library: ?usize) !?u8 {
+        const identity = self.libraryIdentity(library);
+        var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
+        const key = overlayKey(&buffer, address, identity, word) orelse return error.NameTooLong;
+        if (self.highlights.fetchRemove(key)) |entry| {
+            self.allocator.free(entry.key);
+            return null;
+        }
+        var used: [highlight_colors]bool = @splat(false);
+        var count: usize = 0;
+        var it = self.highlights.iterator();
+        while (it.next()) |entry| {
+            const parsed = parseOverlayKey(entry.key_ptr.*) orelse continue;
+            if (parsed.address != address or !std.mem.eql(u8, parsed.library orelse "", identity orelse "")) continue;
+            used[entry.value_ptr.*] = true;
+            count += 1;
+        }
+        const color: u8 = for (used, 0..) |taken, slot| {
+            if (!taken) break @intCast(slot);
+        } else @intCast(count % highlight_colors);
+        try self.restoreHighlight(address, word, color, identity);
+        return color;
+    }
+
+    pub fn restoreHighlight(self: *Project, address: u64, word: []const u8, color: u8, library: ?[]const u8) !void {
+        if (word.len == 0 or word.len > 512 or color >= highlight_colors) return error.InvalidHighlight;
+        var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
+        const key = overlayKey(&buffer, address, library, word) orelse return error.NameTooLong;
+        const entry = try self.highlights.getOrPut(self.allocator, key);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = self.allocator.dupe(u8, key) catch |err| {
+                self.highlights.removeByPtr(entry.key_ptr);
+                return err;
+            };
+        }
+        entry.value_ptr.* = color;
     }
 
     /// Stores a type spelling. `name` may be the emitted type (`undefined4`)
@@ -2279,6 +2334,22 @@ test "image scoped overlays survive portable metadata restoration" {
     try testing.expectEqualStrings("edited_library", project.variableName(0x1000, "x", 0).?);
     try testing.expectEqualStrings("main_global", project.displayForAddress(0x2000, null).?);
     try testing.expectEqualStrings("edited_global", project.displayForAddress(0x2000, 0).?);
+}
+
+test "word marks are scoped per function and image and take the next free color" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    try testing.expectEqual(@as(?u8, 0), try project.toggleHighlight(0x1000, "value", null));
+    try testing.expectEqual(@as(?u8, 1), try project.toggleHighlight(0x1000, "count", null));
+    // Same word in another function or image is a different mark.
+    try testing.expectEqual(@as(?u8, null), project.highlightColor(0x2000, "value", null));
+    try project.restoreHighlight(0x1000, "value", 4, "libdemo.so.1");
+    try testing.expectEqual(@as(?u8, 0), project.highlightColor(0x1000, "value", null));
+    // Removing frees its slot for the next mark in that function.
+    try testing.expectEqual(@as(?u8, null), try project.toggleHighlight(0x1000, "value", null));
+    try testing.expectEqual(@as(?u8, null), project.highlightColor(0x1000, "value", null));
+    try testing.expectEqual(@as(?u8, 0), try project.toggleHighlight(0x1000, "rax", null));
+    try testing.expectError(error.InvalidHighlight, project.restoreHighlight(0x1000, "x", highlight_colors, null));
 }
 
 test "malformed high addresses cannot overflow symbol or section lookups" {

@@ -1,6 +1,9 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE word highlights (2026-11-17).** Resting on a word in the assembly or C
+  pane tints its visible occurrences; `h` marks it per function in the next free
+  of six colors (again to unmark), saved in project metadata `highlights`.
 - **RE value traces (2026-11-17).** `t` (or right-click → Trace…) on a global,
   parameter, call or constant opens a `↝ name` tab in the call-chain canvas:
   where the data comes from below the seed, where it flows to above, each
@@ -2279,6 +2282,28 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-17 — RE hover word highlights and persistent `h` marks
+- Phase: 7 — Goal: Programs on the same stack (RE surface feature)
+- Did: resting the pointer 350 ms on a word in the assembly or C pane tints every
+  whole-word occurrence on the visible lines of both panes; `h` (pane focused) marks
+  the hovered, else last clicked, word in its function with that function's next free
+  color of six, `h` again unmarks. Marks are keyed by image + function address + word,
+  never cross functions, skip assembly context lines, and persist in project metadata
+  (`highlights`) through the existing `persistMeta` writer, so they restore on open.
+- Changed/deleted: `src/reverse/model.zig` (`highlights`, `toggleHighlight`,
+  `highlightColor`, `restoreHighlight`, `highlight_colors`), `src/reverse/projects.zig`
+  (`Highlight` list: validate/load/snapshot), `src/reverse/ui.zig` (`PaneWord`,
+  `paneWordAt`, `updateHoverWord`, `toggleWordMark`, `drawWordMarks`, palette, hint),
+  `REVERSE_ENGINEERING.md`.
+- Verified: `zig build test --summary all` in a clean worktree with only these changes:
+  25/25 steps, 912/914 tests (2 skipped), including new model/projects/UI tests.
+  Real Vulkan capture of `demo_debug` with seeded `highlights` showed `rbp`/`eax`/`argc`/
+  `main` marks in main's assembly and C only, none on the preceding context line.
+- Notes/deviations: hover lookup renders one line per frame into the frame arena (RE
+  loop already allocates its draw data there). Marks follow displayed text: renaming a
+  marked word leaves the old mark orphaned. Metadata version unchanged (new optional
+  field; older builds ignore it).
 
 ## 2026-11-17 — Deliver disclosure fix to the active user installation
 - Phase: 7 — Goal: Programs on the same stack (RE sidebar delivery)

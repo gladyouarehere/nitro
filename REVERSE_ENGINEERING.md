@@ -142,6 +142,17 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   (post-rename, post-type-substitution); assembly rows include the address
   column and its padding. Selection is document-relative, so scrolling does
   not move it.
+- Word highlights (Ghidra/Binary Ninja style): rest the pointer on a word —
+  register, constant, identifier, address — in either pane for 350 ms and every
+  whole-word occurrence on the visible lines of both panes gets a quiet grey
+  background until the pointer leaves it. With the assembly or C pane focused,
+  `h` marks the hovered word (else the last clicked one) permanently in the
+  next color that function does not use yet (six slots: amber, green, pink,
+  cyan, violet, orange); `h` on a marked word removes it. Marks are scoped to
+  one function: `value` marked in `foo` stays plain in `bar`, and the assembly
+  context lines of neighbouring functions are never marked (`h` there reports
+  it). Marks match the rendered text, so a later rename of the word leaves the
+  old mark behind (shortcut: no rename-follow).
 - Identifier rendering and editing:
   - functions/globals resolve through the analysed symbols, so an existing
     sidebar rename immediately changes call sites and the function header;
@@ -568,6 +579,7 @@ writer as project metadata.
   |`addresses`|library basename (absent = main binary) + image-relative address|every function and global name|
   |`variables`|library + function address + original decompiler name|local/parameter names|
   |`types`|original emitted spelling|project-wide type spelling|
+  |`highlights`|library + function address + displayed word|`h` word mark and its palette slot (`color`, 0–5)|
   |`renames`|raw symbol name|version 1/2 only; see below|
 
   Entries are sorted before encoding for stable diffs. A file is capped at 64 MiB.
