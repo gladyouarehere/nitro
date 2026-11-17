@@ -30,7 +30,7 @@ stays (decision D3). "REWRITE" is just the folder name.
 |---|---|---|---|---|
 | **nitrostack** | `~/Projects/nitrostack` | `ssh://git@codeberg.org/waterfall/nitrostack.git` | `nitrostack-demo` | SDL3 window/input/IME, Vulkan + D3D12 renderers, analytic text, batcher, mesh, springs, pacing, `App` loop, capture, script driver, widgets, theme, smoke-window routing tools |
 | **nitroedit** | `~/Projects/nitroedit` | `ssh://git@codeberg.org/waterfall/nitroedit.git` | `nitro`, `sidecar` | the editor: rope, commands, modal, LSP, tree-sitter, AI sidecar, terminal, notebooks, Markdown/PDF, sessions, installers |
-| **nitroreverse** | `~/Projects/nitroreverse` | `ssh://git@codeberg.org/waterfall/nitroreverse.git` | `nitro-re` | reverse-engineering surface: binutils/r2 workers, model, call/value views, control socket, agent mirror |
+| **nitroreverse** | `~/Projects/nitroreverse` | `ssh://git@codeberg.org/waterfall/nitroreverse.git` | `nitroreverse` | reverse-engineering surface: binutils/r2 workers, model, call/value views, control socket, agent mirror |
 
 Dependencies may only point this way: `nitroedit → nitrostack ← nitroreverse`.
 Never app → app, never stack → app (D1).
@@ -40,7 +40,7 @@ Never app → app, never stack → app (D1).
 | File | Read it when |
 |---|---|
 | `README.md` | always first: status board, session rules, baseline |
-| `00-DECISIONS.md` | always: settled decisions D1–D16 and their evidence |
+| `00-DECISIONS.md` | always: settled decisions D1–D20 and their evidence |
 | `01-NITROSTACK.md` | working in nitrostack (Phase A extraction, Phase B widgets) |
 | `02-NITROREVERSE.md` | working in nitroreverse |
 | `03-NITROEDIT.md` | working in nitroedit |
@@ -80,7 +80,7 @@ target repo's commit hash, like this:
 - [ ] **R-A1** Create nitroreverse from history (02 §R-A1)
 - [ ] **R-A2** Build on `../nitrostack` (02 §R-A2)
 - [ ] **R-A3** Rewrite imports, compat input, drop the mode host (02 §R-A3)
-- [ ] **R-A4** `nitro-re` entry point and CLI rename (02 §R-A4)
+- [ ] **R-A4** `nitroreverse` entry point and CLI rename (02 §R-A4)
 - [ ] **R-A5** Tests and fixtures: parity count (02 §R-A5)
 - [ ] **R-A6** Documents, provisioning, install (02 §R-A6)
 - [ ] **R-A7** nitroreverse Phase A verification and first push (02 §R-A7)
@@ -113,9 +113,9 @@ Canonical behaviour comes from `04-WIDGETS.md`.
 - [ ] **W-3** ListView + Picker overlay (.S [ ] .R [ ] .E [ ])
 - [ ] **W-4** TreeView + find / filter (.S [ ] .R [ ] .E [ ])
 - [ ] **W-5** TextField (.S [ ] .R [ ] .E [ ])
-- [ ] **W-6** ContextMenu + MenuBar (.S [ ] .R [ ] .E [ ])
+- [ ] **W-6** ContextMenu + MenuBar, both reusable (.S [ ] .R [ ] .E [ ])
 - [ ] **W-7** ConfirmDialog (.S [ ] .R [ ] .E [ ])
-- [ ] **W-8** TabStrip (.S [ ] .R [ ] .E [ ])
+- [ ] **W-8** TabStrip + TabStack (.S [ ] .R [ ] .E [ ])
 - [ ] **W-9** Toast, ProgressCard, StatusBar (.S [ ] .R [ ] .E [ ])
 - [ ] **W-10** Text interaction rules: word, double-click, hover word, selection, copy, zoom (.S [ ] .R [ ] .E [ ])
 
@@ -154,7 +154,7 @@ These come on top of each target repo's own `AGENTS.md` rules.
 - **M10 Stop and ask the user** when:
   - a remote is not empty;
   - `git filter-repo` is missing;
-  - an open question below blocks the goal;
+  - a new open question blocks the goal (Q1–Q3 were answered on 2026-11-17);
   - a test count differs from expectation without a listed reason;
   - a step would write outside the three repos and `~/nitro/REWRITE/`.
 
@@ -209,25 +209,23 @@ compile on Linux.
 Here a total is pass + skip as printed by `--summary all`. Any other sum must be explained
 test by test in the X-A1 log.
 
-## Open questions for the user
+## Answered questions (user, 2026-11-17)
 
-The user decides these. Until answered, the listed default applies, and only the goals
-named next to each question are blocked.
-
-- **Q1 Focus model and focus ring (blocks W-0.S focus manager, and EXPERIMENTAL C-5).**
-  - The editor focuses a surface on click; hovering never moves keyboard focus
-    (`~/nitro/AGENTS.md` line 347).
-  - The RE surface focuses the pane under the pointer since `833eea47`, and draws a soft
-    2px ring padded 9px since `0b1bfc48`.
-  - The editor draws a 1.5px theme-blue outline.
-  - One model and one ring style must win. Default: **none**. W-0.S waits for the answer.
-- **Q2 Mode tabs (blocks nothing in Phase A).** One-window tabs cannot span two binaries
-  (D8), so Phase A drops them. Optional replacement: `Shift+Alt+E` in nitro-re launches
-  `nitro` in the current folder, and `Shift+Alt+R` in the editor launches `nitro-re`, each
-  as a detached process that the window manager focuses. Default: **dropped, no
-  replacement**.
-- **Q3 Binary name `nitro-re` (blocks R-A4).** Default: `nitro-re`. The CLI changes from
-  `nitro re X` to `nitro-re X`.
+- **Q1 Focus model → keyboard focus follows the pointer between panes (D19).** The
+  user's reason: a key aimed at a pane (RE `c`, `x`, `h`, scrolling, …) should act on
+  the pane under the pointer, which is visibly highlighted. Clicking into the assembly
+  pane just to target it would select some instruction nobody meant to select and
+  destroy the context.
+  - The rules, including text-entry stickiness and drags, are in `04-WIDGETS.md`
+    §0 "Focus".
+  - The pane ring is the RE style the user tuned (`0b1bfc48`).
+- **Q2 Mode tabs → dropped; no program switching.** The stack still builds the means
+  for such UIs, for later features (D20):
+  - a reusable **TabStack**: panes stacked behind tabs (W-8);
+  - a reusable **MenuBar** (W-6).
+- **Q3 Binary name → `nitroreverse`**, the same as the repo. The CLI changes from
+  `nitro re X` to `nitroreverse X`. On-disk paths and environment variables do not
+  change (D7).
 
 ## X-A1: archive nitro (after E-A8, before Phase B)
 

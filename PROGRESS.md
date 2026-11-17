@@ -9,7 +9,9 @@
   `REWRITE/EXPERIMENTAL/` plans a C17 stack on SDL_gpu and an SBCL
   reverse-engineering program on `experimental` branches (D18).
   The performance rule is now a stack goal, not a per-repo contract (D16), and
-  caching is a rule in every repo (D17).
+  caching is a rule in every repo (D17). Q1–Q3 are answered: focus follows the pointer
+  (D19), the stack gets reusable TabStack and MenuBar widgets (D20), and the reverse
+  binary is `nitroreverse`.
 - **`zig build` refreshes the `nitro` on PATH (2026-11-17).** A user install
   earlier on PATH than `/usr/local` (here `~/.local`) is refreshed by the
   automatic install step too, instead of silently shadowing the new build.
@@ -776,6 +778,32 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-17 — REWRITE: user answers Q1–Q3 recorded
+- Phase: 7 — Goal: Programs on the same stack (repository split, planning only)
+- Did: recorded the user's answers in the plans.
+  - **Q1 → D19:** keyboard focus follows the pointer between panes, on motion only, so
+    pane keys act on the hovered, highlighted pane without a context-destroying click.
+    Exceptions: overlays own the keyboard, text entry is sticky, a drag never moves
+    focus. The pane ring is the user-tuned RE style. Canonical table in
+    `04-WIDGETS.md` §0.
+  - **Q2 → D20:** program tabs and menus are dropped. The stack instead provides a
+    reusable TabStack (panes stacked behind tabs, modelled on RE's
+    `openCallTab` … `closeTab`: permanent home tab, de-duplicated opens, wrap-around
+    cycling, close activates the tab that slides in) and a reusable MenuBar, unused at
+    first.
+  - **Q3:** the reverse binary is `nitroreverse` (CLI `nitroreverse X`, window class
+    `nitroreverse`, experimental sockets `nitroreverse-lisp/`). On-disk names such as
+    `.<binary>.nitro-re.json` stay (D7).
+- Changed/deleted: `REWRITE/{README,00-DECISIONS,01-NITROSTACK,02-NITROREVERSE,03-NITROEDIT,04-WIDGETS,05-MANIFEST}.md`,
+  `REWRITE/EXPERIMENTAL/{README,00-DECISIONS,01-C-STACK,02-LISP-RE}.md`, `PROGRESS.md`.
+  No source changes.
+- Verified:
+  - RE sets pane focus only in its pointer-motion handler (`src/reverse/ui.zig` 3247);
+  - RE tab behaviour read from `ui.zig` 1418–1482;
+  - `grep -rn 'nitro-re' REWRITE` now matches only the `.nitro-re.json` project-file
+    names.
+- Notes/deviations: no open questions remain. W-0.S and EXPERIMENTAL C-5 are unblocked.
 
 ## 2026-11-17 — REWRITE: EXPERIMENTAL plan, performance and caching rules
 - Phase: 7 — Goal: Programs on the same stack (repository split, planning only)

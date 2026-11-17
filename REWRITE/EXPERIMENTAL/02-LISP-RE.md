@@ -6,7 +6,7 @@ behaviour spec for everything below.
 
 ## Mission
 
-`nitro-re` as a live SBCL image.
+`nitroreverse` as a live SBCL image.
 - **Verbs** (X15) are the single API: every action the UI offers is a documented function
   that keys, menus, the agent socket and the user's REPL all call.
 - **An agent** connects to `agent.sock`, sends `(callers "main")` or
@@ -33,11 +33,11 @@ behaviour spec for everything below.
 nitroreverse (branch experimental)
 ├── AGENTS.md  GOAL.md  PROGRESS.md  README.md  DEPENDENCIES.md  THIRD_PARTY.md  LICENSE
 ├── REVERSE_ENGINEERING.md      # behaviour spec; updated as the Lisp version reaches parity
-├── Makefile                    # build/nitro-re, test, oracle-parity
-├── nitro-re.asd                # systems nitro-re, nitro-re/tests
+├── Makefile                    # build/nitroreverse, test, oracle-parity
+├── nitroreverse.asd                # systems nitroreverse, nitroreverse/tests
 ├── NITROSTACK_REV              # pinned nitrostack@experimental commit (D4 rule, other branch)
 ├── src/
-│   ├── package.lisp            # package nitro-re (exported verbs), nitro-re.agent-reader
+│   ├── package.lisp            # package nitroreverse (exported verbs), nitroreverse.agent-reader
 │   ├── ffi.lisp                # CFFI definitions for include/nitrostack.h; library loading (X12)
 │   ├── loop.lisp               # frame loop, queues, float traps (X12, X13)
 │   ├── verbs.lisp              # verb definitions, the command layer, undo timeline
@@ -133,16 +133,16 @@ tick the box in `~/nitro/REWRITE/EXPERIMENTAL/README.md`.
    `~/quicklisp/dists/quicklisp/software/` into `vendor/`. Record each directory name
    and a sha256 of the copied tree in `vendor/VENDOR.md`, and their licences in
    `THIRD_PARTY.md`.
-2. `nitro-re.asd` with `nitro-re` and `nitro-re/tests`.
+2. `nitroreverse.asd` with `nitroreverse` and `nitroreverse/tests`.
 3. `Makefile`:
-   - `make` → `build/nitro-re`, an SBCL executable via `save-lisp-and-die`, with
+   - `make` → `build/nitroreverse`, an SBCL executable via `save-lisp-and-die`, with
      `CL_SOURCE_REGISTRY` limited to the repo and `vendor/`;
    - `make test`;
    - `make repl`, a development image with everything loaded.
 4. Test harness (X11). The first tests cover the harness itself and the JSON module's
    round trip.
 5. **Verify:** `HOME=$(mktemp -d) make && make test` succeeds, so nothing uses
-   `~/quicklisp` or the network. `build/nitro-re --version` prints. Startup time of the
+   `~/quicklisp` or the network. `build/nitroreverse --version` prints. Startup time of the
    executable is recorded.
 
 ### L-2. FFI to the C stack and the decision gate (needs C-3)
@@ -151,7 +151,7 @@ tick the box in `~/nitro/REWRITE/EXPERIMENTAL/README.md`.
    (no groveller). Load the library at startup (X12). Mask float traps on the frame
    thread (X12). Check `ns_api_version`.
 2. `loop.lisp`: the frame loop on the main thread (X8, X13). Open the window
-   (`app_id` "nitro-re"), draw text and quads, honour `--frames`, `--capture` and
+   (`app_id` "nitroreverse"), draw text and quads, honour `--frames`, `--capture` and
    `--window` through `ns_args_parse`.
 3. **Spike measurements**, with routed smoke windows:
    - **Heap:** build a synthetic heap the size of a large real binary: about 1M symbol
@@ -183,7 +183,7 @@ tick the box in `~/nitro/REWRITE/EXPERIMENTAL/README.md`.
    allowed nesting works.
 4. **`repl.sock`:** full evaluation; output and conditions are returned. Optional
    `--swank`.
-5. **`nitro-re eval 'FORM'`:** the client. Measure its round-trip time, which includes
+5. **`nitroreverse eval 'FORM'`:** the client. Measure its round-trip time, which includes
    executable startup.
 6. Initial verbs: `help`, `verbs`, `stats`, `status`.
 
@@ -250,7 +250,10 @@ Behaviour follows `../04-WIDGETS.md`, including its "Changes vs today: RE" lists
 - project menu;
 - symbol sidebar (TreeView with filter field, Symbols/Strings tabs);
 - assembly and C panes (CodeView);
-- tabs (TabStrip), context menus, rename/type (TextField), confirms (ConfirmDialog);
+- tabs: a TabStack with Assembly as the `home` tab; call-chain and trace tabs stack
+  behind it (D20);
+- context menus, rename/type (TextField), confirms (ConfirmDialog);
+- pane focus follows the pointer (D19), so `x`, `d`, `h`, `c`, `t` act on the hovered pane;
 - toasts and status (W-9 split);
 - splits, zoom;
 - jump keys C-o/C-u, M-o/M-u; `x`, `d`, `h`, `H`, `c`, `t`.
@@ -276,8 +279,8 @@ differences are only those 04-WIDGETS predicts.
 ### L-10. Compatibility adapters and the full parity run
 
 - Re-implement the JSON-lines control protocol (`control.zig`, `cli.zig`) **as an
-  adapter over the verbs**, on its own socket under `nitro-re-lisp/`. Then existing
-  agent workflows, and every `nitro re …` CLI command (as `nitro-re …`), work against the
+  adapter over the verbs**, on its own socket under `nitroreverse-lisp/`. Then existing
+  agent workflows, and every `nitro re …` CLI command (as `nitroreverse …`), work against the
   Lisp version.
 - Run the whole parity suite against the oracle and write a report: verbs, outputs,
   captures, timings and D17 counters. Note any remaining differences.
@@ -289,7 +292,7 @@ better or worse. **The user decides** whether the Lisp version replaces the Zig 
 
 - **If yes:**
   - merge `experimental` into `main` in nitroreverse, with the Zig sources removed;
-  - socket defaults move from `nitro-re-lisp/` to the documented paths;
-  - install `nitro-re`;
+  - socket defaults move from `nitroreverse-lisp/` to the documented paths;
+  - install `nitroreverse`;
   - update `REVERSE_ENGINEERING.md` and the main REWRITE board.
 - **If no:** the branch stays as it is, and the reasons go into its `GOAL.md`.

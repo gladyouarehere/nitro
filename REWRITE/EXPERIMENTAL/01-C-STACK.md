@@ -201,8 +201,9 @@ and check by eye that it looks the same.
    syntax tokens.
 2. **Input action table:** 04 §0.
 3. **Event routing:** overlay first, then the focused widget, then the app (04 §0).
-4. **Focus manager:** the policy comes from **Q1**. If Q1 is unanswered, implement
-   everything else and leave the focus policy as the last open item; ask the user.
+4. **Focus manager:** `../04-WIDGETS.md` §0 "Focus" (D19): focus follows the pointer
+   between panes on motion, text entry is sticky, a drag never moves focus, and there is
+   one pane ring.
 5. **Gallery:**
    - `build/nitrostack-gallery --scene NAME` with deterministic scenes;
    - `tools/visual/regress.sh`, adapted from nitro's: pinned 1280x800, routing preflight,
@@ -225,9 +226,9 @@ One sub-goal per widget. For each, implement `../04-WIDGETS.md` §n:
 | C-6.3 | TreeView with find and filter | §4 |
 | C-6.4 | ListView + Picker; fuzzy ranking ported from `widgets/fuzzy.zig` with its 9 tests; entries supplied by the app | §3 |
 | C-6.5 | TextField | §5 |
-| C-6.6 | ContextMenu | §6 |
+| C-6.6 | ContextMenu + MenuBar (reusable, D20) | §6 |
 | C-6.7 | ConfirmDialog | §7 |
-| C-6.8 | TabStrip | §8 |
+| C-6.8 | TabStrip + TabStack (D20) | §8 |
 | C-6.9 | Toast, ProgressCard, StatusBar | §9 |
 | C-6.10 | Text interaction rules: word, double-click, hover settle, zoom steps | §10 |
 

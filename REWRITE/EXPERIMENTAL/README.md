@@ -36,7 +36,7 @@ Lisp for everything else.
 | Repo | Branch | What gets built | Starts from |
 |---|---|---|---|
 | nitrostack | `experimental` | `libnitrostack` (C17, SDL_gpu), `nitrostack-demo`, `nitrostack-gallery` | `main` after S-A1 (the Zig code stays on `main` as the reference) |
-| nitroreverse | `experimental` | `nitro-re` as an SBCL executable | `main` after R-A1 (the Zig code stays on `main`) |
+| nitroreverse | `experimental` | `nitroreverse` as an SBCL executable | `main` after R-A1 (the Zig code stays on `main`) |
 | nitroedit | none | nothing in this experiment (see `03-EDITOR.md`) | |
 
 `main` keeps going independently (Phase A). `experimental` is merged into `main` only by an
@@ -56,7 +56,8 @@ Shared with the main plan, and also binding here:
 - `../04-WIDGETS.md`: widget behaviour spec. It is language-neutral, and the C widgets
   implement the same canonical tables.
 - `../00-DECISIONS.md` D7 (on-disk paths), D16 (performance), D17 (caching).
-- `../README.md` rules M1–M3 and M10, and open questions Q1–Q3.
+- `../README.md` rules M1–M3 and M10, and the answered questions Q1–Q3: focus follows the
+  pointer (D19), reusable TabStack and MenuBar (D20), the name `nitroreverse`.
 
 ## How to hand this to an agent
 
@@ -77,16 +78,16 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 - [ ] **C-2** Batcher and solid quads; demo port (01 §C-2)
 - [ ] **C-3** Analytic text: outlines, glyph shaders, shaping and layout (01 §C-3)
 - [ ] **C-4** Springs, idle skipping, script driver (01 §C-4)
-- [ ] **C-5** Theme, input actions, focus, widget foundations, gallery and goldens (01 §C-5). *The focus part needs Q1.*
+- [ ] **C-5** Theme, input actions, focus, widget foundations, gallery and goldens (01 §C-5).
 - [ ] **C-6** Widgets, in the order the RE needs them (01 §C-6):
   - [ ] C-6.1 Split
   - [ ] C-6.2 ScrollView
   - [ ] C-6.3 TreeView
   - [ ] C-6.4 ListView + Picker
   - [ ] C-6.5 TextField
-  - [ ] C-6.6 ContextMenu
+  - [ ] C-6.6 ContextMenu + MenuBar
   - [ ] C-6.7 ConfirmDialog
-  - [ ] C-6.8 TabStrip
+  - [ ] C-6.8 TabStrip + TabStack
   - [ ] C-6.9 Toast, ProgressCard, StatusBar
   - [ ] C-6.10 Text rules
 - [ ] **C-7** CodeView: the read-only code pane widget (01 §C-7)
@@ -106,7 +107,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 - [ ] **L-8** UI on stack widgets (02 §L-8). *Needs C-6 and C-7.*
 - [ ] **L-9** Call graph, call-chain canvas, value traces (02 §L-9)
 - [ ] **L-10** Compatibility adapters and the full parity run (02 §L-10)
-- [ ] **L-11** User decision: replace the Zig nitro-re or not (02 §L-11)
+- [ ] **L-11** User decision: replace the Zig nitroreverse or not (02 §L-11)
 
 ## Rules for experimental sessions (E1–E8)
 

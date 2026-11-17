@@ -104,7 +104,7 @@ Vendor directories in nitrostack:
 | `LICENSE`, `.gitignore`, `.gitattributes` | same | trimmed in R-A6 |
 
 New files written in Phase A (no history): `build.zig`, `build.zig.zon`, `src/main.zig`
-(the `nitro-re` entry), `NITROSTACK_REV`, `tools/check-stack.sh`, `AGENTS.md`, `GOAL.md`,
+(the `nitroreverse` entry), `NITROSTACK_REV`, `tools/check-stack.sh`, `AGENTS.md`, `GOAL.md`,
 `PROGRESS.md`, `README.md`, `DEPENDENCIES.md`, `THIRD_PARTY.md`, and the provisioning
 scripts (R-A6).
 
@@ -196,7 +196,7 @@ nitrostack".
 | 22–62 | rules 1–11 | all three; rule 7 replaced per D16 (stack: performance goal, apps: responsiveness rule); add rule 12 (D17 caching); rename files in rule texts where needed |
 | 67–110 | Arch/Fedora/Debian provisioning | nitroedit (editor packages); nitrostack (graphics subset, S-A6); nitroreverse (RE subset, R-A6) |
 | 113–119 | build/install/test commands | nitroedit; the stack and reverse equivalents are written new |
-| 120, 123–143 | `nitro re …` commands, fixtures | nitroreverse, as `nitro-re …` |
+| 120, 123–143 | `nitro re …` commands, fixtures | nitroreverse, as `nitroreverse …` |
 | 121 | `nitro` = RE menu (branch default) | dropped: bare `nitro` is the editor again, as on `main` |
 | 122, 144–167, 171–178, 181–203 | editor commands | nitroedit |
 | 160–166 | `--script`, `--capture`, `--window` grammar | nitroedit now; also nitrostack docs once W-0 moves the script driver |
@@ -265,7 +265,7 @@ nitrostack".
 | `README.md` 112–127 "Programs on the same stack" | nitrostack `README.md` |
 | `README.md` everything else | nitroedit `README.md` |
 | `EXTENDING.md` | nitroedit; **delete lines 132–140** (mode tabs, D8) |
-| `REVERSE_ENGINEERING.md` | nitroreverse; rewrite "Status" and "Entry points" (lines 1–27) and replace `nitro re` with `nitro-re` everywhere |
+| `REVERSE_ENGINEERING.md` | nitroreverse; rewrite "Status" and "Entry points" (lines 1–27) and replace `nitro re` with `nitroreverse` everywhere |
 | `PROGRESS.md` | not copied (D11); nitroedit keeps it only in history |
 
 ## 9. Import rewrite tables

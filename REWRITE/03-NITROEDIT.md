@@ -107,7 +107,7 @@ non-hosted branches, which are the Windows code paths at SOURCE.
 1. **`src/main.zig`:**
    - Bare `nitro` → the editor, as on `main` (`911cce93:src/main.zig` 166–169:
      `runEditor(init, .{})`). This undoes the branch prototype default (SOURCE 172–179).
-   - `re` → print `nitro re moved to nitro-re (~/Projects/nitroreverse)` to stderr and
+   - `re` → print `nitro re moved to nitroreverse (~/Projects/nitroreverse)` to stderr and
      exit 2.
    - `demo` → print `nitro demo moved to nitrostack-demo (~/Projects/nitrostack)`, exit 2.
    - Keep both names in `isEditorPathArgument`'s reserved list (SOURCE 84–90), so they
@@ -245,7 +245,7 @@ Record exact outputs in `PROGRESS.md`:
    `-Dsystem-install=false`. The automatic install refreshes the installation found on
    PATH. Then check `nitro --version`, and that a bare `nitro` opens the editor (not the
    RE menu).
-3. Remind the user that `nitro-re` is now separate and installed per R-A6.
+3. Remind the user that `nitroreverse` is now separate and installed per R-A6.
 
 ---
 
@@ -260,7 +260,7 @@ Same contract as `02-NITROREVERSE.md` Phase B:
 
 | Round | Editor code that the stack replaces (SOURCE lines) |
 |---|---|
-| W-0.E | the theme literals: `tree_style.zig` colours 6–24, `run.zig` 1301–1302, the clear colour 14042 → theme tokens; `parseScript` / `ScriptAction` 3118–3215 → the stack script driver (key tokens become raw key events through the editor keymap; every scripted smoke in AGENTS 160–166 must still work); the `--frames`/`--capture`/`--window` parsing → the stack flags. The editor keeps its own keymap for editor commands (D10 allows app commands) |
+| W-0.E | the theme literals: `tree_style.zig` colours 6–24, `run.zig` 1301–1302, the clear colour 14042 → theme tokens; `parseScript` / `ScriptAction` 3118–3215 → the stack script driver (key tokens become raw key events through the editor keymap; every scripted smoke in AGENTS 160–166 must still work); the `--frames`/`--capture`/`--window` parsing → the stack flags. The editor keeps its own keymap for editor commands (D10 allows app commands); focus: adopt the stack focus manager (D19). Focus follows the pointer between panes; document and terminal are text-entry targets. Decide and record how Vim normal mode counts |
 | W-1.E | Explorer, terminal and AI divider dragging in `run.zig`, and the divider drawing → stack Split/Divider |
 | W-2.E | `surface_scroll.zig` (moves into the stack as ScrollView's core) and the per-surface wheel code (`run.zig` 7246–7340, the `.mouse_wheel` routing by surface) |
 | W-3.E | picker drawing (`pickerPanelRect`, rows ~13700–13760, `drawPickerPath` 3322, `drawSearchHitRow` 3364), picker key handling 7492–7540, picker mouse 7930–7961; picker kinds become editor tags |
@@ -268,7 +268,7 @@ Same contract as `02-NITROREVERSE.md` Phase B:
 | W-5.E | `CreatePrompt` 514, `RemoteConnectPrompt` 423, the find bar query input (`find.zig` stays the matcher), the picker query |
 | W-6.E | `tree_context.zig` `Menu` (29–96; `Launcher` stays an editor service) and its run.zig handling 7091–7150 |
 | W-7.E | close prompt and language prompt state, keys 8030–8110, drawing ~13860–13900 |
-| W-8.E | buffer tab drawing and hit testing |
+| W-8.E | buffer tab drawing and hit testing (TabStrip); terminal tabs become a TabStack (D20) |
 | W-9.E | toasts (1577–1640, `drawToastCopyGlyph` 1618), the install progress card, bottom bar drawing |
 | W-10.E | `documentDoubleClick` 1725, `hover_delay_ns` 1370, `steppedFontPx` 4452, `wordContaining`, jump-flash timing |
 

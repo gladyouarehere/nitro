@@ -36,7 +36,7 @@ too.
   `~/Projects/.oracle/bin/bin/nitro` in L-0.
 - Use it as `~/Projects/.oracle/bin/bin/nitro re …`, always with temporary
   `NITRO_RE_CONFIG` and `NITRO_RE_SOCKET`.
-- Once R-A7 is done, `nitro-re` built from nitroreverse `main` is equivalent; either may
+- Once R-A7 is done, `nitroreverse` built from nitroreverse `main` is equivalent; either may
   be used. Record which one in each parity log.
 
 ## X3. The C stack: language and toolchain
@@ -124,7 +124,8 @@ callers.
 
 - Behaviour is `../04-WIDGETS.md`, canonical tables, verbatim. This is the same spec the
   Zig plan uses, so the decision survives whichever implementation wins.
-- Focus policy waits for Q1. Colours come from theme tokens (04 §0).
+- Focus follows the pointer between panes (main D19, 04 §0 "Focus"). Colours come from
+  theme tokens (04 §0). TabStack and MenuBar are reusable stack widgets (main D20).
 - Contract per widget, the same as `../01-NITROSTACK.md` "Widget API contract":
   - state handle;
   - data per frame;
@@ -139,7 +140,7 @@ callers.
 
 - **SBCL only.** The code may use `sb-ext`, `sb-thread`, `sb-sys` and `sb-unix`.
   Portability is not a goal.
-- **Build:** ASDF systems `nitro-re` and `nitro-re/tests`.
+- **Build:** ASDF systems `nitroreverse` and `nitroreverse/tests`.
 - **Dependencies:** exactly CFFI and its dependencies, alexandria, babel and
   trivial-features.
   - Copy them into `vendor/` from the Quicklisp dist versions present on this host
@@ -157,7 +158,7 @@ callers.
 
 ## X12. Executable and foreign library loading
 
-- **Build:** `make` builds `build/nitro-re` with `sb-ext:save-lisp-and-die … :executable t`.
+- **Build:** `make` builds `build/nitroreverse` with `sb-ext:save-lisp-and-die … :executable t`.
 - **Library:** load `libnitrostack` **at startup, not at build time**, because a saved
   image would otherwise reopen a path baked in during the build. Resolution order:
   1. `$NITROSTACK_LIB`;
@@ -183,7 +184,7 @@ callers.
 
 ## X14. Two doors: agent socket and REPL socket
 
-- Both are Unix sockets under `$XDG_RUNTIME_DIR/nitro-re-lisp/` (directory 0700, sockets
+- Both are Unix sockets under `$XDG_RUNTIME_DIR/nitroreverse-lisp/` (directory 0700, sockets
   0600): `agent.sock` and `repl.sock`. There is **no TCP** by default.
 - **`repl.sock`: full evaluation, for the user.** Optional Swank or Slynk only with an
   explicit `--swank PORT` (localhost), and only if the library is available on the system.
@@ -201,7 +202,7 @@ callers.
 - **Why:** strings from hostile binaries end up in front of agents. A prompt-injected
   agent must not be able to run arbitrary code as the user (chat 2026-11-17). The verbs
   are the same functions as the UI's, so there is still no second API.
-- **CLI:** `nitro-re eval 'FORM'` sends FORM to `agent.sock` and prints the reply.
+- **CLI:** `nitroreverse eval 'FORM'` sends FORM to `agent.sock` and prints the reply.
 
 ## X15. Verbs are the product API
 
@@ -212,7 +213,7 @@ callers.
   An agent's 200 renames are one `batch`, undone with one C-o.
 - A docstring is mandatory. `(help)` lists verbs; `(help 'verb)` describes one. Agents
   discover the API themselves.
-- Verbs live in package `nitro-re` and are exported. The agent reader package can see only
+- Verbs live in package `nitroreverse` and are exported. The agent reader package can see only
   those.
 
 ## X16. Coexistence with the Zig version during the experiment
@@ -220,8 +221,8 @@ callers.
 - Same file formats and paths as D7. The registry, the hidden `.<binary>.nitro-re.json`
   files and r2ghidra auto-detection are all unchanged.
 - **Read-only on project files until L-6 passes** (E7).
-- The executable is called `nitro-re`, but it is **not installed** until L-11. Its sockets
-  live in `nitro-re-lisp/`, so they never collide with the Zig version's socket.
+- The executable is called `nitroreverse`, but it is **not installed** until L-11. Its sockets
+  live in `nitroreverse-lisp/`, so they never collide with the Zig version's socket.
 - Running both versions on the same project at the same time is unsupported. Document
   this.
 

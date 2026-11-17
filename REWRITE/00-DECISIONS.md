@@ -85,7 +85,7 @@ re-check it (rule M1).
 | Program | Binary | Window app id (Wayland app_id / X11 class) | CLI |
 |---|---|---|---|
 | editor | `nitro` (+ `sidecar`) | `nitro` | unchanged |
-| reverse | `nitro-re` | `nitro-re` | `nitro re X` → `nitro-re X`; bare `nitro-re` opens the project menu (as `nitro re` does today) |
+| reverse | `nitroreverse` | `nitroreverse` | `nitro re X` → `nitroreverse X`; bare `nitroreverse` opens the project menu (as `nitro re` does today) |
 | stack sample | `nitrostack-demo` | `nitrostack-demo` | was `nitro demo` |
 
 - **Why:** the user's muscle memory and installed launcher keep working for the editor,
@@ -96,9 +96,9 @@ re-check it (rule M1).
   - S-A3 adds an `app_id` option to `platform.Window` and `App`.
   - `with-routing.sh` gains a `--class` option (S-A6).
   - nitroedit keeps `re` in its reserved-subcommand list and prints a one-line
-    "moved to nitro-re" error (exit 2). Otherwise `nitro re` would open a file named `re`.
+    "moved to nitroreverse" error (exit 2). Otherwise `nitro re` would open a file named `re`.
     It contains no import of reverse code.
-- Open question Q3 in README can rename `nitro-re`. Until answered, use `nitro-re`.
+- Q3 answered 2026-11-17: the reverse binary is named after its repo, `nitroreverse`.
 
 ## D7. On-disk paths and environment variables do not change
 
@@ -137,7 +137,8 @@ re-check it (rule M1).
     branches, keeping the standalone behaviour.
   - `Shift+Alt+R` in the editor becomes unbound. Today `keymap.zig` lines 279–281 map it to
     `program_reverse`; plain `Alt+R` stays `scheme_repl`.
-  - A process-level replacement is optional (open question Q2).
+  - Q2 answered 2026-11-17: program switching is dropped, with no replacement. The
+    stack keeps the means to build menus and tabs for other features (D20).
 
 ## D9. Two phases, never mixed
 
@@ -291,3 +292,40 @@ nitrostack and nitroreverse. This plan (Phase A, on `main`) is unaffected.
 Phase B (the Zig widget rounds) is **paused** until the user decides the experiment
 (EXPERIMENTAL L-2 gate and final decision). If the C stack wins, the widgets are built
 once, in C, from the same `04-WIDGETS.md` spec.
+
+## D19. Keyboard focus follows the pointer between panes
+
+(Decided by the user 2026-11-17; answers Q1.)
+
+- **Decision:** the pane under the pointer receives pane-targeted keyboard input, and it
+  is the one pane that shows the focus ring. Focus moves when the pointer **moves** into
+  a pane. Clicking focuses too, but is never required.
+- **Why (user):** to apply a key such as `c` to the assembly, decompiler or symbol pane,
+  a click-to-focus model forces a click into that pane. The click selects an instruction
+  or symbol you did not mean and destroys your context. Hovering targets the pane
+  without touching its content, and the ring shows which pane will receive the key.
+- **Exceptions:**
+  - an open overlay owns the keyboard;
+  - an active text entry keeps it until it is left explicitly;
+  - a running drag does not move focus.
+
+  The full table is in `04-WIDGETS.md` §0 "Focus".
+- **Ring:** the RE style the user tuned (2 px, 9 px padding, `0x6a,0x78,0x8c` at alpha
+  `0x70`; nitro `ui.zig` 99, 5301–5316).
+- **Scope:** one policy in the stack's focus manager, for every program (D10). The RE
+  surface already behaves this way (`833eea47`, focus set on pointer motion at `ui.zig`
+  3247). The editor changes when it adopts the stack focus manager (03 W-0.E).
+
+## D20. Reusable tabs and menus in the stack
+
+(Decided by the user 2026-11-17; answers Q2.)
+
+- The stack provides a **TabStack**: several panes stacked in one slot, a TabStrip
+  selects the visible one, and inactive panes keep their state. Any program can use it:
+  RE Assembly plus call-chain/trace tabs, editor terminal tabs, future tools. Spec:
+  `04-WIDGETS.md` §8.
+- The stack provides a **MenuBar**: a top bar of dropdown menus built from ContextMenu
+  items. Spec: `04-WIDGETS.md` §6. No program uses it at first. The old Programs/Running
+  menu is **not** recreated, because the programs are separate binaries now (D8). The
+  widget exists so later features can use it.
+

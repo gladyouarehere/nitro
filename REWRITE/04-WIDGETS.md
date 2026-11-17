@@ -126,7 +126,8 @@ goldens (`tools/visual/golden/`).
 | `selection` | 43,58,81 | `tree_style.zig` 11 | — |
 | `hover` | 34,42,55 | `tree_style.zig` 12 | — |
 | `caret` | 0xE8,0xE8,0xEC | `run.zig` 1302 | — |
-| `focus` | **Q1** | `tree_style.zig` 22 `103,145,207` (1.5 px outline) | `ui.zig` 99 `0x6a,0x78,0x8c,0x70` (2 px ring, 9 px pad) |
+| `focus` (pane ring, D19) | `0x6a,0x78,0x8c` at alpha `0x70`, 2 px, 9 px padding | today a 1.5 px `103,145,207` outline on Explorer (`tree_style.zig` 22) | `ui.zig` 99, ring drawn at 5301–5316 (this is the canonical style) |
+| `field_focus` (text field being edited) | 103,145,207, 1.5 px outline | `tree_style.zig` 22 (connection prompt input) | — |
 | document clear | linear 0.07, 0.07, 0.09 | `run.zig` 14042 | — |
 | toolbar, connection, `create_accent`, `docker_accent` | as `tree_style.zig` 13–24 | | — |
 | syntax tokens | editor `tokenColor` (`run.zig` 1883) | | RE `codeColor` (`ui.zig` 5735) has its own keyword, type, number and string colours |
@@ -134,16 +135,35 @@ goldens (`tools/visual/golden/`).
 **Changes vs today:** the RE surface takes the editor palette, including the syntax
 colours for its Ghidra C pane. The editor does not change.
 
-### Focus (blocked: Q1)
+### Focus (D19: focus follows the pointer between panes)
 
-- One keyboard owner per window. Only the owner draws focus chrome: a ring or outline, a
-  caret, the IME target.
-- Clicking a widget focuses it. Whether hovering focuses it is **Q1**: the editor says no
-  (AGENTS 347); RE says yes since `833eea47`.
-- The ring style is also **Q1**.
+One keyboard owner per window. Only the owner draws focus chrome: the pane ring, a caret,
+the IME target. The policy is an internal constant of the stack's focus manager, not an
+app option: two policies would recreate the drift.
 
-Implement the manager with the policy as an internal constant. It must not be an app
-option: two policies would recreate the drift.
+| Situation | Rule |
+|---|---|
+| Pointer **moves** into a pane | that pane becomes the keyboard target and draws the pane ring |
+| Pointer stands still while content scrolls or changes under it | no focus change (focus follows motion only; RE today: `ui.zig` 3247 sets focus in the motion handler) |
+| Pane-targeted key (pane commands, navigation, scrolling, copy) | goes to the focused pane, which is the last pane the pointer moved into |
+| Click in a pane | focuses it too, and does what the click does there; never required just to focus |
+| Keyboard pane switch (an app key that cycles panes) | moves focus; it stays until the pointer next moves into another pane |
+| Pointer leaves the window | focus stays on the last pane |
+| During a pointer gesture (divider drag, text selection, canvas pan) | focus does not follow the pointer; on release it moves to the pane under the pointer if that pane differs |
+| An overlay is open (picker, menu, dialog) | the overlay owns all keys, wherever the pointer is (§0 routing) |
+| Active text entry (a TextField being edited; for apps that have them, a document while typing, a terminal) | keeps keyboard focus until explicitly left: Enter, Escape, a click elsewhere, or a pane-switch key. Pointer motion alone never steals typed text |
+| Ring | exactly one ring, on the focused pane; the `focus` token above. A text field being edited additionally draws `field_focus` |
+
+**Changes vs today:**
+- **Editor:**
+  - focus follows the pointer between panes (today: click only, AGENTS 347);
+  - the pane ring replaces the 1.5 px Explorer outline;
+  - document and terminal count as text-entry targets.
+
+  Decide how Vim normal mode fits (a typing state or not) when the editor adopts this,
+  and record it in nitroedit `GOAL.md`.
+- **RE:** the same model as today, plus text-entry stickiness for the rename and filter
+  fields, and the no-focus-change-during-drag rule.
 
 ---
 
@@ -382,7 +402,13 @@ This is the component the user named ("collapsing/uncollapsing").
   Escape first).
 - Editor: none.
 
-**MenuBar:** only if Q2 adds a program launcher. Otherwise not built.
+**MenuBar (D20, reusable, unused at first):** a horizontal bar of titles. Each title opens
+a ContextMenu (same items and keys as above).
+- A click on a title opens or closes its menu. While one menu is open, hovering another
+  title switches to it. Left/Right move between menus; Escape closes.
+- Outcome: `chosen(menu_id, action_id)`.
+- No app uses it in the first rounds. Do not recreate the old Programs/Running menu
+  (D8).
 
 ## §7. ConfirmDialog (W-7)
 
@@ -424,7 +450,7 @@ one-key answers.
 - RE: Up/Down move; Escape and an outside click become `cancelled`. Check that RE treats
   that like its current dismiss.
 
-## §8. TabStrip (W-8)
+## §8. TabStrip and TabStack (W-8)
 
 - **Today, editor:**
   - buffer tabs with padded labels, explicit boundaries, an active underline, ellipses for
@@ -446,6 +472,36 @@ one-key answers.
 **Changes vs today:**
 - RE: editor look and wider hit areas.
 - Editor: none (no close buttons unless the editor enables them).
+
+### TabStack (D20): panes stacked behind tabs
+
+A container: one slot, several panes, a TabStrip on top. It is generic. The app supplies
+each pane's content; the stack owns the tab behaviour.
+
+**Today, RE (the model):** main-area tabs beside Assembly (`ui.zig`):
+- `openCallTab` 1418 re-selects an existing tab for the same target instead of opening a
+  duplicate, otherwise appends and activates;
+- `selectTab` 1435;
+- `cycleTab` 1456 wraps;
+- `closeTab` 1461: tab 0 (Assembly) can never close; closing the active tab activates
+  the tab that slides into its place, or the last one, or home when none remain.
+
+The editor's terminal tabs are a second candidate user.
+
+| Behaviour | Rule |
+|---|---|
+| Visible pane | exactly one; inactive panes keep their full state, draw nothing, receive no events |
+| Home tab | optional permanent first tab (option `home`); it cannot be closed (RE Assembly) |
+| Open | an app-supplied identity key; opening an existing key selects that tab instead of duplicating it; otherwise insert at the end and activate (RE) |
+| Select | click, or `next` / `prev` / `select(i)` operations bound by the app (RE: Tab in code panes) |
+| Cycle | next and prev wrap (RE) |
+| Close | × or middle-click on closable tabs; closing the active tab activates the tab that slides into its place, else the new last tab, else home (RE) |
+| Focus | selecting a tab focuses its pane (D19 still applies afterwards) |
+| Overflow | the TabStrip rules above |
+| Outcomes | `selected(key)`, `closed(key)`, `activated_home` |
+
+**Changes vs today:** RE gets the same behaviour from the stack. The editor's terminal
+tabs adopt it in W-8.E, to be checked against `editor/terminal.zig` tab rules first.
 
 ## §9. Toast, ProgressCard, StatusBar (W-9)
 

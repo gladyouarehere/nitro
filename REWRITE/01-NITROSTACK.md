@@ -337,8 +337,9 @@ Every round follows the same contract. The canonical behaviour for round W-n is 
      `--window` and `--font`, so every program can run deterministic smokes the same way.
 3. **Theme** (`src/theme.zig`): named tokens. Initial values from `04-WIDGETS.md` §0
    "Theme". No widget may use a literal colour.
-4. **Focus manager:** one keyboard owner; only the owner draws focus chrome; the policy
-   comes from open question Q1. **Blocked until Q1 is answered.**
+4. **Focus manager:** one keyboard owner; only the owner draws focus chrome. The policy
+   is `04-WIDGETS.md` §0 "Focus" (D19): focus follows the pointer between panes on motion,
+   text entry is sticky, a drag never moves focus, and there is one pane ring.
 5. **Idle skipping in `App`:** move the editor's mechanism into `App`, so every program
    stops drawing when nothing changes (nitro AGENTS 639–660:
    `Batcher.fingerprintExcluding`, deadline wait, caret phase). The RE surface gains it;
@@ -376,8 +377,8 @@ Rounds:
 | W-3 | ListView + Picker overlay | `widgets/picker.zig` model (replace `Kind` with an app tag), and the editor picker drawing in `editor/run.zig` (panel rect, rows, `drawPickerPath`) |
 | W-4 | TreeView, with find and filter | `editor/file_tree.zig` key handling (lines 381–470), `editor/tree_style.zig` primitives |
 | W-5 | TextField | editor `CreatePrompt` (run.zig 514) and `RemoteConnectPrompt` (423), RE `RenameState` (ui.zig 190–215) |
-| W-6 | ContextMenu + MenuBar | `editor/tree_context.zig` `Menu` (lines 29–96); the MenuBar replaces the dropped Programs menu only if Q2 asks for it |
+| W-6 | ContextMenu + MenuBar | `editor/tree_context.zig` `Menu` (lines 29–96); MenuBar is a reusable widget (D20), not wired to any program menu |
 | W-7 | ConfirmDialog | editor close/language prompts (run.zig 2146–2201, 8030–8090), RE confirm (ui.zig 1395–1416, 1658–1682) |
-| W-8 | TabStrip | editor buffer tabs; RE `drawTabStrip` (ui.zig 5329–5358) |
+| W-8 | TabStrip + TabStack | editor buffer tabs; RE `drawTabStrip` (ui.zig 5329–5358) and its tab model `openCallTab` … `closeTab` (1418–1482) |
 | W-9 | Toast, ProgressCard, StatusBar | editor toasts (run.zig 1577–1640), the centered install card, the bottom bar; RE `setStatus` / `drawStatusBar` (ui.zig 623–640, 6131) |
 | W-10 | Text interaction rules | editor `documentDoubleClick` (run.zig 1725), `hover_delay_ns` (1370), `steppedFontPx` (4452); RE `steppedFontPx` (ui.zig 122), `hover_delay_s` (101), `wordAt` (3580) |
