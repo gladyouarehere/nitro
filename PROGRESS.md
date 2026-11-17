@@ -768,6 +768,20 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-17 — RE: pane-scoped Shift+H and a visible clicked word
+- Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
+- Did: user report: `H` in the C pane also wiped assembly-only marks. Marks are
+  keyed per function, not per pane, so `clearHighlights` now takes the focused
+  pane's rendered text and only drops marks whose word appears there as a whole
+  word (shared symbols clear in both, being one mark). Clicking a word now draws
+  a faint box + 2px blue underline on that exact occurrence (`PaneWord` keeps
+  pane/line/byte start; drawn only while that pane has focus, word re-checked).
+- Changed/deleted: `src/reverse/model.zig`, `src/reverse/ui.zig`, `REVERSE_ENGINEERING.md`.
+- Verified: `zig build test --summary all` → 25/25 steps, 881/883 passed (2
+  skipped); word-mark test: `H` in C keeps an asm-only `rbp` mark and 0x2000's,
+  and a click draws exactly one underline quad (not on the second `value`).
+- Notes/deviations: `h` still prefers the hovered word over the clicked one.
+
 ## 2026-11-17 — RE: Shift+H clears a function's word marks
 - Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
 - Did: `H` in the assembly/C pane removes every `h` mark of the function on

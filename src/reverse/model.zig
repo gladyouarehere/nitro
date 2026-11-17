@@ -747,8 +747,9 @@ pub const Project = struct {
         return color;
     }
 
-    /// Drops every mark in one function; returns how many were removed.
-    pub fn clearHighlights(self: *Project, address: u64, library: ?usize) usize {
+    /// Drops the marks of one function whose word appears as a whole word in
+    /// `text` (what one pane shows); returns how many were removed.
+    pub fn clearHighlights(self: *Project, address: u64, library: ?usize, text: []const u8) usize {
         const identity = self.libraryIdentity(library);
         var removed: usize = 0;
         outer: while (true) {
@@ -756,6 +757,7 @@ pub const Project = struct {
             while (it.next()) |key| {
                 const parsed = parseOverlayKey(key.*) orelse continue;
                 if (parsed.address != address or !std.mem.eql(u8, parsed.library orelse "", identity orelse "")) continue;
+                if (!containsWord(text, parsed.name)) continue;
                 const owned = key.*;
                 self.highlights.removeByPtr(key);
                 self.allocator.free(owned);
@@ -764,6 +766,19 @@ pub const Project = struct {
             }
             return removed;
         }
+    }
+
+    fn containsWord(text: []const u8, word: []const u8) bool {
+        if (word.len == 0) return false;
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, word)) |start| {
+            const end = start + word.len;
+            from = start + 1;
+            const before_ok = start == 0 or !(text[start - 1] == '_' or std.ascii.isAlphanumeric(text[start - 1]));
+            const after_ok = end == text.len or !(text[end] == '_' or std.ascii.isAlphanumeric(text[end]));
+            if (before_ok and after_ok) return true;
+        }
+        return false;
     }
 
     pub fn restoreHighlight(self: *Project, address: u64, word: []const u8, color: u8, library: ?[]const u8) !void {

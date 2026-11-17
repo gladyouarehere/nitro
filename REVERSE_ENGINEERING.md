@@ -149,7 +149,10 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   `h` marks the hovered word (else the last clicked one) permanently in the
   next color that function does not use yet (six slots: amber, green, pink,
   cyan, violet, orange); `h` on a marked word removes it, and `H` (Shift+h)
-  removes every mark in the function on screen. Marks are scoped to
+  removes the function's marks on words the focused pane shows (a symbol both
+  panes show is one mark, so it leaves both). The clicked occurrence gets a faint
+  box with a blue underline, so it is clear which word `h` acts on when the
+  pointer is not resting on another word. Marks are scoped to
   one function: `value` marked in `foo` stays plain in `bar`, and the assembly
   context lines of neighbouring functions are never marked (`h` there reports
   it). Marks match the rendered text, so a later rename of the word leaves the

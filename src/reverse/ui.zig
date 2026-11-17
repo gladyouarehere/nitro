@@ -92,6 +92,9 @@ const mark_colors = [model.highlight_colors][4]u8{
     .{ 0xc0, 0x60, 0x30, 0x78 }, // orange
 };
 const hover_word_color: [4]u8 = .{ 0x6a, 0x76, 0x8a, 0x60 };
+/// The exact clicked occurrence `h` acts on: a faint box with an underline.
+const clicked_word_color: [4]u8 = .{ 0x8a, 0xb4, 0xf8, 0x2c };
+const clicked_word_line_color: [4]u8 = .{ 0x8a, 0xb4, 0xf8, 0xd0 };
 /// Same rest delay as the editor's hover highlight.
 const hover_delay_s: f32 = 0.35;
 /// Decompiler C syntax colors. Identifiers keep their semantic annotation
@@ -348,6 +351,10 @@ const PaneWord = struct {
     bytes: [128]u8 = undefined,
     len: u8 = 0,
     function: ?u64 = null,
+    /// Where it was taken: pane, line index and byte start in the rendered line.
+    pane: ?TextPane = null,
+    line: usize = 0,
+    start: usize = 0,
 
     fn text(self: *const PaneWord) []const u8 {
         return self.bytes[0..self.len];
@@ -3494,9 +3501,11 @@ const Session = struct {
         defer rendered.deinit(allocator);
         var cells: f32 = undefined;
         var function: ?u64 = null;
+        var at: struct { TextPane, usize } = undefined;
         if (pointerInDecomp(split, px, py)) {
             const decompilation = project.decompilation orelse return .{};
             const line = decompLineAt(split, self.options.font_px, self.decomp_scroll, decompilation.lineCount(), px, py) orelse return .{};
+            at = .{ .decompilation, line };
             var spans: std.ArrayList(LineSpan) = .empty;
             defer spans.deinit(allocator);
             self.renderDecompLine(allocator, line, &rendered, &spans) catch return .{};
@@ -3506,6 +3515,7 @@ const Session = struct {
             // A call tab replaces the assembly pane.
             if (self.active_tab != 0) return .{};
             const line = asmLineAt(split, self.options.font_px, self.asm_scroll, project.assembly.len, px, py) orelse return .{};
+            at = .{ .assembly, line };
             appendAsmDisplay(allocator, &rendered, project.assembly[line]) catch return .{};
             cells = (px - split.asm_x) / decompCellWidth(self.options.font_px);
             const address = project.assembly[line].address;
@@ -3514,7 +3524,7 @@ const Session = struct {
         }
         if (cells < 0) return .{};
         const range = wordAt(rendered.items, byteColumnAt(rendered.items, @intFromFloat(@floor(cells)))) orelse return .{};
-        var word: PaneWord = .{ .function = function };
+        var word: PaneWord = .{ .function = function, .pane = at[0], .line = at[1], .start = range.start };
         if (range.end - range.start > word.bytes.len) return .{};
         word.len = @intCast(range.end - range.start);
         @memcpy(word.bytes[0..word.len], rendered.items[range.start..range.end]);
@@ -3553,14 +3563,44 @@ const Session = struct {
         self.persistMeta() catch self.setStatus(true, "Project save failed; changes remain in memory");
     }
 
-    /// `H`: removes every `h` mark in the function on screen.
+    /// `H`: removes the `h` marks of the function on screen whose word
+    /// appears in the focused pane; a word both panes show (a shared symbol)
+    /// is one mark and leaves both.
     fn clearWordMarks(self: *Session) void {
         const project = if (self.project) |*value| value else return;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.allocator);
+        var spans: std.ArrayList(LineSpan) = .empty;
+        defer spans.deinit(self.allocator);
         const function = if (self.focus == .decompilation) project.decompilation_address else project.assembly_address;
-        const removed = project.clearHighlights(function, self.selection_library);
-        if (removed == 0) return self.setStatus(false, "no marks in this function");
+        if (self.focus == .decompilation) {
+            const decompilation = project.decompilation orelse return;
+            for (0..decompilation.lineCount()) |line| {
+                self.renderDecompLine(self.allocator, line, &text, &spans) catch return self.setStatus(true, "out of memory");
+                text.append(self.allocator, '\n') catch return self.setStatus(true, "out of memory");
+            }
+        } else for (project.assembly) |line| {
+            if (self.asm_end == 0 or line.address < project.assembly_address or line.address >= self.asm_end) continue;
+            appendAsmDisplay(self.allocator, &text, line) catch return self.setStatus(true, "out of memory");
+            text.append(self.allocator, '\n') catch return self.setStatus(true, "out of memory");
+        }
+        const removed = project.clearHighlights(function, self.selection_library, text.items);
+        if (removed == 0) return self.setStatus(false, "no marks in this pane");
         self.setStatusFmt(false, "cleared {d} marks", .{removed});
         self.persistMeta() catch self.setStatus(true, "Project save failed; changes remain in memory");
+    }
+
+    /// The clicked word when it sits on `line` of the focused `pane`.
+    fn clickedWordOn(self: *const Session, pane: TextPane, line: usize) ?ClickedWord {
+        const word = &self.click_word;
+        if (word.len == 0 or word.pane != pane or word.line != line) return null;
+        const focused: TextPane = switch (self.focus) {
+            .assembly => .assembly,
+            .decompilation => .decompilation,
+            else => return null,
+        };
+        if (focused != pane) return null;
+        return .{ .word = word.text(), .start = word.start };
     }
     fn replacementTypeAt(project: *const model.Project, text: []const u8, column: usize) ?TextRange {
         var found: ?TextRange = null;
@@ -5353,10 +5393,11 @@ fn drawAssemblyPane(
             batcher.quad(.{ .x = content_x, .y = y, .w = split.asm_w, .h = 3 }, bound_color);
         if (session.asm_last == index)
             batcher.quad(.{ .x = content_x, .y = y + line_h - 3, .w = split.asm_w, .h = 3 }, bound_color);
-        if (marking) {
+        const clicked = session.clickedWordOn(.assembly, index);
+        if (marking or clicked != null) {
             var rendered: std.ArrayList(u8) = .empty;
             try appendAsmDisplay(arena, &rendered, line);
-            drawWordMarks(batcher, project, session.selection_library, if (in_function) project.assembly_address else null, hover, rendered.items, content_x, y, decompCellWidth(session.options.font_px), line_h);
+            drawWordMarks(batcher, project, session.selection_library, if (in_function) project.assembly_address else null, hover, clicked, rendered.items, content_x, y, decompCellWidth(session.options.font_px), line_h);
         }
         if (session.selectionSpan(.assembly, index)) |span| {
             const cell = decompCellWidth(session.options.font_px);
@@ -5442,11 +5483,12 @@ fn drawDecompilerPane(
         const cursor = session.decomp_cursor_line == line_index;
         if (cursor)
             batcher.quad(.{ .x = split.decomp_x + 2, .y = y, .w = @max(0, split.decomp_w - 4), .h = line_h }, selected_color);
-        if (marking) {
+        const clicked = session.clickedWordOn(.decompilation, line_index);
+        if (marking or clicked != null) {
             var rendered: std.ArrayList(u8) = .empty;
             var spans: std.ArrayList(LineSpan) = .empty;
             try session.renderDecompLine(arena, line_index, &rendered, &spans);
-            drawWordMarks(batcher, project, session.selection_library, project.decompilation_address, hover, rendered.items, split.decomp_x + 12, y, decompCellWidth(session.options.font_px), line_h);
+            drawWordMarks(batcher, project, session.selection_library, project.decompilation_address, hover, clicked, rendered.items, split.decomp_x + 12, y, decompCellWidth(session.options.font_px), line_h);
         }
         if (session.selectionSpan(.decompilation, line_index)) |span| {
             const text_x = split.decomp_x + 12;
@@ -5474,14 +5516,18 @@ fn isWordByte(byte: u8) bool {
     return byte == '_' or std.ascii.isAlphanumeric(byte);
 }
 
+const ClickedWord = struct { word: []const u8, start: usize };
+
 /// Backgrounds behind one rendered line: `h` marks when the line belongs to
-/// `function`, and the settled hover word anywhere.
+/// `function`, the settled hover word anywhere, and the clicked occurrence
+/// (`clicked`: the word and its byte start on this line).
 fn drawWordMarks(
     batcher: *batcher_mod.Batcher,
     project: *const model.Project,
     library: ?usize,
     function: ?u64,
     hover: []const u8,
+    clicked: ?ClickedWord,
     text: []const u8,
     x: f32,
     y: f32,
@@ -5499,7 +5545,9 @@ fn drawWordMarks(
         const word = text[start..end];
         const slot = if (function) |address| project.highlightColor(address, word, library) else null;
         const hovered = hover.len != 0 and std.mem.eql(u8, word, hover);
-        if (slot == null and !hovered) continue;
+        // The word check drops a click left over from another function's text.
+        const picked = if (clicked) |click| click.start == start and std.mem.eql(u8, word, click.word) else false;
+        if (slot == null and !hovered and !picked) continue;
         const first = textCellAt(text, start);
         const rect: batcher_mod.Rect = .{
             .x = x + @as(f32, @floatFromInt(first)) * cell,
@@ -5509,6 +5557,10 @@ fn drawWordMarks(
         };
         if (slot) |index| batcher.quad(rect, mark_colors[index]);
         if (hovered) batcher.quad(rect, hover_word_color);
+        if (picked) {
+            batcher.quad(rect, clicked_word_color);
+            batcher.quad(.{ .x = rect.x, .y = rect.y + rect.h - 2, .w = rect.w, .h = 2 }, clicked_word_line_color);
+        }
     }
 }
 
@@ -6714,6 +6766,8 @@ test "resting on a word lights its matches and h marks it in that function only"
     defer batcher.deinit();
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
+    // A click at the same spot marks exactly that occurrence, not the second `value`.
+    session.click_word = session.paneWordAt(allocator, session.frame_width, session.frame_height, session.pointer[0], session.pointer[1]);
     try drawFrame(&session, arena_state.allocator(), &batcher, &font, session.frame_width, session.frame_height);
     const batch = try batcher.finish();
     defer allocator.free(batch.vertices);
@@ -6723,24 +6777,30 @@ test "resting on a word lights its matches and h marks it in that function only"
     // Two whole-word `value`s, each a mark quad plus a hover quad; `values` gets neither.
     var mark_vertices: usize = 0;
     var hover_vertices: usize = 0;
+    var clicked_vertices: usize = 0;
     for (batch.vertices) |vertex| {
         if (std.mem.eql(u8, &vertex.color, &mark_colors[0])) mark_vertices += 1;
         if (std.mem.eql(u8, &vertex.color, &hover_word_color)) hover_vertices += 1;
+        if (std.mem.eql(u8, &vertex.color, &clicked_word_line_color)) clicked_vertices += 1;
     }
     try testing.expectEqual(@as(usize, 8), mark_vertices);
     try testing.expectEqual(@as(usize, 8), hover_vertices);
+    try testing.expectEqual(@as(usize, 4), clicked_vertices);
 
     session.typeText("h");
     try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "value", null));
 
-    // H clears every mark of this function and leaves other functions' marks.
-    _ = try session.project.?.toggleHighlight(0x1000, "a", null);
-    _ = try session.project.?.toggleHighlight(0x1000, "b", null);
-    _ = try session.project.?.toggleHighlight(0x2000, "a", null);
+    // H in the C pane clears this function's marks on words the C text shows;
+    // an assembly-only word and other functions' marks stay.
+    _ = try session.project.?.toggleHighlight(0x1000, "value", null);
+    _ = try session.project.?.toggleHighlight(0x1000, "values", null);
+    _ = try session.project.?.toggleHighlight(0x1000, "rbp", null);
+    _ = try session.project.?.toggleHighlight(0x2000, "value", null);
     session.typeText("H");
-    try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "a", null));
-    try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "b", null));
-    try testing.expect(session.project.?.highlightColor(0x2000, "a", null) != null);
+    try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "value", null));
+    try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "values", null));
+    try testing.expect(session.project.?.highlightColor(0x1000, "rbp", null) != null);
+    try testing.expect(session.project.?.highlightColor(0x2000, "value", null) != null);
 }
 
 test "renames persist in a hidden project file and reload from it" {
