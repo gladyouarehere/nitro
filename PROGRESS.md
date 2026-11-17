@@ -6,6 +6,10 @@
   `~/Projects`, starting from SOURCE `0b1bfc48`. No source code changed. This repo
   takes no further feature work once S-A1 starts (REWRITE D2). Start with
   `REWRITE/README.md`.
+  `REWRITE/EXPERIMENTAL/` plans a C17 stack on SDL_gpu and an SBCL
+  reverse-engineering program on `experimental` branches (D18).
+  The performance rule is now a stack goal, not a per-repo contract (D16), and
+  caching is a rule in every repo (D17).
 - **`zig build` refreshes the `nitro` on PATH (2026-11-17).** A user install
   earlier on PATH than `/usr/local` (here `~/.local`) is refreshed by the
   automatic install step too, instead of silently shadowing the new build.
@@ -772,6 +776,41 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-17 — REWRITE: EXPERIMENTAL plan, performance and caching rules
+- Phase: 7 — Goal: Programs on the same stack (repository split, planning only)
+- Did: added `REWRITE/EXPERIMENTAL/`, a plan for two `experimental` branches.
+  - **nitrostack@experimental:** a C17 `libnitrostack` on SDL3 + SDL_gpu with an FFI-first
+    C API (opaque handles, structs by pointer, no callbacks); goals C-0…C-9.
+  - **nitroreverse@experimental:** `nitro-re` as an SBCL image whose verbs are the single
+    API for UI, agents and the REPL. It has a restricted evaluator on `agent.sock` and full
+    evaluation on `repl.sock`; goals L-0…L-11, with a GC and frame-time decision gate at
+    L-2. Parity runs against the Zig program at SOURCE.
+  - **Editor:** no experimental branch.
+  - **Main plan revisions:**
+    - D16 rewritten: performance is a stack goal measured by feel and regressions, and
+      apps get one responsiveness rule instead of the copied "non-negotiable" contract;
+    - D17 added: cache expensive results when reasonable, with visible counters and tests;
+    - D18 added: the experiment exists, and Phase B is paused until the user decides it;
+    - rule-copy instructions in 01/02/03/05 and the main README updated to match.
+- Changed/deleted: created `REWRITE/EXPERIMENTAL/{README,00-DECISIONS,01-C-STACK,02-LISP-RE,03-EDITOR}.md`.
+  Modified `REWRITE/{README,00-DECISIONS,01-NITROSTACK,02-NITROREVERSE,03-NITROEDIT,04-WIDGETS,05-MANIFEST}.md`
+  and `PROGRESS.md`. No source changes.
+- Verified (facts the decisions rest on):
+  - vendored SDL 3.2.16 `SDL_gpu.h` has the swapchain compositions SDR, SDR_LINEAR,
+    HDR_EXTENDED_LINEAR and HDR10 (1284–1287), with SDR_LINEAR = sRGB storage and linear
+    shader access (1266–1269); MAILBOX (1253); `SDL_SetGPUAllowedFramesInFlight` (3824);
+    only fence queries (4089); and the SPIR-V resource-set rules for graphics (2366–2380)
+    and compute (2261–2266);
+  - system `sdl3` 3.4.18 (`pkg-config --modversion sdl3`);
+  - SBCL 2.6.9 at `/usr/bin/sbcl`;
+  - `~/quicklisp` holds `cffi-20260101-git`, `alexandria-20241012-git`,
+    `babel-20260101-git` and `trivial-features-20250622-git`;
+  - glslang installed; dxc and spirv-cross are available in Arch `extra` but not installed;
+  - `tools/reverse/build-fixtures.sh` compiles with `zig cc` (lines 7, 20–21), so the Lisp
+    branch must pass CC/CXX.
+- Notes/deviations: the user has not yet answered Q1 (focus model), Q2 (mode-tab
+  replacement) or Q3 (`nitro-re` name). The experimental C-5 focus part also waits for Q1.
 
 ## 2026-11-17 — REWRITE: plan the three-repository split
 - Phase: 7 — Goal: Programs on the same stack (repository split, planning only)

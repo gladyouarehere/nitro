@@ -188,8 +188,9 @@ re-check it (rule M1).
     prior history. The 6160-line nitro log is not copied.
 - **Why:** context size is the reason for the split. The old log stays in `~/nitro` and in
   each repo's git history.
-- **Consequence:** the old AGENTS rules are kept in every repo, in particular rules 1–11.
-  The PROGRESS entry format and the performance contract stay identical.
+- **Consequence:** the old AGENTS rules are kept in every repo, in particular rules 1–11,
+  except rule 7, which D16 replaces. D17 adds rule 12. The PROGRESS entry format stays
+  identical.
 
 ## D12. Commit and push discipline
 
@@ -220,10 +221,73 @@ stays with the user.
   binutils and r2 workers. Do not add Windows work. If a Windows build happens to work,
   record that and nothing more.
 
-## D16. The performance contract applies to all three repos
+## D16. Performance is the stack's goal; apps follow one responsiveness rule
 
-`~/nitro/GOAL.md` lines 24–36 (p99 input-to-photon < 5ms, zero frame-path allocations, no
-blocking syscalls on the main thread, no reflow during animation, springs not tweens,
-numbers over vibes) are copied verbatim into every repo's `GOAL.md`. The stack is
-responsible for keeping them achievable. A widget that allocates on the frame path, or
-animates with anything but a spring, is not done.
+(REVISED 2026-11-17. This replaces "the performance contract applies to all three repos",
+which agents took as a hard gate.)
+
+- **Intent (the user, 2026-11-17):** maximum performance as a *feel*. Typing, scrolling
+  and clicking feel instant, nothing visibly lags, and it never feels like a sluggish
+  Ghidra or VS Code. Numbers are a tool for catching regressions. They are not a gate
+  every commit must pass.
+- **nitrostack** owns the performance goal. Its `GOAL.md` replaces the old
+  "non-negotiable" contract (nitro `GOAL.md` 24–36, `AGENTS.md` rule 7) with:
+  - the goal above;
+  - the practices that make it achievable: no allocation in the frame loop (per-frame
+    arenas), springs for motion, frame pacing, and idle when nothing changes;
+  - the measurement tools: frame times, the input-latency readout, idle CPU.
+
+  Old thresholds such as "p99 < 5 ms" stay as guides and history.
+- **Apps (nitroedit, nitroreverse)** carry no performance contract. They get one rule,
+  which replaces nitro rule 7 in their `AGENTS.md`:
+
+  > Never block the UI. Analysis, external tools and disk IO run on workers; cache
+  > results (D17). If something feels slow, measure it with the stack's tools.
+
+- **When a change is not done:** when it causes a visible slowdown, or a clear measured
+  regression on the path it touched. Nothing else counts.
+
+## D17. Cache expensive results when it is reasonable
+
+(Added 2026-11-17 at the user's request. Agents repeatedly failed to cache on their own.
+It was caught only because RE visibly re-ran Ghidra on every symbol revisit. Slowness
+that nobody sees would never be caught.)
+
+This becomes **rule 12** in every repo's `AGENTS.md`:
+
+> **Cache expensive results when it is reasonable.**
+> - **Expensive** means spawning a process (r2, Ghidra, objdump, a language server
+>   request), scanning or reading disk, parsing, or laying out large content. Roughly:
+>   anything slower than a frame.
+> - **Before writing such code, ask: will the same input be requested again?** Revisits,
+>   back/forward, toggling, redraws and repeated agent queries all count. If yes, cache it.
+> - **Every cache needs:**
+>   - a key covering everything the result depends on (for example binary identity +
+>     address + library + rename version);
+>   - a size bound;
+>   - invalidation when any of those inputs change.
+> - **Don't cache:**
+>   - cheap computations;
+>   - data that changes faster than it is reused;
+>   - live state (a running process's registers or memory);
+>   - anything where a stale result would mislead;
+>   - secrets.
+> - **Make it visible.** Count expensive operations and cache hits (for example
+>   "r2 runs: 3, cache hits: 41") in a debug readout or log. Add a test that a repeated
+>   request does not recompute. That is how slowness nobody sees gets caught.
+
+Per-repo examples go next to the rule:
+- nitroreverse: disassembly, decompilation and call graphs per (address, library). This
+  generalizes the one-off rule in nitro `DEPENDENCIES.md` 233–238.
+- nitroedit: highlighting, file scans, LSP results.
+- nitrostack: glyph outlines, text layout.
+
+## D18. An experimental path exists beside this plan
+
+(Added 2026-11-17.) `REWRITE/EXPERIMENTAL/` plans a C graphical stack on SDL_gpu and a
+Common Lisp (SBCL) reverse-engineering program. Both live on `experimental` branches of
+nitrostack and nitroreverse. This plan (Phase A, on `main`) is unaffected.
+
+Phase B (the Zig widget rounds) is **paused** until the user decides the experiment
+(EXPERIMENTAL L-2 gate and final decision). If the C stack wins, the widgets are built
+once, in C, from the same `04-WIDGETS.md` spec.

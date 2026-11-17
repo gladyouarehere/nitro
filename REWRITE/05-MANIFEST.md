@@ -193,7 +193,7 @@ nitrostack".
 | Lines | Content | Goes to |
 |---|---|---|
 | 1–21 | intro, documents table | rewritten per repo |
-| 22–62 | rules 1–11 | **all three, verbatim**; rename files in rule texts where needed |
+| 22–62 | rules 1–11 | all three; rule 7 replaced per D16 (stack: performance goal, apps: responsiveness rule); add rule 12 (D17 caching); rename files in rule texts where needed |
 | 67–110 | Arch/Fedora/Debian provisioning | nitroedit (editor packages); nitrostack (graphics subset, S-A6); nitroreverse (RE subset, R-A6) |
 | 113–119 | build/install/test commands | nitroedit; the stack and reverse equivalents are written new |
 | 120, 123–143 | `nitro re …` commands, fixtures | nitroreverse, as `nitro-re …` |
@@ -230,7 +230,7 @@ nitrostack".
 | Lines | Content | Goes to |
 |---|---|---|
 | 1–23 | delivery rule, vision | nitroedit (editor vision); nitrostack and nitroreverse write their own short vision |
-| 24–36 | performance contract | **all three, verbatim** (D16) |
+| 24–36 | performance contract | nitrostack only, reworded as a goal with practices and tools (D16); apps get the responsiveness rule |
 | 38–62 | core decisions table | nitrostack: #1, 2, 3, 4, 6, 10, 12, 13, 16, 18, 19, 20 (rewritten: the program layer is now the stack repo). nitroedit: #1, 5, 7, 8, 9, 11, 14, 15, 17, and a pointer that #2–4, 6, 10, 12, 13, 16, 18–20 live in nitrostack. nitroreverse: #1 and a pointer to the stack decisions, plus its own decisions (R-A6) |
 | 63–83 | architecture | nitroedit; the stack part is rewritten for nitrostack |
 | 84–122 | risk register | split by subject: renderer, toolchain and IME risks → stack; the rest → editor |

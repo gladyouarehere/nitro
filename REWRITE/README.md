@@ -46,6 +46,7 @@ Never app → app, never stack → app (D1).
 | `03-NITROEDIT.md` | working in nitroedit |
 | `04-WIDGETS.md` | Phase B, or any change to UI interaction behaviour |
 | `05-MANIFEST.md` | when creating a repository, and whenever it is unclear where a file belongs |
+| `EXPERIMENTAL/` | the C-stack + Common Lisp reverse-engineering experiment on `experimental` branches (D18). Read its own README |
 
 ## How to hand this to an agent
 
@@ -95,6 +96,9 @@ target repo's commit hash, like this:
 - [ ] **X-A1** Archive nitro: pointer in `~/nitro/README.md`, cross-repo parity sum (README §X-A1)
 
 ### Phase B: one behaviour per widget
+
+**Paused (D18)** until the user decides the EXPERIMENTAL path. If the C stack wins, these
+rounds are done once, in C.
 
 Each round W-n has three parts in this order: **.S** (stack implements, with headless tests
 and a gallery golden), **.R** (nitroreverse adopts and deletes its own code), **.E**
@@ -210,7 +214,7 @@ test by test in the X-A1 log.
 The user decides these. Until answered, the listed default applies, and only the goals
 named next to each question are blocked.
 
-- **Q1 Focus model and focus ring (blocks W-0.S focus manager).**
+- **Q1 Focus model and focus ring (blocks W-0.S focus manager, and EXPERIMENTAL C-5).**
   - The editor focuses a surface on click; hovering never moves keyboard focus
     (`~/nitro/AGENTS.md` line 347).
   - The RE surface focuses the pane under the pointer since `833eea47`, and draws a soft

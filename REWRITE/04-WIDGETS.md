@@ -29,7 +29,7 @@ does … belongs to the runner"). Each program rebuilt the interaction different
    unless an app already chose otherwise on purpose and documented why. Documented choices
    win; check nitro `AGENTS.md` and `PROGRESS.md` for the reason.
 2. Never make a destructive action easier than it is today.
-3. Motion uses critically damped springs (D16 contract #5). Nothing jumps except on a
+3. Motion uses critically damped springs (D16 practice). Nothing jumps except on a
    document switch (nitro AGENTS 536: "Switching documents … presents the new caret
    and scroll position instantly").
 4. Hover never changes data. It may change highlight only.

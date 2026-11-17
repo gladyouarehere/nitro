@@ -1,0 +1,147 @@
+# EXPERIMENTAL: a C graphical stack and a Common Lisp reverse-engineering program
+
+**Status:** plan, ready to execute. Written 2026-11-17. Nothing here changes the main plan
+in `REWRITE/` (Phase A on `main`). This experiment lives on **`experimental`** branches of
+the repos the user created (D18 in `../00-DECISIONS.md`).
+
+## The idea, in one paragraph
+
+The reverse-engineering program becomes a live Common Lisp (SBCL) image. The functions the
+UI uses are the same functions an agent or the user calls over a socket, for example
+`(rename #x401020 "parse_header")`, `(callers "main")`, `(highlight "len")`. There is no
+separate agent API to maintain. The graphics move to a small **C** library on
+**SDL_gpu**: one renderer path instead of hand-written Vulkan and D3D12 (about 9.5k Zig
+lines today). It has a plain C interface every language can call: Lisp through CFFI, Zig
+natively, anything else later. It is the Emacs architecture, a compiled display core plus
+Lisp for everything else.
+
+```
+┌───────────────────────────────────────────────┐
+│ nitroreverse@experimental: SBCL image         │
+│ model, analysis, dataflow, renames, undo,     │
+│ verbs, keymap, project files                  │
+│ agent socket: restricted evaluator (verbs)    │
+│ REPL socket: full eval, for the user only     │
+├───────────────── CFFI, batched calls ─────────┤
+│ nitrostack@experimental: libnitrostack (C17)  │
+│ SDL3 window/input/IME · SDL_gpu · analytic    │
+│ text · widgets · theme · springs · pacing     │
+├───────────────────────────────────────────────┤
+│ worker processes: binutils, radare2+r2ghidra  │
+└───────────────────────────────────────────────┘
+```
+
+## Branches and repos
+
+| Repo | Branch | What gets built | Starts from |
+|---|---|---|---|
+| nitrostack | `experimental` | `libnitrostack` (C17, SDL_gpu), `nitrostack-demo`, `nitrostack-gallery` | `main` after S-A1 (the Zig code stays on `main` as the reference) |
+| nitroreverse | `experimental` | `nitro-re` as an SBCL executable | `main` after R-A1 (the Zig code stays on `main`) |
+| nitroedit | none | nothing in this experiment (see `03-EDITOR.md`) | |
+
+`main` keeps going independently (Phase A). `experimental` is merged into `main` only by an
+explicit user decision (L-11). Until then, nothing on `main` depends on `experimental`.
+
+## Files in this folder
+
+| File | Read it when |
+|---|---|
+| `README.md` | always first: status board, rules, prerequisites |
+| `00-DECISIONS.md` | always: settled decisions X1–X17 for the experiment |
+| `01-C-STACK.md` | working on nitrostack `experimental` |
+| `02-LISP-RE.md` | working on nitroreverse `experimental` |
+| `03-EDITOR.md` | if you wonder what happens to the editor |
+
+Shared with the main plan, and also binding here:
+- `../04-WIDGETS.md`: widget behaviour spec. It is language-neutral, and the C widgets
+  implement the same canonical tables.
+- `../00-DECISIONS.md` D7 (on-disk paths), D16 (performance), D17 (caching).
+- `../README.md` rules M1–M3 and M10, and open questions Q1–Q3.
+
+## How to hand this to an agent
+
+> Read `~/nitro/REWRITE/EXPERIMENTAL/README.md`, `00-DECISIONS.md` and `01-C-STACK.md`
+> (or `02-LISP-RE.md`) completely, and `~/nitro/REWRITE/04-WIDGETS.md` when the goal
+> builds a widget. Execute the first unchecked goal below that belongs to that repo, on
+> its `experimental` branch. Verify, log in that repo's `PROGRESS.md`, commit, push the
+> `experimental` branch, then tick the box here and commit that in `~/nitro`.
+
+## Status board
+
+The two tracks run in parallel. Cross-track dependencies are marked *Needs …*: L-2 needs C-3, and L-8 needs C-6 and C-7.
+
+### C stack (nitrostack@experimental)
+
+- [ ] **C-0** Branch, clean slate, documents (01 §C-0). *Needs S-A1.*
+- [ ] **C-1** Build system, window, SDL_gpu device, clear/present/resize, pacing, capture, flags (01 §C-1)
+- [ ] **C-2** Batcher and solid quads; demo port (01 §C-2)
+- [ ] **C-3** Analytic text: outlines, glyph shaders, shaping and layout (01 §C-3)
+- [ ] **C-4** Springs, idle skipping, script driver (01 §C-4)
+- [ ] **C-5** Theme, input actions, focus, widget foundations, gallery and goldens (01 §C-5). *The focus part needs Q1.*
+- [ ] **C-6** Widgets, in the order the RE needs them (01 §C-6):
+  - [ ] C-6.1 Split
+  - [ ] C-6.2 ScrollView
+  - [ ] C-6.3 TreeView
+  - [ ] C-6.4 ListView + Picker
+  - [ ] C-6.5 TextField
+  - [ ] C-6.6 ContextMenu
+  - [ ] C-6.7 ConfirmDialog
+  - [ ] C-6.8 TabStrip
+  - [ ] C-6.9 Toast, ProgressCard, StatusBar
+  - [ ] C-6.10 Text rules
+- [ ] **C-7** CodeView: the read-only code pane widget (01 §C-7)
+- [ ] **C-8** Windows build (01 §C-8). *Optional, later.*
+- [ ] **C-9** Performance comparison with the Zig stack (01 §C-9)
+
+### Lisp reverse-engineering program (nitroreverse@experimental)
+
+- [ ] **L-0** Branch, clean slate, oracle worktree, documents (02 §L-0). *Needs R-A1.*
+- [ ] **L-1** SBCL project skeleton, vendored dependencies, executable, tests (02 §L-1)
+- [ ] **L-2** FFI to the C stack + **GC and frame-time spike: decision gate** (02 §L-2). *Needs C-3.* **Stop and report to the user.**
+- [ ] **L-3** Core: frame-thread rule, verb layer, undo timeline, agent and REPL sockets (02 §L-3)
+- [ ] **L-4** Model and binutils analysis, with parity against the Zig oracle (02 §L-4)
+- [ ] **L-5** Decompiler worker and pane cache (02 §L-5)
+- [ ] **L-6** Persistence: same files as today, round-trip parity (02 §L-6)
+- [ ] **L-7** Renames, types, highlights, agent mirror (02 §L-7)
+- [ ] **L-8** UI on stack widgets (02 §L-8). *Needs C-6 and C-7.*
+- [ ] **L-9** Call graph, call-chain canvas, value traces (02 §L-9)
+- [ ] **L-10** Compatibility adapters and the full parity run (02 §L-10)
+- [ ] **L-11** User decision: replace the Zig nitro-re or not (02 §L-11)
+
+## Rules for experimental sessions (E1–E8)
+
+- **E1 Not from memory (= M1).** Re-check every cited file:line before using it. Zig
+  reference code is read from the same repo's `main` branch
+  (`git show main:src/text/outline.zig`) or from `~/nitro` at SOURCE `0b1bfc48`.
+- **E2 One goal per session.** Done = verified, logged, committed, pushed (`git push -u
+  origin experimental` the first time), and ticked here.
+- **E3 `main` is untouchable** from experimental sessions. No merges, rebases or pushes to
+  `main`. The only merge happens in L-11, by user decision.
+- **E4 Port behaviour, not code.** The Zig code shows *what* to reproduce: algorithms,
+  formats, constants, test cases. Write idiomatic C or Lisp; do not transliterate line by
+  line. Where the Zig behaviour is a known bug or a divergence listed in `../04-WIDGETS.md`,
+  implement the canonical behaviour instead.
+- **E5 Performance (D16)** and **caching (D17)** apply as written in the main
+  `00-DECISIONS.md`. The C stack owns the performance goal; the Lisp program follows the
+  responsiveness rule and the caching rule.
+- **E6 Parity is measured.** The Zig reverse-engineering program is the oracle: same
+  fixtures, same JSON outputs (L-4 onwards). Differences are either fixed, or listed as
+  deliberate with a reason.
+- **E7 Never write the user's real project files** before L-6 passes its round-trip test.
+  Until then, run with `NITRO_RE_CONFIG` pointing at a temporary directory, and on copied
+  fixture binaries.
+- **E8 Stop and ask** (= M10): at the L-2 gate; when a dependency would need network
+  access at build time; when a decision in `00-DECISIONS.md` turns out to be wrong.
+
+## Prerequisites on this host (checked 2026-11-17)
+
+| Need | State |
+|---|---|
+| `sbcl` | installed, SBCL 2.6.9 (`/usr/bin/sbcl`) |
+| Quicklisp | present at `~/quicklisp`, with `cffi-20260101-git`, `alexandria-20241012-git`, `babel-20260101-git`, `trivial-features-20250622-git` (the source for vendoring in L-1) |
+| SDL3 (system) | `sdl3` 3.4.18 installed; `pkg-config --modversion sdl3` → `3.4.18` |
+| SDL3 headers vendored in nitro | 3.2.16. SDL_gpu there has HDR_EXTENDED_LINEAR, MAILBOX, `SDL_SetGPUAllowedFramesInFlight`, and only fence queries (`SDL_gpu.h` lines 1251–1253, 1284–1287, 3824, 4089) |
+| `gcc`, `clang`, `make`, `pkg-config` | installed |
+| `glslangValidator` | installed (SPIR-V) |
+| `dxc`, `spirv-cross` | **not installed**; available in Arch `extra` (`directx-shader-compiler` 1.10.2605.37, `spirv-cross` 1.4.363). Needed only for C-8 (Windows) |
+| `git-filter-repo` | **not installed**; needed by S-A1 and R-A1 first (main plan) |

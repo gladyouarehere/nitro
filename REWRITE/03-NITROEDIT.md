@@ -9,8 +9,9 @@ Phase B also needs `04-WIDGETS.md` and the matching nitrostack round.
 
 `nitro` is the AI-native code editor: the rope, the command layer, modal editing, LSP,
 tree-sitter, the AI sidecar, the terminal, notebooks, Markdown/PDF, sessions and the
-installers. Its vision, performance contract and roadmap come from nitro `GOAL.md` (the
-editor rows of `05-MANIFEST.md` §8).
+installers. Its vision and roadmap come from nitro `GOAL.md` (the editor rows of
+`05-MANIFEST.md` §8). Performance follows D16: the stack owns it, and the editor follows
+the responsiveness rule.
 
 It depends only on nitrostack. It contains no reverse-engineering code and no mode host.
 The binaries keep their names: `nitro` and `sidecar` (D6). Every on-disk path is
@@ -182,7 +183,8 @@ palette tests) in the log. The parity sum (X-A1) allows only these.
 Follow `05-MANIFEST.md` §8.
 
 - **`AGENTS.md`:**
-  - nitro rules 1–11 verbatim;
+  - nitro rules 1–11, with rule 7 replaced by the D16 responsiveness rule, plus rule 12
+    = D17 caching (editor examples: highlighting, file scans, LSP results);
   - all editor rows of the AGENTS table: commands, sessions, keybinds, notebooks,
     persistence, modal, buffers, following files, idle numbers, Windows;
   - links to `../nitrostack/AGENTS.md` for routing, renderer internals, pacing mechanism
@@ -190,7 +192,8 @@ Follow `05-MANIFEST.md` §8.
   - the D10 rule: UI behaviour comes from nitrostack widgets; never re-implement it;
   - repo layout.
 - **`GOAL.md`:** the editor rows of the §8 GOAL table, with every original checkbox and
-  date kept, plus Phase B adoption rounds W-0…W-10 (.E) and Phase C (E-C1, E-C2) as
+  date kept. Use the D16 responsiveness rule instead of the old contract; keep the measured
+  numbers as history. Then add Phase B adoption rounds W-0…W-10 (.E) and Phase C (E-C1, E-C2) as
   unchecked items.
 - **`README.md`:**
   - nitro README without "Programs on the same stack" (112–127; it moves to nitrostack);

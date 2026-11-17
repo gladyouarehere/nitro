@@ -22,7 +22,7 @@ It depends only on nitrostack. It has no editor code. The only exception is
 1. Every RE operation where undo makes sense is undone with C-o/M-o and redone with
    C-u/M-u (nitro `AGENTS.md` docs table, `REVERSE_ENGINEERING.md` §Jump history).
 2. Binary analysis never runs on the frame thread and never executes the target.
-3. Cache everything reusable: revisits never re-run r2 or Ghidra (bounded
+3. Cache everything reusable (the RE instance of D17): revisits never re-run r2 or Ghidra (bounded
    `(address, library)` pane cache; nitro AGENTS 127–129, `DEPENDENCIES.md` 233–238).
 
 ## Target layout after Phase A
@@ -174,14 +174,15 @@ prints the new name, and nothing else changed (compare the outputs side by side)
   - "Verification performed" (732–759): new commands, and the measured test count from
     R-A5. The old "806 pass" was already stale at SOURCE: the whole suite ran 883.
 - **`AGENTS.md`:**
-  - nitro rules 1–11 verbatim, plus the three RE rules above;
+  - nitro rules 1–11, with rule 7 replaced by the D16 responsiveness rule, plus rule 12
+    = D17 caching, plus the three RE rules above;
   - Commands: build, test, fixtures, `nitro-re` CLI (nitro AGENTS 123–143 renamed),
     smoke via `../nitrostack/tools/visual/with-routing.sh --class nitro-re -- …`;
   - repo layout;
   - "UI behaviour comes from nitrostack widgets; never re-implement it (D10)".
 - **`GOAL.md`:**
   - vision (the `REVERSE_ENGINEERING.md` "One sentence");
-  - the performance contract verbatim;
+  - the D16 responsiveness rule (no performance contract; the stack owns performance);
   - decisions: Zig, nitrostack, binutils/r2 on workers, the cache rule, the undo rule;
   - roadmap: "What works" headings as checked items dated by their nitro commits; every
     bullet of "Limits and next steps" (659–699) as unchecked items, including "No

@@ -23,8 +23,8 @@ editor or RE commands. A stack file importing app concepts is a bug. Any type wi
 name in it (`Kind.tags`, `Surface.chat`) must become an app-supplied tag before Phase B
 ends.
 
-**Contract:** the performance contract (D16) holds for every frame a stack widget draws.
-The public API is `src/root.zig`. Apps import only `@import("nitrostack")`.
+**Performance:** the stack owns the performance goal (D16). Typing, scrolling and
+clicking feel instant in every program built on it. The public API is `src/root.zig`. Apps import only `@import("nitrostack")`.
 
 ## Target layout after Phase A
 
@@ -236,7 +236,8 @@ Write these from the sources named in `05-MANIFEST.md` §8. Copy measured facts 
 dates; do not paraphrase numbers.
 
 - **`AGENTS.md`:**
-  - nitro rules 1–11 verbatim (lines 22–62);
+  - nitro rules 1–11 (lines 22–62) verbatim, except rule 7, which becomes the D16
+    performance goal; add the D17 caching rule as rule 12;
   - Commands: build, test, demo, routing, provisioning, SPIR-V regeneration (nitro
     841–850), fault injection (837–840);
   - test-window routing (772–836);
@@ -249,7 +250,8 @@ dates; do not paraphrase numbers.
   - a rule taken from D10: widgets own behaviour, apps never re-implement it.
 - **`GOAL.md`:**
   - vision ("the stack every Nitro program is built on");
-  - the performance contract verbatim;
+  - the performance goal, practices and measurement tools (D16), replacing nitro
+    GOAL 24–36's "non-negotiable" contract;
   - the core decisions assigned to the stack (§8 table);
   - roadmap: Phase 0 items, then the stack items listed in §8 as checked with their
     original dates;
