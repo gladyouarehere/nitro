@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Compact, opaque program menus (2026-11-17).** Programs and Running use
+  solid backgrounds, tighter rows, and quiet active-program text instead of
+  filled selection bars. Running aligns program names and muted folder names
+  in separate columns; switching and spawning are unchanged.
 - **RE call chains + agent mirror (2026-11-17).** `c` (or right-click →
   Call chain) on a call or function in the assembly/C pane asks "Call chain
   for name?" (Yes preselected) and opens a `↕ name` tab beside Assembly: a
@@ -2217,6 +2221,37 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-17 — Compact, opaque Programs and Running menus
+- Phase: 7 — Goal: Programs on the same stack (menu polish; no new roadmap item)
+- Did: Made menu/button backgrounds fully opaque, reduced font-relative row
+  height from 1.9em to 1.45em, centered label ink, and outlined each dropdown.
+  Removed filled active rows/accent bars; active program names use accent text.
+  Running now aligns program and muted folder columns without formatted buffers.
+  Programs opens below its own button rather than below Running.
+- Changed/deleted: src/framework/modes.zig, PROGRESS.md.
+- Verified: `zig build -Doptimize=fast -Dsystem-install=false` passed;
+  ZLS diagnostics for src/framework/modes.zig returned OK.
+  `tools/visual/with-routing.sh -- ./zig-out/bin/nitro run --frames 180
+  --no-ui-state --no-session --file /tmp/nitro-menu-polish/menu.txt
+  --script 'wait:90|click:575,12|wait:60'
+  --capture /tmp/nitro-menu-polish/programs.png` and the same command with
+  `click:645,12` / `running.png` produced inspected 1368x862 captures of both
+  open dropdowns. Frame p50/p99: Programs 0.80/4.98ms, Running 0.59/4.96ms;
+  input-process→submit p99 0.43/0.48ms (2 samples each, not a latency benchmark).
+  A 120-frame smoke with `--script
+  'wait:40|click:575,12|click:500,45|wait:30'` opened Reverse through Programs:
+  RE and editor each completed 120 frames, input-process→submit p99 2.57ms
+  (4 samples), frame p99 10.44ms including the program switch/startup.
+  `hyprctl clients -j` showed no remaining nitro windows on workspace 10.
+  `tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar
+  "$HOME/.local"` installed successfully; `command -v nitro` resolves to
+  /home/user/.local/bin/nitro.
+- Notes/deviations: Initial clicks used out-of-window coordinates; corrected
+  using the capture dimensions before inspecting the open menus. System-wide
+  install via `sudo -n` required a password, so used the documented user prefix
+  instead. Existing running editors retain their old executable until reopened.
+  No new menu behavior, dependencies, heap allocations, or full-suite run.
 
 ## 2026-11-17 — Audit of the reusable runtime, RE program and lazy language support
 - Phase: 7 — Goal: Programs on the same stack (audit/polish; no new roadmap item)

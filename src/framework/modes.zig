@@ -72,8 +72,8 @@ const menu_margin: f32 = 10;
 const program_rows = 2;
 
 const tab_active: [4]u8 = .{ 0x2b, 0x33, 0x40, 255 };
-const tab_idle: [4]u8 = .{ 0x1b, 0x20, 0x28, 235 };
-const tab_hover: [4]u8 = .{ 0x24, 0x2b, 0x36, 245 };
+const tab_idle: [4]u8 = .{ 0x1b, 0x20, 0x28, 255 };
+const tab_hover: [4]u8 = .{ 0x24, 0x2b, 0x36, 255 };
 const tab_text: [4]u8 = .{ 0xe8, 0xe8, 0xec, 255 };
 const tab_muted: [4]u8 = .{ 0x8a, 0x93, 0xa3, 255 };
 const tab_accent: [4]u8 = .{ 0x7a, 0xb8, 0xf0, 255 };
@@ -512,7 +512,11 @@ fn drawMenuButton(
     batcher.quad(.{ .x = rect.x, .y = rect.y + rect.h - 1, .w = rect.w, .h = 1 }, tab_border);
     batcher.quad(.{ .x = rect.x, .y = rect.y, .w = 1, .h = rect.h }, tab_border);
     batcher.quad(.{ .x = rect.x + rect.w - 1, .y = rect.y, .w = 1, .h = rect.h }, tab_border);
-    drawLabel(arena, batcher, font, label, rect.x + 10, rect.y + rect.h * 0.68, tab_text);
+    drawLabel(arena, batcher, font, label, rect.x + 10, rect.y + rect.h * 0.5 + fontPixelBaseline(font), tab_text);
+}
+
+fn fontPixelBaseline(font: *outline.Font) f32 {
+    return (font.glyph('M') catch return 0).height * 0.5;
 }
 
 /// The top-right menu bar. "Programs" always lists both programs and their
@@ -532,7 +536,7 @@ pub fn draw(
         if (host.tab_count == 0) return;
         _ = height;
         font.setPixelHeight(@floatFromInt(font_px));
-        const row_h = @max(@as(f32, 24), @as(f32, @floatFromInt(font_px)) * 1.9);
+        const row_h = @max(@as(f32, 24), @as(f32, @floatFromInt(font_px)) * 1.45);
         const button_gap: f32 = 6;
         const programs_label = "Programs ▾";
         const running_label = "Running ▾";
@@ -566,25 +570,21 @@ pub fn draw(
                 }
                 panel_w = @min(panel_w, @max(@as(f32, 160), width - 2 * menu_margin));
                 const panel: ui_batcher.Rect = .{
-                    .x = width - panel_w - menu_margin,
+                    .x = @max(menu_margin, programs_button.x + programs_button.w - panel_w),
                     .y = panel_y,
                     .w = panel_w,
                     .h = row_h * program_rows + 8,
                 };
-                batcher.quad(panel, tab_idle);
+                batcher.quad(panel, tab_border);
+                batcher.quad(.{ .x = panel.x + 1, .y = panel.y + 1, .w = panel.w - 2, .h = panel.h - 2 }, tab_idle);
                 batcher.pushScissor(panel);
                 for ([_]Kind{ .editor, .reverse }, 0..) |kind, index| {
                     const rect = menuRow(panel, row_h, index);
                     host.menu_rows[index] = rect;
                     const active = active_kind == kind;
-                    if (active) {
-                        batcher.quad(rect, tab_active);
-                        batcher.quad(.{ .x = rect.x, .y = rect.y, .w = 3, .h = rect.h }, tab_accent);
-                    } else if (host.hover_row == index) {
-                        batcher.quad(rect, tab_hover);
-                    }
-                    const baseline = rect.y + row_h * 0.68;
-                    drawLabel(arena, batcher, font, kindTitle(kind), rect.x + 10, baseline, if (active) tab_text else tab_muted);
+                    if (host.hover_row == index) batcher.quad(rect, tab_hover);
+                    const baseline = rect.y + row_h * 0.5 + fontPixelBaseline(font);
+                    drawLabel(arena, batcher, font, kindTitle(kind), rect.x + 10, baseline, if (active) tab_accent else tab_text);
                     const shortcut = keybind(kind);
                     const shortcut_w = textWidth(arena, font, shortcut);
                     drawLabel(arena, batcher, font, shortcut, rect.x + rect.w - 10 - shortcut_w, baseline, tab_muted);
@@ -592,11 +592,10 @@ pub fn draw(
                 batcher.popScissor();
             },
             .running => {
+                const kind_w = textWidth(arena, font, kindTitle(.reverse));
                 var panel_w: f32 = 190;
                 for (host.modes.items[0..host.tab_count]) |mode| {
-                    var buf: [192]u8 = undefined;
-                    const text = std.fmt.bufPrint(&buf, "{s}  {s}", .{ kindTitle(mode.kind), mode.label }) catch mode.label;
-                    panel_w = @max(panel_w, textWidth(arena, font, text) + 30);
+                    panel_w = @max(panel_w, kind_w + textWidth(arena, font, mode.label) + 48);
                 }
                 panel_w = @min(panel_w, @max(@as(f32, 160), width - 2 * menu_margin));
                 const panel: ui_batcher.Rect = .{
@@ -605,21 +604,17 @@ pub fn draw(
                     .w = panel_w,
                     .h = row_h * @as(f32, @floatFromInt(host.tab_count)) + 8,
                 };
-                batcher.quad(panel, tab_idle);
+                batcher.quad(panel, tab_border);
+                batcher.quad(.{ .x = panel.x + 1, .y = panel.y + 1, .w = panel.w - 2, .h = panel.h - 2 }, tab_idle);
                 batcher.pushScissor(panel);
                 for (host.modes.items[0..host.tab_count], 0..) |mode, index| {
                     const rect = menuRow(panel, row_h, index);
                     host.menu_rows[index] = rect;
                     const active = index == host.active;
-                    if (active) {
-                        batcher.quad(rect, tab_active);
-                        batcher.quad(.{ .x = rect.x, .y = rect.y, .w = 3, .h = rect.h }, tab_accent);
-                    } else if (host.hover_row == index) {
-                        batcher.quad(rect, tab_hover);
-                    }
-                    var buf: [192]u8 = undefined;
-                    const text = std.fmt.bufPrint(&buf, "{s}  {s}", .{ kindTitle(mode.kind), mode.label }) catch mode.label;
-                    drawLabel(arena, batcher, font, text, rect.x + 10, rect.y + row_h * 0.68, if (active) tab_text else tab_muted);
+                    if (host.hover_row == index) batcher.quad(rect, tab_hover);
+                    const baseline = rect.y + row_h * 0.5 + fontPixelBaseline(font);
+                    drawLabel(arena, batcher, font, kindTitle(mode.kind), rect.x + 10, baseline, if (active) tab_accent else tab_text);
+                    drawLabel(arena, batcher, font, mode.label, rect.x + 10 + kind_w + 20, baseline, tab_muted);
                 }
                 batcher.popScissor();
             },
