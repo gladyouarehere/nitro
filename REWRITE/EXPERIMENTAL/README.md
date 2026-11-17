@@ -1,8 +1,8 @@
 # EXPERIMENTAL: a C graphical stack and a Common Lisp reverse-engineering program
 
-**Status:** C stack branch prepared; C-1 (first runnable frame) is next. Nothing here changes
-the main plan in `REWRITE/` (Phase A on `main`). This experiment lives on **`experimental`**
-branches of the repos the user created (D18 in `../00-DECISIONS.md`).
+**Status:** C stack opens, resizes, presents and captures a real SDL_gpu frame (C-1).
+C-2 is next: solid quads. Nothing here changes the main plan in `REWRITE/`
+(Phase A on `main`); the experiment lives on separate **`experimental`** branches (D18).
 
 ## The idea, in one paragraph
 
@@ -75,7 +75,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 ### C stack (nitrostack@experimental)
 
 - [x] **C-0** Branch, clean slate, documents (01 §C-0). (2026-11-17, nitrostack@3260ba5d)
-- [ ] **C-1** Build system, window, SDL_gpu device, clear/present/resize, pacing, capture, flags (01 §C-1)
+- [x] **C-1** Build system, window, SDL_gpu device, clear/present/resize, pacing, capture, flags (01 §C-1; 2026-11-17, nitrostack@194df6c4)
 - [ ] **C-2** Batcher and solid quads; demo port (01 §C-2)
 - [ ] **C-3** Analytic text: outlines, glyph shaders, shaping and layout (01 §C-3)
 - [ ] **C-4** Springs, idle skipping, script driver (01 §C-4)
