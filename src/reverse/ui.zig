@@ -95,6 +95,8 @@ const hover_word_color: [4]u8 = .{ 0x6a, 0x76, 0x8a, 0x60 };
 /// The exact clicked occurrence `h` acts on: a faint box with an underline.
 const clicked_word_color: [4]u8 = .{ 0x8a, 0xb4, 0xf8, 0x2c };
 const clicked_word_line_color: [4]u8 = .{ 0x8a, 0xb4, 0xf8, 0xd0 };
+/// Outline of the pane keyboard commands act on.
+const focus_ring_color: [4]u8 = .{ 0x7a, 0xb8, 0xf0, 0x90 };
 /// Same rest delay as the editor's hover highlight.
 const hover_delay_s: f32 = 0.35;
 /// Decompiler C syntax colors. Identifiers keep their semantic annotation
@@ -364,6 +366,21 @@ const PaneWord = struct {
 const max_status_bytes: usize = 512;
 const picker_action_id: u32 = std.math.maxInt(u32);
 
+/// One `h`/`H` change: the words it added (`added`) or removed, with colors.
+const MarkEdit = struct {
+    /// `history.index` when it was made.
+    jump: usize,
+    function: u64,
+    library: ?usize,
+    added: bool,
+    words: []model.Project.Mark,
+
+    fn deinit(self: *MarkEdit, allocator: std.mem.Allocator) void {
+        for (self.words) |mark| allocator.free(mark.word);
+        allocator.free(self.words);
+    }
+};
+
 const Session = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -398,6 +415,10 @@ const Session = struct {
     libraries_open: bool = true,
     asm_scroll: usize = 0,
     history: model.History,
+    /// `h`/`H` changes, undone by C-o and redone by C-u while the jump
+    /// history sits where they were made; `mark_applied` edits are live.
+    mark_edits: std.ArrayList(MarkEdit) = .empty,
+    mark_applied: usize = 0,
     status: [max_status_bytes]u8 = undefined,
     status_len: usize = 0,
     status_error: bool = false,
@@ -554,6 +575,8 @@ const Session = struct {
         self.traces.deinit(self.allocator);
         if (self.mirror_dir) |dir| self.allocator.free(dir);
         self.history.deinit();
+        self.dropMarkEdits(0);
+        self.mark_edits.deinit(self.allocator);
         if (self.project) |*project| project.deinit();
         if (self.meta_path) |path| self.allocator.free(path);
         if (self.local_meta_path) |path| self.allocator.free(path);
@@ -663,6 +686,7 @@ const Session = struct {
         self.xref_library = null;
         self.asm_focus_address = null;
         self.history.clear();
+        self.dropMarkEdits(0);
         self.selection = null;
         self.selecting = false;
         self.closeContextMenu();
@@ -1527,7 +1551,7 @@ const Session = struct {
         };
         const site = landingSite(view, graph);
         self.jumpTo(target, false);
-        self.history.record(target) catch {};
+        self.recordJump(target);
         self.pending_call_site = site;
         self.applyCallSiteHighlight();
         self.call_home = null;
@@ -1661,6 +1685,24 @@ const Session = struct {
         if (self.active_tab == 0 or self.active_tab > self.call_tabs.items.len) return false;
         const rect = self.canvasRect(width, height);
         return px >= rect.x and px <= rect.x + rect.w and py >= rect.y and py <= rect.y + rect.h;
+    }
+
+    /// Screen area of a focusable pane (the call canvas shares the assembly slot).
+    fn paneRect(self: *const Session, pane: Focus, width: f32, height: f32) batcher_mod.Rect {
+        const split = self.layout.contentSplit(self.options.font_px, width, height);
+        return switch (pane) {
+            .sidebar => .{ .x = 0, .y = 0, .w = self.layout.sidebarWidth(width, height, self.options.font_px), .h = height - statusHeight(self.options.font_px) },
+            .assembly, .calls => .{ .x = split.asm_x, .y = 0, .w = split.asm_w, .h = split.asm_bottom },
+            .decompilation => .{ .x = split.decomp_x, .y = split.decomp_y, .w = split.decomp_w, .h = split.decomp_h },
+        };
+    }
+
+    fn paneAt(self: *const Session, width: f32, height: f32, px: f32, py: f32) ?Focus {
+        const main: Focus = if (self.active_tab != 0 and self.active_tab <= self.call_tabs.items.len) .calls else .assembly;
+        for ([_]Focus{ .sidebar, .decompilation, main }) |pane| {
+            if (rectContains(self.paneRect(pane, width, height), px, py)) return pane;
+        }
+        return null;
     }
 
     /// Keys while the call canvas owns focus. Up is the future, down the past.
@@ -2127,7 +2169,7 @@ const Session = struct {
         }
         if (record) {
             self.history.updatePosition(leaving_line, leaving_annotation);
-            self.history.record(target) catch {};
+            self.recordJump(target);
         }
     }
 
@@ -2209,6 +2251,11 @@ const Session = struct {
     }
 
     fn historyBack(self: *Session) void {
+        if (self.mark_applied > 0 and self.mark_edits.items[self.mark_applied - 1].jump == self.history.index) {
+            self.mark_applied -= 1;
+            self.applyMarkEdit(self.mark_edits.items[self.mark_applied], true);
+            return;
+        }
         self.history.updatePosition(self.decomp_cursor_line, if (self.decomp_selected) |selected| selected.annotation else null);
         const jump = self.history.previous() orelse {
             self.setStatus(false, "start of jump history");
@@ -2218,12 +2265,54 @@ const Session = struct {
     }
 
     fn historyForward(self: *Session) void {
+        if (self.mark_applied < self.mark_edits.items.len and self.mark_edits.items[self.mark_applied].jump == self.history.index) {
+            self.applyMarkEdit(self.mark_edits.items[self.mark_applied], false);
+            self.mark_applied += 1;
+            return;
+        }
         self.history.updatePosition(self.decomp_cursor_line, if (self.decomp_selected) |selected| selected.annotation else null);
         const jump = self.history.next() orelse {
             self.setStatus(false, "end of jump history");
             return;
         };
         self.jumpToHistory(jump);
+    }
+
+    /// A new jump starts a new timeline: undone mark edits cannot be redone.
+    fn recordJump(self: *Session, target: model.Target) void {
+        const before = .{ self.history.index, self.history.items.items.len };
+        self.history.record(target) catch {};
+        if (before[0] != self.history.index or before[1] != self.history.items.items.len)
+            self.dropMarkEdits(self.mark_applied);
+    }
+
+    /// Frees mark edits from index `from` on.
+    fn dropMarkEdits(self: *Session, from: usize) void {
+        for (self.mark_edits.items[from..]) |*edit| edit.deinit(self.allocator);
+        self.mark_edits.shrinkRetainingCapacity(from);
+        self.mark_applied = @min(self.mark_applied, from);
+    }
+
+    /// Takes ownership of `words` (freed on failure).
+    fn recordMarkEdit(self: *Session, function: u64, added: bool, words: []model.Project.Mark) void {
+        self.dropMarkEdits(self.mark_applied);
+        var edit = MarkEdit{ .jump = self.history.index, .function = function, .library = self.selection_library, .added = added, .words = words };
+        self.mark_edits.append(self.allocator, edit) catch return edit.deinit(self.allocator);
+        self.mark_applied = self.mark_edits.items.len;
+    }
+
+    /// Plays an edit backward (`undo`) or forward again.
+    fn applyMarkEdit(self: *Session, edit: MarkEdit, undo: bool) void {
+        const project = if (self.project) |*value| value else return;
+        const restore = edit.added != undo;
+        for (edit.words) |mark| {
+            if (restore)
+                project.restoreHighlight(edit.function, mark.word, mark.color, project.libraryIdentity(edit.library)) catch {}
+            else
+                project.removeHighlight(edit.function, mark.word, edit.library);
+        }
+        self.setStatusFmt(false, "{s} {d} mark{s}", .{ if (restore) "restored" else "removed", edit.words.len, if (edit.words.len == 1) "" else "s" });
+        self.persistMeta() catch self.setStatus(true, "Project save failed; changes remain in memory");
     }
 
     fn jumpToHistory(self: *Session, jump: model.Jump) void {
@@ -3153,6 +3242,10 @@ const Session = struct {
                             else
                                 null;
                         }
+                        // Keys act on the pane under the pointer; no click needed.
+                        if (self.hovered_divider == null) if (self.paneAt(width, height, px, py)) |pane| {
+                            self.focus = pane;
+                        };
                     },
                 }
             },
@@ -3554,6 +3647,7 @@ const Session = struct {
         // A click from before a navigation must not mark the old function.
         if (function != project.assembly_address and function != project.decompilation_address)
             return self.setStatus(true, "point at or click a word to mark it");
+        const before = project.highlightColor(function, word.text(), self.selection_library);
         const color = project.toggleHighlight(function, word.text(), self.selection_library) catch
             return self.setStatus(true, "mark rejected");
         if (color != null)
@@ -3561,6 +3655,10 @@ const Session = struct {
         else
             self.setStatusFmt(false, "unmarked {s}", .{word.text()});
         self.persistMeta() catch self.setStatus(true, "Project save failed; changes remain in memory");
+        const words = self.allocator.alloc(model.Project.Mark, 1) catch return;
+        const owned = self.allocator.dupe(u8, word.text()) catch return self.allocator.free(words);
+        words[0] = .{ .word = owned, .color = color orelse before orelse 0 };
+        self.recordMarkEdit(function, color != null, words);
     }
 
     /// `H`: removes the `h` marks of the function on screen whose word
@@ -3584,10 +3682,19 @@ const Session = struct {
             appendAsmDisplay(self.allocator, &text, line) catch return self.setStatus(true, "out of memory");
             text.append(self.allocator, '\n') catch return self.setStatus(true, "out of memory");
         }
-        const removed = project.clearHighlights(function, self.selection_library, text.items);
-        if (removed == 0) return self.setStatus(false, "no marks in this pane");
-        self.setStatusFmt(false, "cleared {d} marks", .{removed});
+        var removed: std.ArrayList(model.Project.Mark) = .empty;
+        project.clearHighlights(function, self.selection_library, text.items, self.allocator, &removed) catch {};
+        if (removed.items.len == 0) {
+            removed.deinit(self.allocator);
+            return self.setStatus(false, "no marks in this pane");
+        }
+        self.setStatusFmt(false, "cleared {d} marks (C-o restores)", .{removed.items.len});
         self.persistMeta() catch self.setStatus(true, "Project save failed; changes remain in memory");
+        const words = removed.toOwnedSlice(self.allocator) catch {
+            for (removed.items) |mark| self.allocator.free(mark.word);
+            return removed.deinit(self.allocator);
+        };
+        self.recordMarkEdit(function, false, words);
     }
 
     /// The clicked word when it sits on `line` of the focused `pane`.
@@ -5185,7 +5292,19 @@ fn drawProject(
     else
         try drawAssemblyPane(session, arena, batcher, font, project, split, label_x);
     try drawDecompilerPane(session, arena, batcher, font, project, split);
+    drawFocusRing(session, batcher, width, height);
     drawDividerHighlight(session, batcher, width, height);
+}
+
+/// A 2px accent outline on the pane keys act on (the one under the pointer).
+fn drawFocusRing(session: *const Session, batcher: *batcher_mod.Batcher, width: f32, height: f32) void {
+    const r = session.paneRect(session.focus, width, height);
+    if (r.w < 4 or r.h < 4) return;
+    const t: f32 = 2;
+    batcher.quad(.{ .x = r.x, .y = r.y, .w = r.w, .h = t }, focus_ring_color);
+    batcher.quad(.{ .x = r.x, .y = r.y + r.h - t, .w = r.w, .h = t }, focus_ring_color);
+    batcher.quad(.{ .x = r.x, .y = r.y + t, .w = t, .h = r.h - 2 * t }, focus_ring_color);
+    batcher.quad(.{ .x = r.x + r.w - t, .y = r.y + t, .w = t, .h = r.h - 2 * t }, focus_ring_color);
 }
 
 /// A 3px accent stripe marks the divider under the pointer or being dragged;
@@ -6801,6 +6920,27 @@ test "resting on a word lights its matches and h marks it in that function only"
     try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "values", null));
     try testing.expect(session.project.?.highlightColor(0x1000, "rbp", null) != null);
     try testing.expect(session.project.?.highlightColor(0x2000, "value", null) != null);
+
+    // C-o puts the cleared marks back with their colors; C-u clears them again.
+    session.historyBack();
+    try testing.expect(session.project.?.highlightColor(0x1000, "value", null) != null);
+    try testing.expect(session.project.?.highlightColor(0x1000, "values", null) != null);
+    session.historyForward();
+    try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "value", null));
+    // A further C-u has no mark edit left and falls through to jump history.
+    session.historyForward();
+    try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "values", null));
+    // C-o undoes the H, then the earlier `h` unmark and `h` mark in turn.
+    session.historyBack();
+    session.historyBack();
+    try testing.expectEqual(@as(?u8, 0), session.project.?.highlightColor(0x1000, "value", null));
+    session.historyBack(); // undoes the very first `h`: value was never marked before it
+    try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "value", null));
+    try testing.expect(session.project.?.highlightColor(0x1000, "values", null) != null);
+
+    // The pane under the pointer is the one keys act on.
+    try testing.expectEqual(@as(?Focus, .decompilation), session.paneAt(session.frame_width, session.frame_height, split.decomp_x + 20, split.decomp_y + 40));
+    try testing.expectEqual(@as(?Focus, .sidebar), session.paneAt(session.frame_width, session.frame_height, 5, 100));
 }
 
 test "renames persist in a hidden project file and reload from it" {

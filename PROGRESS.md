@@ -768,6 +768,24 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-17 — RE: C-o/C-u undo word marks; pane focus follows the pointer
+- Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
+- Did: `h`/`H` record a `MarkEdit` (words + colors, `history.index`); C-o undoes
+  the newest live edit made at the current history entry before jumping back,
+  C-u redoes before jumping forward; a recorded jump that moves the history drops
+  undone edits (`recordJump`). `clearHighlights` now returns the removed marks;
+  `removeHighlight` added. Pointer motion over the sidebar, assembly/call canvas
+  or C pane sets keyboard focus (`paneAt`/`paneRect`); the focused pane gets a
+  2px blue outline (`drawFocusRing`).
+- Changed/deleted: `src/reverse/model.zig`, `src/reverse/ui.zig`, `REVERSE_ENGINEERING.md`.
+- Verified: `zig build test --summary all` → 25/25 steps, 881/883 passed (2
+  skipped); word-mark test walks H → C-o (restored) → C-u (cleared) → C-o ×3
+  (back to before the first `h`) and checks `paneAt`. Capture of
+  `nitro re --project demo_debug --window 1280x800` (with-routing.sh) shows the
+  ring on the sidebar.
+- Notes/deviations: hover focus is not exercised by a scripted pointer run (RE
+  has no `--script`); `paneAt` is unit-tested and wired in `mouse_motion`.
+
 ## 2026-11-17 — RE: pane-scoped Shift+H and a visible clicked word
 - Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
 - Did: user report: `H` in the C pane also wiped assembly-only marks. Marks are

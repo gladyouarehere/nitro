@@ -47,8 +47,10 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   them while the sidebar owns focus). A search field sits below the tabs and owns typing by
   default, and again after any sidebar click; every printable keystroke then edits it with
   no separate focus step. It filters the active list case-insensitively as you type (symbol
-  display/raw names, or string text). Clicking the assembly or C pane moves keyboard focus
-  there, so plain letters never edit the filter behind the user's back; the unfocused field
+  display/raw names, or string text). Keyboard focus follows the pointer: the pane under it
+  (sidebar, assembly or call canvas, C) owns keys such as typing, `h`, `H`, `t`, `c`, and
+  carries a 2px blue outline. Clicking is not needed, so letters reach the filter only
+  while the pointer is over the sidebar; elsewhere the field
   reads **click to filter**. Escape leaves the C pane first, then clears the filter, then
   returns to the project menu. A filtered symbol search covers every library export even
   when its library folder is collapsed.
@@ -396,6 +398,9 @@ what goes wrong today.
   targeting that token) instead of the top of the function.
 - A revisit is served from the pane cache keyed by `(address, library)`: back/forward
   restores the parked disassembly and C instead of re-running radare2 or Ghidra.
+- Word marks join the same timeline: `C-o` first undoes the `h`/`H` changes made at the
+  current history entry (newest first, colors restored), then jumps back; `C-u` redoes
+  them before jumping forward. A new jump drops undone mark changes, like forward history.
 - History is session-only.
 
 ## Agent / external CLI control

@@ -747,25 +747,37 @@ pub const Project = struct {
         return color;
     }
 
+    pub const Mark = struct { word: []u8, color: u8 };
+
     /// Drops the marks of one function whose word appears as a whole word in
-    /// `text` (what one pane shows); returns how many were removed.
-    pub fn clearHighlights(self: *Project, address: u64, library: ?usize, text: []const u8) usize {
+    /// `text` (what one pane shows) and appends each to `removed` (words
+    /// owned by `allocator`), so the change can be undone.
+    pub fn clearHighlights(self: *Project, address: u64, library: ?usize, text: []const u8, allocator: std.mem.Allocator, removed: *std.ArrayList(Mark)) !void {
         const identity = self.libraryIdentity(library);
-        var removed: usize = 0;
         outer: while (true) {
-            var it = self.highlights.keyIterator();
-            while (it.next()) |key| {
-                const parsed = parseOverlayKey(key.*) orelse continue;
+            var it = self.highlights.iterator();
+            while (it.next()) |entry| {
+                const parsed = parseOverlayKey(entry.key_ptr.*) orelse continue;
                 if (parsed.address != address or !std.mem.eql(u8, parsed.library orelse "", identity orelse "")) continue;
                 if (!containsWord(text, parsed.name)) continue;
-                const owned = key.*;
-                self.highlights.removeByPtr(key);
+                const word = try allocator.dupe(u8, parsed.name);
+                removed.append(allocator, .{ .word = word, .color = entry.value_ptr.* }) catch |err| {
+                    allocator.free(word);
+                    return err;
+                };
+                const owned = entry.key_ptr.*;
+                self.highlights.removeByPtr(entry.key_ptr);
                 self.allocator.free(owned);
-                removed += 1;
                 continue :outer; // removal invalidates the iterator
             }
-            return removed;
+            return;
         }
+    }
+
+    pub fn removeHighlight(self: *Project, address: u64, word: []const u8, library: ?usize) void {
+        var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
+        const key = overlayKey(&buffer, address, self.libraryIdentity(library), word) orelse return;
+        if (self.highlights.fetchRemove(key)) |entry| self.allocator.free(entry.key);
     }
 
     fn containsWord(text: []const u8, word: []const u8) bool {
