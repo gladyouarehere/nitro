@@ -2227,6 +2227,20 @@
 
 ## Log
 
+## 2026-11-17 — Deliver disclosure fix to the active user installation
+- Phase: 7 — Goal: Programs on the same stack (RE sidebar delivery)
+- Did: Updated the user installation actually resolved by `nitro`; the previous
+  session built the fix locally but left this higher-priority installation old.
+- Changed/deleted: PROGRESS.md; installed editor/sidecar under ~/.local.
+- Verified: `command -v nitro` resolved /home/user/.local/bin/nitro;
+  `pgrep -a -x nitro` identified pid 654612 running its sibling lib/nitro/nitro.
+  `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar "$HOME/.local"`
+  succeeded. `cmp` of both installed binaries against zig-out/bin passed.
+  `readlink /proc/654612/exe` then showed the old executable as `(deleted)`,
+  confirming that the open process retains the replaced image.
+- Notes/deviations: Left the user's open window untouched. Restart required;
+  no source changes or repeated tests needed for this installation-only fix.
+
 ## 2026-11-17 — Stable, nonselected RE disclosure controls
 - Phase: 7 — Goal: Programs on the same stack (RE sidebar polish)
 - Did: Removed the collapsed-only pinned footer and expansion scroll jump.
