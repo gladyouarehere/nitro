@@ -745,6 +745,21 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-17 — Mode switch to the editor presents immediately
+- Phase: 7 — Goal: Programs on the same stack (mode tabs; no roadmap checkbox)
+- Did: RE → editor switches took up to seconds because the editor's idle gate
+  compared its batch with its *own* last drawn frame and skipped presenting,
+  while the swapchain still showed the RE's frame (RE never idles, so the other
+  direction was instant). After `modes.park()` returns with a changed
+  `modes.signature()`, the editor now forces a redraw and drops its stale idle
+  wait (up to 250ms).
+- Changed/deleted: `src/editor/run.zig`.
+- Verified: `zig build -Dsystem-install=false` ok. Temporary host
+  instrumentation (auto-toggle every 11s with the caret blink settled, removed
+  afterwards): activation → first editor present 2459ms before, 7ms and 5ms after.
+- Notes/deviations: `tab_epoch` also bumps on menu clicks inside the editor;
+  the forced redraw there is redundant but harmless.
+
 ## 2026-11-17 — RE call chains: canvas tab, confirmation, agent commands and live mirror
 - Phase: 7 — Goal: Programs on the same stack (RE surface; no roadmap checkbox)
 - Did: whole-binary direct call graph from one worker `objdump -d` pass

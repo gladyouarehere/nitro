@@ -6480,6 +6480,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var last_drawn_state_fingerprint: ?u64 = null;
     var last_drawn_batch_fingerprint: ?u64 = null;
     var force_redraw = true;
+    var seen_mode_signature = modes_mod.signature();
     var idle_frames: u64 = 0;
     // Frames whose entire build (layout + batch + fingerprint + finish) was
     // skipped because the pre-layout state fingerprint matched the last
@@ -6873,6 +6874,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (frames >= cap) break;
         }
         try modes_mod.park();
+        // Another mode may have presented over our last frame while we were
+        // parked: neither idle-wait on the stale deadline nor skip as unchanged.
+        if (modes_mod.signature() != seen_mode_signature) {
+            seen_mode_signature = modes_mod.signature();
+            force_redraw = true;
+            platform.idle_wait_ms = 0;
+        }
         chrome_layout_font_px = chromeLayoutFontPx(&workspace_slots[active_workspace], initial_font_px);
         const active_language = if (open_path) |path| extensions.language(path) else null;
         font.tab_columns = if (active_language) |language| language.tab_width else extensions.tab_width;
