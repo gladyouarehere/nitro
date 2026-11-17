@@ -5296,9 +5296,16 @@ fn drawProject(
     drawDividerHighlight(session, batcher, width, height);
 }
 
-/// A 2px accent outline on the pane keys act on (the one under the pointer).
+/// A 2px accent outline on the pane keys act on (the one under the pointer),
+/// drawn in the gap around the pane so it never touches text.
 fn drawFocusRing(session: *const Session, batcher: *batcher_mod.Batcher, width: f32, height: f32) void {
-    const r = session.paneRect(session.focus, width, height);
+    const pane = session.paneRect(session.focus, width, height);
+    const pad: f32 = 6;
+    const x0 = @max(0, pane.x - pad);
+    const y0 = @max(0, pane.y - pad);
+    const x1 = @min(width, pane.x + pane.w + pad);
+    const y1 = @min(height - statusHeight(session.options.font_px), pane.y + pane.h + pad);
+    const r: batcher_mod.Rect = .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
     if (r.w < 4 or r.h < 4) return;
     const t: f32 = 2;
     batcher.quad(.{ .x = r.x, .y = r.y, .w = r.w, .h = t }, focus_ring_color);

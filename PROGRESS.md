@@ -768,6 +768,16 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-17 — RE focus outline sits outside pane content
+- Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
+- Did: user report: the focus outline touched addresses/words. `drawFocusRing`
+  now draws 6px outside the pane rect (clamped to the window and status bar).
+- Changed/deleted: `src/reverse/ui.zig`.
+- Verified: `zig build test --summary all` → 25/25, 881/883 (2 skipped);
+  `with-routing.sh` captures of `nitro re --project demo_debug --window 1280x800`
+  with sidebar and (temporarily forced) assembly focus show the outline clear of text.
+- Notes/deviations: none.
+
 ## 2026-11-17 — RE: C-o/C-u undo word marks; pane focus follows the pointer
 - Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
 - Did: `h`/`H` record a `MarkEdit` (words + colors, `history.index`); C-o undoes
