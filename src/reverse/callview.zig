@@ -11,6 +11,7 @@
 //! decompiler pane; agents read the same tree through `writeText`/`writeJson`.
 const std = @import("std");
 const callgraph = @import("callgraph.zig");
+const dataflow = @import("dataflow.zig");
 const model = @import("model.zig");
 const batcher_mod = @import("../ui/batcher.zig");
 const spring_mod = @import("../ui/spring.zig");
@@ -67,10 +68,14 @@ const Anim = struct { x: Spring, y: Spring, alpha: Spring, graph_node: u32, seen
 
 const Range = struct { first: u32 = 0, count: u32 = 0, hidden: u32 = 0 };
 
-/// The session's call graph plus lazily resolved import targets.
+/// The session's call graph (or one value trace) plus lazily resolved
+/// import targets.
 pub const Graph = struct {
     data: callgraph.CallGraph,
     resolved: []Resolution,
+    /// Present for a value trace: edges are data moving from → to; callers
+    /// are where it comes from, callees where it goes.
+    flow: ?dataflow.Flow = null,
 
     pub const Resolution = struct {
         state: enum(u8) { unknown, missing, found } = .unknown,
@@ -84,14 +89,34 @@ pub const Graph = struct {
         return .{ .data = data, .resolved = resolved };
     }
 
+    /// Takes ownership of `trace` on success.
+    pub fn initTrace(allocator: std.mem.Allocator, trace: dataflow.Trace) !Graph {
+        var graph = try init(allocator, trace.graph);
+        graph.flow = trace.flow;
+        return graph;
+    }
+
     pub fn deinit(self: *Graph, allocator: std.mem.Allocator) void {
         self.data.deinit(allocator);
         allocator.free(self.resolved);
+        if (self.flow) |*flow| flow.deinit(allocator);
+    }
+
+    pub fn isSeed(self: *const Graph, node: u32) bool {
+        const flow = self.flow orelse return false;
+        return flow.seed_node == node;
+    }
+
+    /// Forward (callee side) or backward (caller side) trace edge.
+    pub fn edgeInfo(self: *const Graph, from: u32, to: u32, backward: bool) ?dataflow.EdgeInfo {
+        const flow = if (self.flow) |*value| value else return null;
+        return if (backward) flow.edgeIn(&self.data, from, to) else flow.edge(&self.data, from, to);
     }
 
     /// Jump target for a node: the analysed function, or the library export
     /// an import resolves to (null when no indexed library exports it).
     pub fn target(self: *Graph, project: *const model.Project, node: u32) ?model.Target {
+        if (self.isSeed(node)) return null;
         if (!self.data.isExternal(node)) {
             if (node >= project.app_symbols.len) return null;
             return model.targetOf(&project.app_symbols[node], null);
@@ -264,7 +289,8 @@ pub const Tab = struct {
             for (0..next.nodes.len) |i| try order.append(allocator, @intCast(i));
             std.mem.sort(u32, order.items, next.sites, struct {
                 fn lessThan(sites: []const u64, a: u32, b: u32) bool {
-                    return sites[a] < sites[b];
+                    // Trace hops through a global have no site: after direct transfers.
+                    return sites[a] -% 1 < sites[b] -% 1;
                 }
             }.lessThan);
             const first: u32 = @intCast(self.nodes.items.len);
@@ -323,7 +349,7 @@ pub const Tab = struct {
         const cell = unit * 0.6;
         for (self.nodes.items) |*node| {
             const name_cells = @min(cellsOf(graph.label(project, node.graph_node)), max_label_cells);
-            const cells = @max(name_cells, 14);
+            const cells = @max(name_cells, @as(usize, if (graph.flow != null) 20 else 14));
             node.w = @as(f32, @floatFromInt(cells)) * cell + unit * 2.6;
             node.h = nodeHeight(unit);
         }
@@ -782,6 +808,15 @@ pub const Tab = struct {
         }
     }
 
+    /// How the data crosses the edge between a card and its parent (value
+    /// traces only): callee-side cards receive it, caller-side cards feed it.
+    pub fn nodeEdge(self: *const Tab, graph: *const Graph, index: u32) ?dataflow.EdgeInfo {
+        if (graph.flow == null or index == 0 or index >= self.nodes.items.len) return null;
+        const node = self.nodes.items[index];
+        const parent = self.nodes.items[node.parent orelse return null].graph_node;
+        return if (node.direction == .callee) graph.edgeInfo(parent, node.graph_node, false) else graph.edgeInfo(node.graph_node, parent, true);
+    }
+
     // ---- drawing ---------------------------------------------------------
 
     pub fn draw(self: *Tab, painter: *Painter, rect: Rect, graph: *Graph, project: *const model.Project, focused: bool) void {
@@ -828,7 +863,7 @@ pub const Tab = struct {
                 const index: u32 = @intCast(i);
                 const lit = lit_set.contains(index) and lit_set.contains(node.parent.?);
                 if (lit != lit_pass) continue;
-                self.drawEdge(painter, rect, node, lit, max_steps);
+                self.drawEdge(painter, rect, graph, index, node, lit, max_steps);
             }
         }
         const budget = ceiling;
@@ -853,7 +888,7 @@ pub const Tab = struct {
             }
         }
         self.drawBreadcrumb(painter, rect, graph, project, chain);
-        self.drawAxis(painter, rect);
+        self.drawAxis(painter, rect, graph);
         if (self.hovered) |index| self.drawTooltip(painter, rect, graph, project, index);
     }
 
@@ -950,11 +985,13 @@ pub const Tab = struct {
         return self.edgePath(rect, lower, upper, true).at(t);
     }
 
-    fn drawEdge(self: *const Tab, painter: *Painter, rect: Rect, node: Node, lit: bool, max_steps: usize) void {
+    fn drawEdge(self: *const Tab, painter: *Painter, rect: Rect, graph: *const Graph, index: u32, node: Node, lit: bool, max_steps: usize) void {
         const parent = self.nodes.items[node.parent.?];
         const lower, const upper = if (node.direction == .caller) .{ node, parent } else .{ parent, node };
+        // Data that only moves through a pointer deref is dashed.
+        const weak = if (self.nodeEdge(graph, index)) |info| info.weak else false;
         // Short of budget, corners go square: 3 segments instead of 11.
-        const path = self.edgePath(rect, lower, upper, max_steps >= 11);
+        const path = self.edgePath(rect, lower, upper, max_steps >= 11 and !weak);
         const points = path.slice();
         const first = points[0];
         const last = points[points.len - 1];
@@ -972,11 +1009,26 @@ pub const Tab = struct {
             const a = points[i - 1];
             const b = points[i];
             if (lit) painter.batcher.segment(a[0], a[1], b[0], b[1], width + 4, withAlpha(hue, 0.18 * alpha));
-            // Overlap each piece slightly so joints have no hairline gaps.
             const d = distance(a, b);
             if (d <= 0) continue;
-            const ex = (b[0] - a[0]) / d * width * 0.5;
-            const ey = (b[1] - a[1]) / d * width * 0.5;
+            const ux = (b[0] - a[0]) / d;
+            const uy = (b[1] - a[1]) / d;
+            if (weak) {
+                const dash = @max(3.0, 6 * z);
+                var t: f32 = 0;
+                var pieces: usize = 0;
+                while (t < d and pieces < 16) : ({
+                    t += dash * 1.8;
+                    pieces += 1;
+                }) {
+                    const e = @min(d, t + dash);
+                    painter.batcher.segment(a[0] + ux * t, a[1] + uy * t, a[0] + ux * e, a[1] + uy * e, width, color);
+                }
+                continue;
+            }
+            // Overlap each piece slightly so joints have no hairline gaps.
+            const ex = ux * width * 0.5;
+            const ey = uy * width * 0.5;
             painter.batcher.segment(a[0] - ex, a[1] - ey, b[0] + ex, b[1] + ey, width, color);
         }
         // Arrival tick into the callee: a small cap marks direction.
@@ -1068,9 +1120,19 @@ pub const Tab = struct {
             if (two_rows) {
                 const detail_px = label_px * 0.78;
                 const detail_baseline = card.y + card.h * 0.78;
-                var detail_buf: [96]u8 = undefined;
+                var detail_buf: [128]u8 = undefined;
                 var detail: []const u8 = "";
-                if (external) {
+                if (graph.flow) |*flow| {
+                    var edge_buf: [96]u8 = undefined;
+                    const how: []const u8 = if (is_center) "seed" else if (self.nodeEdge(graph, index)) |info| flow.edgeLabel(&edge_buf, info) else "";
+                    detail = if (graph.target(project, node.graph_node)) |target|
+                        std.fmt.bufPrint(&detail_buf, "{s}  0x{x}", .{ how, target.address }) catch how
+                    else if (external and !graph.isSeed(node.graph_node))
+                        std.fmt.bufPrint(&detail_buf, "{s}  {s}", .{ how, graph.libraryName(project, node.graph_node) orelse "import" }) catch how
+                    else
+                        how;
+                    drawAccess(painter, card, flow.access[node.graph_node], detail_baseline, detail_px, alpha);
+                } else if (external) {
                     detail = graph.libraryName(project, node.graph_node) orelse "import";
                 } else if (graph.target(project, node.graph_node)) |target| {
                     const callers_count = graph.data.callers(node.graph_node).len;
@@ -1126,15 +1188,16 @@ pub const Tab = struct {
         }
     }
 
-    fn drawAxis(self: *const Tab, painter: *Painter, rect: Rect) void {
+    fn drawAxis(self: *const Tab, painter: *Painter, rect: Rect, graph: *const Graph) void {
         _ = self;
         const px = painter.font_px_f * 0.78;
         const x = rect.x + 12;
         const top = rect.y + px * 4.2;
         const bottom = rect.y + rect.h - px * 1.6;
         if (bottom - top < px * 8) return;
-        _ = painter.text("future ↑", x, top, px, withAlpha(future_color, 0.7));
-        _ = painter.text("past ↓", x, bottom, px, withAlpha(past_color, 0.7));
+        const flow = graph.flow != null;
+        _ = painter.text(if (flow) "flows to ↑" else "future ↑", x, top, px, withAlpha(future_color, 0.7));
+        _ = painter.text(if (flow) "comes from ↓" else "past ↓", x, bottom, px, withAlpha(past_color, 0.7));
         const line_x = x + px * 0.3;
         painter.batcher.quad(.{ .x = line_x, .y = top + px * 0.6, .w = 1, .h = @max(0, bottom - top - px * 2) }, withAlpha(muted, 0.18));
     }
@@ -1147,14 +1210,38 @@ pub const Tab = struct {
         const name = graph.label(project, node.graph_node);
         var line_buf: [160]u8 = undefined;
         var line: []const u8 = "";
-        if (graph.target(project, node.graph_node)) |target| {
+        if (graph.flow) |*flow| {
+            const access = flow.access[node.graph_node];
+            const what: []const u8 = if (graph.isSeed(node.graph_node)) "the traced data" else switch (access & (dataflow.access_read | dataflow.access_write)) {
+                dataflow.access_read | dataflow.access_write => "reads and writes it",
+                dataflow.access_read => "reads it",
+                dataflow.access_write => "writes it",
+                else => "passes it on",
+            };
+            const stop: []const u8 = if (access & dataflow.access_indirect != 0)
+                " · reaches an indirect call"
+            else if (access & dataflow.access_escape != 0)
+                " · stores it to unnamed memory"
+            else
+                "";
+            line = std.fmt.bufPrint(&line_buf, "{s}{s}", .{ what, stop }) catch "";
+        } else if (graph.target(project, node.graph_node)) |target| {
             const library = if (target.library_index) |library_index| project.libraries[library_index].name else "binary";
             line = std.fmt.bufPrint(&line_buf, "0x{x} · {s} · {d} callers · {d} calls", .{ target.address, library, graph.data.callers(node.graph_node).len, graph.data.callees(node.graph_node).len }) catch "";
         } else {
             line = std.fmt.bufPrint(&line_buf, "import · not exported by an indexed library · {d} callers", .{graph.data.callers(node.graph_node).len}) catch "";
         }
-        var site_buf: [64]u8 = undefined;
-        const site = if (node.site != 0) std.fmt.bufPrint(&site_buf, "call site 0x{x}", .{node.site}) catch "" else "";
+        var site_buf: [128]u8 = undefined;
+        var site: []const u8 = if (node.site != 0) std.fmt.bufPrint(&site_buf, "call site 0x{x}", .{node.site}) catch "" else "";
+        if (graph.flow) |*flow| if (self.nodeEdge(graph, index)) |info| {
+            var edge_buf: [96]u8 = undefined;
+            const how = flow.edgeLabel(&edge_buf, info);
+            const through: []const u8 = if (info.weak) " (through a pointer)" else "";
+            site = if (node.site != 0)
+                std.fmt.bufPrint(&site_buf, "{s}{s} at 0x{x}", .{ how, through, node.site }) catch ""
+            else
+                std.fmt.bufPrint(&site_buf, "{s}{s}", .{ how, through }) catch "";
+        };
         const w = @max(painter.measure(name, px), @max(painter.measure(line, px * 0.9), painter.measure(site, px * 0.9))) + 24;
         const h = px * (if (site.len != 0) @as(f32, 4.6) else 3.4);
         const x = std.math.clamp(card.x + card.w * 0.5 - w * 0.5, rect.x + 6, @max(rect.x + 6, rect.x + rect.w - w - 6));
@@ -1177,7 +1264,7 @@ pub const Tab = struct {
         try w.writeByte('\n');
         var buffer: [128]u32 = undefined;
         const chain = self.litChain(&buffer);
-        try w.writeAll("chain (entry → future): ");
+        try w.writeAll(if (graph.flow != null) "chain (origin → destination): " else "chain (entry → future): ");
         for (chain, 0..) |index, k| {
             if (k != 0) try w.writeAll(" › ");
             const label = graph.label(project, self.nodes.items[index].graph_node);
@@ -1188,6 +1275,13 @@ pub const Tab = struct {
             try w.writeAll("selected ");
             try writeNodeLine(w, graph, project, self.nodes.items[self.selected]);
             try w.writeByte('\n');
+        }
+        if (graph.flow != null) {
+            try w.writeAll("comes from (each line is fed by the lines indented under it):\n");
+            try self.writeSide(w, graph, project, 0, .caller, 1);
+            try w.writeAll("flows to (each line passes it to the lines indented under it):\n");
+            try self.writeSide(w, graph, project, 0, .callee, 1);
+            return;
         }
         try w.writeAll("callers (past; each line is called by the lines indented under it):\n");
         try self.writeSide(w, graph, project, 0, .caller, 1);
@@ -1202,6 +1296,10 @@ pub const Tab = struct {
             try w.splatByteAll(' ', depth * 2);
             try writeNodeLine(w, graph, project, node);
             if (node.site != 0) try w.print("  site=0x{x}", .{node.site});
+            if (graph.flow) |*flow| if (self.nodeEdge(graph, @intCast(child))) |info| {
+                var edge_buf: [96]u8 = undefined;
+                try w.print("  edge={s}{s}", .{ flow.edgeLabel(&edge_buf, info), if (info.weak) " (pointer)" else "" });
+            };
             if (node.cycle) try w.writeAll("  cycle");
             if (child == self.selected) try w.writeAll("  <selected>");
             try w.writeByte('\n');
@@ -1224,14 +1322,21 @@ pub const Tab = struct {
         var buffer: [128]u32 = undefined;
         for (self.litChain(&buffer)) |index| try s.write(graph.label(project, self.nodes.items[index].graph_node));
         try s.endArray();
-        try s.objectField("callers");
+        const flow = graph.flow != null;
+        try s.objectField(if (flow) "comes_from" else "callers");
         try self.writeSideJson(s, graph, project, 0, .caller);
-        try s.objectField("callees");
+        try s.objectField(if (flow) "flows_to" else "callees");
         try self.writeSideJson(s, graph, project, 0, .callee);
-        try s.objectField("more_callers");
+        try s.objectField(if (flow) "more_from" else "more_callers");
         try s.write(self.callers_range.hidden);
-        try s.objectField("more_callees");
+        try s.objectField(if (flow) "more_to" else "more_callees");
         try s.write(self.callees_range.hidden);
+        if (graph.flow) |*value| {
+            try s.objectField("analyzed");
+            try s.write(value.analyzed);
+            try s.objectField("truncated");
+            try s.write(value.truncated);
+        }
         try s.endObject();
     }
 
@@ -1244,6 +1349,13 @@ pub const Tab = struct {
             try writeNodeFields(s, graph, project, node);
             try s.objectField("site");
             try s.write(node.site);
+            if (graph.flow) |*flow| if (self.nodeEdge(graph, @intCast(child))) |info| {
+                var edge_buf: [96]u8 = undefined;
+                try s.objectField("edge");
+                try s.write(flow.edgeLabel(&edge_buf, info));
+                try s.objectField("weak");
+                try s.write(info.weak);
+            };
             if (node.cycle) {
                 try s.objectField("cycle");
                 try s.write(true);
@@ -1251,7 +1363,10 @@ pub const Tab = struct {
             const nested = self.childRange(@intCast(child), direction);
             try s.objectField("more");
             try s.write(nested.hidden);
-            try s.objectField(if (direction == .caller) "callers" else "callees");
+            const nested_key: []const u8 = if (graph.flow != null)
+                (if (direction == .caller) "comes_from" else "flows_to")
+            else if (direction == .caller) "callers" else "callees";
+            try s.objectField(nested_key);
             try self.writeSideJson(s, graph, project, @intCast(child), direction);
             try s.endObject();
         }
@@ -1264,8 +1379,17 @@ fn writeNodeLine(w: *std.Io.Writer, graph: *Graph, project: *const model.Project
     if (graph.target(project, node.graph_node)) |target| {
         try w.print("  0x{x}", .{target.address});
         if (target.library_index) |library| try w.print("  [{s}]", .{project.libraries[library].name});
+    } else if (graph.isSeed(node.graph_node)) {
+        try w.writeAll("  [traced data]");
     } else if (graph.data.isExternal(node.graph_node)) {
         try w.writeAll("  [import]");
+    }
+    if (graph.flow) |*flow| {
+        const access = flow.access[node.graph_node];
+        if (access & (dataflow.access_read | dataflow.access_write) != 0)
+            try w.print("  [{s}{s}]", .{ if (access & dataflow.access_read != 0) "R" else "", if (access & dataflow.access_write != 0) "W" else "" });
+        if (access & dataflow.access_indirect != 0) try w.writeAll("  stops:indirect-call");
+        if (access & dataflow.access_escape != 0) try w.writeAll("  stops:unnamed-memory");
     }
 }
 
@@ -1276,8 +1400,33 @@ fn writeNodeFields(s: *std.json.Stringify, graph: *Graph, project: *const model.
     try s.objectField("address");
     try s.write(if (target) |value| value.address else null);
     try s.objectField("library");
-    const library: ?[]const u8 = if (target) |value| project.libraryIdentity(value.library_index) else if (graph.data.isExternal(node.graph_node)) "import" else null;
+    const library: ?[]const u8 = if (target) |value|
+        project.libraryIdentity(value.library_index)
+    else if (graph.isSeed(node.graph_node))
+        "seed"
+    else if (graph.data.isExternal(node.graph_node))
+        "import"
+    else
+        null;
     try s.write(library);
+    if (graph.flow) |*flow| {
+        const access = flow.access[node.graph_node];
+        try s.objectField("access");
+        try s.write(accessText(access));
+        if (access & (dataflow.access_indirect | dataflow.access_escape) != 0) {
+            try s.objectField("stops");
+            try s.write(if (access & dataflow.access_indirect != 0) "indirect-call" else "unnamed-memory");
+        }
+    }
+}
+
+fn accessText(access: u8) []const u8 {
+    return switch (access & (dataflow.access_read | dataflow.access_write)) {
+        dataflow.access_read | dataflow.access_write => "rw",
+        dataflow.access_read => "r",
+        dataflow.access_write => "w",
+        else => "",
+    };
 }
 
 fn writeNodeJson(s: *std.json.Stringify, graph: *Graph, project: *const model.Project, node: Node) !void {
@@ -1340,6 +1489,29 @@ const library_tint: [4]u8 = .{ 0xd8, 0xb0, 0x78, 255 };
 const address_tint: [4]u8 = .{ 0x8f, 0xad, 0x7a, 255 };
 const text_color: [4]u8 = .{ 0xd8, 0xde, 0xe8, 255 };
 const muted: [4]u8 = .{ 0x7d, 0x88, 0x96, 255 };
+const read_color: [4]u8 = .{ 0x6c, 0xc4, 0xe8, 255 };
+const write_color: [4]u8 = .{ 0xf0, 0x86, 0x6a, 255 };
+
+/// R / W chips (and `!` where the trace stops) at the right of a card's
+/// detail row.
+fn drawAccess(painter: *Painter, card: Rect, access: u8, baseline: f32, px: f32, alpha: f32) void {
+    const Chip = struct { bits: u8, text: []const u8, color: [4]u8 };
+    const chips = [_]Chip{
+        .{ .bits = dataflow.access_indirect | dataflow.access_escape, .text = "!", .color = future_color },
+        .{ .bits = dataflow.access_write, .text = "W", .color = write_color },
+        .{ .bits = dataflow.access_read, .text = "R", .color = read_color },
+    };
+    const h = px * 1.3;
+    var right = card.x + card.w - px * 0.9;
+    for (chips) |chip| {
+        if (access & chip.bits == 0) continue;
+        const w = painter.measure(chip.text, px) + px * 0.8;
+        const box = Rect{ .x = right - w, .y = baseline - px * 0.98, .w = w, .h = h };
+        painter.rounded(box, h * 0.3, withAlpha(chip.color, 0.22 * alpha));
+        _ = painter.text(chip.text, box.x + px * 0.4, baseline, px, withAlpha(chip.color, alpha));
+        right = box.x - px * 0.35;
+    }
+}
 
 fn mix(a: [4]u8, b: [4]u8, t: f32) [4]u8 {
     const k = std.math.clamp(t, 0, 1);

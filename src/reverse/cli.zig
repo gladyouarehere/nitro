@@ -20,6 +20,10 @@ const usage =
     \\nitro re rename-batch                rename many: stdin lines "OLD NEW" (OLD = symbol or 0xADDRESS)
     \\nitro re callgraph [SYMBOL] [--up N] [--down N] [--open]
     \\                                     call tree (callers below, callees above) as text + JSON
+    \\nitro re trace TARGET [--arg N | --ret | --const] [--depth N] [--open]
+    \\                                     value trace: where data comes from (below) and flows to (above);
+    \\                                     TARGET is a global/0xADDRESS, a function with --arg N / --ret,
+    \\                                     or a number with --const
     \\nitro re view                        what the window shows: tab, function, C line, call tree
     \\nitro re ctl '<json>'                send one raw JSON command
     \\
@@ -28,6 +32,7 @@ const usage =
 pub const Rename = struct { symbol: []const u8, name: []const u8 };
 pub const RenameVariable = struct { function: []const u8, variable: []const u8, name: []const u8 };
 pub const CallGraph = struct { symbol: ?[]const u8 = null, up: ?u8 = null, down: ?u8 = null, open: bool = false };
+pub const Trace = struct { target: []const u8 = "", arg: ?u8 = null, ret: bool = false, constant: bool = false, depth: ?u8 = null, open: bool = false };
 
 pub const Action = union(enum) {
     window: ui.Options,
@@ -43,6 +48,7 @@ pub const Action = union(enum) {
     rename_variable: RenameVariable,
     rename_batch,
     callgraph: CallGraph,
+    trace: Trace,
     view,
     help,
 };
@@ -136,6 +142,34 @@ pub fn parseArgs(args: []const []const u8) ParseError!Action {
             } else return error.InvalidUsage;
         }
         return .{ .callgraph = graph };
+    }
+    if (std.mem.eql(u8, first, "trace")) {
+        var trace: Trace = .{};
+        var i: usize = 1;
+        while (i < args.len) {
+            const arg = args[i];
+            i += 1;
+            if (std.mem.eql(u8, arg, "--arg") or std.mem.eql(u8, arg, "--depth")) {
+                const value = nextValue(args, &i) orelse return error.InvalidUsage;
+                const number = std.fmt.parseInt(u8, value, 10) catch return error.InvalidUsage;
+                if (number == 0) return error.InvalidUsage;
+                if (arg[2] == 'a') {
+                    if (number > 14) return error.InvalidUsage;
+                    trace.arg = number;
+                } else trace.depth = number;
+            } else if (std.mem.eql(u8, arg, "--ret")) {
+                trace.ret = true;
+            } else if (std.mem.eql(u8, arg, "--const")) {
+                trace.constant = true;
+            } else if (std.mem.eql(u8, arg, "--open")) {
+                trace.open = true;
+            } else if (trace.target.len == 0 and !std.mem.startsWith(u8, arg, "--")) {
+                trace.target = arg;
+            } else return error.InvalidUsage;
+        }
+        const modes = @as(u8, @intFromBool(trace.arg != null)) + @intFromBool(trace.ret) + @intFromBool(trace.constant);
+        if (trace.target.len == 0 or modes > 1) return error.InvalidUsage;
+        return .{ .trace = trace };
     }
     if (std.mem.eql(u8, first, "help") or std.mem.eql(u8, first, "--help")) {
         if (args.len != 1) return error.InvalidUsage;
@@ -279,6 +313,31 @@ pub fn handleArgs(
                 try std.json.Stringify.valueAlloc(allocator, Command{ .symbol = graph.symbol, .up = graph.up, .down = graph.down, .open = true }, options)
             else
                 null;
+            defer if (first) |line| allocator.free(line);
+            try sendAndWait(allocator, io, first, poll, .callgraph);
+        },
+        .trace => |trace| {
+            const Command = struct {
+                cmd: []const u8 = "trace",
+                symbol: ?[]const u8 = null,
+                @"const": ?[]const u8 = null,
+                arg: ?u8 = null,
+                ret: ?bool = null,
+                depth: ?u8 = null,
+                open: ?bool = null,
+            };
+            const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+            var command = Command{
+                .symbol = if (trace.constant) null else trace.target,
+                .@"const" = if (trace.constant) trace.target else null,
+                .arg = trace.arg,
+                .ret = if (trace.ret) true else null,
+                .depth = trace.depth,
+            };
+            const poll = try std.json.Stringify.valueAlloc(allocator, command, options);
+            defer allocator.free(poll);
+            command.open = true;
+            const first: ?[]u8 = if (trace.open) try std.json.Stringify.valueAlloc(allocator, command, options) else null;
             defer if (first) |line| allocator.free(line);
             try sendAndWait(allocator, io, first, poll, .callgraph);
         },

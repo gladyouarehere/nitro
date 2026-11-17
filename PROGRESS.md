@@ -1,6 +1,14 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE value traces (2026-11-17).** `t` (or right-click → Trace…) on a global,
+  parameter, call or constant opens a `↝ name` tab in the call-chain canvas:
+  where the data comes from below the seed, where it flows to above, each
+  function marked **R**/**W** (and **!** where the trace stops), edges labelled
+  `arg2`/`ret`/`reads`/`writes`/`via g`, pointer-only hops dashed. Engine is
+  our own (`src/reverse/dataflow.zig`, no angr/r2 at trace time); agents get
+  `nitro re trace`. Twelve open challenges are documented in
+  REVERSE_ENGINEERING.md. `zig build test --summary all`: 25/25 steps.
 - **Stable RE disclosure rows (2026-11-17).** Linked libraries stays after the
   application symbols when collapsed or expanded, and still starts expanded.
   Group headers and library folders never use content-selection styling.
@@ -753,6 +761,51 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-17 — RE value traces: own data-flow engine, R/W trace tabs, agent command
+- Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
+- Did: static value tracing across functions. `dataflow.zig` decodes the
+  whole-image `objdump -M intel` text lazily per function (operands, rip
+  comments, branches), builds basic blocks (jump-table targets via orphan
+  blocks), runs a machine pass for stack slots / `rbp` frames / constant
+  addresses, then a flow-sensitive taint fixpoint (value, pointer-to-seed,
+  weak; seed vs parameter origin). SysV calls carry data into parameters and
+  back through `rax` (parameter-derived returns only to callers that passed
+  it); stores to globals reach their loaders; a backward pass answers "comes
+  from". Call arity = callee's read parameters, or for imports the argument
+  registers set up in the call's block (fixes a dead pointer in `rcx` becoming
+  `__stack_chk_fail` arg4). Forward and backward edges are separate CSR halves
+  (`callgraph.fromDirected`), so feeders never appear as destinations. Seeds:
+  memory (symbol-widened), parameter, return value (imports by name),
+  constant. UI: `t` key, Trace items in sidebar/C/assembly menus, confirmation,
+  `↝` tabs sharing `callview` (R/W/! chips, edge labels, dashed weak edges,
+  "flows to/comes from" axis, tooltip wording, preview lands on the first
+  touching instruction), 8-entry trace cache pinned by open tabs. Agents:
+  `trace` socket command + `nitro re trace TARGET [--arg N|--ret|--const]
+  [--depth N] [--open]`, text + `comes_from`/`flows_to` JSON with access/edge.
+  The worker now keeps one `dataflow.Program` per binary and builds the call
+  graph from the same (now Intel-syntax) objdump run.
+- Changed/deleted: new `src/reverse/dataflow.zig`; `src/reverse/callgraph.zig`
+  (public `Index`, `fromEdges`/`fromDirected`), `analysis.zig` (Program cache,
+  trace jobs, `loadProgram` replaces `callGraphPath`), `callview.zig`,
+  `ui.zig`, `cli.zig`, `root.zig`; `REVERSE_ENGINEERING.md` (Value traces +
+  Open challenges, protocol, CLI, files), `AGENTS.md` (commands, layout).
+- Verified: `zig build test --summary all` → 25/25 steps green (5 synthetic
+  engine tests incl. the arity regression, one real-fixture test on
+  `demo_debug`: `fixture_sink` writers packet_parse/handle_client/main with
+  W, `packet_parse` buffer → parse_header arg1 / crc32_update arg2, main as a
+  caller, `hidden_api()` result → main which writes it). Live window on
+  `demo_debug` via `tools/visual/with-routing.sh` + `NITRO_RE_SOCKET`:
+  `nitro re trace fixture_sink --open` answered in 0.11 s including the first
+  objdump; const/arg/ret seeds and error paths checked; captures
+  `/tmp/trace-sink.png`, `/tmp/trace-arg.png` (3200x2000) show the tabs, chips
+  and labels.
+- Notes/deviations: frame path touched only in `callview` drawing (stack
+  buffers, per-edge binary search; no new allocation); frame time was not
+  re-measured. Precision limits (aliasing, out-parameters, indirect calls,
+  arity heuristic, context-insensitivity, float params, other ABIs, locals,
+  library internals, memory, global granularity, runtime confirmation) are the
+  "Open challenges" list in REVERSE_ENGINEERING.md.
 
 ## 2026-11-17 — Mode switch to the editor presents immediately
 - Phase: 7 — Goal: Programs on the same stack (mode tabs; no roadmap checkbox)

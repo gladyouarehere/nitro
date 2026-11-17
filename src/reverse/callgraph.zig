@@ -149,7 +149,7 @@ pub fn parseInstruction(site: u64, instruction: []const u8) ?Branch {
     return .{ .site = site, .target = 0, .label = label, .jump = jump, .indirect = true };
 }
 
-const Edge = struct { from: u32, to: u32, site: u64 };
+pub const Edge = struct { from: u32, to: u32, site: u64 };
 
 fn edgeByFrom(_: void, a: Edge, b: Edge) bool {
     if (a.from != b.from) return a.from < b.from;
@@ -163,14 +163,40 @@ fn edgeByTo(_: void, a: Edge, b: Edge) bool {
     return a.site < b.site;
 }
 
-const Index = struct {
+/// Function lookup by address over a span list; shared with `dataflow.zig`.
+pub const Index = struct {
     spans: []const Span,
     order: []u32,
     starts: std.AutoHashMap(u64, u32),
 
+    /// Aliases at one address collapse onto the first listed span.
+    pub fn init(allocator: std.mem.Allocator, spans: []const Span) !Index {
+        const order = try allocator.alloc(u32, spans.len);
+        errdefer allocator.free(order);
+        for (order, 0..) |*slot, index| slot.* = @intCast(index);
+        std.mem.sort(u32, order, spans, struct {
+            fn lessThan(list: []const Span, a: u32, b: u32) bool {
+                if (list[a].address != list[b].address) return list[a].address < list[b].address;
+                return a < b;
+            }
+        }.lessThan);
+        var starts = std.AutoHashMap(u64, u32).init(allocator);
+        errdefer starts.deinit();
+        for (order) |symbol| {
+            const entry = try starts.getOrPut(spans[symbol].address);
+            if (!entry.found_existing) entry.value_ptr.* = symbol;
+        }
+        return .{ .spans = spans, .order = order, .starts = starts };
+    }
+
+    pub fn deinit(self: *Index, allocator: std.mem.Allocator) void {
+        allocator.free(self.order);
+        self.starts.deinit();
+    }
+
     /// Function whose extent contains `address`: the nearest start at or
     /// below it, when the extent reaches.
-    fn containing(self: *const Index, address: u64) ?u32 {
+    pub fn containing(self: *const Index, address: u64) ?u32 {
         var lo: usize = 0;
         var hi: usize = self.order.len;
         while (lo < hi) {
@@ -188,21 +214,8 @@ const Index = struct {
 /// Builds the graph from complete `objdump -d` output. `spans` need not be
 /// sorted; aliases at one address collapse onto the first listed symbol.
 pub fn build(allocator: std.mem.Allocator, output: []const u8, spans: []const Span) !CallGraph {
-    const order = try allocator.alloc(u32, spans.len);
-    defer allocator.free(order);
-    for (order, 0..) |*slot, index| slot.* = @intCast(index);
-    std.mem.sort(u32, order, spans, struct {
-        fn lessThan(list: []const Span, a: u32, b: u32) bool {
-            if (list[a].address != list[b].address) return list[a].address < list[b].address;
-            return a < b;
-        }
-    }.lessThan);
-    var index = Index{ .spans = spans, .order = order, .starts = std.AutoHashMap(u64, u32).init(allocator) };
-    defer index.starts.deinit();
-    for (order) |symbol| {
-        const entry = try index.starts.getOrPut(spans[symbol].address);
-        if (!entry.found_existing) entry.value_ptr.* = symbol;
-    }
+    var index = try Index.init(allocator, spans);
+    defer index.deinit(allocator);
 
     var names: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -261,35 +274,55 @@ pub fn build(allocator: std.mem.Allocator, output: []const u8, spans: []const Sp
         try edges.append(allocator, .{ .from = caller, .to = to, .site = branch.site });
     }
 
-    // Unique (from, to) pairs, each keeping its first call site.
-    std.mem.sort(Edge, edges.items, {}, edgeByFrom);
+    const externals = try names.toOwnedSlice(allocator);
+    errdefer {
+        for (externals) |name| allocator.free(name);
+        allocator.free(externals);
+    }
+    return fromEdges(allocator, spans.len, externals, edges.items, truncated);
+}
+
+/// Compressed graph over `function_count` functions plus `externals`
+/// (owned by the result on success). `edges` is sorted in place; each
+/// (from, to) pair keeps its first site.
+pub fn fromEdges(allocator: std.mem.Allocator, function_count: usize, externals: [][]u8, edges_in: []Edge, truncated: bool) !CallGraph {
+    std.mem.sort(Edge, edges_in, {}, edgeByFrom);
     var unique: usize = 0;
-    for (edges.items) |edge| {
-        if (unique != 0 and edges.items[unique - 1].from == edge.from and edges.items[unique - 1].to == edge.to) continue;
-        edges.items[unique] = edge;
+    for (edges_in) |edge| {
+        if (unique != 0 and edges_in[unique - 1].from == edge.from and edges_in[unique - 1].to == edge.to) continue;
+        edges_in[unique] = edge;
         unique += 1;
     }
-    edges.shrinkRetainingCapacity(unique);
+    return fromDirected(allocator, function_count, externals, edges_in[0..unique], edges_in[0..unique], truncated);
+}
 
-    var graph = CallGraph{ .function_count = spans.len, .truncated = truncated };
+/// Like `fromEdges`, but the out-adjacency comes from `forward` and the
+/// in-adjacency from `backward` (value traces keep "where it goes" and
+/// "where it comes from" apart). Both must be unique per (from, to) and are
+/// sorted in place; the same slice may be passed twice. Input already in
+/// (from, to, site) / (to, from, site) order keeps that order.
+pub fn fromDirected(allocator: std.mem.Allocator, function_count: usize, externals: [][]u8, forward: []Edge, backward: []Edge, truncated: bool) !CallGraph {
+    var graph = CallGraph{ .function_count = function_count, .truncated = truncated };
     errdefer graph.deinit(allocator);
-    const node_count = spans.len + names.items.len;
-    graph.out_start = try csr(allocator, edges.items, node_count, .from);
-    graph.out = try allocator.alloc(u32, edges.items.len);
-    graph.out_site = try allocator.alloc(u64, edges.items.len);
-    for (edges.items, 0..) |edge, i| {
+    const node_count = function_count + externals.len;
+    std.mem.sort(Edge, forward, {}, edgeByFrom);
+    graph.out_start = try csr(allocator, forward, node_count, .from);
+    graph.out = try allocator.alloc(u32, forward.len);
+    graph.out_site = try allocator.alloc(u64, forward.len);
+    for (forward, 0..) |edge, i| {
         graph.out[i] = edge.to;
         graph.out_site[i] = edge.site;
     }
-    std.mem.sort(Edge, edges.items, {}, edgeByTo);
-    graph.in_start = try csr(allocator, edges.items, node_count, .to);
-    graph.in = try allocator.alloc(u32, edges.items.len);
-    graph.in_site = try allocator.alloc(u64, edges.items.len);
-    for (edges.items, 0..) |edge, i| {
+    const edges = backward;
+    std.mem.sort(Edge, edges, {}, edgeByTo);
+    graph.in_start = try csr(allocator, edges, node_count, .to);
+    graph.in = try allocator.alloc(u32, edges.len);
+    graph.in_site = try allocator.alloc(u64, edges.len);
+    for (edges, 0..) |edge, i| {
         graph.in[i] = edge.from;
         graph.in_site[i] = edge.site;
     }
-    graph.externals = try names.toOwnedSlice(allocator);
+    graph.externals = externals;
     return graph;
 }
 

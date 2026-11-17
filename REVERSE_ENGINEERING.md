@@ -220,6 +220,110 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   dot grid draws only when there is room. Sidebar names emit only the glyphs
   the row can show.
 
+### Value traces
+
+A trace follows one piece of data through the binary instead of the call
+structure: which functions it reaches, how it gets there, and which of them read
+or write it. It opens as a `↝ name` tab in the same canvas as call chains.
+
+- **Start one** with `t` in the assembly or C pane (or right-click → **Trace
+  data / parameter / return value / constant**; sidebar rows too). A "Trace
+  name?" dialog asks first, like the call chain, and the trace already runs
+  while it is shown. What `t` traces depends on the token:
+
+  |Under the cursor|Seed|
+  |---|---|
+  |C global, assembly `# addr <name>` operand, sidebar string|the data at that address (`memory`); a symbol start widens to the whole symbol|
+  |C parameter|that parameter of the function on screen (`param`, slot = C position)|
+  |call / C function name / sidebar function|its return value, into every caller (`result`); imports work by name|
+  |C or assembly constant|every instruction using that immediate (`constant`)|
+
+- **Reading it.** Below the seed is where the data **comes from**, above it is
+  where it **flows to**; the two sides are separate edge sets, so a function
+  feeding the seed never shows up as a destination. Each card's detail row says
+  how the data crosses its edge — `arg2`, `ret`, `reads`, `writes`, `uses`,
+  `via g_name` — and right-aligned chips say what the function does with it:
+  **R** reads it, **W** writes it, **!** it stops there (reaches an indirect
+  call, or is stored to memory the pass cannot name). No chip means it only
+  passes the data on. For data seeds R/W are loads/stores of that memory
+  (directly or through a pointer to it); for value seeds R means the value is
+  used in a computation, compare or dereference and W means it is stored outside
+  the stack frame. A **dashed** edge means the data only got there through a
+  pointer dereference the pass cannot name precisely.
+- Navigation, previews, Enter, `c` (re-center), `+N` badges and cycle marks
+  are the call-chain ones. The C preview lands on the function's first
+  instruction that touches the data.
+- **Engine** (`dataflow.zig`): the whole-image Intel `objdump` pass is kept on
+  the worker (shared with the call graph), and a trace decodes only the
+  functions it reaches. Per function: basic blocks, a machine pass that
+  resolves stack slots (relative to the entry stack pointer, through `rbp`
+  frames and pushes) and constant addresses (`lea reg,[rip+x]` then
+  `[reg+8]`), then a flow-sensitive taint fixpoint over registers, stack slots
+  and globals. Calls use the SysV x86-64 convention (integer arguments, stack
+  arguments, `xmm0-7`); a call passes only what the callee actually reads, or
+  for imports the argument registers set up before it. Data enters callees as
+  parameters and comes back through `rax` only to callers that passed it in;
+  data a function returns regardless of its input (a getter) reaches every
+  caller. Stores to a global hand the data to every function that loads it.
+  A backward pass over the same instructions answers "comes from":
+  parameters lead to callers' arguments, `rax` after a call to the callee's
+  returns, loads of a global to its writers. Import returns are modelled as
+  derived from their arguments (weak). Fixture traces run in milliseconds after
+  the first objdump; `max_analyses = 50,000` and `max_edges = 200,000` bound a
+  pathological binary and mark the result truncated.
+
+#### Open challenges
+
+These are known gaps, in rough order of how often they will mislead; each says
+what goes wrong today.
+
+1. **Pointer aliasing / heap objects.** Memory through an unknown pointer is not
+   tracked: storing the value into `*p` marks the function `!` (escape) and the
+   trail ends; loading through a pointer the pass did not derive from the seed
+   yields nothing. Fix: points-to sets per allocation site (Andersen-style) or at
+   least field-sensitive tracking of objects reached from parameters.
+2. **Out-parameters.** `init(&local)` writing traced data into the caller's
+   stack slot is invisible; so is `memcpy(dst, traced, n)` making `dst` traced
+   (imports are only "return derived from arguments"). Fix: per-function
+   mod/ref summaries for pointer parameters, plus a small model table for libc
+   copy/format functions.
+3. **Indirect calls and vtables.** `call rax` / `call [rax+0x18]` stop the
+   trace (`!` chip). Fix: resolve function-pointer tables in `.data`/`.rodata`,
+   C++ vtables via RTTI/typeinfo, and record observed targets.
+4. **Argument detection is a heuristic.** A call's arguments are the
+   registers set up in its own block (as a SysV prefix) or passed through
+   unwritten; arguments prepared in an earlier block are missed for imports,
+   and the linear scan is not path-sensitive. Internal callees use the
+   parameters they read, which is reliable. Fix: per-path liveness, and arities
+   from DWARF/demangled C++ signatures/libc prototypes.
+5. **Context-insensitive.** A callee receives the union of what all callers
+   passed; a parameter-derived return goes back only to callers that passed
+   traced data, but a helper called from many places (e.g. `strlen` wrappers)
+   still merges contexts. Fix: k-limited call strings or IFDS-style summaries.
+6. **Float parameters from C.** A C parameter maps to its C position as an
+   integer slot; a `double` parameter really lives in `xmm`. Fix: read the
+   decompiled signature's types (or DWARF) to place float arguments.
+7. **ABI and architecture.** SysV x86-64 ELF only (`value traces support
+   x86-64 binaries only` otherwise). Windows x64 (rcx, rdx, r8, r9 + shadow
+   space) and AArch64 (x0-x7) need their own register tables and an objdump
+   operand parser each.
+8. **Locals as seeds.** Ghidra does not expose a local's storage through
+   `pdgj`, so a C local cannot be a seed yet (globals, parameters, returns and
+   constants can). Fix: query r2's variable storage (`afvj`) for the function.
+9. **Library internals.** Libraries are never disassembled; a trace enters an
+   import and stops there. Fix: load each NEEDED library's objdump on demand
+   and continue into exported functions.
+10. **Huge binaries.** The objdump text (up to 256 MiB) stays in worker memory
+    for the session, and the trace is recomputed per seed (results are cached
+    per seed, 8 at a time). Fix: stream-parse into a compact decoded form and
+    cache per-function summaries across traces.
+11. **Whole-symbol granularity for globals.** Accesses to `g+8` and `g+16` are
+    the same object unless the seed is an exact address without a symbol;
+    struct fields of globals are merged. Fix: field ranges from DWARF/types.
+12. **Runtime confirmation.** Static edges are possibilities; a debugger
+    session (ptrace + hardware watchpoints on the seed) could mark edges that
+    actually happen and turn dashed edges solid.
+
 ### Revisit cache
 
 - Navigating away from a function parks its disassembly and Ghidra C under
@@ -316,6 +420,10 @@ with `analyzing: true`; poll `status` or `symbols` until `analyzing` is false.
 {"cmd":"rename-variable","function":"main","variable":"value","name":"total"}
 {"cmd":"rename-batch","renames":[{"symbol":"sub_401000","name":"parse"},{"address":"0x405000","name":"state"}]}
 {"cmd":"callgraph","symbol":"parse_packet","up":10,"down":3,"open":true}
+{"cmd":"trace","symbol":"g_config","depth":6,"open":true}
+{"cmd":"trace","symbol":"parse_packet","arg":1}
+{"cmd":"trace","symbol":"malloc","ret":true}
+{"cmd":"trace","const":"0x4e49"}
 {"cmd":"view"}
 ```
 
@@ -352,6 +460,15 @@ with `analyzing: true`; poll `status` or `symbols` until `analyzing` is false.
   `cycle`, `more`). `up`/`down` set the depths. While the graph is first built
   the reply is `{"ok":true,"building":true}`; poll again. `open: true` also
   opens the tab for the human, with no confirmation.
+- `trace` → a value trace as `text` (indented: `comes from` / `flows to`, each
+  line with `[RW]`, `edge=arg2`, `site=0x…`, `stops:…`) and `tree` (nested JSON:
+  `comes_from` / `flows_to` arrays with `name`, `address`, `access` (`r`, `w`,
+  `rw`, `""`), `edge`, `weak`, `stops`, `site`, `cycle`, `more`, plus
+  `analyzed`/`truncated`). Seeds: `symbol` or `address` alone traces data (a
+  function name is rejected: pass `arg` N, 1-based, or `ret`), `const` a number.
+  `depth` (default 6) limits both sides. Replies `building: true` until the
+  worker answers; a failed trace is reported once and retried on the next
+  request. `open: true` also opens the tab.
 - `view` → what the human sees: active `tab`, all `tabs`, the `function` on
   screen, the C cursor line (`c_line`, `c_line_text`), and, on a call tab, the
   same `text`/`tree` as `callgraph` for the tab as displayed (expansions and
@@ -370,6 +487,10 @@ nitro re disassembly sub_401000
 nitro re rename sub_401000 inspect_packet
 printf 'sub_401000 parse\n0x405000 state\n' | nitro re rename-batch
 nitro re callgraph parse_packet --up 10 --down 3 --open | jq -r .text
+nitro re trace g_config --open | jq -r .text        # data: who reads/writes it, where it goes
+nitro re trace parse_packet --arg 1 | jq '.tree.flows_to'
+nitro re trace malloc --ret | jq -r .text            # where an allocation goes
+nitro re trace 0x4e49 --const | jq -r .text          # every use of a magic number
 nitro re view | jq -r .calls.text
 nitro re rename-var main value total
 nitro re ctl '{"cmd":"status"}'
@@ -478,13 +599,14 @@ writer as project metadata.
 |File|Role|
 |---|---|
 |`src/reverse/model.zig`|Owned symbol/library/assembly model, nm/objdump/readelf parsers, renames, jump history|
-|`src/reverse/analysis.zig`|Worker thread: binutils capture, nm/objdump header fallback, per-symbol disassembly, r2 decompilation and cross references; separate coalescing metadata writer|
+|`src/reverse/analysis.zig`|Worker thread: binutils capture, nm/objdump header fallback, per-symbol disassembly, r2 decompilation and cross references, the shared whole-image `dataflow.Program` for call graphs and traces; separate coalescing metadata writer|
 |`src/reverse/projects.zig`|XDG project registry, overlay load/serialisation (`load`, `Snapshot`), atomic metadata write, socket path|
 |`src/reverse/control.zig`|Unix socket accept loop, SPSC command/reply handoff, blocking CLI client|
 |`src/reverse/ui.zig`|Project menu, mouse+keyboard picker, symbol sidebar, assembly pane, jump keys, control dispatch|
 |`src/reverse/cli.zig`|`nitro re` window options, CLI wrappers, project listing|
-|`src/reverse/callgraph.zig`|Whole-image call graph from `objdump -d`: branch parser, compressed caller/callee adjacency|
-|`src/reverse/callview.zig`|Call-chain canvas: expansion budgets, spine layout, springs, camera, hit tests, drawing, agent text/JSON|
+|`src/reverse/callgraph.zig`|Whole-image call graph from `objdump -d`: branch parser, compressed caller/callee adjacency (`fromDirected` also builds trace graphs)|
+|`src/reverse/dataflow.zig`|Value traces: Intel operand decoder, basic blocks, stack/constant-address machine pass, call arity, forward/backward taint, flow graph with R/W access|
+|`src/reverse/callview.zig`|Call-chain and value-trace canvas: expansion budgets, spine layout, springs, camera, hit tests, R/W chips, dashed weak edges, agent text/JSON|
 |`src/reverse/mirror.zig`|Agent mirror file formats and the `names.tsv` edit parser|
 |`src/reverse/root.zig`|Test aggregator and public imports|
 |`src/reverse/test_support.zig`|Fixture discovery, bounded tool capture, env isolation|

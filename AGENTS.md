@@ -134,6 +134,10 @@ nitro re rename-batch < pairs.txt               # many renames, one step: stdin 
 nitro re callgraph [SYMBOL] [--up N] [--down N] [--open]
                                                 # call tree (callers below, callees above) as text + JSON;
                                                 #   --open shows it as a call-chain tab (c / right-click → Call chain in the UI)
+nitro re trace TARGET [--arg N | --ret | --const] [--depth N] [--open]
+                                                # value trace: where data comes from (below) / flows to (above),
+                                                #   each function marked R/W; TARGET = global or 0xADDR, a function
+                                                #   with --arg N / --ret, or a number with --const (t in the UI)
 nitro re view                                   # what the RE window shows: tab, function, C line, call tree
                                                 # agent mirror: status.mirror dir with names.tsv (editable, live), functions.tsv,
                                                 #   callgraph.txt, view.txt, c/0x<addr>.c
@@ -981,7 +985,8 @@ nitro/
 │   ├── clojure/       # stateful Babashka/Clojure evaluator script and worker-thread client
 │   ├── reverse/       # RE project menu, symbol/assembly view, jump history, binutils worker,
 │   │                  #   project registry, JSON-lines agent control socket, and real C/C++ fixtures,
-│   │                  #   callgraph.zig (objdump call graph) + callview.zig (call-chain canvas tab),
+│   │                  #   callgraph.zig (objdump call graph) + callview.zig (call-chain / value-trace canvas tab),
+│   │                  #   dataflow.zig (static value traces: x86-64 decoder, taint passes, R/W flow graph),
 │   │                  #   mirror.zig (live plain-file project mirror for agents)
 │   └── ai/            # sidecar protocol + editor-side sidecar client (Phase 4)
 └── sidecar/           # AI sidecar binary (Phase 4)

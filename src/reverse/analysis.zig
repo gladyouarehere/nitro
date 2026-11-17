@@ -12,6 +12,7 @@ const model = @import("model.zig");
 const projects = @import("projects.zig");
 const spsc = @import("../core/spsc.zig");
 const callgraph = @import("callgraph.zig");
+const dataflow = @import("dataflow.zig");
 
 pub const max_nm_bytes: usize = 64 * 1024 * 1024;
 pub const max_objdump_bytes: usize = 256 * 1024 * 1024;
@@ -101,6 +102,37 @@ pub const CallGraphResult = struct {
     }
 };
 
+/// What a value trace starts from, as the UI names it.
+pub const TraceSeed = struct {
+    kind: enum(u8) { memory, param, result, constant },
+    /// Data address, function address (param/result) or the constant itself.
+    value: u64,
+    /// Parameter slot (`dataflow.param_count` layout).
+    index: u8 = 0,
+    /// Symbol name: widens a memory seed to the whole symbol; names an
+    /// import for a result seed.
+    name: []const u8 = "",
+
+    pub fn key(self: TraceSeed) u64 {
+        var hasher = std.hash.Wyhash.init(0x7472_6163_65);
+        hasher.update(&.{ @intFromEnum(self.kind), self.index });
+        hasher.update(std.mem.asBytes(&self.value));
+        hasher.update(self.name);
+        return hasher.final();
+    }
+};
+
+pub const TraceResult = struct {
+    token: u64,
+    trace: dataflow.Trace = .{},
+    err: ?[]u8 = null,
+
+    pub fn deinit(self: *TraceResult, allocator: std.mem.Allocator) void {
+        self.trace.deinit(allocator);
+        if (self.err) |message| allocator.free(message);
+    }
+};
+
 /// Size and modification time; a changed stamp means the file was written.
 pub const FileStamp = struct { size: u64 = 0, mtime: i96 = 0 };
 
@@ -121,6 +153,7 @@ pub const Event = union(enum) {
     decompilation: DecompilationResult,
     xrefs: XrefsResult,
     callgraph: CallGraphResult,
+    trace: TraceResult,
     file: FileResult,
 
     pub fn deinit(self: Event, allocator: std.mem.Allocator) void {
@@ -154,6 +187,8 @@ const Request = union(enum) {
     xrefs: struct { token: u64, path: []u8, address: u64 },
     /// `spans` is owned by the request (`Project.app_symbols` extents).
     callgraph: struct { token: u64, path: []u8, spans: []callgraph.Span },
+    /// `spans` and `seed.name` are owned by the request.
+    trace: struct { token: u64, path: []u8, spans: []callgraph.Span, seed: TraceSeed },
     /// Reads `path` when its stamp differs from `stamp` (the agent mirror's
     /// editable names file); IO stays off the frame thread.
     read_file: struct { token: u64, path: []u8, stamp: FileStamp, limit: usize },
@@ -175,6 +210,11 @@ fn freeRequest(allocator: std.mem.Allocator, request: Request) void {
             allocator.free(job.path);
             allocator.free(job.spans);
         },
+        .trace => |job| {
+            allocator.free(job.path);
+            allocator.free(job.spans);
+            allocator.free(job.seed.name);
+        },
         .read_file => |job| allocator.free(job.path),
     }
 }
@@ -194,6 +234,10 @@ pub const Worker = struct {
     save_group: std.Io.Group = .init,
     save_mutex: std.Io.Mutex = .init,
     pending_saves: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    /// Whole-image disassembly shared by call graphs and value traces;
+    /// worker-thread only, rebuilt when the binary or its symbols change.
+    program: ?dataflow.Program = null,
+    program_key: u64 = 0,
 
     pub fn create(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !*Worker {
         const self = try allocator.create(Worker);
@@ -221,6 +265,7 @@ pub const Worker = struct {
         self.pending_saves.deinit(self.allocator);
         while (self.requests.pop()) |request| freeRequest(self.allocator, request);
         while (self.results.pop()) |event| self.freeEvent(event);
+        if (self.program) |*program| program.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -314,6 +359,50 @@ pub const Worker = struct {
         const request: Request = .{ .callgraph = .{ .token = token, .path = owned_path, .spans = spans } };
         errdefer freeRequest(self.allocator, request);
         try self.requests.push(request);
+    }
+
+    /// Takes ownership of `spans`, also when queueing fails.
+    pub fn trace(self: *Worker, token: u64, path: []const u8, spans: []callgraph.Span, seed: TraceSeed) !void {
+        const owned_path = self.allocator.dupe(u8, path) catch |err| {
+            self.allocator.free(spans);
+            return err;
+        };
+        const name = self.allocator.dupe(u8, seed.name) catch |err| {
+            self.allocator.free(spans);
+            self.allocator.free(owned_path);
+            return err;
+        };
+        var owned_seed = seed;
+        owned_seed.name = name;
+        const request: Request = .{ .trace = .{ .token = token, .path = owned_path, .spans = spans, .seed = owned_seed } };
+        errdefer freeRequest(self.allocator, request);
+        try self.requests.push(request);
+    }
+
+    fn programFor(self: *Worker, path: []const u8, spans: []const callgraph.Span) !*dataflow.Program {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(path);
+        hasher.update(std.mem.sliceAsBytes(spans));
+        const key = hasher.final();
+        if (self.program) |*program| {
+            if (self.program_key == key) return program;
+            program.deinit(self.allocator);
+            self.program = null;
+        }
+        self.program = try loadProgram(self.allocator, self.io, path, spans);
+        self.program_key = key;
+        return &self.program.?;
+    }
+
+    fn runTrace(self: *Worker, path: []const u8, spans: []const callgraph.Span, seed: TraceSeed) !dataflow.Trace {
+        const program = try self.programFor(path, spans);
+        const resolved: dataflow.Seed = switch (seed.kind) {
+            .memory => .{ .memory = .{ .address = seed.value, .name = seed.name } },
+            .param => .{ .param = .{ .function = program.functionAt(seed.value) orelse return error.SeedNotFound, .index = seed.index } },
+            .result => .{ .result = program.functionAt(seed.value) orelse program.externalNode(seed.name) orelse return error.SeedNotFound },
+            .constant => .{ .constant = seed.value },
+        };
+        return program.trace(self.allocator, resolved);
     }
 
     pub fn readFile(self: *Worker, token: u64, path: []const u8, stamp: FileStamp, limit: usize) !void {
@@ -450,13 +539,28 @@ pub const Worker = struct {
                 },
                 .callgraph => |job| {
                     var result = CallGraphResult{ .token = job.token };
-                    result.graph = callGraphPath(self.allocator, self.io, job.path, job.spans) catch |err| blk: {
-                        result.err = callGraphErrorMessage(self.allocator, err);
-                        break :blk .{};
+                    result.graph = blk: {
+                        const program = self.programFor(job.path, job.spans) catch |err| {
+                            result.err = callGraphErrorMessage(self.allocator, err);
+                            break :blk .{};
+                        };
+                        break :blk callgraph.build(self.allocator, program.text, program.spans) catch |err| {
+                            result.err = callGraphErrorMessage(self.allocator, err);
+                            break :blk .{};
+                        };
                     };
                     self.allocator.free(job.path);
                     self.allocator.free(job.spans);
                     self.publish(.{ .callgraph = result });
+                },
+                .trace => |job| {
+                    var result = TraceResult{ .token = job.token };
+                    result.trace = self.runTrace(job.path, job.spans, job.seed) catch |err| blk: {
+                        result.err = traceErrorMessage(self.allocator, err);
+                        break :blk .{};
+                    };
+                    freeRequest(self.allocator, request);
+                    self.publish(.{ .trace = result });
                 },
                 .read_file => |job| {
                     var result = FileResult{ .token = job.token, .stamp = job.stamp };
@@ -739,18 +843,39 @@ fn disassemblePath(
     return lines;
 }
 
-/// The whole image once, no Intel syntax (only branch targets are read), so
-/// every later caller/callee query is an in-memory lookup.
-fn callGraphPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, spans: []const callgraph.Span) !callgraph.CallGraph {
-    const argv = [_][]const u8{ "objdump", "-d", "-C", "--no-show-raw-insn", path };
+/// The whole image once, in Intel syntax (traces read operands; the call
+/// graph only branch targets), so every later caller/callee query or value
+/// trace is an in-memory pass.
+fn loadProgram(allocator: std.mem.Allocator, io: std.Io, path: []const u8, spans: []const callgraph.Span) !dataflow.Program {
+    const argv = [_][]const u8{ "objdump", "-d", "-C", "-M", "intel", "--no-show-raw-insn", path };
     // shortcut: objdump output is captured whole (256 MiB cap); stream-parse it if larger binaries matter.
     const objdump = runToolTimeout(allocator, io, &argv, max_objdump_bytes, 120 * std.time.ns_per_s, null) catch |err| switch (err) {
         error.FileNotFound => return error.MissingObjdump,
         else => return err,
     };
-    defer objdump.deinit(allocator);
-    if (!objdump.success) return error.ObjdumpFailed;
-    return callgraph.build(allocator, objdump.stdout, spans);
+    allocator.free(objdump.stderr);
+    if (!objdump.success) {
+        allocator.free(objdump.stdout);
+        return error.ObjdumpFailed;
+    }
+    const owned_spans = allocator.dupe(callgraph.Span, spans) catch |err| {
+        allocator.free(objdump.stdout);
+        return err;
+    };
+    return dataflow.Program.init(allocator, objdump.stdout, owned_spans) catch |err| {
+        allocator.free(objdump.stdout);
+        allocator.free(owned_spans);
+        return err;
+    };
+}
+
+fn traceErrorMessage(allocator: std.mem.Allocator, err: anyerror) ?[]u8 {
+    return switch (err) {
+        error.SeedNotFound => allocator.dupe(u8, "nothing to trace: the disassembly never refers to it") catch null,
+        error.UnsupportedArchitecture => allocator.dupe(u8, "value traces support x86-64 binaries only") catch null,
+        error.MissingObjdump, error.StreamTooLong, error.ObjdumpFailed => callGraphErrorMessage(allocator, err),
+        else => std.fmt.allocPrint(allocator, "trace failed: {s}", .{@errorName(err)}) catch null,
+    };
 }
 
 fn callGraphErrorMessage(allocator: std.mem.Allocator, err: anyerror) ?[]u8 {
@@ -1084,8 +1209,9 @@ test "fixture call graph links main to its callees and libc imports" {
     const spans = try allocator.alloc(callgraph.Span, analysis.app_symbols.len);
     defer allocator.free(spans);
     for (analysis.app_symbols, spans) |symbol, *span| span.* = .{ .address = symbol.address, .size = symbol.size };
-    var graph = try callGraphPath(allocator, io, path, spans);
-    defer graph.deinit(allocator);
+    var program = try loadProgram(allocator, io, path, spans);
+    defer program.deinit(allocator);
+    const graph = &program.calls;
     var main_index: ?u32 = null;
     var packet_index: ?u32 = null;
     for (analysis.app_symbols, 0..) |symbol, index| {
@@ -1098,6 +1224,55 @@ test "fixture call graph links main to its callees and libc imports" {
     try testing.expect(std.mem.indexOfScalar(u32, graph.callees(main), packet) != null);
     const stack_fail = graph.findExternal("__stack_chk_fail") orelse return error.MissingImport;
     try testing.expect(std.mem.indexOfScalar(u32, graph.callers(stack_fail), main) != null);
+}
+
+test "fixture value traces follow a global, a parameter and a return value" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(path);
+    var analysis = try analyzePath(allocator, io, path);
+    defer analysis.deinit(allocator);
+    const spans = try allocator.alloc(callgraph.Span, analysis.app_symbols.len);
+    defer allocator.free(spans);
+    for (analysis.app_symbols, spans) |symbol, *span| span.* = .{ .address = symbol.address, .size = symbol.size };
+    var program = try loadProgram(allocator, io, path, spans);
+    defer program.deinit(allocator);
+    const node = struct {
+        fn of(symbols: []const model.Symbol, name: []const u8) !u32 {
+            for (symbols, 0..) |symbol, index| if (std.mem.eql(u8, symbol.raw_name, name)) return @intCast(index);
+            return error.MissingFixtureSymbol;
+        }
+    }.of;
+    const main = try node(analysis.app_symbols, "main");
+    const packet = try node(analysis.app_symbols, "packet_parse");
+    const client = try node(analysis.app_symbols, "handle_client");
+    const header = try node(analysis.app_symbols, "parse_header");
+    const crc = try node(analysis.app_symbols, "crc32_update");
+    const hidden = try node(analysis.app_symbols, "hidden_api");
+
+    // fixture_sink is only ever reached through `lea reg,[rip+x]` pointers.
+    var sink = try program.trace(allocator, .{ .memory = .{ .address = 0, .name = "fixture_sink" } });
+    defer sink.deinit(allocator);
+    const seed = sink.flow.seed_node.?;
+    for ([_]u32{ packet, client, main }) |writer| {
+        try testing.expect(sink.flow.access[writer] & dataflow.access_write != 0);
+        try testing.expect(sink.edge(writer, seed) != null);
+    }
+    try testing.expect(sink.flow.access[main] & dataflow.access_read != 0);
+
+    var buffer = try program.trace(allocator, .{ .param = .{ .function = packet, .index = 0 } });
+    defer buffer.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), buffer.edge(packet, header).?.index);
+    try testing.expectEqual(@as(u8, 1), buffer.edge(packet, crc).?.index); // buffer + 8
+    // main passes its stack buffer: a caller below packet_parse.
+    try testing.expectEqual(dataflow.EdgeKind.arg, buffer.flow.edgeIn(&buffer.graph, main, packet).?.kind);
+
+    var returned = try program.trace(allocator, .{ .result = hidden });
+    defer returned.deinit(allocator);
+    try testing.expectEqual(dataflow.EdgeKind.ret, returned.edge(hidden, main).?.kind);
+    try testing.expect(returned.flow.access[main] & dataflow.access_write != 0); // added into fixture_sink
 }
 
 fn findTestSymbol(symbols: []const model.Symbol, name: []const u8) ?*const model.Symbol {

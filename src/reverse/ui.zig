@@ -219,16 +219,16 @@ const TextSelection = struct {
     }
 };
 
-const ContextAction = enum { rename, change_type, copy, copy_relative_address, copy_absolute_address, call_chain, open_node, recenter_node };
+const ContextAction = enum { rename, change_type, copy, copy_relative_address, copy_absolute_address, call_chain, trace, open_node, recenter_node };
 const ContextMenu = struct {
     x: f32,
     y: f32,
     w: f32,
     h: f32,
-    actions: [5]ContextAction = undefined,
-    labels: [5][]const u8 = undefined,
+    actions: [6]ContextAction = undefined,
+    labels: [6][]const u8 = undefined,
     /// Address shown right-aligned on the row; null for text actions.
-    addresses: [5]?u64 = .{ null, null, null, null, null },
+    addresses: [6]?u64 = @splat(null),
     count: u8 = 0,
     /// Annotation index for `.rename`; also fingers the token for Copy.
     annotation: ?usize = null,
@@ -236,38 +236,93 @@ const ContextMenu = struct {
     type_name: ?[]u8 = null,
     /// Function `.call_chain` opens; borrowed from the project while open.
     chain_target: ?model.Target = null,
+    /// What `.trace` traces; owned by the menu.
+    trace_target: ?TraceTarget = null,
     /// Call-view card `.open_node` / `.recenter_node` act on.
     graph_node: ?u32 = null,
 };
 
-/// "Call chain for <name>?" with Yes preselected, so a stray `c` never
-/// replaces the view by itself.
+/// A value trace the user pointed at: the worker seed and the tab title.
+const TraceTarget = struct {
+    /// `seed.name` is owned.
+    seed: analysis.TraceSeed,
+    title: []u8,
+
+    fn init(allocator: std.mem.Allocator, seed: analysis.TraceSeed, title: []const u8) ?TraceTarget {
+        const name = allocator.dupe(u8, seed.name) catch return null;
+        const owned_title = allocator.dupe(u8, title) catch {
+            allocator.free(name);
+            return null;
+        };
+        var owned = seed;
+        owned.name = name;
+        return .{ .seed = owned, .title = owned_title };
+    }
+
+    fn deinit(self: *TraceTarget, allocator: std.mem.Allocator) void {
+        allocator.free(self.seed.name);
+        allocator.free(self.title);
+    }
+
+    fn menuLabel(self: TraceTarget) []const u8 {
+        return switch (self.seed.kind) {
+            .memory => "Trace data",
+            .param => "Trace parameter",
+            .result => "Trace return value",
+            .constant => "Trace constant",
+        };
+    }
+};
+
+/// "Call chain for <name>?" / "Trace <name>?" with Yes preselected, so a
+/// stray key never replaces the view by itself.
 const Confirm = struct {
     location: model.CodeLocation,
     raw_name: []u8,
     display: []u8,
     yes: bool = true,
+    /// Set for a value trace instead of a call chain; owned.
+    trace: ?TraceTarget = null,
 
     fn deinit(self: *Confirm, allocator: std.mem.Allocator) void {
         allocator.free(self.raw_name);
         allocator.free(self.display);
+        if (self.trace) |*trace| trace.deinit(allocator);
     }
 };
 
-/// One call-chain tab. `view` waits for the session call graph; the center
-/// is kept by location so a rename never retargets it.
+/// One call-chain or value-trace tab. `view` waits for its graph; a call
+/// chain's center is kept by location so a rename never retargets it.
 const CallTab = struct {
     location: model.CodeLocation,
+    /// Center symbol of a call chain; the title of a trace.
     raw_name: []u8,
     view: ?callview.Tab = null,
     /// The center is an import no indexed library exports.
     missing: bool = false,
+    /// Set for a value trace: the `Session.traces` entry it shows.
+    trace_key: ?u64 = null,
 
     fn deinit(self: *CallTab, allocator: std.mem.Allocator) void {
         allocator.free(self.raw_name);
         if (self.view) |*view| view.deinit(allocator);
     }
 };
+
+/// One requested value trace; `graph` arrives from the worker.
+const TraceEntry = struct {
+    key: u64,
+    token: u64,
+    graph: ?callview.Graph = null,
+    err: ?[]u8 = null,
+
+    fn deinit(self: *TraceEntry, allocator: std.mem.Allocator) void {
+        if (self.graph) |*graph| graph.deinit(allocator);
+        if (self.err) |message| allocator.free(message);
+    }
+};
+
+const max_traces: usize = 8;
 
 const CanvasDrag = struct { x: f32, y: f32, moved: bool = false };
 
@@ -367,6 +422,9 @@ const Session = struct {
     call_graph_token: u64 = 0,
     call_graph_building: bool = false,
     call_graph_error: ?[]u8 = null,
+    /// Value traces, newest last; bounded by `max_traces` (open tabs pin theirs).
+    traces: std.ArrayList(TraceEntry) = .empty,
+    trace_token: u64 = 0,
     ui_time: f32 = 0,
     /// Function on screen when a call tab took over; leaving the call view
     /// without opening a card brings it back.
@@ -453,6 +511,7 @@ const Session = struct {
         self.closeContextMenu();
         self.resetCallState();
         self.call_tabs.deinit(self.allocator);
+        self.traces.deinit(self.allocator);
         if (self.mirror_dir) |dir| self.allocator.free(dir);
         self.history.deinit();
         if (self.project) |*project| project.deinit();
@@ -475,6 +534,9 @@ const Session = struct {
         self.call_graph_building = false;
         if (self.call_graph_error) |message| self.allocator.free(message);
         self.call_graph_error = null;
+        for (self.traces.items) |*entry| entry.deinit(self.allocator);
+        self.traces.clearRetainingCapacity();
+        self.trace_token +%= 1;
         if (self.confirm) |*confirm| confirm.deinit(self.allocator);
         self.confirm = null;
         self.call_home = null;
@@ -844,6 +906,36 @@ const Session = struct {
                     if (data.truncated) " (truncated)" else "",
                 });
             },
+            .trace => |value| {
+                var result = value;
+                const entry = for (self.traces.items) |*item| {
+                    if (item.token == result.token) break item;
+                } else {
+                    result.deinit(self.allocator);
+                    continue;
+                };
+                if (result.err) |message| {
+                    result.err = null;
+                    entry.err = message;
+                    self.setStatus(true, message);
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                entry.graph = callview.Graph.initTrace(self.allocator, result.trace) catch {
+                    result.deinit(self.allocator);
+                    entry.err = self.allocator.dupe(u8, "out of memory building the trace view") catch null;
+                    continue;
+                };
+                result.trace = .{};
+                result.deinit(self.allocator);
+                for (self.call_tabs.items) |*tab| if (tab.trace_key == entry.key) self.attachCallView(tab);
+                const flow = entry.graph.?.flow.?;
+                self.setStatusFmt(false, "trace: {d} flows through {d} analysed functions{s}", .{
+                    entry.graph.?.data.out.len,
+                    flow.analyzed,
+                    if (flow.truncated) " (truncated)" else "",
+                });
+            },
             .file => |value| {
                 var result = value;
                 defer result.deinit(self.allocator);
@@ -973,7 +1065,7 @@ const Session = struct {
         }
         const tab = self.activeCallTab() orelse return;
         const view = if (tab.view) |*value| value else return;
-        const graph = if (self.call_graph) |*value| value else return;
+        const graph = self.tabGraph(tab) orelse return;
         try w.writeAll("\n");
         try view.writeText(w, graph, project);
     }
@@ -1022,6 +1114,11 @@ const Session = struct {
 
     fn attachCallView(self: *Session, tab: *CallTab) void {
         if (tab.view != null) return;
+        if (tab.trace_key != null) {
+            const graph = self.tabGraph(tab) orelse return;
+            tab.view = callview.Tab.init(graph.flow.?.center);
+            return;
+        }
         const graph = if (self.call_graph) |*value| value else return;
         const project = if (self.project) |*value| value else return;
         const node = graph.nodeFor(project, tab.location, tab.raw_name) orelse {
@@ -1034,6 +1131,114 @@ const Session = struct {
     fn activeCallTab(self: *Session) ?*CallTab {
         if (self.active_tab == 0 or self.active_tab > self.call_tabs.items.len) return null;
         return &self.call_tabs.items[self.active_tab - 1];
+    }
+
+    /// The graph a tab draws: its value trace, or the session call graph.
+    fn tabGraph(self: *Session, tab: *const CallTab) ?*callview.Graph {
+        const key = tab.trace_key orelse return if (self.call_graph) |*graph| graph else null;
+        const entry = self.traceEntry(key) orelse return null;
+        return if (entry.graph) |*graph| graph else null;
+    }
+
+    fn traceEntry(self: *Session, key: u64) ?*TraceEntry {
+        for (self.traces.items) |*entry| if (entry.key == key) return entry;
+        return null;
+    }
+
+    fn traceInUse(self: *const Session, key: u64) bool {
+        for (self.call_tabs.items) |tab| if (tab.trace_key == key) return true;
+        return false;
+    }
+
+    /// Queues a trace unless it is cached or running; a failed one retries.
+    /// Returns its key, or null when it could not be queued.
+    fn requestTrace(self: *Session, seed: analysis.TraceSeed) ?u64 {
+        const key = seed.key();
+        if (self.traceEntry(key)) |entry| {
+            if (entry.err == null) return key;
+            self.dropTrace(key);
+        }
+        const project = if (self.project) |*value| value else return null;
+        if (project.app_symbols.len == 0) {
+            self.setStatus(true, "no functions to trace through");
+            return null;
+        }
+        // Bounded cache: drop the oldest finished trace no tab shows.
+        while (self.traces.items.len >= max_traces) {
+            const victim = for (self.traces.items) |entry| {
+                if ((entry.graph != null or entry.err != null) and !self.traceInUse(entry.key)) break entry.key;
+            } else break;
+            self.dropTrace(victim);
+        }
+        const spans = self.allocator.alloc(callgraph.Span, project.app_symbols.len) catch {
+            self.setStatus(true, "out of memory requesting the trace");
+            return null;
+        };
+        for (project.app_symbols, spans) |symbol, *span| span.* = .{ .address = symbol.address, .size = symbol.size };
+        self.trace_token +%= 1;
+        self.traces.append(self.allocator, .{ .key = key, .token = self.trace_token }) catch {
+            self.allocator.free(spans);
+            self.setStatus(true, "out of memory requesting the trace");
+            return null;
+        };
+        self.analysis.trace(self.trace_token, project.binary_path, spans, seed) catch {
+            _ = self.traces.pop();
+            self.setStatus(true, "could not queue the trace");
+            return null;
+        };
+        return key;
+    }
+
+    fn dropTrace(self: *Session, key: u64) void {
+        for (self.traces.items, 0..) |*entry, index| {
+            if (entry.key != key) continue;
+            entry.deinit(self.allocator);
+            _ = self.traces.orderedRemove(index);
+            return;
+        }
+    }
+
+    /// Takes ownership of `target`. A tab already showing the trace is reused.
+    fn openTraceTab(self: *Session, target: TraceTarget) void {
+        const owned = target;
+        defer self.allocator.free(owned.seed.name);
+        const key = self.requestTrace(owned.seed) orelse {
+            self.allocator.free(owned.title);
+            return;
+        };
+        for (self.call_tabs.items, 0..) |tab, index| {
+            if (tab.trace_key != key) continue;
+            self.allocator.free(owned.title);
+            self.selectTab(index + 1);
+            return;
+        }
+        const location: model.CodeLocation = .{ .address = owned.seed.value, .library = null };
+        self.call_tabs.append(self.allocator, .{ .location = location, .raw_name = owned.title, .trace_key = key }) catch {
+            self.allocator.free(owned.title);
+            self.setStatus(true, "could not open a trace tab");
+            return;
+        };
+        self.attachCallView(&self.call_tabs.items[self.call_tabs.items.len - 1]);
+        self.selectTab(self.call_tabs.items.len);
+    }
+
+    /// Takes ownership of `target`; starts the trace while the question is
+    /// on screen.
+    fn askTrace(self: *Session, target: TraceTarget) void {
+        var owned = target;
+        if (self.confirm) |*old| old.deinit(self.allocator);
+        self.confirm = null;
+        const raw = self.allocator.alloc(u8, 0) catch {
+            owned.deinit(self.allocator);
+            return;
+        };
+        const display = self.allocator.dupe(u8, owned.title) catch {
+            self.allocator.free(raw);
+            owned.deinit(self.allocator);
+            return;
+        };
+        self.confirm = .{ .location = .{ .address = 0, .library = null }, .raw_name = raw, .display = display, .trace = owned };
+        _ = self.requestTrace(owned.seed);
     }
 
     fn activeCallView(self: *Session) ?*callview.Tab {
@@ -1110,6 +1315,12 @@ const Session = struct {
         const confirm = self.confirm orelse return;
         self.confirm = null;
         self.allocator.free(confirm.display);
+        if (confirm.trace) |trace| {
+            self.allocator.free(confirm.raw_name);
+            var owned = trace;
+            if (confirm.yes) self.openTraceTab(owned) else owned.deinit(self.allocator);
+            return;
+        }
         if (!confirm.yes) {
             self.allocator.free(confirm.raw_name);
             return;
@@ -1142,7 +1353,7 @@ const Session = struct {
     /// Takes ownership of `raw_name`. A tab already centered there is reused.
     fn openCallTab(self: *Session, location: model.CodeLocation, raw_name: []u8) void {
         for (self.call_tabs.items, 0..) |tab, index| {
-            if (!tab.location.eql(location)) continue;
+            if (tab.trace_key != null or !tab.location.eql(location)) continue;
             self.allocator.free(raw_name);
             self.selectTab(index + 1);
             return;
@@ -1218,8 +1429,10 @@ const Session = struct {
     fn updateCallView(self: *Session, dt: f32) void {
         self.ui_time += dt;
         const project = if (self.project) |*value| value else return;
-        const graph = if (self.call_graph) |*value| value else return;
-        const view = self.activeCallView() orelse return;
+        const tab = self.activeCallTab() orelse return;
+        const graph = self.tabGraph(tab) orelse return;
+        self.attachCallView(tab);
+        const view = if (tab.view) |*value| value else return;
         view.ensureBuilt(self.allocator, graph, project, @floatFromInt(self.options.font_px)) catch {
             self.setStatus(true, "out of memory laying out the call view");
             return;
@@ -1243,14 +1456,18 @@ const Session = struct {
 
     fn previewSelected(self: *Session) void {
         const project = if (self.project) |*value| value else return;
-        const graph = if (self.call_graph) |*value| value else return;
-        const view = self.activeCallView() orelse return;
+        const tab = self.activeCallTab() orelse return;
+        const graph = self.tabGraph(tab) orelse return;
+        const view = if (tab.view) |*value| value else return;
         const node = view.selectedNode() orelse return;
         const target = graph.target(project, node.graph_node) orelse {
-            self.setStatusFmt(false, "{s} is imported from a library that is not indexed", .{graph.label(project, node.graph_node)});
+            if (graph.isSeed(node.graph_node))
+                self.setStatusFmt(false, "{s} is the traced data itself", .{graph.label(project, node.graph_node)})
+            else
+                self.setStatusFmt(false, "{s} is imported from a library that is not indexed", .{graph.label(project, node.graph_node)});
             return;
         };
-        const site = view.previewSite();
+        const site = landingSite(view, graph);
         self.jumpTo(target, false);
         self.pending_call_site = site;
         self.applyCallSiteHighlight();
@@ -1260,14 +1477,15 @@ const Session = struct {
     /// recorded jump, and the assembly tab returns.
     fn commitSelected(self: *Session) void {
         const project = if (self.project) |*value| value else return;
-        const graph = if (self.call_graph) |*value| value else return;
-        const view = self.activeCallView() orelse return;
+        const tab = self.activeCallTab() orelse return;
+        const graph = self.tabGraph(tab) orelse return;
+        const view = if (tab.view) |*value| value else return;
         const node = view.selectedNode() orelse return;
         const target = graph.target(project, node.graph_node) orelse {
             self.setStatusFmt(true, "{s} has no code in the analysed files", .{graph.label(project, node.graph_node)});
             return;
         };
-        const site = view.previewSite();
+        const site = landingSite(view, graph);
         self.jumpTo(target, false);
         self.history.record(target) catch {};
         self.pending_call_site = site;
@@ -1307,12 +1525,14 @@ const Session = struct {
 
     fn recenterCallView(self: *Session, index: u32) void {
         const project = if (self.project) |*value| value else return;
-        const graph = if (self.call_graph) |*value| value else return;
         const tab = self.activeCallTab() orelse return;
+        const graph = self.tabGraph(tab) orelse return;
         const view = if (tab.view) |*value| value else return;
         if (index >= view.nodes.items.len) return;
         const graph_node = view.nodes.items[index].graph_node;
         view.recenter(index);
+        // A trace keeps its title: the seed did not change.
+        if (tab.trace_key != null) return;
         // The tab is now about the new center: label and identity follow.
         if (graph.target(project, graph_node)) |target| {
             const raw = self.allocator.dupe(u8, target.raw_name) catch return;
@@ -1334,6 +1554,10 @@ const Session = struct {
     fn tabLabel(self: *const Session, buf: []u8, short: []u8, index: usize) []const u8 {
         if (index == 0) return "Assembly";
         const tab = self.call_tabs.items[index - 1];
+        if (tab.trace_key != null) {
+            const label = std.fmt.bufPrint(buf, "↝ {s}", .{tab.raw_name}) catch return "↝";
+            return callview.truncate(short, label, 26);
+        }
         const name = if (self.project) |*project|
             project.displayForAddress(tab.location.address, tab.location.library) orelse tab.raw_name
         else
@@ -1571,14 +1795,104 @@ const Session = struct {
     }
 
     /// `c` in the assembly or C pane asks for the call chain of the call
-    /// under the cursor, else of the function being read.
+    /// under the cursor, else of the function being read; `t` asks to trace
+    /// the value under the cursor.
     fn handleCallChainKey(self: *Session, text: []const u8) void {
+        if (std.mem.eql(u8, text, "t")) {
+            const target = self.traceTarget() orelse {
+                self.setStatus(true, "nothing to trace here: pick a global, parameter, call or constant");
+                return;
+            };
+            self.askTrace(target);
+            return;
+        }
         if (!std.mem.eql(u8, text, "c")) return;
         const target = self.callChainTarget() orelse {
             self.setStatus(true, "select a function first");
             return;
         };
         self.askCallChain(target);
+    }
+
+    /// What a trace starts from: the global, parameter, call or constant
+    /// under the cursor in the C or assembly pane, or the selected sidebar
+    /// string or function. Traces cover the analysed binary only.
+    fn traceTarget(self: *Session) ?TraceTarget {
+        const project = if (self.project) |*value| value else return null;
+        var title_buf: [256]u8 = undefined;
+        switch (self.focus) {
+            .sidebar => {
+                if (self.cursor_row >= self.rows.items.len) return null;
+                const row = self.rows.items[self.cursor_row];
+                switch (row.kind) {
+                    .string_entry => {
+                        var short: [96]u8 = undefined;
+                        const title = std.fmt.bufPrint(&title_buf, "\"{s}\"", .{callview.truncate(&short, row.name, 20)}) catch row.name;
+                        return TraceTarget.init(self.allocator, .{ .kind = .memory, .value = row.address }, title);
+                    },
+                    .app_symbol, .library_symbol => {
+                        const target = project.targetByLocation(row.address, row.library) orelse return null;
+                        return self.resultTarget(target, &title_buf);
+                    },
+                    .libraries_header, .library => return null,
+                }
+            },
+            .decompilation => {
+                if (self.selection_library != null) return null;
+                const decompilation = if (project.decompilation) |*value| value else return null;
+                const index = self.decompAnnotationIndex() orelse return null;
+                if (index >= decompilation.annotations.len) return null;
+                const annotation = decompilation.annotations[index];
+                const name = model.stripSymbolPrefix(annotation.name);
+                switch (annotation.kind) {
+                    .global => {
+                        const address = annotation.address orelse return null;
+                        return TraceTarget.init(self.allocator, .{ .kind = .memory, .value = address, .name = name }, name);
+                    },
+                    .parameter => {
+                        const slot = parameterSlot(decompilation, annotation.name) orelse return null;
+                        const function = project.targetByLocation(project.decompilation_address, null) orelse return null;
+                        const title = std.fmt.bufPrint(&title_buf, "{s} (arg{d} of {s})", .{ name, slot + 1, function.display_name }) catch name;
+                        return TraceTarget.init(self.allocator, .{ .kind = .param, .value = function.address, .index = slot }, title);
+                    },
+                    .function => {
+                        const resolved = if (annotation.address) |address| project.targetAnywhere(address) else null;
+                        const target = resolved orelse project.findSymbol(name) orelse return null;
+                        return self.resultTarget(target, &title_buf);
+                    },
+                    .constant => {
+                        if (annotation.end > decompilation.code.len or annotation.start >= annotation.end) return null;
+                        const text = std.mem.trim(u8, decompilation.code[annotation.start..annotation.end], " \t");
+                        const value = parseConstant(text) orelse return null;
+                        return TraceTarget.init(self.allocator, .{ .kind = .constant, .value = value }, text);
+                    },
+                    .local, .other => return null,
+                }
+            },
+            .assembly => {
+                if (self.selection_library != null) return null;
+                const address = self.asm_cursor_address orelse return null;
+                const line = for (project.assembly) |line| {
+                    if (line.address == address) break line;
+                } else return null;
+                if (callgraph.parseInstruction(address, line.text)) |branch| {
+                    if (branch.jump) return null;
+                    const resolved = if (branch.indirect) null else project.targetAnywhere(branch.target);
+                    const target = resolved orelse project.findSymbol(callgraph.baseName(branch.label)) orelse return null;
+                    return self.resultTarget(target, &title_buf);
+                }
+                return asmTraceTarget(self.allocator, line.text);
+            },
+            .calls => return null,
+        }
+    }
+
+    /// A function's return value; library functions are traced as the
+    /// binary's imports of the same name.
+    fn resultTarget(self: *Session, target: model.Target, title_buf: []u8) ?TraceTarget {
+        const title = std.fmt.bufPrint(title_buf, "{s}() result", .{target.display_name}) catch target.display_name;
+        const value = if (target.library_index == null) target.address else 0;
+        return TraceTarget.init(self.allocator, .{ .kind = .result, .value = value, .name = callgraph.baseName(target.raw_name) }, title);
     }
 
     fn appendFilter(self: *Session, text: []const u8) void {
@@ -2140,6 +2454,7 @@ const Session = struct {
             return self.replyJson(.{ .ok = true, .function = target.display_name, .variable = variable, .name = name });
         }
         if (std.mem.eql(u8, command, "callgraph")) return self.callGraphReply(root);
+        if (std.mem.eql(u8, command, "trace")) return self.traceReply(root);
         if (std.mem.eql(u8, command, "view")) return self.viewReply();
         if (std.mem.eql(u8, command, "rename-batch")) return self.renameBatchReply(root);
         return self.errorReply("unknown command");
@@ -2170,6 +2485,67 @@ const Session = struct {
         defer tab.deinit(self.allocator);
         tab.limits.up = @intCast(std.math.clamp(jsonInteger(root.get("up")) orelse 10, 1, 32));
         tab.limits.down = @intCast(std.math.clamp(jsonInteger(root.get("down")) orelse 3, 1, 16));
+        tab.ensureBuilt(self.allocator, graph, project, 16) catch return self.errorReply("out of memory");
+        return self.treeReply(&tab, graph, project);
+    }
+
+    /// A value trace as text and nested JSON (`comes_from` / `flows_to`).
+    /// Seeds: `symbol`/`address` (data, or a function with `arg` N / `ret`)
+    /// or `const`. Replies `building: true` until the worker answers.
+    fn traceReply(self: *Session, root: std.json.ObjectMap) []u8 {
+        const project = if (self.project) |*value| value else return self.errorReply("no project is open");
+        if (self.analyzing) return self.replyJson(.{ .ok = true, .building = true });
+        var title_buf: [256]u8 = undefined;
+        var seed: analysis.TraceSeed = undefined;
+        var title: []const u8 = undefined;
+        if (jsonString(root.get("const"))) |text| {
+            seed = .{ .kind = .constant, .value = parseConstant(std.mem.trim(u8, text, " ")) orelse return self.errorReply("const must be a number") };
+            title = text;
+        } else {
+            const query = jsonString(root.get("symbol")) orelse jsonString(root.get("address")) orelse
+                return self.errorReply("trace requires symbol, address or const");
+            const found = project.findSymbol(query);
+            if (jsonInteger(root.get("arg"))) |arg| {
+                if (arg < 1 or arg > 14) return self.errorReply("arg must be 1..14");
+                const function = found orelse return self.errorReply("function not found");
+                if (function.library_index != null) return self.errorReply("traces cover the analysed binary only");
+                seed = .{ .kind = .param, .value = function.address, .index = @intCast(arg - 1) };
+                title = std.fmt.bufPrint(&title_buf, "arg{d} of {s}", .{ arg, function.display_name }) catch function.display_name;
+            } else if (jsonBool(root.get("ret")) orelse false) {
+                const name = if (found) |function| callgraph.baseName(function.raw_name) else query;
+                const value: u64 = if (found) |function| (if (function.library_index == null) function.address else 0) else 0;
+                seed = .{ .kind = .result, .value = value, .name = name };
+                title = std.fmt.bufPrint(&title_buf, "{s}() result", .{if (found) |function| function.display_name else query}) catch query;
+            } else if (model.parseHexAddress(query)) |address| {
+                seed = .{ .kind = .memory, .value = address };
+                title = query;
+            } else {
+                if (found != null) return self.errorReply("that is a function: pass arg N or ret");
+                seed = .{ .kind = .memory, .value = 0, .name = query };
+                title = query;
+            }
+        }
+        const key = seed.key();
+        if (jsonBool(root.get("open")) orelse false) {
+            const target = TraceTarget.init(self.allocator, seed, title) orelse return self.errorReply("out of memory");
+            self.openTraceTab(target);
+        }
+        const entry = self.traceEntry(key) orelse {
+            _ = self.requestTrace(seed) orelse return self.errorReply("could not queue the trace");
+            return self.replyJson(.{ .ok = true, .building = true });
+        };
+        if (entry.err) |message| {
+            const reply = self.errorReply(message);
+            // Reported once; the next request retries unless a tab shows it.
+            if (!self.traceInUse(key)) self.dropTrace(key);
+            return reply;
+        }
+        const graph = if (entry.graph) |*value| value else return self.replyJson(.{ .ok = true, .building = true });
+        var tab = callview.Tab.init(graph.flow.?.center);
+        defer tab.deinit(self.allocator);
+        const depth: u8 = @intCast(std.math.clamp(jsonInteger(root.get("depth")) orelse 6, 1, 32));
+        tab.limits.up = depth;
+        tab.limits.down = depth;
         tab.ensureBuilt(self.allocator, graph, project, 16) catch return self.errorReply("out of memory");
         return self.treeReply(&tab, graph, project);
     }
@@ -2226,10 +2602,11 @@ const Session = struct {
             try s.write(rendered.items);
         } else try s.write(null);
         try s.objectField("calls");
-        const tab = self.activeCallTab();
-        if (tab != null and tab.?.view != null and self.call_graph != null) {
-            const view = &tab.?.view.?;
-            const graph = &self.call_graph.?;
+        const view_tab = self.activeCallTab();
+        const graph_for_tab: ?*callview.Graph = if (view_tab) |value| self.tabGraph(value) else null;
+        if (view_tab != null and view_tab.?.view != null and graph_for_tab != null) {
+            const view = &view_tab.?.view.?;
+            const graph = graph_for_tab.?;
             var text: std.Io.Writer.Allocating = .init(self.allocator);
             defer text.deinit();
             try view.writeText(&text.writer, graph, project);
@@ -3191,6 +3568,7 @@ const Session = struct {
     fn closeContextMenu(self: *Session) void {
         if (self.context_menu) |*menu| {
             if (menu.type_name) |name| self.allocator.free(name);
+            if (menu.trace_target) |*target| target.deinit(self.allocator);
         }
         self.context_menu = null;
         self.context_hover = null;
@@ -3255,13 +3633,18 @@ const Session = struct {
                     pushContextItem(&menu, .call_chain, "Call chain");
                 }
             }
+            if (self.traceTarget()) |target| {
+                menu.trace_target = target;
+                pushContextItem(&menu, .trace, target.menuLabel());
+            }
             pushContextAddressItem(&menu, .copy_relative_address, "Copy relative address", row.address -| base);
             pushContextAddressItem(&menu, .copy_absolute_address, "Copy absolute address", row.address);
         } else if (self.pointerInCanvas(width, height, px, py)) {
             self.focus = .calls;
             const project = if (self.project) |*value| value else return;
-            const graph = if (self.call_graph) |*value| value else return;
-            const view = self.activeCallView() orelse return;
+            const tab = self.activeCallTab() orelse return;
+            const graph = self.tabGraph(tab) orelse return;
+            const view = if (tab.view) |*value| value else return;
             const index = view.nodeAt(self.canvasRect(width, height), px, py) orelse return;
             view.select(index);
             self.preview_now = true;
@@ -3310,6 +3693,10 @@ const Session = struct {
                 menu.chain_target = target;
                 pushContextItem(&menu, .call_chain, "Call chain");
             }
+            if (self.traceTarget()) |target| {
+                menu.trace_target = target;
+                pushContextItem(&menu, .trace, target.menuLabel());
+            }
             if (menu.count == 0) return;
             menu.annotation = if (self.decomp_selected) |selected| selected.annotation else null;
         } else if (px >= split.asm_x and px <= split.asm_x + split.asm_w and py >= asmRowsTop(self.options.font_px) and py <= split.asm_bottom) {
@@ -3331,6 +3718,10 @@ const Session = struct {
             if (self.callChainTarget()) |target| {
                 menu.chain_target = target;
                 pushContextItem(&menu, .call_chain, "Call chain");
+            }
+            if (self.traceTarget()) |target| {
+                menu.trace_target = target;
+                pushContextItem(&menu, .trace, target.menuLabel());
             }
             if (menu.count == 0) return;
         } else {
@@ -3384,6 +3775,11 @@ const Session = struct {
                 if (menu.addresses[index]) |address| if (platform) |window| self.copyAddress(window, address);
             },
             .call_chain => if (menu.chain_target) |target| self.askCallChain(target),
+            .trace => if (self.context_menu) |*live| if (live.trace_target) |target| {
+                // The confirmation owns it now; closing the menu must not free it.
+                live.trace_target = null;
+                self.askTrace(target);
+            },
             .open_node => if (menu.graph_node) |node| {
                 if (self.activeCallView()) |view| view.select(node);
                 self.commitSelected();
@@ -4167,6 +4563,71 @@ fn symbolDto(project: *const model.Project, target: model.Target) SymbolDto {
     };
 }
 
+/// Where a preview lands the C cursor: for a trace, the function's first
+/// touch of the data; for a call chain, the call leading up the lit story.
+fn landingSite(view: *const callview.Tab, graph: *const callview.Graph) ?u64 {
+    if (graph.flow) |*flow| if (view.selectedNode()) |node| {
+        if (flow.site[node.graph_node] != 0) return flow.site[node.graph_node];
+    };
+    return view.previewSite();
+}
+
+/// C position of a parameter in the decompiled signature, as a trace
+/// parameter slot. shortcut: assumes integer/pointer parameters; float
+/// parameters live in xmm slots (see REVERSE_ENGINEERING.md open challenges).
+fn parameterSlot(decompilation: *const model.Decompilation, name: []const u8) ?u8 {
+    const body = std.mem.indexOfScalar(u8, decompilation.code, '{') orelse decompilation.code.len;
+    var seen: [14][]const u8 = undefined;
+    var count: usize = 0;
+    for (decompilation.annotations) |annotation| {
+        if (annotation.kind != .parameter or annotation.start >= body) continue;
+        const repeat = for (seen[0..count]) |previous| {
+            if (std.mem.eql(u8, previous, annotation.name)) break true;
+        } else false;
+        if (repeat) continue;
+        if (std.mem.eql(u8, annotation.name, name)) return @intCast(count);
+        if (count == seen.len) return null;
+        seen[count] = annotation.name;
+        count += 1;
+    }
+    return null;
+}
+
+/// A C or assembly literal (`0x1337`, `4919`, `16U`, `-1`).
+fn parseConstant(text: []const u8) ?u64 {
+    const t = std.mem.trimEnd(u8, text, "uUlL");
+    if (t.len == 0) return null;
+    if (std.mem.startsWith(u8, t, "0x") or std.mem.startsWith(u8, t, "0X")) return std.fmt.parseInt(u64, t[2..], 16) catch null;
+    if (t[0] == '-') return @bitCast(std.fmt.parseInt(i64, t, 10) catch return null);
+    return std.fmt.parseInt(u64, t, 10) catch null;
+}
+
+/// Data an instruction refers to (`# 4018 <counter>`), else its immediate.
+fn asmTraceTarget(allocator: std.mem.Allocator, text: []const u8) ?TraceTarget {
+    if (std.mem.indexOf(u8, text, "# ")) |hash| {
+        const comment = std.mem.trim(u8, text[hash + 2 ..], " \t");
+        const end = std.mem.indexOfAny(u8, comment, " \t") orelse comment.len;
+        const address = std.fmt.parseInt(u64, comment[0..end], 16) catch return null;
+        const open = std.mem.indexOfScalar(u8, comment, '<');
+        const close = std.mem.lastIndexOfScalar(u8, comment, '>');
+        var buf: [32]u8 = undefined;
+        const title = if (open != null and close != null and close.? > open.?)
+            comment[open.? + 1 .. close.?]
+        else
+            std.fmt.bufPrint(&buf, "0x{x}", .{address}) catch "data";
+        return TraceTarget.init(allocator, .{ .kind = .memory, .value = address }, title);
+    }
+    const space = std.mem.indexOfAny(u8, text, " \t") orelse return null;
+    var operands = std.mem.splitScalar(u8, text[space..], ',');
+    while (operands.next()) |raw| {
+        const operand = std.mem.trim(u8, raw, " \t");
+        if (!std.mem.startsWith(u8, operand, "0x")) continue;
+        const value = parseConstant(operand) orelse continue;
+        return TraceTarget.init(allocator, .{ .kind = .constant, .value = value }, operand);
+    }
+    return null;
+}
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
     const font_bytes = try framework_mod.default_font.read(allocator, io, options.font_path);
     defer allocator.free(font_bytes);
@@ -4564,26 +5025,31 @@ fn drawCallPane(
     const rect = session.canvasRect(width, height);
     batcher.quad(.{ .x = split.asm_x, .y = headerRuleY(session.options.font_px), .w = split.asm_w, .h = 1 }, border_color);
     const tab = session.activeCallTab() orelse return;
-    if (tab.view) |*view| if (session.call_graph) |*graph| {
+    if (tab.view) |*view| if (session.tabGraph(tab)) |graph| {
         var painter = callview.Painter.init(arena, batcher, font, session.options.font_px);
         view.draw(&painter, rect, graph, project, session.focus == .calls);
         return;
     };
     batcher.quad(rect, .{ 0x0d, 0x10, 0x16, 255 });
     var buf: [320]u8 = undefined;
+    const failure: ?[]const u8 = if (tab.trace_key) |key|
+        (if (session.traceEntry(key)) |entry| entry.err else null)
+    else
+        session.call_graph_error;
     const message = if (tab.missing)
         std.fmt.bufPrint(&buf, "{s} is imported from a library that is not indexed; nothing to chart.", .{tab.raw_name}) catch ""
-    else if (session.call_graph_error) |failure|
-        failure
+    else if (failure) |text|
+        text
     else blk: {
         const dots = [_][]const u8{ "", ".", "..", "..." };
         const phase: usize = @intFromFloat(@mod(session.ui_time * 3, 4));
-        break :blk std.fmt.bufPrint(&buf, "Building the call graph{s}", .{dots[phase]}) catch "";
+        const what = if (tab.trace_key != null) "Tracing the value through the binary" else "Building the call graph";
+        break :blk std.fmt.bufPrint(&buf, "{s}{s}", .{ what, dots[phase] }) catch "";
     };
     const message_width = try textWidth(arena, font, message);
     batcher.pushScissor(rect);
     defer batcher.popScissor();
-    _ = try drawText(arena, batcher, font, message, rect.x + @max(16, (rect.w - message_width) * 0.5), rect.y + rect.h * 0.45, if (session.call_graph_error != null) error_color else muted_color);
+    _ = try drawText(arena, batcher, font, message, rect.x + @max(16, (rect.w - message_width) * 0.5), rect.y + rect.h * 0.45, if (failure != null) error_color else muted_color);
 }
 
 const ConfirmLayout = struct { panel: batcher_mod.Rect, yes: batcher_mod.Rect, no: batcher_mod.Rect };
@@ -4627,7 +5093,7 @@ fn drawConfirmOverlay(
     painter.rounded(.{ .x = panel.x - 1, .y = panel.y - 1, .w = panel.w + 2, .h = panel.h + 2 }, 11, border_color);
     painter.rounded(panel, 10, panel_color);
     const pad: f32 = 20;
-    _ = try drawText(arena, batcher, font, "Call chain for", panel.x + pad, panel.y + pad + baselineOffset(font_px), muted_color);
+    _ = try drawText(arena, batcher, font, if (confirm.trace != null) "Trace" else "Call chain for", panel.x + pad, panel.y + pad + baselineOffset(font_px), muted_color);
     var name_buf: [256]u8 = undefined;
     const cells: usize = @intFromFloat(@max(8, (panel.w - pad * 2) / decompCellWidth(font_px) - 1));
     const name = callview.truncate(&name_buf, confirm.display, cells);
@@ -5857,8 +6323,8 @@ test "selection highlight and context menu draw through the frame batcher" {
         .y = 40,
         .w = 180,
         .h = 60,
-        .actions = .{ .rename, .copy, .copy, .copy, .copy },
-        .labels = .{ "Rename variable", "Copy", "", "", "" },
+        .actions = .{ .rename, .copy, .copy, .copy, .copy, .copy },
+        .labels = .{ "Rename variable", "Copy", "", "", "", "" },
         .count = 2,
         .annotation = 0,
     };
@@ -6312,8 +6778,8 @@ test "sidebar tabs and the live filter drive symbols and strings" {
     try testing.expectEqual(@as(usize, 0), session.filter.items.len);
     try testing.expect(session.rows.items.len >= session.project.?.app_symbols.len);
 
-    // Right-clicking a symbol offers its call chain and both address forms
-    // with the value on the row; hover no longer reveals addresses.
+    // Right-clicking a symbol offers its call chain, a return-value trace and
+    // both address forms with the value on the row; hover reveals none.
     const first_symbol = session.rows.items[0];
     try testing.expectEqual(RowKind.app_symbol, first_symbol.kind);
     try testing.expect(first_symbol.address != 0);
@@ -6323,15 +6789,18 @@ test "sidebar tabs and the live filter drive symbols and strings" {
     session.openContextMenu(1280, 800, 40, row_y);
     try testing.expect(session.context_menu != null);
     const menu = session.context_menu.?;
-    try testing.expectEqual(@as(u8, 3), menu.count);
+    try testing.expectEqual(@as(u8, 4), menu.count);
     try testing.expectEqual(ContextAction.call_chain, menu.actions[0]);
     try testing.expectEqual(first_symbol.address, menu.chain_target.?.address);
-    try testing.expectEqual(ContextAction.copy_relative_address, menu.actions[1]);
-    try testing.expectEqual(ContextAction.copy_absolute_address, menu.actions[2]);
-    try testing.expectEqualStrings("Copy relative address", menu.labels[1]);
-    try testing.expectEqualStrings("Copy absolute address", menu.labels[2]);
-    try testing.expectEqual(@as(?u64, relative), menu.addresses[1]);
-    try testing.expectEqual(@as(?u64, first_symbol.address), menu.addresses[2]);
+    try testing.expectEqual(ContextAction.trace, menu.actions[1]);
+    try testing.expect(menu.trace_target.?.seed.kind == .result);
+    try testing.expectEqual(first_symbol.address, menu.trace_target.?.seed.value);
+    try testing.expectEqual(ContextAction.copy_relative_address, menu.actions[2]);
+    try testing.expectEqual(ContextAction.copy_absolute_address, menu.actions[3]);
+    try testing.expectEqualStrings("Copy relative address", menu.labels[2]);
+    try testing.expectEqualStrings("Copy absolute address", menu.labels[3]);
+    try testing.expectEqual(@as(?u64, relative), menu.addresses[2]);
+    try testing.expectEqual(@as(?u64, first_symbol.address), menu.addresses[3]);
     try testing.expect(menu.w > 160);
     session.closeContextMenu();
     session.project.?.image_base = 0;

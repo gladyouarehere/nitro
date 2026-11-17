@@ -4,6 +4,7 @@ const std = @import("std");
 
 pub const model = @import("model.zig");
 pub const callgraph = @import("callgraph.zig");
+pub const dataflow = @import("dataflow.zig");
 pub const analysis = @import("analysis.zig");
 pub const projects = @import("projects.zig");
 pub const preferences = @import("preferences.zig");
@@ -14,6 +15,7 @@ pub const fixture_tests = @import("fixture_tests.zig");
 
 test {
     _ = callgraph;
+    _ = dataflow;
     _ = @import("callview.zig");
     _ = @import("mirror.zig");
     _ = model;
