@@ -3,13 +3,13 @@
 //! The editor and the reverse-engineering surface are whole programs with
 //! their own frame loop. The host runs each one on a fiber and parks it at
 //! the end of every frame, so an inactive mode keeps all of its state while
-//! the active mode owns the window, input, and GPU submission. The top-right
+//! the active mode controls input and GPU submission on the host's surface. The top-right
 //! menu bar (Programs / Running) is drawn by the active mode (it owns the
 //! batcher/font) and its clicks, hover and Shift+Alt shortcuts are handled
 //! before the mode sees them.
 //!
 //! Linux-only: the scheduler is POSIX ucontext. Elsewhere `available` is
-//! false and every entry point is a no-op, so callers stay platform-neutral.
+//! false; the host run entry point reports ModeTabsUnsupported.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -40,6 +40,8 @@ pub const Mode = struct {
     outlines: []const outline.Curve = &.{},
     done: bool = false,
     failure: ?anyerror = null,
+    quit_pending: bool = false,
+    resume_failure: ?anyerror = null,
     /// Host clock stamp of the last activation; the Shift+Alt shortcut for a
     /// program returns to the tab with the newest stamp of that kind.
     activated_at: u64 = 0,
@@ -86,12 +88,17 @@ const Host = struct {
     running: ?*Mode = null,
     root: fiber.Root = .{},
     surface: ?Surface = null,
+    owned_window: platform.Window = undefined,
+    owned_renderer: gpu.Renderer = undefined,
+    closing: bool = false,
     active_outlines: ?[]const outline.Curve = null,
     cwd: ?[]u8 = null,
     programs_button: ui_batcher.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     running_button: ui_batcher.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     menu_rows: [max_tabs + program_rows]ui_batcher.Rect = undefined,
+    drawn_menu: Menu = .none,
     menu: Menu = .none,
+    menu_pointer_down: bool = false,
     hover_menu: Menu = .none,
     tab_count: usize = 0,
     hover_row: ?usize = null,
@@ -126,7 +133,7 @@ const Host = struct {
         errdefer self.allocator.free(label);
         const mode = try self.allocator.create(Mode);
         errdefer self.allocator.destroy(mode);
-        mode.* = .{ .kind = kind, .cwd = cwd, .open = open, .label = label };
+        mode.* = .{ .kind = kind, .cwd = cwd, .open = open, .label = label, .quit_pending = self.closing };
         const mode_fiber = try fiber.create(self.allocator, &self.root, modeEntry, mode);
         errdefer fiber.destroy(self.allocator, mode_fiber);
         mode.fiber = mode_fiber;
@@ -178,36 +185,38 @@ const Host = struct {
         self.allocator.free(mode.label);
         self.allocator.destroy(mode);
         if (self.active > index) self.active -= 1;
-        if (self.active >= self.modes.items.len) self.active = self.modes.items.len - 1;
+        if (self.active >= self.modes.items.len) self.active = self.modes.items.len -| 1;
         self.tab_epoch +%= 1;
+        self.active_outlines = null;
     }
 
-    fn enterCwd(self: *Host, mode: *const Mode) void {
+    fn enterCwd(self: *Host, mode: *const Mode) !void {
         if (self.cwd) |current| {
             if (std.mem.eql(u8, current, mode.cwd)) return;
         }
-        std.process.setCurrentPath(self.io, mode.cwd) catch |err| {
-            std.debug.print("nitro: cannot enter {s}: {s}\n", .{ mode.cwd, @errorName(err) });
-            return;
-        };
+        try std.process.setCurrentPath(self.io, mode.cwd);
         if (self.cwd) |old| self.allocator.free(old);
         self.cwd = self.allocator.dupe(u8, mode.cwd) catch null;
     }
 
-    fn useOutlines(self: *Host, mode: *const Mode) void {
+    fn useOutlines(self: *Host, mode: *const Mode) !void {
         if (mode.outlines.len == 0) return;
         const gpu_surface = self.surface orelse return;
         if (self.active_outlines) |current| {
             if (current.ptr == mode.outlines.ptr and current.len == mode.outlines.len) return;
         }
-        gpu_surface.renderer.setOutlines(mode.outlines) catch |err| {
-            std.debug.print("nitro: font table switch failed: {s}\n", .{@errorName(err)});
-            return;
+        gpu_surface.renderer.setOutlines(mode.outlines) catch |err| switch (err) {
+            error.DeviceLost => try gpu_surface.renderer.setOutlines(mode.outlines),
+            else => return err,
         };
         self.active_outlines = mode.outlines;
     }
 
     fn deinit(self: *Host) void {
+        if (self.surface) |owned| {
+            owned.renderer.deinit();
+            owned.window.deinit();
+        }
         for (self.modes.items) |mode| {
             if (mode.fiber) |f| fiber.destroy(self.allocator, f);
             self.allocator.free(mode.cwd);
@@ -222,6 +231,7 @@ const Host = struct {
     fn hitAt(self: *const Host, x: f32, y: f32) ?Hit {
         if (insideRect(self.programs_button, x, y)) return .{ .top = .programs };
         if (insideRect(self.running_button, x, y)) return .{ .top = .running };
+        if (self.drawn_menu != self.menu) return null;
         const count = switch (self.menu) {
             .none => 0,
             .programs => program_rows,
@@ -259,12 +269,16 @@ pub fn surface() ?Surface {
     return null;
 }
 
-/// Called by the first mode after it created the window and renderer. Later
-/// modes borrow this surface instead of opening a second one.
+/// Transfers the first mode's window and renderer to the host. The caller
+/// must use surface() afterward and must not destroy its original copies.
 pub fn publishSurface(window: *platform.Window, renderer: *gpu.Renderer) void {
     if (comptime available) {
         if (host_instance) |host| {
-            if (host.surface == null) host.surface = .{ .window = window, .renderer = renderer };
+            if (host.surface == null) {
+                host.owned_window = window.*;
+                host.owned_renderer = renderer.*;
+                host.surface = .{ .window = &host.owned_window, .renderer = &host.owned_renderer };
+            }
         }
     }
 }
@@ -276,9 +290,7 @@ pub fn publishOutlines(curves: []const outline.Curve) !void {
         const host = host_instance orelse return;
         const mode = host.running orelse return;
         mode.outlines = curves;
-        const surface_now = host.surface orelse return;
-        try surface_now.renderer.setOutlines(curves);
-        host.active_outlines = curves;
+        try host.useOutlines(mode);
     }
 }
 
@@ -302,7 +314,9 @@ pub fn setCwd(dir: []const u8) void {
         const copy = host.allocator.dupe(u8, dir) catch return;
         host.allocator.free(mode.cwd);
         mode.cwd = copy;
-        if (host.modes.items[host.active] == mode) host.enterCwd(mode);
+        if (host.modes.items[host.active] == mode) host.enterCwd(mode) catch |err| {
+            std.debug.print("nitro: cannot enter {s}: {s}\n", .{ mode.cwd, @errorName(err) });
+        };
     }
 }
 
@@ -312,6 +326,38 @@ pub fn spawn(kind: Kind, open_path: ?[]const u8) bool {
         return host.spawn(kind, open_path);
     }
     return false;
+}
+
+/// Broadcast a native window-close request through each mode's normal close
+/// handling, including unsaved-buffer prompts.
+pub fn requestQuit() void {
+    if (comptime available) {
+        const host = host_instance orelse return;
+        if (host.closing) return;
+        host.closing = true;
+        for (host.modes.items) |mode| mode.quit_pending = true;
+    }
+}
+
+/// Delivers the close request once to the running mode.
+pub fn takeQuitRequest() bool {
+    if (comptime available) {
+        const host = host_instance orelse return false;
+        const mode = host.running orelse return false;
+        const pending = mode.quit_pending;
+        mode.quit_pending = false;
+        return pending;
+    }
+    return false;
+}
+
+/// An unsaved-work prompt canceled shutdown.
+pub fn cancelQuit() void {
+    if (comptime available) {
+        const host = host_instance orelse return;
+        host.closing = false;
+        for (host.modes.items) |mode| mode.quit_pending = false;
+    }
 }
 
 /// Changes whenever tabs are added, removed, or switched.
@@ -324,10 +370,12 @@ pub fn signature() u64 {
 }
 
 /// Called once per mode frame, after that frame was presented.
-pub fn park() void {
+pub fn park() !void {
     if (comptime available) {
-        if (host_instance == null) return;
+        const host = host_instance orelse return;
+        const mode = host.running orelse return;
         fiber.park();
+        if (mode.resume_failure) |err| return err;
     }
 }
 
@@ -338,6 +386,11 @@ fn kindName(kind: Kind) []const u8 {
 fn modeEntry(arg: ?*anyopaque) callconv(.c) void {
     const mode: *Mode = @ptrCast(@alignCast(arg.?));
     const host = host_instance orelse return;
+    if (mode.resume_failure) |err| {
+        mode.failure = err;
+        mode.done = true;
+        return;
+    }
     const runner = switch (mode.kind) {
         .editor => host.runners.editor,
         .reverse => host.runners.reverse,
@@ -350,6 +403,11 @@ fn modeEntry(arg: ?*anyopaque) callconv(.c) void {
 }
 
 fn runHosted(allocator: std.mem.Allocator, io: std.Io, runners: Runners, initial: Kind) !void {
+    const initial_cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(initial_cwd);
+    defer std.process.setCurrentPath(io, initial_cwd) catch |err| {
+        std.debug.print("nitro: cannot restore working directory: {s}\n", .{@errorName(err)});
+    };
     var host: Host = .{ .allocator = allocator, .io = io, .runners = runners };
     host_instance = &host;
     defer {
@@ -357,36 +415,36 @@ fn runHosted(allocator: std.mem.Allocator, io: std.Io, runners: Runners, initial
         host.deinit();
     }
     if (!host.spawn(initial, null)) return error.ModeSpawnFailed;
-    while (true) {
-        if (host.modes.items.len == 0) return;
-        if (host.active >= host.modes.items.len) host.active = host.modes.items.len - 1;
+    var failure: ?anyerror = null;
+    while (host.modes.items.len != 0) {
+        if (host.closing) {
+            for (host.modes.items, 0..) |candidate, pending_index| {
+                if (candidate.quit_pending) {
+                    host.activateIndex(pending_index);
+                    break;
+                }
+            }
+        }
         const index = host.active;
         const mode = host.modes.items[index];
-        if (mode.done) {
-            // Index 0 owns the window; its exit closes the application.
-            if (index == 0) {
-                if (mode.failure) |err| return err;
-                return;
-            }
-            host.remove(index);
-            continue;
-        }
-        host.enterCwd(mode);
-        host.useOutlines(mode);
+        host.enterCwd(mode) catch |err| {
+            mode.resume_failure = err;
+        };
+        if (mode.resume_failure == null) host.useOutlines(mode) catch |err| {
+            mode.resume_failure = err;
+        };
         host.running = mode;
         fiber.switchTo(&host.root, mode.fiber.?);
         host.running = null;
         if (mode.done) {
-            if (index == 0) {
-                if (mode.failure) |err| return err;
-                return;
-            }
+            if (failure == null) failure = mode.failure;
             host.remove(index);
         }
     }
+    if (failure) |err| return err;
 }
 
-/// Runs `initial` plus every tab spawned from it until the owning mode exits.
+/// Runs the initial program and all spawned tabs until every runner returns.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, runners: Runners, initial: Kind) !void {
     if (comptime available) {
         return runHosted(allocator, io, runners, initial);
@@ -495,6 +553,7 @@ pub fn draw(
         host.programs_button = programs_button;
         host.running_button = running_button;
         drawMenuButton(arena, batcher, font, programs_button, programs_label, host.menu == .programs, host.hover_menu == .programs);
+        host.drawn_menu = host.menu;
         drawMenuButton(arena, batcher, font, running_button, running_label, host.menu == .running, host.hover_menu == .running);
         const panel_y = menu_margin + row_h + 4;
         const active_kind: ?Kind = if (host.active < host.modes.items.len) host.modes.items[host.active].kind else null;
@@ -581,10 +640,12 @@ pub fn handleEvent(event: InputEvent, scale: f32) Handled {
         switch (event) {
             .program_editor => {
                 host.activateProgram(.editor);
+                host.tab_epoch +%= 1;
                 return .consumed;
             },
             .program_reverse => {
                 host.activateProgram(.reverse);
+                host.tab_epoch +%= 1;
                 return .consumed;
             },
             .mouse_motion => |mouse| {
@@ -604,6 +665,7 @@ pub fn handleEvent(event: InputEvent, scale: f32) Handled {
             },
             .mouse_button_down => |mouse| {
                 if (mouse.button != 1) return .ignored;
+                host.menu_pointer_down = false;
                 if (host.hitAt(mouse.x * scale, mouse.y * scale)) |hit| {
                     switch (hit) {
                         .top => |menu| {
@@ -612,6 +674,8 @@ pub fn handleEvent(event: InputEvent, scale: f32) Handled {
                         },
                         .row => |index| host.clickMenuRow(index),
                     }
+                    host.menu_pointer_down = true;
+                    host.tab_epoch +%= 1;
                     return .consumed;
                 }
                 if (host.menu != .none) {
@@ -619,13 +683,16 @@ pub fn handleEvent(event: InputEvent, scale: f32) Handled {
                     // acting on whatever the mode has underneath.
                     host.menu = .none;
                     host.hover_row = null;
+                    host.menu_pointer_down = true;
+                    host.tab_epoch +%= 1;
                     return .consumed;
                 }
             },
             .mouse_button_up => |mouse| {
                 if (mouse.button != 1) return .ignored;
-                if (host.menu != .none or host.hitAt(mouse.x * scale, mouse.y * scale) != null)
-                    return .consumed;
+                const owned = host.menu_pointer_down;
+                host.menu_pointer_down = false;
+                if (owned) return .consumed;
             },
             else => {},
         }
@@ -655,14 +722,14 @@ fn testEditor(ctx_ptr: *anyopaque, _: *const Mode) anyerror!void {
         ctx.spawned = true;
         try testing.expect(spawn(.reverse, null));
     }
-    park();
-    park();
+    try park();
+    try park();
 }
 
 fn testReverse(ctx_ptr: *anyopaque, _: *const Mode) anyerror!void {
     const ctx: *TestCtx = @ptrCast(@alignCast(ctx_ptr));
     ctx.reverse_runs += 1;
-    park();
+    try park();
 }
 
 test "host switches to a spawned mode and back after it finishes" {
@@ -704,4 +771,124 @@ test "tab hit testing follows the drawn rectangles" {
     try testing.expectEqual(@as(?usize, 1), hitTest(&rects, 0, 220, 50));
     try testing.expectEqual(@as(?usize, 2), hitTest(&rects, 1, 150, 45));
     try testing.expectEqual(@as(?usize, null), hitTest(&rects, 0, 99, 20));
+}
+
+test "menu rows are not hittable before their menu is drawn" {
+    var host: Host = .{ .allocator = testing.allocator, .io = testing.io, .runners = undefined };
+    host.menu = .programs;
+    try testing.expect(host.hitAt(100, 100) == null);
+    host.menu_rows[0] = .{ .x = 90, .y = 90, .w = 100, .h = 20 };
+    host.menu_rows[1] = .{ .x = 90, .y = 110, .w = 100, .h = 20 };
+    host.drawn_menu = .programs;
+    try testing.expectEqual(@as(usize, 0), host.hitAt(100, 100).?.row);
+    host.menu = .running;
+    try testing.expect(host.hitAt(100, 100) == null);
+}
+
+test "menu releases follow the press owner rather than the release position" {
+    if (!available) return error.SkipZigTest;
+    var host: Host = .{ .allocator = testing.allocator, .io = testing.io, .runners = undefined };
+    host_instance = &host;
+    defer host_instance = null;
+    host.programs_button = .{ .x = 100, .y = 10, .w = 100, .h = 30 };
+    try testing.expectEqual(Handled.consumed, handleEvent(.{ .mouse_button_down = .{ .x = 120, .y = 20, .button = 1 } }, 1));
+    try testing.expectEqual(@as(u64, 1), signature());
+    try testing.expectEqual(Handled.consumed, handleEvent(.{ .mouse_button_up = .{ .x = 20, .y = 100, .button = 1 } }, 1));
+    host.menu = .none;
+    try testing.expectEqual(Handled.ignored, handleEvent(.{ .mouse_button_down = .{ .x = 20, .y = 100, .button = 1 } }, 1));
+    try testing.expectEqual(Handled.ignored, handleEvent(.{ .mouse_button_up = .{ .x = 120, .y = 20, .button = 1 } }, 1));
+}
+
+const ShutdownTest = struct {
+    editor_unwound: bool = false,
+    reverse_unwound: bool = false,
+    canceled: bool = false,
+
+    fn editor(ctx_ptr: *anyopaque, _: *const Mode) anyerror!void {
+        const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+        defer ctx.editor_unwound = true;
+        try testing.expect(spawn(.reverse, null));
+        try park();
+    }
+
+    fn reverse(ctx_ptr: *anyopaque, _: *const Mode) anyerror!void {
+        const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+        defer ctx.reverse_unwound = true;
+        host_instance.?.activateIndex(0);
+        try park();
+        try testing.expect(ctx.editor_unwound);
+        requestQuit();
+        try testing.expect(takeQuitRequest());
+        try testing.expect(!takeQuitRequest());
+        cancelQuit();
+        try testing.expect(!host_instance.?.closing);
+        try testing.expect(!takeQuitRequest());
+        ctx.canceled = true;
+        try park();
+    }
+};
+
+test "first runner can unwind while another cancels shutdown and stays live" {
+    if (!available) return error.SkipZigTest;
+    var ctx: ShutdownTest = .{};
+    try run(testing.allocator, testing.io, .{
+        .ctx = @ptrCast(&ctx),
+        .editor = ShutdownTest.editor,
+        .reverse = ShutdownTest.reverse,
+    }, .editor);
+    try testing.expect(ctx.editor_unwound);
+    try testing.expect(ctx.reverse_unwound);
+    try testing.expect(ctx.canceled);
+}
+
+test "a failed resumed mode unwinds without abandoning another mode" {
+    if (!available) return error.SkipZigTest;
+    const Failing = struct {
+        unwound: bool = false,
+        survivor_ran: bool = false,
+
+        fn editor(ctx_ptr: *anyopaque, _: *const Mode) anyerror!void {
+            const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            defer ctx.unwound = true;
+            try testing.expect(spawn(.reverse, null));
+            try park();
+        }
+
+        fn reverse(ctx_ptr: *anyopaque, _: *const Mode) anyerror!void {
+            const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            host_instance.?.modes.items[0].resume_failure = error.TestSwitchFailure;
+            host_instance.?.activateIndex(0);
+            try park();
+            try testing.expect(ctx.unwound);
+            ctx.survivor_ran = true;
+        }
+    };
+    var ctx: Failing = .{};
+    try testing.expectError(error.TestSwitchFailure, run(testing.allocator, testing.io, .{
+        .ctx = @ptrCast(&ctx),
+        .editor = Failing.editor,
+        .reverse = Failing.reverse,
+    }, .editor));
+    try testing.expect(ctx.unwound);
+    try testing.expect(ctx.survivor_ran);
+}
+
+test "host restores the caller working directory after a mode changes it" {
+    if (!available) return error.SkipZigTest;
+    const ChangeDirectory = struct {
+        fn run(_: *anyopaque, _: *const Mode) anyerror!void {
+            setCwd("/");
+        }
+    };
+    const before = try std.process.currentPathAlloc(testing.io, testing.allocator);
+    defer testing.allocator.free(before);
+    var ctx: u8 = 0;
+    try run(testing.allocator, testing.io, .{
+        .ctx = @ptrCast(&ctx),
+        .editor = ChangeDirectory.run,
+        .reverse = ChangeDirectory.run,
+    }, .editor);
+    const after = try std.process.currentPathAlloc(testing.io, testing.allocator);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
 }

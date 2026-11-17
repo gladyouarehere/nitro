@@ -131,10 +131,13 @@ names for opening those two surfaces.
 
 `editor-mode` and `reverse-mode` open another live program tab (editor or
 reverse-engineering surface) in the current folder, without closing the current
-one. The narrow tab column at the top right shows every live tab and accepts
-clicks; its `+ editor` / `+ reverse` rows spawn the same tabs. Tabs keep their
-own working folder after the first switch. This is Linux-only; other platforms
-keep the single-mode launch.
+one. **Programs** selects the most recently used Editor or Reverse instance
+(`Shift+Alt+E` / `Shift+Alt+R`); selecting the program already in front opens
+another instance. **Running** selects a specific live instance. Tabs keep
+their own working folder after the first switch. Closing a program leaves
+the others alive. Closing the native window asks every program to close,
+including unsaved-editor prompts; Escape cancels that shutdown. This is
+Linux-only; other platforms keep the single-mode launch.
 
 ## Keys
 

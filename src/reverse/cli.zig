@@ -248,11 +248,12 @@ fn sendAndPrint(allocator: std.mem.Allocator, io: std.Io, line: []const u8) !voi
     defer allocator.free(path);
     const response = control.request(allocator, io, path, line) catch |err| {
         std.debug.print("nitro re: no running reverse-engineering window ({s})\n", .{@errorName(err)});
-        return;
+        return err;
     };
     defer allocator.free(response);
     try writeStdout(io, response);
     try writeStdout(io, "\n");
+    try requireSuccess(allocator, response);
 }
 
 const WaitKind = enum { decompilation, assembly };
@@ -271,29 +272,42 @@ fn sendAndWait(
     defer allocator.free(path);
     var response = control.request(allocator, io, path, first orelse poll_line) catch |err| {
         std.debug.print("nitro re: no running reverse-engineering window ({s})\n", .{@errorName(err)});
-        return;
+        return err;
     };
     defer allocator.free(response);
+    var initial = try parseReplyState(allocator, response);
+    defer initial.deinit();
+    var ready = false;
     for (0..2400) |_| {
-        if (try replyReady(allocator, response, kind)) break;
+        if (try replyReady(allocator, response, kind)) {
+            ready = true;
+            break;
+        }
         std.Io.sleep(io, .fromNanoseconds(50 * std.time.ns_per_ms), .awake) catch {};
         const next = control.request(allocator, io, path, poll_line) catch |err| {
             std.debug.print("nitro re: window stopped responding ({s})\n", .{@errorName(err)});
-            return;
+            return err;
         };
         allocator.free(response);
         response = next;
     }
+    if (!ready) return error.AnalysisTimedOut;
+    var completed = try parseReplyState(allocator, response);
+    defer completed.deinit();
+    if (initial.value.ok and completed.value.ok and initial.value.address != null and
+        (initial.value.address != completed.value.address or !sameLibrary(initial.value.library, completed.value.library)))
+        return error.SelectionChanged;
     try writeStdout(io, response);
     try writeStdout(io, "\n");
+    try requireSuccess(allocator, response);
 }
 
 fn replyReady(allocator: std.mem.Allocator, reply: []const u8, kind: WaitKind) !bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, reply, .{ .allocate = .alloc_always }) catch return true;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, reply, .{ .allocate = .alloc_always }) catch return error.InvalidReply;
     defer parsed.deinit();
     const root = switch (parsed.value) {
         .object => |object| object,
-        else => return true,
+        else => return error.InvalidReply,
     };
     if (root.get("ok")) |value| switch (value) {
         .bool => |ok| if (!ok) return true,
@@ -304,15 +318,39 @@ fn replyReady(allocator: std.mem.Allocator, reply: []const u8, kind: WaitKind) !
         else => return true,
     };
     return switch (kind) {
-        .decompilation => if (root.get("decompiling")) |value| switch (value) {
-            .bool => |decompiling| !decompiling,
-            else => true,
-        } else true,
+        .decompilation => if (root.get("code")) |value| switch (value) {
+            .string => true,
+            else => return error.InvalidReply,
+        } else false,
         .assembly => if (root.get("lines")) |value| switch (value) {
             .array => |lines| lines.items.len > 0,
             else => false,
         } else false,
     };
+}
+
+const ReplyState = struct {
+    ok: bool,
+    address: ?u64 = null,
+    library: ?[]const u8 = null,
+};
+
+fn parseReplyState(allocator: std.mem.Allocator, reply: []const u8) !std.json.Parsed(ReplyState) {
+    return std.json.parseFromSlice(ReplyState, allocator, reply, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+    }) catch return error.InvalidReply;
+}
+
+fn requireSuccess(allocator: std.mem.Allocator, reply: []const u8) !void {
+    var parsed = try parseReplyState(allocator, reply);
+    defer parsed.deinit();
+    if (!parsed.value.ok) return error.CommandFailed;
+}
+
+fn sameLibrary(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a) |name| return if (b) |other| std.mem.eql(u8, name, other) else false;
+    return b == null;
 }
 
 fn printProjects(allocator: std.mem.Allocator, io: std.Io) !void {
@@ -463,4 +501,16 @@ test "CLI parser rejects missing, extra and malformed arguments" {
 
 fn testingExpectString(expected: []const u8, actual: []const u8) !void {
     try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "cached decompile acknowledgement is not the final C payload" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(!(try replyReady(allocator, "{\"ok\":true,\"address\":4096,\"decompiling\":false}", .decompilation)));
+    try std.testing.expect(!(try replyReady(allocator, "{\"ok\":true,\"decompiling\":true}", .decompilation)));
+    try std.testing.expect(try replyReady(allocator, "{\"ok\":true,\"address\":4096,\"code\":\"int f() {}\"}", .decompilation));
+    try std.testing.expect(try replyReady(allocator, "{\"ok\":false,\"error\":\"missing r2\"}", .decompilation));
+    try std.testing.expectError(error.CommandFailed, requireSuccess(allocator, "{\"ok\":false,\"error\":\"symbol not found\"}"));
+    try std.testing.expectError(error.InvalidReply, requireSuccess(allocator, "{broken"));
+    try std.testing.expect(!sameLibrary(null, "libdemo.so"));
+    try std.testing.expect(!sameLibrary("liba.so", "libb.so"));
 }

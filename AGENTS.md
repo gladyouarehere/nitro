@@ -907,9 +907,9 @@ Rules for a new program:
 Mode tabs (2026-11-16): `src/framework/modes.zig` runs several whole programs in
 one window. Each mode is a fiber (`src/framework/fiber.zig`, POSIX ucontext;
 Linux-only) parked at the end of every frame, so inactive modes keep their full
-state. The first mode owns the window, renderer, and GPU sync objects; later
-modes borrow them and publish their font curve table, which the host re-uploads
-on switch. A mode calls `modes.park()` at the top of its frame loop (a no-op when
+state. The first mode transfers the window, renderer, and GPU sync objects to
+the host; all modes borrow them and publish their font curve table, which the
+host re-uploads on switch. A mode calls `try modes.park()` at the top of its frame loop (a no-op when
 not hosted). A **Programs** menu at the window's top right lists every live
 program and its shortcut: `Shift+Alt+E` returns to the most recently used
 editor tab and `Shift+Alt+R` to the reverse-engineering one, spawning the
@@ -921,6 +921,12 @@ program was and then diverges independently.
 from spawned tabs, and inherits only a `--frames` budget so deterministic smokes
 terminate. Extra RE tabs leave the single control socket to the first window.
 Windows keeps the single-mode launch.
+Closing one mode leaves the others alive. Native window close calls
+`modes.requestQuit()`; each runner consumes `modes.takeQuitRequest()` through
+its ordinary close handling and calls `modes.cancelQuit()` if shutdown is
+canceled. Every runner unwinds before the host destroys the shared surface.
+Background workers must use absolute paths: the process cwd changes on mode
+switches, even while an inactive mode's workers are running.
 
 ## Repo layout
 

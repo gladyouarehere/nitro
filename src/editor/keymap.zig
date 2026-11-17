@@ -429,9 +429,6 @@ pub fn scriptKey(token: []const u8) ?harness.InputEvent {
     return mapKey(chord.key, chord.modifiers, false, 0);
 }
 
-/// Pure text-copy helper used by pump's SDL_EVENT_TEXT_INPUT path: appends
-/// the UTF-8 bytes of `text` to `text_buf` and returns an insert event
-/// borrowing those exact bytes (no allocation beyond the copy).
 pub const BindingContext = struct {
     vim_mode: []const u8,
     language: []const u8,

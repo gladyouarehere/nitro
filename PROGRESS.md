@@ -1,6 +1,16 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Two-day audit: runtime, RE and language-support fixes (2026-11-17).** All
+  36 commits since 2026-11-15 were reviewed. The host now owns the shared
+  window/renderer until every program has closed. Native window close goes
+  through each program's own close handling, including unsaved-editor
+  prompts, instead of discarding parked tabs. RE overlays are now separated
+  per library (metadata v2; v1 still loads). Save failures and first-open
+  install permission are no longer silent, and queued text events stay valid
+  after their buffer grows. `zig build test --summary all`: 25/25 steps,
+  860/862 tests passed (2 skips). Windows cross-build and real Vulkan smoke
+  tests pass.
 - **Menu bar lists all programs and running instances (2026-11-17).** The
   window's top right has two bordered, chevroned menus. **Programs** always
   lists Editor and Reverse with their shortcuts (`Shift+Alt+E` /
@@ -2090,6 +2100,65 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-17 — Audit of the reusable runtime, RE program and lazy language support
+- Phase: 7 — Goal: Programs on the same stack (audit/polish; no new roadmap item)
+- Did: Reviewed all 36 commits since 2026-11-15 and fixed confirmed bugs:
+  - Mode host: closing the first tab destroyed parked programs without
+    running their close prompts or cleanup. The host now owns the shared
+    surface until every runner unwinds. New `requestQuit` /
+    `takeQuitRequest` / `cancelQuit` calls route native close through each
+    program's normal close handling. `park()` now returns an error so font
+    and cwd switch failures reach the program instead of leaving it on the
+    wrong font table. The original cwd is restored on exit, menu-row and
+    pointer-capture ownership bugs are fixed, and the empty-host underflow
+    is fixed.
+  - Background workers: editor file scan/search used root `.`, which moved
+    when another tab changed the process cwd. They now use the absolute
+    startup directory.
+  - Window/input: a burst of text input could reallocate `text_buf` and
+    leave earlier queued text events pointing at freed memory. They are now
+    rebased after growth.
+  - Graphics: `setOutlines` ignored device loss while waiting for idle and
+    destroyed the old table before allocating its replacement. The demo now
+    survives injected device loss. The split drag ignored the gap and jumped
+    by half its width.
+  - RE: overlays are separated per library (metadata v2; v1 loads as
+    main-binary-only). Save queue and disk failures are reported instead of
+    swallowed. Also fixed: unchecked address arithmetic, two-allocation
+    leaks, control-socket lifetime/peer checks, and the cached CLI
+    `decompile` returning no C. The UI fixes cover UTF-8
+    selection/copy, focus-routed paging, type validation (`int float` is now
+    rejected), and short-window picker rows drawing under the footer.
+  - Language support: startup and LSP restart could download Python/Go
+    tools without the first-open consent. Automatic system and checker
+    failure results were silent. Sequential npm installs pruned earlier
+    servers. Accepted retries stayed failed, installed grammars stayed
+    hidden until restart, and checker/package-manager children blocked
+    shutdown.
+  - Tests: the Python retry test ran the host's real `uv` (executable
+    lookup follows the Io backend environment). It now uses an isolated Io.
+    The RE cancellation test read empty procfs `comm` and now checks
+    `/proc/PID/exe`.
+- Changed/deleted: `src/framework/{modes,app,demo}.zig`, `src/platform/sdl.zig`,
+  `src/editor/{input,keymap,run,language_support,python_tools,grammar_tools}.zig`,
+  `src/editor/language_support_install.sh`, `src/gpu/vulkan.zig`, `src/ui/split.zig`,
+  `src/reverse/{analysis,model,projects,control,cli,ui}.zig`, `AGENTS.md`,
+  `EXTENDING.md`, `REVERSE_ENGINEERING.md`, `PROGRESS.md`.
+- Verified: `zig build test -Dsystem-install=false --summary all`: 25/25
+  steps, 860/862 tests passed (2 skipped). `zig build -Doptimize=fast
+  -Dsystem-install=false` passed. The `-Dtarget=x86_64-windows-gnu
+  -Doptimize=fast` cross-build compiled with no errors. Real Vulkan windows,
+  pid-routed to workspace 10, all passed: `demo` with
+  `NITRO_FAULT_DEVICE_LOST=5` (recovery #1, real pixels); an editor tab
+  spawning RE; an RE project capture; and native close of an RE tab with an
+  unsaved parked editor (process stays alive, source unchanged, no tab
+  failure). `nitro re decompile main` after visiting another function
+  returned the cached C in 66 ms. No nitro windows were left open.
+- Notes/deviations: Older Nitro builds reject v2 RE metadata. Not verified:
+  real network installs, a Windows runtime, or pixel-level confirmation of
+  the close prompt. Per-thread cwd is not possible, so any new background
+  worker must use absolute paths (documented in AGENTS.md).
 
 ## 2026-11-16 — Live mode tabs: editor and RE in one window
 - Phase: 7 — Goal: Programs on the same stack (RE surface)

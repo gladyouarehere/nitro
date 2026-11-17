@@ -341,8 +341,11 @@ saving/reloading the binary.
     project list.
 - Contents: version, display name, absolute binary path (registry only), and the overlay
   lists: symbol renames (`raw` → display), address-keyed globals, function-scoped
-  local/parameter names, and type spellings. Entries are sorted before encoding so a
-  committed file produces stable diffs.
+  local/parameter names, and type spellings. Symbol, global and local overlays
+  include the library basename (absent for the main binary), so equal addresses
+  in different images cannot rename each other. Version 2 files load legacy
+  version 1 overlays as main-binary-only; older Nitro versions cannot read
+  version 2. Entries are sorted before encoding for stable diffs.
 - Symbol, string and decompiler data are always re-derived on open; a changed executable
   cannot be shown through a stale parse. The overlays are applied when that analysis lands.
 - Writes happen on the analysis worker (atomic temp + fsync + rename), never on the frame
@@ -350,6 +353,9 @@ saving/reloading the binary.
   an immediate close is not lost. A new project's registry entry is written at open; the local file is written only
   when at least one overlay exists, so merely opening a system binary does not create files
   next to it. A read-only binary directory falls back to the registry alone.
+  Queue and allocation failures report that changes remain in memory instead
+  of claiming they were saved; asynchronous disk failures also show a status
+  error and log the failing path.
 - No instruction edits, comments, undo history, jump history or raw Ghidra text are
   persisted. Type changes are display overlays, not r2ghidra type-database edits.
 

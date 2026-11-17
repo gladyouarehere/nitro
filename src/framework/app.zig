@@ -6,9 +6,9 @@
 //! lines of editor policy), but it consumes the same window, renderer,
 //! batcher, font and pacing modules, so all three programs share one stack.
 //!
-//! A mode tab (`modes.zig`) borrows the first mode's window and renderer:
-//! `initHosted` builds the per-program font/batcher and leaves the surface
-//! owned by that first mode.
+//! A mode tab (`modes.zig`) borrows the host's window and renderer:
+//! `initHosted` builds the per-program font/batcher and leaves the shared
+//! surface alive until every program has closed.
 
 const std = @import("std");
 const gpu = @import("../gpu/root.zig");
@@ -48,8 +48,7 @@ pub const App = struct {
     batcher: ui.batcher.Batcher,
     /// Heap-owned so the batcher's allocator pointer survives `App` moves.
     arena: *std.heap.ArenaAllocator,
-    /// Set for a hosted mode: this program uses the first mode's surface and
-    /// must not destroy it.
+    /// Hosted programs borrow the host's surface and must not destroy it.
     borrowed_window: ?*platform.Window = null,
     borrowed_renderer: ?*gpu.Renderer = null,
     events: std.ArrayList(platform.Event) = .empty,
@@ -80,8 +79,8 @@ pub const App = struct {
         };
     }
 
-    /// A second program in an existing window. The window/renderer belong to
-    /// the mode that opened them; this App owns only its font and batch.
+    /// A program in an existing host-owned window. This App owns only its
+    /// font and batch.
     pub fn initHosted(
         allocator: std.mem.Allocator,
         options: Options,

@@ -145,6 +145,7 @@ pub const Worker = struct {
     results: spsc.Spsc(Event, 8) = .{},
     stop: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
+    save_failed: std.atomic.Value(bool) = .init(false),
 
     pub fn create(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !*Worker {
         const self = try allocator.create(Worker);
@@ -162,7 +163,7 @@ pub const Worker = struct {
         // shutdown, so drain them synchronously instead of dropping them.
         while (self.requests.pop()) |request| switch (request) {
             .save => |job| {
-                projects.writeBytes(self.allocator, self.io, job.path, job.bytes) catch {};
+                self.writeSave(job.path, job.bytes);
                 self.allocator.free(job.path);
                 self.allocator.free(job.bytes);
             },
@@ -174,6 +175,17 @@ pub const Worker = struct {
 
     pub fn poll(self: *Worker) ?Event {
         return self.results.pop();
+    }
+
+    pub fn takeSaveError(self: *Worker) bool {
+        return self.save_failed.swap(false, .acq_rel);
+    }
+
+    fn writeSave(self: *Worker, path: []const u8, bytes: []const u8) void {
+        projects.writeBytes(self.allocator, self.io, path, bytes) catch |err| {
+            self.save_failed.store(true, .release);
+            std.log.warn("RE project save failed for {s}: {s}", .{ path, @errorName(err) });
+        };
     }
 
     pub fn analyze(self: *Worker, generation: u64, path: []const u8) !void {
@@ -194,15 +206,17 @@ pub const Worker = struct {
         size: u64,
         library_index: ?usize,
     ) !void {
+        const owned_path = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned_path);
         const request: Request = .{ .disassemble = .{
             .token = token,
-            .path = try self.allocator.dupe(u8, path),
+            .path = owned_path,
             .label = try self.allocator.dupe(u8, label),
             .address = address,
             .size = size,
             .library_index = library_index,
         } };
-        errdefer freeRequest(self.allocator, request);
+        errdefer self.allocator.free(request.disassemble.label);
         try self.requests.push(request);
     }
 
@@ -215,15 +229,17 @@ pub const Worker = struct {
         size: u64,
         library_index: ?usize,
     ) !void {
+        const owned_path = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned_path);
         const request: Request = .{ .decompile = .{
             .token = token,
-            .path = try self.allocator.dupe(u8, path),
+            .path = owned_path,
             .label = try self.allocator.dupe(u8, label),
             .address = address,
             .size = size,
             .library_index = library_index,
         } };
-        errdefer freeRequest(self.allocator, request);
+        errdefer self.allocator.free(request.decompile.label);
         try self.requests.push(request);
     }
 
@@ -238,11 +254,13 @@ pub const Worker = struct {
     }
 
     pub fn save(self: *Worker, path: []const u8, bytes: []const u8) !void {
+        const owned_path = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned_path);
         const request: Request = .{ .save = .{
-            .path = try self.allocator.dupe(u8, path),
+            .path = owned_path,
             .bytes = try self.allocator.dupe(u8, bytes),
         } };
-        errdefer freeRequest(self.allocator, request);
+        errdefer self.allocator.free(request.save.bytes);
         try self.requests.push(request);
     }
 
@@ -353,7 +371,7 @@ pub const Worker = struct {
                     self.publish(.{ .xrefs = result });
                 },
                 .save => |job| {
-                    projects.writeBytes(self.allocator, self.io, job.path, job.bytes) catch {};
+                    self.writeSave(job.path, job.bytes);
                     self.allocator.free(job.path);
                     self.allocator.free(job.bytes);
                 },
@@ -582,7 +600,7 @@ fn disassemblePath(
 ) ![]model.AsmLine {
     const extent = model.instructionExtent(size);
     const start_address = address -| disassembly_context_bytes;
-    const stop_address = address + extent + disassembly_context_bytes;
+    const stop_address = std.math.add(u64, address, extent + disassembly_context_bytes) catch return error.AddressOutOfRange;
     const start_arg = try std.fmt.allocPrint(allocator, "--start-address=0x{x}", .{start_address});
     defer allocator.free(start_arg);
     const stop_arg = try std.fmt.allocPrint(allocator, "--stop-address=0x{x}", .{stop_address});
@@ -602,6 +620,10 @@ fn disassemblePath(
         return error.NoInstructions;
     }
     return lines;
+}
+
+test "disassembly rejects overflowing addresses before launching tools" {
+    try std.testing.expectError(error.AddressOutOfRange, disassemblePath(std.testing.allocator, undefined, "unused", std.math.maxInt(u64), 1));
 }
 
 /// A user-local r2ghidra unpacked under `$XDG_DATA_HOME/nitro/r2ghidra` (or
@@ -1205,6 +1227,17 @@ test "worker reports missing files and persists metadata requests" {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64));
     defer allocator.free(bytes);
     try testing.expectEqualStrings("{\"version\":1}", bytes);
+    try worker.save(dir_buffer[0..len], "cannot replace a directory");
+    var failed = false;
+    for (0..5000) |_| {
+        if (worker.takeSaveError()) {
+            failed = true;
+            break;
+        }
+        try std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake);
+    }
+    try testing.expect(failed);
+    try testing.expect(!worker.takeSaveError());
 }
 
 test "real system /usr/bin/ls is analysed without symbols" {

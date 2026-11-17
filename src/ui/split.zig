@@ -127,7 +127,7 @@ pub const Split = struct {
         const total = self.region(bounds);
         const start = if (self.axis == .columns) bounds.x else bounds.y;
         const line = (if (self.axis == .columns) px else py) - offset;
-        const first_extent = std.math.clamp(line - start, 0, total);
+        const first_extent = std.math.clamp(line - start - self.limits.gap * 0.5, 0, total);
         const sized_extent = if (self.sized == .first) first_extent else total - first_extent;
         const hard = self.hardBounds(bounds);
         self.manual = std.math.clamp(sized_extent, hard.smallest, hard.largest);
@@ -182,6 +182,8 @@ test "dragging sets a manual size inside the hard bounds" {
     try testing.expect(split.hit(bounds, 800 - 312 - 10 + 4, 300));
     try testing.expect(!split.hit(bounds, 0, 300));
     try testing.expect(split.beginDrag(bounds, 800 - 312 - 10, 300));
+    split.dragTo(bounds, 800 - 312 - 10, 300);
+    try testing.expectEqual(@as(f32, 312), split.manual.?);
     split.dragTo(bounds, 800 - 240 - 10, 300);
     try testing.expectEqual(@as(f32, 240), split.manual.?);
     // Dragging past a pane's minimum clamps instead of inverting it.

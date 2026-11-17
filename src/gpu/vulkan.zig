@@ -1175,16 +1175,15 @@ pub const Renderer = struct {
         if (dev.device == null) return error.OutlinesMissing;
         const bytes = std.mem.sliceAsBytes(curves);
         if (bytes.len == 0) return error.EmptyOutlines;
-        _ = vk.vkDeviceWaitIdle(dev.device);
+        check(vk.vkDeviceWaitIdle(dev.device)) catch |err| return self.mapDeviceLost(err);
         if (dev.outlines) |existing| {
             if (existing.size >= bytes.len) {
                 @memcpy(existing.mapped.?[@intCast(existing.offset)..][0..bytes.len], bytes);
                 return;
             }
-            vk.vkDestroyBuffer(dev.device, existing.buffer, null);
-            dev.outlines = null;
         }
         const buffer = try dev.allocator.allocBuffer(bytes.len, storage_usage, u(c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+        if (dev.outlines) |existing| vk.vkDestroyBuffer(dev.device, existing.buffer, null);
         dev.outlines = buffer;
         @memcpy(buffer.mapped.?[@intCast(buffer.offset)..][0..bytes.len], bytes);
     }

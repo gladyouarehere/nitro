@@ -423,9 +423,9 @@ pub const Project = struct {
     decompilation_cache: std.ArrayList(CachedDecompilation) = .empty,
     renames: std.StringHashMap([]u8),
     /// Decompiler-only names for data symbols/globals the function index does
-    /// not carry, keyed by address.
-    address_renames: std.AutoHashMap(u64, []u8),
-    /// Local/parameter renames keyed by "<function address>\x00<name>".
+    /// not carry, keyed by portable image name + address.
+    address_renames: std.StringHashMap([]u8),
+    /// Local/parameter renames keyed by image + function address + original name.
     variable_renames: std.StringHashMap([]u8),
     /// Decompiler type spellings keyed by the name originally emitted by
     /// r2ghidra. Applied to raw code segments only, never to identifiers.
@@ -440,7 +440,7 @@ pub const Project = struct {
             .binary_path = path,
             .display_name = name,
             .renames = std.StringHashMap([]u8).init(allocator),
-            .address_renames = std.AutoHashMap(u64, []u8).init(allocator),
+            .address_renames = std.StringHashMap([]u8).init(allocator),
             .variable_renames = std.StringHashMap([]u8).init(allocator),
             .type_renames = std.StringHashMap([]u8).init(allocator),
         };
@@ -469,7 +469,10 @@ pub const Project = struct {
         }
         self.renames.deinit();
         var address_it = self.address_renames.iterator();
-        while (address_it.next()) |entry| allocator.free(entry.value_ptr.*);
+        while (address_it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            allocator.free(entry.value_ptr.*);
+        }
         self.address_renames.deinit();
         var variable_it = self.variable_renames.iterator();
         while (variable_it.next()) |entry| {
@@ -505,11 +508,11 @@ pub const Project = struct {
     }
 
     pub fn setAssembly(self: *Project, label: []const u8, address: u64, lines: []AsmLine) !void {
-        const allocator = self.allocator;
+        const replacement = try self.allocator.dupe(u8, label);
         self.clearAssembly();
         self.assembly = lines;
         self.assembly_address = address;
-        self.assembly_label = try allocator.dupe(u8, label);
+        self.assembly_label = replacement;
     }
 
     pub fn relabelAssembly(self: *Project, label: []const u8) !void {
@@ -522,15 +525,7 @@ pub const Project = struct {
     /// restore uses this before analysis so the parser result is painted with
     /// the saved names the moment it arrives.
     pub fn putRename(self: *Project, raw: []const u8, new_name: []const u8) !void {
-        const key = try self.allocator.dupe(u8, raw);
-        errdefer self.allocator.free(key);
-        const value = try self.allocator.dupe(u8, new_name);
-        errdefer self.allocator.free(value);
-        if (self.renames.fetchRemove(raw)) |old| {
-            self.allocator.free(old.key);
-            self.allocator.free(old.value);
-        }
-        try self.renames.put(key, value);
+        try self.putOverlay(&self.renames, raw, new_name);
     }
 
     pub fn clearAssembly(self: *Project) void {
@@ -639,34 +634,56 @@ pub const Project = struct {
         return true;
     }
 
-    pub fn putAddressRename(self: *Project, address: u64, new_name: []const u8) !void {
-        const value = try self.allocator.dupe(u8, new_name);
-        errdefer self.allocator.free(value);
-        if (self.address_renames.fetchRemove(address)) |old| self.allocator.free(old.value);
-        try self.address_renames.put(address, value);
+    pub fn libraryIdentity(self: *const Project, library: ?usize) ?[]const u8 {
+        const index = library orelse return null;
+        return std.fs.path.basename(self.libraries[index].path);
     }
 
-    fn variableKey(buf: []u8, address: u64, name: []const u8) ?[]const u8 {
-        return std.fmt.bufPrint(buf, "{x}\x00{s}", .{ address, name }) catch null;
+    fn overlayKey(buf: []u8, address: u64, library: ?[]const u8, name: ?[]const u8) ?[]const u8 {
+        return if (name) |variable|
+            std.fmt.bufPrint(buf, "{s}\x00{x}\x00{s}", .{ library orelse "", address, variable }) catch null
+        else
+            std.fmt.bufPrint(buf, "{s}\x00{x}", .{ library orelse "", address }) catch null;
     }
 
-    pub fn putVariableRename(self: *Project, address: u64, name: []const u8, new_name: []const u8) !void {
-        var key_buffer: [600]u8 = undefined;
-        const key_text = variableKey(&key_buffer, address, name) orelse return error.NameTooLong;
-        const key = try self.allocator.dupe(u8, key_text);
+    pub fn putAddressRename(self: *Project, address: u64, new_name: []const u8, library: ?usize) !void {
+        try self.restoreAddressRename(address, new_name, self.libraryIdentity(library));
+    }
+
+    pub fn restoreAddressRename(self: *Project, address: u64, new_name: []const u8, library: ?[]const u8) !void {
+        var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
+        const key = overlayKey(&buffer, address, library, null) orelse return error.NameTooLong;
+        try self.putOverlay(&self.address_renames, key, new_name);
+    }
+
+    pub fn putVariableRename(self: *Project, address: u64, name: []const u8, new_name: []const u8, library: ?usize) !void {
+        try self.restoreVariableRename(address, name, new_name, self.libraryIdentity(library));
+    }
+
+    pub fn restoreVariableRename(self: *Project, address: u64, name: []const u8, new_name: []const u8, library: ?[]const u8) !void {
+        if (name.len == 0 or name.len > 512) return error.InvalidRename;
+        var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
+        const key = overlayKey(&buffer, address, library, name) orelse return error.NameTooLong;
+        try self.putOverlay(&self.variable_renames, key, new_name);
+    }
+
+    fn putOverlay(self: *Project, map: *std.StringHashMap([]u8), name: []const u8, new_name: []const u8) !void {
+        if (new_name.len == 0 or new_name.len > 512) return error.InvalidRename;
+        const key = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(key);
         const value = try self.allocator.dupe(u8, new_name);
         errdefer self.allocator.free(value);
-        if (self.variable_renames.fetchRemove(key_text)) |old| {
-            self.allocator.free(old.key);
-            self.allocator.free(old.value);
+        const entry = try map.getOrPut(key);
+        if (entry.found_existing) {
+            self.allocator.free(key);
+            self.allocator.free(entry.value_ptr.*);
         }
-        try self.variable_renames.put(key, value);
+        entry.value_ptr.* = value;
     }
 
-    pub fn variableName(self: *const Project, address: u64, name: []const u8) ?[]const u8 {
-        var key_buffer: [600]u8 = undefined;
-        const key = variableKey(&key_buffer, address, name) orelse return null;
+    pub fn variableName(self: *const Project, address: u64, name: []const u8, library: ?usize) ?[]const u8 {
+        var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
+        const key = overlayKey(&buffer, address, self.libraryIdentity(library), name) orelse return null;
         return self.variable_renames.get(key);
     }
 
@@ -677,14 +694,8 @@ pub const Project = struct {
         const trimmed = std.mem.trim(u8, name, " \t\r\n");
         if (trimmed.len == 0 or trimmed.len > 512 or new_name.len == 0 or new_name.len > 512)
             return error.InvalidTypeName;
-        if (self.type_renames.fetchRemove(trimmed)) |old| {
-            self.allocator.free(old.key);
-            self.allocator.free(old.value);
-            const key = try self.allocator.dupe(u8, trimmed);
-            errdefer self.allocator.free(key);
-            const value = try self.allocator.dupe(u8, new_name);
-            errdefer self.allocator.free(value);
-            try self.type_renames.put(key, value);
+        if (self.type_renames.contains(trimmed)) {
+            try self.restoreTypeRename(trimmed, new_name);
             return;
         }
         var found: ?*[]u8 = null;
@@ -701,11 +712,13 @@ pub const Project = struct {
             value.* = replacement;
             return;
         }
-        const key = try self.allocator.dupe(u8, trimmed);
-        errdefer self.allocator.free(key);
-        const value = try self.allocator.dupe(u8, new_name);
-        errdefer self.allocator.free(value);
-        try self.type_renames.put(key, value);
+        try self.restoreTypeRename(trimmed, new_name);
+    }
+
+    /// Durable keys are originals, not displayed replacements.
+    pub fn restoreTypeRename(self: *Project, name: []const u8, new_name: []const u8) !void {
+        if (name.len == 0 or name.len > 512) return error.InvalidTypeName;
+        try self.putOverlay(&self.type_renames, name, new_name);
     }
 
     pub fn typeName(self: *const Project, name: []const u8) ?[]const u8 {
@@ -766,34 +779,31 @@ pub const Project = struct {
         try out.appendSlice(allocator, code[run_start..]);
     }
 
-    pub fn displayForAddress(self: *const Project, address: u64) ?[]const u8 {
-        if (self.address_renames.get(address)) |renamed| return renamed;
-        for (self.app_symbols) |*symbol| {
-            if (symbol.address == address) return symbol.display_name;
-        }
-        for (self.libraries) |*library| for (library.symbols) |*symbol| {
-            if (symbol.address == address) return symbol.display_name;
-        };
+    pub fn displayForAddress(self: *const Project, address: u64, library: ?usize) ?[]const u8 {
+        var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
+        const key = overlayKey(&buffer, address, self.libraryIdentity(library), null) orelse return null;
+        if (self.address_renames.get(key)) |renamed| return renamed;
+        if (self.targetByLocation(address, library)) |target| return target.display_name;
         return null;
     }
 
     /// What the decompiler should show for one annotated identifier.
-    pub fn decompTokenName(self: *const Project, function_address: u64, annotation: DecompAnnotation) []const u8 {
+    pub fn decompTokenName(self: *const Project, function_address: u64, annotation: DecompAnnotation, library: ?usize) []const u8 {
         switch (annotation.kind) {
             .function, .global => {
                 if (annotation.address) |address| {
-                    if (self.displayForAddress(address)) |name| return name;
+                    if (self.displayForAddress(address, library)) |name| return name;
                 }
                 return stripSymbolPrefix(annotation.name);
             },
-            .local, .parameter => return self.variableName(function_address, annotation.name) orelse annotation.name,
+            .local, .parameter => return self.variableName(function_address, annotation.name, library) orelse annotation.name,
             .constant, .other => return annotation.name,
         }
     }
 
     /// Whole decompiled function with every persisted rename applied; used by
     /// the agent protocol so an outside LLM reads the same names as the window.
-    pub fn renderDecompilation(self: *const Project, allocator: std.mem.Allocator) ![]u8 {
+    pub fn renderDecompilation(self: *const Project, allocator: std.mem.Allocator, library: ?usize) ![]u8 {
         const decompilation = self.decompilation orelse return allocator.dupe(u8, "");
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -802,7 +812,7 @@ pub const Project = struct {
             if (annotation.name.len == 0) continue;
             if (annotation.start < cursor or annotation.end > decompilation.code.len) continue;
             try self.appendRenamedCode(allocator, &out, decompilation.code[cursor..annotation.start]);
-            try out.appendSlice(allocator, self.decompTokenName(self.decompilation_address, annotation));
+            try out.appendSlice(allocator, self.decompTokenName(self.decompilation_address, annotation, library));
             cursor = annotation.end;
         }
         try self.appendRenamedCode(allocator, &out, decompilation.code[cursor..]);
@@ -957,7 +967,7 @@ fn findIn(
     for (symbols) |*symbol| {
         if (address_query) |address| {
             if (symbol.address == address) return targetOf(symbol, library_index);
-            if (symbol.size != 0 and address >= symbol.address and address < symbol.address + symbol.size)
+            if (symbol.size != 0 and address >= symbol.address and address - symbol.address < symbol.size)
                 return targetOf(symbol, library_index);
         }
         const hit = if (case_sensitive)
@@ -1139,7 +1149,7 @@ pub fn discoverStrippedFunctions(
         if (addresses.contains(address)) continue;
         var inside = false;
         for (list.items) |symbol| {
-            if (symbol.size != 0 and address > symbol.address and address < symbol.address + symbol.size) {
+            if (symbol.size != 0 and address > symbol.address and address - symbol.address < symbol.size) {
                 inside = true;
                 break;
             }
@@ -1372,7 +1382,7 @@ fn sectionAddress(sections: []const Section, file_offset: u64) ?u64 {
     for (sections) |section| {
         if (!section.alloc or section.size == 0) continue;
         if (file_offset >= section.offset and file_offset - section.offset < section.size)
-            return section.address + (file_offset - section.offset);
+            return std.math.add(u64, section.address, file_offset - section.offset) catch null;
     }
     return null;
 }
@@ -1962,9 +1972,9 @@ test "decompiler JSON maps source lines to addresses and applies overlay renames
     project.adopt(app, &.{});
     project.setDecompilation(4096, decompilation);
     decompilation = .{};
-    try project.putVariableRename(4096, "x", "count");
+    try project.putVariableRename(4096, "x", "count", null);
     try testing.expect(try project.rename("helper", "parse_packet"));
-    const rendered = try project.renderDecompilation(testing.allocator);
+    const rendered = try project.renderDecompilation(testing.allocator, null);
     defer testing.allocator.free(rendered);
     try testing.expect(std.mem.indexOf(u8, rendered, "int main()") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "int count;") != null);
@@ -2158,4 +2168,77 @@ test "address formatting and hex parsing cover wide and malformed values" {
     try testing.expectEqual(@as(?u64, null), parseHexAddress("0x"));
     try testing.expectEqual(@as(?u64, null), parseHexAddress("1234567890abcdef0"));
     try testing.expectEqual(@as(?u64, null), parseHexAddress("dead beef"));
+}
+
+test "assembly allocation failure leaves pane and result ownership intact" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    const original = try parseObjdumpInstructions(testing.allocator, " 1000: ret\n");
+    try project.setAssembly("old", 0x1000, original);
+    const incoming = try parseObjdumpInstructions(testing.allocator, " 2000: nop\n");
+    defer project.freeAssemblyLines(incoming);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    project.allocator = failing.allocator();
+    const result = project.setAssembly("new", 0x2000, incoming);
+    project.allocator = testing.allocator;
+    try testing.expectError(error.OutOfMemory, result);
+    try testing.expectEqualStrings("old", project.assembly_label);
+    try testing.expectEqual(@as(u64, 0x1000), project.assembly_address);
+    try testing.expectEqualStrings("ret", project.assembly[0].text);
+}
+
+test "persisted type originals restore exactly even when replacements overlap" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    try project.restoreTypeRename("undefined4", "int");
+    try project.restoreTypeRename("int", "long");
+    try testing.expectEqualStrings("int", project.typeName("undefined4").?);
+    try testing.expectEqualStrings("long", project.typeName("int").?);
+    try project.putTypeRename(project.type_renames.getKey("int").?, "short");
+    try testing.expectEqualStrings("short", project.typeName("int").?);
+}
+
+test "image scoped overlays survive portable metadata restoration" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    const app = try testing.allocator.alloc(Symbol, 1);
+    app[0] = try testSymbol(testing.allocator, "main_function", 0x1000, 0x20);
+    const symbols = try testing.allocator.alloc(Symbol, 1);
+    symbols[0] = try testSymbol(testing.allocator, "library_function", 0x1000, 0x20);
+    const libs = try testing.allocator.alloc(Library, 1);
+    libs[0] = .{
+        .name = try testing.allocator.dupe(u8, "libdemo"),
+        .path = try testing.allocator.dupe(u8, "/relocated/libdemo.so.1"),
+        .symbols = symbols,
+    };
+    try project.restoreAddressRename(0x2000, "main_global", null);
+    try project.restoreAddressRename(0x2000, "library_global", "libdemo.so.1");
+    try project.restoreVariableRename(0x1000, "x", "main_local", null);
+    try project.restoreVariableRename(0x1000, "x", "library_local", "libdemo.so.1");
+    project.adopt(app, libs);
+    try testing.expectEqualStrings("main_function", project.displayForAddress(0x1000, null).?);
+    try testing.expectEqualStrings("library_function", project.displayForAddress(0x1000, 0).?);
+    try testing.expectEqualStrings("main_global", project.displayForAddress(0x2000, null).?);
+    try testing.expectEqualStrings("library_global", project.displayForAddress(0x2000, 0).?);
+    try testing.expectEqualStrings("main_local", project.variableName(0x1000, "x", null).?);
+    try testing.expectEqualStrings("library_local", project.variableName(0x1000, "x", 0).?);
+    try project.putVariableRename(0x1000, "x", "edited_library", 0);
+    try project.putAddressRename(0x2000, "edited_global", 0);
+    try testing.expectEqualStrings("main_local", project.variableName(0x1000, "x", null).?);
+    try testing.expectEqualStrings("edited_library", project.variableName(0x1000, "x", 0).?);
+    try testing.expectEqualStrings("main_global", project.displayForAddress(0x2000, null).?);
+    try testing.expectEqualStrings("edited_global", project.displayForAddress(0x2000, 0).?);
+}
+
+test "malformed high addresses cannot overflow symbol or section lookups" {
+    var project = try Project.init(testing.allocator, "/tmp/demo");
+    defer project.deinit();
+    const app = try testing.allocator.alloc(Symbol, 1);
+    app[0] = try testSymbol(testing.allocator, "high", std.math.maxInt(u64) - 1, 0x20);
+    project.adopt(app, &.{});
+    try testing.expectEqualStrings("high", project.findSymbol("ffffffffffffffff").?.raw_name);
+    const sections = [_]Section{.{ .address = std.math.maxInt(u64), .offset = 0, .size = 10, .alloc = true }};
+    const strings = try parseStrings(testing.allocator, " 1 overflow\n", &sections);
+    defer testing.allocator.free(strings);
+    try testing.expectEqual(@as(usize, 0), strings.len);
 }

@@ -92,7 +92,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
         else
             false;
         if (capture_this_frame) try app.rendererPtr().armCapture();
-        try app.present(null);
+        app.present(null) catch |err| switch (err) {
+            error.DeviceLost => continue,
+            else => return err,
+        };
         if (capture_this_frame) {
             const pixels = try app.rendererPtr().captureFrame(allocator);
             defer allocator.free(pixels);
