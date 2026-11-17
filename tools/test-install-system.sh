@@ -58,9 +58,20 @@ bash "$installer" --if-default-prefix "$fixture/custom prefix" "$fixture/zig-out
 DESTDIR="$fixture/staging" bash "$installer" --if-default-prefix "$fixture/zig-out" "$fixture/zig-out" \
   "$fixture/missing" "$fixture/missing" "$fixture/skipped destdir"
 [[ ! -e "$fixture/skipped destdir" ]]
-bash "$installer" --if-default-prefix "$fixture/zig-out" "$fixture/./zig-out" \
+# Automatic installs also refresh the installation `nitro` on PATH starts.
+# Every automatic call puts a fixture `nitro` first on PATH, so the
+# developer's real installation is never replaced by these fake binaries.
+mkdir -p "$fixture/decoy bin"
+printf '#!/bin/sh\n' > "$fixture/decoy bin/nitro"
+chmod 755 "$fixture/decoy bin/nitro"
+PATH="$fixture/decoy bin:$PATH" bash "$installer" --if-default-prefix "$fixture/zig-out" "$fixture/./zig-out" \
   "$fixture/source files/nitro" "$fixture/source files/sidecar" "$fixture/automatic install"
 [[ -x "$fixture/automatic install/bin/nitro" ]]
+user_prefix="$fixture/user prefix"
+bash "$installer" "$(command -v sleep)" "$fixture/source files/sidecar" "$user_prefix"
+PATH="$user_prefix/bin:$PATH" bash "$installer" --if-default-prefix "$fixture/zig-out" "$fixture/zig-out" \
+  "$fixture/source files/nitro" "$fixture/source files/sidecar" "$fixture/automatic install"
+cmp -- "$fixture/source files/nitro" "$user_prefix/lib/nitro/nitro"
 
 if [[ $EUID -ne 0 ]]; then
   # Verify the privilege handoff without granting privileges. Cached installs
@@ -89,4 +100,4 @@ SH
 fi
 python3 "$(dirname -- "$installer")/test-launcher.py"
 python3 "$(dirname -- "$installer")/visual/test-routing.py"
-echo 'System installer checks passed (paths with spaces, modes, repeat builds, running upgrades, legacy launchers, detached launches, invalid inputs, custom prefixes, DESTDIR, privilege handoff).'
+echo 'System installer checks passed (paths with spaces, modes, repeat builds, running upgrades, legacy launchers, detached launches, invalid inputs, custom prefixes, DESTDIR, PATH-active installs, privilege handoff).'
