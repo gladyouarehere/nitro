@@ -1,0 +1,30 @@
+# nitroedit: git filter-repo --force --invert-paths --paths-from-file ~/nitro/REWRITE/paths/edit.exclude
+# Source commit: 0b1bfc4809e6e7940cf99a4461ef8df705975b17 (README "Source").
+# Everything at SOURCE EXCEPT these paths. They go to nitrostack, go to nitroreverse, or are
+# not carried (05-MANIFEST.md §4). No renames.
+# Expected result: `git ls-files` equals ~/nitro/REWRITE/paths/expected/edit.files (316 files).
+build_sdl3_sources.zig
+src/platform/
+src/gpu/
+src/text/
+src/ui/
+src/framework/
+src/modes_setup.zig
+src/core/spsc.zig
+src/core/math.zig
+src/editor/fuzzy.zig
+src/editor/picker.zig
+src/reverse/
+tools/reverse/
+tools/visual/with-routing.sh
+tools/visual/test-routing.py
+vendor/SDL3/
+vendor/SDL3-windows-3.4.14/
+vendor/Vulkan-Headers/
+vendor/fonts/
+vendor/stb/stb_truetype.h
+REVERSE_ENGINEERING.md
+was.scm
+hello.scm
+main.py
+.tasks/

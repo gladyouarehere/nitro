@@ -1,6 +1,11 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Repository split planned (2026-11-17).** `REWRITE/` holds the plan to split
+  nitro into `nitrostack` (shared GUI stack), `nitroedit` and `nitroreverse` in
+  `~/Projects`, starting from SOURCE `0b1bfc48`. No source code changed. This repo
+  takes no further feature work once S-A1 starts (REWRITE D2). Start with
+  `REWRITE/README.md`.
 - **`zig build` refreshes the `nitro` on PATH (2026-11-17).** A user install
   earlier on PATH than `/usr/local` (here `~/.local`) is refreshed by the
   automatic install step too, instead of silently shadowing the new build.
@@ -767,6 +772,52 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-17 — REWRITE: plan the three-repository split
+- Phase: 7 — Goal: Programs on the same stack (repository split, planning only)
+- Did: wrote the migration plan the user asked for. It splits this repo into
+  nitrostack (shared GUI stack), nitroedit (editor) and nitroreverse (RE). Phase A
+  is a split with zero behaviour change; Phase B is one stack widget per component
+  that owns its behaviour; Phase C moves the editor loop onto `App`. Inventoried at
+  `0b1bfc48`:
+  - import graph: RE imports `editor/input.zig`, `editor/picker.zig` and
+    `core/harness.zig`; `harness.zig` imports `editor/state.zig`;
+  - on Linux both programs always run inside the mode host;
+  - behaviour differences between the editor and RE: tree Left/Right, picker click,
+    three double-click rules, menu wrap, confirm keys, focus ring, dividers, palette,
+    integer vs spring scrolling;
+  - a file-by-file manifest, with filter-repo path lists simulated against the 2012
+    files at SOURCE.
+- Changed/deleted: created `REWRITE/README.md`, `REWRITE/00-DECISIONS.md`,
+  `REWRITE/01-NITROSTACK.md`, `REWRITE/02-NITROREVERSE.md`, `REWRITE/03-NITROEDIT.md`,
+  `REWRITE/04-WIDGETS.md`, `REWRITE/05-MANIFEST.md`, `REWRITE/paths/{stack.paths,
+  reverse.paths,edit.exclude}` and `REWRITE/paths/expected/{stack,reverse,edit}.files`.
+  Modified `PROGRESS.md`. No source, build or tool files changed.
+- Verified:
+  - `zig build test -Dsystem-install=false --summary all`: 25/25 steps, 881/883
+    tests passed (2 skipped).
+  - `zig build -Dtarget=x86_64-windows-gnu -Doptimize=fast -Dsystem-install=false`:
+    exit 0 (`nitro.exe`, `sidecar.exe`, `SDL3.dll`, OFL).
+  - Headless baselines:
+    - `nitro replay 12345 20000`: `final_bytes=20171 content_hash=144782414949114604
+      display_hash=5684602935214553858 generation=13546`;
+    - `nitro stream` and `nitro morph`: invariant lines recorded in `REWRITE/README.md`.
+  - Scratch checks (outside the repo):
+    - `zig fetch git+ssh://…` → `error: unsupported URL scheme: git+ssh`;
+    - a `.path = "../stack"` dependency with C sources and translate-c builds and runs
+      (`sum=5`);
+    - a relative import above a module root fails with
+      `error: import of file outside module path`;
+    - `zig build --help` lists `--fork`.
+  - Path lists: 1673 + 26 + 316 files, 10 not carried, every SOURCE file covered.
+- Notes/deviations:
+  - `git-filter-repo` is not installed (Arch `extra/git-filter-repo 2.47.0-3`); the
+    user must install it before S-A1.
+  - Open questions for the user: Q1 focus model and ring style (blocks W-0.S focus),
+    Q2 mode-tab replacement (default: dropped), Q3 binary name `nitro-re`.
+  - `REVERSE_ENGINEERING.md`'s "806 pass" is stale; the measured suite is 883.
+  - Several `AGENTS.md` line citations were corrected after a grep check. Agents
+    must re-verify citations at SOURCE (REWRITE rule M1).
 
 ## 2026-11-17 — RE focus outline: softer color, more padding
 - Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)

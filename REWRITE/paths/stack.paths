@@ -1,0 +1,34 @@
+# nitrostack: git filter-repo --force --paths-from-file ~/nitro/REWRITE/paths/stack.paths
+# Source commit: 0b1bfc4809e6e7940cf99a4461ef8df705975b17 (README "Source").
+# A path line keeps that path. Each "old==>new" rename comes directly after its path line.
+# Expected result: `git ls-files` equals ~/nitro/REWRITE/paths/expected/stack.files (1673 files).
+build.zig
+build.zig.zon
+build_sdl3_sources.zig
+LICENSE
+THIRD_PARTY.md
+.gitignore
+.gitattributes
+src/platform/
+src/gpu/
+src/text/
+src/ui/
+src/framework/app.zig
+src/framework/pacing.zig
+src/framework/root.zig
+src/framework/demo.zig
+src/framework/demo.zig==>examples/demo/demo.zig
+src/core/spsc.zig
+src/core/math.zig
+src/editor/fuzzy.zig
+src/editor/fuzzy.zig==>src/widgets/fuzzy.zig
+src/editor/picker.zig
+src/editor/picker.zig==>src/widgets/picker.zig
+vendor/SDL3/
+vendor/SDL3-windows-3.4.14/
+vendor/Vulkan-Headers/
+vendor/fonts/
+vendor/stb/stb_truetype.h
+vendor/VENDOR.md
+tools/visual/with-routing.sh
+tools/visual/test-routing.py
