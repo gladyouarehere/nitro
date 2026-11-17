@@ -148,7 +148,8 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   background until the pointer leaves it. With the assembly or C pane focused,
   `h` marks the hovered word (else the last clicked one) permanently in the
   next color that function does not use yet (six slots: amber, green, pink,
-  cyan, violet, orange); `h` on a marked word removes it. Marks are scoped to
+  cyan, violet, orange); `h` on a marked word removes it, and `H` (Shift+h)
+  removes every mark in the function on screen. Marks are scoped to
   one function: `value` marked in `foo` stays plain in `bar`, and the assembly
   context lines of neighbouring functions are never marked (`h` there reports
   it). Marks match the rendered text, so a later rename of the word leaves the

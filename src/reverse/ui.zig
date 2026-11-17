@@ -1823,6 +1823,10 @@ const Session = struct {
             self.toggleWordMark();
             return;
         }
+        if ((self.focus == .assembly or self.focus == .decompilation) and std.mem.eql(u8, text, "H")) {
+            self.clearWordMarks();
+            return;
+        }
         switch (self.focus) {
             .sidebar => self.appendFilter(text),
             .decompilation => if (!self.handleDecompCommand(text)) self.handleCallChainKey(text),
@@ -3546,6 +3550,16 @@ const Session = struct {
             self.setStatusFmt(false, "marked {s}", .{word.text()})
         else
             self.setStatusFmt(false, "unmarked {s}", .{word.text()});
+        self.persistMeta() catch self.setStatus(true, "Project save failed; changes remain in memory");
+    }
+
+    /// `H`: removes every `h` mark in the function on screen.
+    fn clearWordMarks(self: *Session) void {
+        const project = if (self.project) |*value| value else return;
+        const function = if (self.focus == .decompilation) project.decompilation_address else project.assembly_address;
+        const removed = project.clearHighlights(function, self.selection_library);
+        if (removed == 0) return self.setStatus(false, "no marks in this function");
+        self.setStatusFmt(false, "cleared {d} marks", .{removed});
         self.persistMeta() catch self.setStatus(true, "Project save failed; changes remain in memory");
     }
     fn replacementTypeAt(project: *const model.Project, text: []const u8, column: usize) ?TextRange {
@@ -5954,7 +5968,7 @@ fn drawStatusBar(
     else if (session.focus == .calls)
         "drag/wheel pan · ctrl+wheel zoom · arrows walk (↑ future) · space expand · c center · Enter open · f fit · Esc back"
     else
-        "drag select · right-click menu · x refs · d define · c call chain · t trace value · h mark word · M-x rename · Esc back";
+        "drag select · right-click menu · x refs · d define · c call chain · t trace value · h mark word · H clear marks · M-x rename · Esc back";
     var message_x = width - 16;
     if (session.status_len != 0) {
         const message_width = try textWidth(arena, font, session.statusText());
@@ -6718,6 +6732,15 @@ test "resting on a word lights its matches and h marks it in that function only"
 
     session.typeText("h");
     try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "value", null));
+
+    // H clears every mark of this function and leaves other functions' marks.
+    _ = try session.project.?.toggleHighlight(0x1000, "a", null);
+    _ = try session.project.?.toggleHighlight(0x1000, "b", null);
+    _ = try session.project.?.toggleHighlight(0x2000, "a", null);
+    session.typeText("H");
+    try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "a", null));
+    try testing.expectEqual(@as(?u8, null), session.project.?.highlightColor(0x1000, "b", null));
+    try testing.expect(session.project.?.highlightColor(0x2000, "a", null) != null);
 }
 
 test "renames persist in a hidden project file and reload from it" {

@@ -768,6 +768,15 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-17 — RE: Shift+H clears a function's word marks
+- Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
+- Did: `H` in the assembly/C pane removes every `h` mark of the function on
+  screen (`Project.clearHighlights`), persists, reports the count; footer hint.
+- Changed/deleted: `src/reverse/model.zig`, `src/reverse/ui.zig`, `REVERSE_ENGINEERING.md`.
+- Verified: `zig build test --summary all` → 25/25 steps, 881/883 passed (2
+  skipped); the word-mark test now checks `H` clears 0x1000's marks and keeps 0x2000's.
+- Notes/deviations: none.
+
 ## 2026-11-17 — RE value traces start from C local variables
 - Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
 - Did: `t` / right-click → **Trace variable** on a C local (`value`, `iVar1`,

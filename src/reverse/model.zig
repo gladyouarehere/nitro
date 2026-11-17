@@ -747,6 +747,25 @@ pub const Project = struct {
         return color;
     }
 
+    /// Drops every mark in one function; returns how many were removed.
+    pub fn clearHighlights(self: *Project, address: u64, library: ?usize) usize {
+        const identity = self.libraryIdentity(library);
+        var removed: usize = 0;
+        outer: while (true) {
+            var it = self.highlights.keyIterator();
+            while (it.next()) |key| {
+                const parsed = parseOverlayKey(key.*) orelse continue;
+                if (parsed.address != address or !std.mem.eql(u8, parsed.library orelse "", identity orelse "")) continue;
+                const owned = key.*;
+                self.highlights.removeByPtr(key);
+                self.allocator.free(owned);
+                removed += 1;
+                continue :outer; // removal invalidates the iterator
+            }
+            return removed;
+        }
+    }
+
     pub fn restoreHighlight(self: *Project, address: u64, word: []const u8, color: u8, library: ?[]const u8) !void {
         if (word.len == 0 or word.len > 512 or color >= highlight_colors) return error.InvalidHighlight;
         var buffer: [std.Io.Dir.max_path_bytes + 600]u8 = undefined;
