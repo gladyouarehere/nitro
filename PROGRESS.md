@@ -1,6 +1,11 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Stable RE disclosure rows (2026-11-17).** Linked libraries stays after the
+  application symbols when collapsed or expanded, and still starts expanded.
+  Group headers and library folders never use content-selection styling.
+  Regression checks cover both layouts and library toggles; the real Vulkan
+  capture confirms the expanded default.
 - **Compact, opaque program menus (2026-11-17).** Programs and Running use
   solid backgrounds, tighter rows, and quiet active-program text instead of
   filled selection bars. Running aligns program names and muted folder names
@@ -2221,6 +2226,31 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-11-17 — Stable, nonselected RE disclosure controls
+- Phase: 7 — Goal: Programs on the same stack (RE sidebar polish)
+- Did: Removed the collapsed-only pinned footer and expansion scroll jump.
+  Both states use the ordinary sidebar list and identical hit/viewport bounds.
+  Content-selection styling is opt-in for symbol/string leaves, excluding all
+  disclosure rows, including future row kinds by default. Kept the existing
+  expanded-by-default Linked libraries state and collapsed individual libraries.
+- Changed/deleted: src/reverse/ui.zig, REVERSE_ENGINEERING.md, PROGRESS.md.
+  Deleted pinned-footer drawing, hover state, rectangle and click handling.
+- Verified: `zig build test -Dsystem-install=false --summary all` passed:
+  25/25 steps, 870/872 tests passed (2 skipped). Extended the real-fixture
+  session test to check unchanged header index/hit position, equal viewport
+  capacity, no expansion scroll jump, leaf-only selection and library toggles.
+  `zig build -Dsystem-install=false` passed. With an isolated copied fixture:
+  `tools/visual/with-routing.sh --size 800x1000 -- ./zig-out/bin/nitro re
+  --project /tmp/nitro-disclosure.fx8E6G/demo_debug --frames 180
+  --capture /tmp/nitro-disclosure.fx8E6G/expanded.png --window 800x1000`
+  completed 180 frames, captured frame 179, 19 symbols/2 libraries; inspected
+  the real Vulkan image (1602x2000). The smoke call took 1.95 s including
+  routing/cleanup; RE does not report per-frame latency percentiles.
+  `hyprctl clients -j` confirmed no nitro smoke left on workspace 10.
+- Notes/deviations: No new frame allocations or extra rendering passes.
+  Collapsed/toggled behavior is covered by the session regression, not a
+  native-pointer capture; Windows runtime and input-to-photon were not measured.
 
 ## 2026-11-17 — Compact, opaque Programs and Running menus
 - Phase: 7 — Goal: Programs on the same stack (menu polish; no new roadmap item)

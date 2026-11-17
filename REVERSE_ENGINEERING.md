@@ -61,10 +61,10 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
 - The **Linked libraries (N)** group starts expanded as the final section of the scroll
   list — header followed by its libraries. Each library is itself a collapsible folder
   (`▸`/`▾`) and stays collapsed, so the default view adds only one row per library; its
-  exported functions are leaves. Collapsing the group pins a **▸ Linked libraries (N)**
-  row to the bottom edge, independent of how far the function list scrolls, with an
-  `expand` hint on hover. This is the prototype's expansion of the existing collapsible
-  tree idea rather than a second widget framework.
+  exported functions are leaves. Collapsing a group hides only its children: its
+  header stays in the same scroll list, never pinned to the bottom. Disclosure
+  controls (including library folders) do not receive content-selection styling;
+  only symbol and string rows do.
 - **Strings** lists printable runs from `strings -a -n 4 -t x`. Their file offsets are
   mapped through the ELF section headers (`readelf -S -W`) to virtual addresses, so the
   copied address matches the disassembler; runs in non-loaded sections (debug data) are

@@ -149,6 +149,14 @@ const Row = struct {
     /// Tree depth for every nested row group (libraries today, any future
     /// syntax/search tree tomorrow). Indentation is drawn from this alone.
     depth: u8 = 0,
+
+    /// Disclosure controls never inherit content-selection styling.
+    fn selectable(self: Row) bool {
+        return switch (self.kind) {
+            .app_symbol, .library_symbol, .string_entry => true,
+            else => false,
+        };
+    }
 };
 
 fn rowIndentX(depth: u8, font_px: u32) f32 {
@@ -396,7 +404,6 @@ const Session = struct {
         picker_row: ?usize = null,
         sidebar_row: ?usize = null,
         over_sidebar: bool = false,
-        pinned_libraries: bool = false,
     };
 
     fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !Session {
@@ -1773,9 +1780,7 @@ const Session = struct {
 
     fn visibleSidebarRows(self: *Session, height: f32) usize {
         const row_h = lineHeight(self.options.font_px);
-        // Collapsed libraries own a pinned footer row; expanded they are the
-        // tail of the ordinary scroll list and need no reservation.
-        const reserve = statusHeight(self.options.font_px) + if (self.libraries_open) 8 else row_h + 4;
+        const reserve = statusHeight(self.options.font_px) + 8;
         const usable = @max(0.0, height - sidebarRowsTop(self.options.font_px) - reserve);
         return @max(1, @as(usize, @intFromFloat(@floor(usable / row_h))));
     }
@@ -1877,15 +1882,6 @@ const Session = struct {
     fn toggleLibraries(self: *Session) void {
         self.libraries_open = !self.libraries_open;
         self.rebuildRows();
-        const header = self.librariesHeaderIndex() orelse return;
-        self.cursor_row = header;
-        // Expanded, the group is the tail of the scroll list: anchor it at the
-        // bottom when it fits, otherwise start it at the top so every entry
-        // stays reachable. Collapsed, the pinned footer needs no scrolling.
-        if (self.libraries_open) {
-            const visible = @max(self.sidebar_visible, 1);
-            self.row_scroll = @min(header, self.rows.items.len -| visible);
-        }
     }
 
     fn librariesHeaderIndex(self: *const Session) ?usize {
@@ -1893,16 +1889,6 @@ const Session = struct {
             if (row.kind == .libraries_header) return index;
         }
         return null;
-    }
-
-    fn pinnedLibrariesRect(self: *const Session, width: f32, height: f32) batcher_mod.Rect {
-        const row_h = lineHeight(self.options.font_px);
-        return .{
-            .x = 4,
-            .y = height - statusHeight(self.options.font_px) - row_h - 4,
-            .w = self.layout.sidebarWidth(width, height, self.options.font_px) - 8,
-            .h = row_h,
-        };
     }
 
     fn closePicker(self: *Session) void {
@@ -2413,7 +2399,7 @@ const Session = struct {
     fn sidebarRowAt(self: *const Session, width: f32, height: f32, px: f32, py: f32) ?usize {
         if (px >= self.layout.sidebarWidth(width, height, self.options.font_px)) return null;
         const row_h = lineHeight(self.options.font_px);
-        const reserve = statusHeight(self.options.font_px) + if (self.libraries_open) 8 else row_h + 4;
+        const reserve = statusHeight(self.options.font_px) + 8;
         return sidebarRowForY(sidebarRowsTop(self.options.font_px), row_h, height - reserve, self.row_scroll, self.rows.items.len, py);
     }
 
@@ -2716,8 +2702,6 @@ const Session = struct {
                         else
                             null;
                         self.hover.over_sidebar = px < self.layout.sidebarWidth(width, height, self.options.font_px);
-                        const pinned = self.pinnedLibrariesRect(width, height);
-                        self.hover.pinned_libraries = !self.libraries_open and px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h;
                         if (self.activeCallView()) |view| {
                             view.hovered = if (self.pointerInCanvas(width, height, px, py))
                                 view.nodeAt(self.canvasRect(width, height), px, py)
@@ -2785,10 +2769,7 @@ const Session = struct {
                                 return;
                             }
                         }
-                        const pinned = self.pinnedLibrariesRect(width, height);
-                        if (!self.libraries_open and px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h) {
-                            self.toggleLibraries();
-                        } else if (self.sidebarRowAt(width, height, px, py)) |row| {
+                        if (self.sidebarRowAt(width, height, px, py)) |row| {
                             self.activateRow(row);
                         } else {
                             const split = self.layout.contentSplit(self.options.font_px, width, height);
@@ -4482,9 +4463,8 @@ fn drawProject(
     if (session.row_scroll > session.rows.items.len -| visible) session.row_scroll = session.rows.items.len -| visible;
     const end = @min(session.rows.items.len, session.row_scroll + visible);
     for (session.rows.items[session.row_scroll..end], session.row_scroll..) |row, index| {
-        if (row.kind == .libraries_header and !session.libraries_open) continue;
         const y = top + row_h * @as(f32, @floatFromInt(index - session.row_scroll));
-        const selected = index == session.cursor_row;
+        const selected = row.selectable() and index == session.cursor_row;
         const hovered = session.hover.sidebar_row == index and !selected;
         const active = (row.kind == .app_symbol or row.kind == .library_symbol) and row.address == session.selection_address and row.library == session.selection_library;
         if (selected or hovered or active) {
@@ -4515,30 +4495,6 @@ fn drawProject(
         batcher.popScissor();
     }
 
-    // Collapsed, the linked-libraries group is pinned as the sidebar's last
-    // row so it stays one click away however far the symbols scroll. Expanded,
-    // it is drawn as the final section of the list itself.
-    if (!session.libraries_open) {
-        const pinned = session.pinnedLibrariesRect(width, height);
-        const header_index = session.librariesHeaderIndex();
-        const pinned_active = header_index != null and session.cursor_row == header_index.?;
-        if (pinned_active or session.hover.pinned_libraries)
-            batcher.quad(pinned, if (pinned_active) selected_color else hover_color);
-        batcher.quad(.{ .x = 4, .y = pinned.y - 4, .w = sidebar_w - 8, .h = 1 }, border_color);
-        batcher.pushScissor(.{ .x = 8, .y = pinned.y - 4, .w = sidebar_w - 16, .h = row_h + 4 });
-        const pinned_baseline = pinned.y + baselineOffset(session.options.font_px);
-        _ = try drawText(arena, batcher, font, "▸", 12, pinned_baseline, accent_color);
-        var libraries_buf: [64]u8 = undefined;
-        const libraries_label = std.fmt.bufPrint(&libraries_buf, "Linked libraries ({d})", .{project.libraries.len}) catch "Linked libraries";
-        const label_width = try drawText(arena, batcher, font, libraries_label, 30, pinned_baseline, accent_color);
-        if (session.hover.pinned_libraries) {
-            const hint = "expand";
-            const hint_width = try textWidth(arena, font, hint);
-            if (30 + label_width + 12 < sidebar_w - 16 - hint_width)
-                _ = try drawText(arena, batcher, font, hint, sidebar_w - 16 - hint_width, pinned_baseline, muted_color);
-        }
-        batcher.popScissor();
-    }
     batcher.popScissor();
 
     const split = session.layout.contentSplit(session.options.font_px, width, height);
@@ -5716,6 +5672,24 @@ test "session opens a real fixture and applies live control commands" {
     }
     session.toggleLibraries();
     try testing.expect(!session.libraries_open);
+    try testing.expectEqual(header, session.librariesHeaderIndex().?);
+    try testing.expect(!session.rows.items[header].expanded);
+    try testing.expectEqual(header + 1, session.rows.items.len);
+    const visible = session.visibleSidebarRows(1600);
+    const header_y = sidebarRowsTop(session.options.font_px) +
+        lineHeight(session.options.font_px) * @as(f32, @floatFromInt(header)) + 1;
+    try testing.expectEqual(header, session.sidebarRowAt(1200, 1600, 40, header_y).?);
+    session.toggleLibraries();
+    try testing.expectEqual(visible, session.visibleSidebarRows(1600));
+    try testing.expectEqual(header, session.sidebarRowAt(1200, 1600, 40, header_y).?);
+    try testing.expectEqual(@as(usize, 0), session.row_scroll);
+    for (session.rows.items) |row| {
+        try testing.expectEqual(row.kind == .app_symbol or row.kind == .library_symbol or
+            row.kind == .string_entry, row.selectable());
+    }
+    session.activateRow(header + 1);
+    try testing.expect(!session.rows.items[session.cursor_row].selectable());
+    session.activateRow(header + 1);
     // The initial jump selects main and lands its disassembly.
     try waitSessionAssembly(&session);
 
