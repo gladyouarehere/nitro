@@ -17,12 +17,17 @@ const usage =
     \\nitro re disassembly [SYMBOL]        print the current Intel disassembly
     \\nitro re rename SYMBOL NEW_NAME      rename a function/symbol live
     \\nitro re rename-var SYMBOL VAR NAME  rename a C local/parameter
+    \\nitro re rename-batch                rename many: stdin lines "OLD NEW" (OLD = symbol or 0xADDRESS)
+    \\nitro re callgraph [SYMBOL] [--up N] [--down N] [--open]
+    \\                                     call tree (callers below, callees above) as text + JSON
+    \\nitro re view                        what the window shows: tab, function, C line, call tree
     \\nitro re ctl '<json>'                send one raw JSON command
     \\
 ;
 
 pub const Rename = struct { symbol: []const u8, name: []const u8 };
 pub const RenameVariable = struct { function: []const u8, variable: []const u8, name: []const u8 };
+pub const CallGraph = struct { symbol: ?[]const u8 = null, up: ?u8 = null, down: ?u8 = null, open: bool = false };
 
 pub const Action = union(enum) {
     window: ui.Options,
@@ -36,6 +41,9 @@ pub const Action = union(enum) {
     disassembly: []const u8,
     rename: Rename,
     rename_variable: RenameVariable,
+    rename_batch,
+    callgraph: CallGraph,
+    view,
     help,
 };
 
@@ -101,6 +109,33 @@ pub fn parseArgs(args: []const []const u8) ParseError!Action {
     if (std.mem.eql(u8, first, "rename-var")) {
         if (args.len != 4) return error.InvalidUsage;
         return .{ .rename_variable = .{ .function = args[1], .variable = args[2], .name = args[3] } };
+    }
+    if (std.mem.eql(u8, first, "rename-batch")) {
+        if (args.len != 1) return error.InvalidUsage;
+        return .rename_batch;
+    }
+    if (std.mem.eql(u8, first, "view")) {
+        if (args.len != 1) return error.InvalidUsage;
+        return .view;
+    }
+    if (std.mem.eql(u8, first, "callgraph")) {
+        var graph: CallGraph = .{};
+        var i: usize = 1;
+        while (i < args.len) {
+            const arg = args[i];
+            i += 1;
+            if (std.mem.eql(u8, arg, "--up") or std.mem.eql(u8, arg, "--down")) {
+                const value = nextValue(args, &i) orelse return error.InvalidUsage;
+                const depth = std.fmt.parseInt(u8, value, 10) catch return error.InvalidUsage;
+                if (depth == 0) return error.InvalidUsage;
+                if (arg[2] == 'u') graph.up = depth else graph.down = depth;
+            } else if (std.mem.eql(u8, arg, "--open")) {
+                graph.open = true;
+            } else if (graph.symbol == null and !std.mem.startsWith(u8, arg, "--")) {
+                graph.symbol = arg;
+            } else return error.InvalidUsage;
+        }
+        return .{ .callgraph = graph };
     }
     if (std.mem.eql(u8, first, "help") or std.mem.eql(u8, first, "--help")) {
         if (args.len != 1) return error.InvalidUsage;
@@ -234,6 +269,20 @@ pub fn handleArgs(
             defer allocator.free(line);
             try sendAndPrint(allocator, io, line);
         },
+        .rename_batch => try renameBatch(allocator, io),
+        .callgraph => |graph| {
+            const Command = struct { cmd: []const u8 = "callgraph", symbol: ?[]const u8, up: ?u8, down: ?u8, open: ?bool = null };
+            const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+            const poll = try std.json.Stringify.valueAlloc(allocator, Command{ .symbol = graph.symbol, .up = graph.up, .down = graph.down }, options);
+            defer allocator.free(poll);
+            const first: ?[]u8 = if (graph.open)
+                try std.json.Stringify.valueAlloc(allocator, Command{ .symbol = graph.symbol, .up = graph.up, .down = graph.down, .open = true }, options)
+            else
+                null;
+            defer if (first) |line| allocator.free(line);
+            try sendAndWait(allocator, io, first, poll, .callgraph);
+        },
+        .view => try sendAndPrint(allocator, io, "{\"cmd\":\"view\"}"),
         .help => try writeStdout(io, usage),
     }
 }
@@ -256,7 +305,7 @@ fn sendAndPrint(allocator: std.mem.Allocator, io: std.Io, line: []const u8) !voi
     try requireSuccess(allocator, response);
 }
 
-const WaitKind = enum { decompilation, assembly };
+const WaitKind = enum { decompilation, assembly, callgraph };
 
 /// The window answers immediately after queueing; these commands then poll it
 /// so an agent gets one complete JSON document instead of guessing when a
@@ -326,7 +375,52 @@ fn replyReady(allocator: std.mem.Allocator, reply: []const u8, kind: WaitKind) !
             .array => |lines| lines.items.len > 0,
             else => false,
         } else false,
+        // The window answers `building: true` until the graph exists.
+        .callgraph => root.get("tree") != null,
     };
+}
+
+/// Stdin `OLD NEW` lines become `rename-batch` commands, chunked under the
+/// socket's command limit; one JSON reply per chunk is printed.
+fn renameBatch(allocator: std.mem.Allocator, io: std.Io) !void {
+    var buffer: [4096]u8 = undefined;
+    var reader = std.Io.File.stdin().readerStreaming(io, &buffer);
+    const input = try reader.interface.allocRemaining(allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(input);
+    const Entry = struct { symbol: ?[]const u8 = null, address: ?[]const u8 = null, name: []const u8 };
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const old = words.next() orelse continue;
+        const name = words.next() orelse return error.InvalidUsage;
+        if (words.next() != null) return error.InvalidUsage;
+        const is_address = std.mem.startsWith(u8, old, "0x");
+        try entries.append(allocator, .{ .symbol = if (is_address) null else old, .address = if (is_address) old else null, .name = name });
+    }
+    const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    var start: usize = 0;
+    while (start < entries.items.len) {
+        // Grow the chunk while it still fits one control command.
+        var end = start + 1;
+        var line = try std.json.Stringify.valueAlloc(allocator, .{ .cmd = "rename-batch", .renames = entries.items[start..end] }, options);
+        while (end < entries.items.len) {
+            const next = try std.json.Stringify.valueAlloc(allocator, .{ .cmd = "rename-batch", .renames = entries.items[start .. end + 1] }, options);
+            if (next.len > control.max_command_bytes - 1) {
+                allocator.free(next);
+                break;
+            }
+            allocator.free(line);
+            line = next;
+            end += 1;
+        }
+        defer allocator.free(line);
+        try sendAndPrint(allocator, io, line);
+        start = end;
+    }
 }
 
 const ReplyState = struct {
@@ -471,6 +565,14 @@ test "CLI parser accepts all commands and aliases" {
         try testingExpectString("total", action.rename_variable.name);
     }
     {
+        const args = [_][]const u8{ "callgraph", "main", "--up", "5", "--open" };
+        const graph = (try parseArgs(&args)).callgraph;
+        try testingExpectString("main", graph.symbol.?);
+        try std.testing.expectEqual(@as(?u8, 5), graph.up);
+        try std.testing.expectEqual(@as(?u8, null), graph.down);
+        try std.testing.expect(graph.open);
+    }
+    {
         const args = [_][]const u8{"help"};
         try std.testing.expectEqual(Action.help, std.meta.activeTag(try parseArgs(&args)));
     }
@@ -485,6 +587,8 @@ test "CLI parser rejects missing, extra and malformed arguments" {
     const missing_rename = [_][]const u8{ "rename", "one" };
     const unknown = [_][]const u8{"frobnicate"};
     const unknown_flag = [_][]const u8{"--decompile"};
+    const zero_depth = [_][]const u8{ "callgraph", "--down", "0" };
+    const two_symbols = [_][]const u8{ "callgraph", "main", "other" };
     for ([_][]const []const u8{
         &missing_value,
         &bad_number,
@@ -494,6 +598,8 @@ test "CLI parser rejects missing, extra and malformed arguments" {
         &missing_rename,
         &unknown,
         &unknown_flag,
+        &zero_depth,
+        &two_symbols,
     }) |args| {
         try std.testing.expectError(error.InvalidUsage, parseArgs(args));
     }

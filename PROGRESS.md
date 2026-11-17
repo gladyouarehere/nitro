@@ -1,6 +1,16 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **RE call chains + agent mirror (2026-11-17).** `c` (or right-click →
+  Call chain) on a call or function in the assembly/C pane asks "Call chain
+  for name?" (Yes preselected) and opens a `↕ name` tab beside Assembly: a
+  pan/zoom canvas, with entry functions at the bottom, callers below D,
+  callees above it, and the first-call story lit and pulsing up a vertical
+  spine. The C pane previews the selected card on the call it leads through;
+  Enter commits as a recorded jump. Agents get `nitro re callgraph/view/
+  rename-batch`, plus a live plain-file mirror (`status.mirror`) whose
+  `names.tsv` renames functions when edited. `zig build test --summary all`:
+  25/25 steps, 870/872 passed (2 skips).
 - **RE persistence restructured (2026-11-17).** Function names are now keyed
   by image + address (metadata v3), so an equal raw name in another library or
   a second `static` helper is no longer renamed with it; v1/v2 raw-name renames
@@ -734,6 +744,53 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-11-17 — RE call chains: canvas tab, confirmation, agent commands and live mirror
+- Phase: 7 — Goal: Programs on the same stack (RE surface; no roadmap checkbox)
+- Did: whole-binary direct call graph from one worker `objdump -d` pass
+  (direct calls, tail jumps to function entries, GOT-indirect import calls,
+  compressed both-way adjacency). Call-chain tabs in the main area beside
+  Assembly, opened by `c` in the assembly/C pane or the right-click/sidebar
+  **Call chain** item behind a Yes-preselected confirmation. Canvas: time
+  runs upward, callers fan out below D and callees above, a per-side budget
+  with `+N` badges (Space/click expands, folds), cycle marks, a vertical spine
+  for every first call, rounded org-chart edges, a lit entry→D→future story
+  with travelling pulses and breadcrumb, breathing halo on D, springs for
+  every card and camera, drag/wheel pan, Ctrl+wheel zoom about the pointer,
+  spatial arrow/hjkl walking, debounced C previews landing on the leading
+  call, Enter/double-click commit (C-o returns), Esc restores the
+  pre-call-view function, recenter with sliding transition, hover tooltip.
+  Agents: `callgraph` (text + nested JSON; `open` shows it), `view` (the
+  screen as data, including the visible tree), `rename-batch`; CLI wrappers;
+  `status.mirror`. Mirror folder under the RE config root: README, names.tsv
+  (editable, polled by the worker, applied live, rewritten after every
+  rename with a guard window so a stale read cannot undo one),
+  functions.tsv, callgraph.txt, view.txt, c/0x<addr>.c.
+- Changed/deleted: added `src/reverse/callgraph.zig`, `src/reverse/callview.zig`,
+  `src/reverse/mirror.zig`; modified `src/reverse/analysis.zig` (callgraph and
+  read_file requests, `Event.deinit`), `src/reverse/ui.zig` (tabs, confirm,
+  canvas input/drawing, control commands, mirror, sidebar glyph clipping),
+  `src/reverse/cli.zig`, `src/reverse/root.zig`, `src/ui/batcher.zig`
+  (`segment`, `quadCount`, `max_quads`); docs in REVERSE_ENGINEERING.md,
+  AGENTS.md.
+- Verified: `zig build test -Dsystem-install=false --summary all` → 25/25
+  steps, 870/872 passed, 2 skipped (new: call-graph parser, fixture call
+  graph, canvas tree budgets/cycles/lit chain, agent text, mirror names
+  round trip, batcher segment, CLI parse, end-to-end session flow c → confirm
+  → tab → walk/preview → Enter commit → Esc home). Real Vulkan smokes via
+  `tools/visual/with-routing.sh` on `demo_debug` and `demo_cpp`
+  (`nitro re callgraph … --open`, captures at 2560×1600): cards, lit spine,
+  badges, breadcrumb and live renames from `names.tsv` and `rename-batch`
+  confirmed in the window, sidebar, C pane and mirror files.
+- Notes/deviations: no pinch zoom — the vendored Linux SDL is 3.2.16, which
+  has no pinch events (Ctrl+wheel and `=`/`-` zoom instead). The C++ hub smoke
+  showed long sidebar names spending ~10k of the 16,384-quad frame batch under
+  the scissor, which starved the canvas. Sidebar rows now emit only visible
+  glyphs, and the canvas budgets cards before edges. The mirror lives under the
+  config root, not beside the binary, so system binaries work. Indirect calls
+  (registers/vtables) are not in the graph. Canvas frame cost was not measured
+  (the RE surface exposes no frame timer); per-frame work is bounded by
+  visible-card culling and the quad budget, and layout reruns only on change.
 
 ## 2026-11-17 — RE persistence: address-keyed names, dedicated writer, safe loads
 - Phase: 7 — Goal: Programs on the same stack (RE surface)

@@ -167,6 +167,59 @@ behavior, review it before merging the branch into `main`; `nitro run` is the es
   `libcore_r2ghidra.so` and `r2ghidra_sleigh/`. Missing r2/r2ghidra is reported
   in the pane and through `status.decompiler_error`, never as a blank pane.
 
+### Call chains
+
+- Press `c` in the assembly or C pane, or right-click and choose **Call chain**
+  (also on sidebar function rows). The target is the call on the clicked
+  instruction or C line (or the clicked function name), otherwise the function
+  being read. A "Call chain for `name`?" dialog asks first, with **Yes**
+  preselected: Enter/`y` opens, Esc/`n` cancels, ←/→/Tab/`h`/`l` choose. The
+  menu item asks too.
+- The view opens as a tab beside **Assembly** in the main area: `[Assembly]
+  [↕ name ×]`. Several tabs can be open; an already open center is reused.
+  Click a tab, press Tab (code panes) or `M-1` (Assembly) / `M-2`… to switch,
+  and Ctrl+W or × to close. The C pane stays on the right as the preview.
+- Time runs upward. The program's entry functions are at the bottom, callers
+  fan out downward, the centered function D is marked (accent card, breathing
+  halo, a soft band across its row), and callees grow above it. Callers are
+  teal and callees amber. Each card shows the name, address and `↓callers
+  ↑callees`; imports show their library.
+- Each node's first call (in program order) stands straight above or below it,
+  so the main story reads as one vertical column. One complete story is lit:
+  an entry path into D (or into the selected caller), the selection, then first
+  calls onward into the future. Pulses travel along it in the call direction,
+  and the breadcrumb at the top spells it out (`_start › main › … › [D] › …`).
+  Edges are rounded org-chart buses, so no edge cuts through a row of cards.
+- Expansion rules: chains where each function has exactly one caller unroll by
+  themselves up to 10 levels. D shows up to 8 callers and 8 callees; other
+  branches show 4 while a per-side budget (36 callers, 40 callees, 3 levels of
+  callees) lasts. Anything hidden is a `+N` badge on the card's outer edge:
+  click it, or press Space on the card, to reveal it (all when ≤12, else 8 at a
+  time). Space again folds a branch. A function already on its own path is
+  drawn with a refresh mark and never expanded again, so recursion terminates.
+- Navigation: drag or scroll to pan, Ctrl+wheel to zoom about the pointer,
+  `=`/`-` to zoom, `f`/`0`/Home to frame everything. Arrows or `hjkl` walk to
+  the nearest card in that direction (↑ is the future). The C pane previews the
+  selection after a short pause (a click previews immediately) and lands on
+  the call that leads up the lit story. Enter, double-click or **Open
+  function** in the right-click menu makes it the function on screen as a
+  recorded jump (C-o returns) and switches back to Assembly. `c` (or **Center
+  here**) re-centers the tab on the selected card with a sliding transition.
+  Esc returns to Assembly and restores the function that was on screen before
+  the call view, unless a card was opened.
+- Data: on the first request the worker runs one `objdump -d` over the whole
+  analysed binary and builds the call graph in memory (`callgraph.zig`). Edges
+  are direct `call`/`bl`, tail `jmp`/`b` to another function's entry, and
+  GOT-indirect import calls (`call *[rip+x]  # <puts@GLIBC…>`). Every later
+  query and expansion is a memory lookup. Imports are leaves named after the
+  library export; their callers are known even though libraries are never
+  disassembled. Indirect calls through registers and vtables have no static
+  target and are not shown.
+- Rendering stays inside the 16,384-quad frame batch: cards get their share
+  first, edges fall back to square corners when the budget is short, and the
+  dot grid draws only when there is room. Sidebar names emit only the glyphs
+  the row can show.
+
 ### Revisit cache
 
 - Navigating away from a function parks its disassembly and Ghidra C under
@@ -261,10 +314,14 @@ with `analyzing: true`; poll `status` or `symbols` until `analyzing` is false.
 {"cmd":"rename","symbol":"sub_401000","name":"inspect_packet"}
 {"cmd":"rename","address":"0x405000","name":"global_state"}
 {"cmd":"rename-variable","function":"main","variable":"value","name":"total"}
+{"cmd":"rename-batch","renames":[{"symbol":"sub_401000","name":"parse"},{"address":"0x405000","name":"state"}]}
+{"cmd":"callgraph","symbol":"parse_packet","up":10,"down":3,"open":true}
+{"cmd":"view"}
 ```
 
 - `status` → mode, project name/binary, `analyzing`, app symbol count, library count,
-  current selected symbol, `decompiling`, `decompiled`, and `decompiler_error`.
+  current selected symbol, `decompiling`, `decompiled`, `decompiler_error`, and the
+  agent `mirror` directory.
 - `open` → resolves against the editor process' working directory; a missing project entry
   is created automatically.
 - `symbols` → up to 200 application symbols first, then library exports; `name`, `raw`
@@ -286,6 +343,19 @@ with `analyzing: true`; poll `status` or `symbols` until `analyzing` is false.
   address, symbol or decompiler-discovered global alike.
 - `rename-variable` → stores a function-address-scoped local/parameter rename;
   the next `decompilation` reply and the window show the new name.
+- `rename-batch` → many function/address renames in one step and one metadata
+  write; `results` reports each entry. `ok` is true only when every entry applied.
+- `callgraph` → the call tree the canvas would draw for that function (default:
+  the selection), with every rename applied: `text` (indented, greppable; callers
+  nest under what they call, callees under their caller, `… +N more` where a
+  branch is cut) and `tree` (nested JSON with name, address, library, call `site`,
+  `cycle`, `more`). `up`/`down` set the depths. While the graph is first built
+  the reply is `{"ok":true,"building":true}`; poll again. `open: true` also
+  opens the tab for the human, with no confirmation.
+- `view` → what the human sees: active `tab`, all `tabs`, the `function` on
+  screen, the C cursor line (`c_line`, `c_line_text`), and, on a call tab, the
+  same `text`/`tree` as `callgraph` for the tab as displayed (expansions and
+  selection included).
 
 ### CLI wrappers
 
@@ -298,6 +368,9 @@ nitro re goto sub_401000
 nitro re decompile sub_401000
 nitro re disassembly sub_401000
 nitro re rename sub_401000 inspect_packet
+printf 'sub_401000 parse\n0x405000 state\n' | nitro re rename-batch
+nitro re callgraph parse_packet --up 10 --down 3 --open | jq -r .text
+nitro re view | jq -r .calls.text
 nitro re rename-var main value total
 nitro re ctl '{"cmd":"status"}'
 ```
@@ -328,6 +401,30 @@ nitro re goto parse_header_v2
 
 The user sees the sidebar label change and the assembly pane navigate without restarting or
 saving/reloading the binary.
+
+### Agent mirror
+
+The open project is also a folder of plain files, kept in step with the window, at
+`${XDG_CONFIG_HOME:-~/.config}/nitro/re/mirror/<binary>-<hash>/` (`status.mirror`
+names it):
+
+|File|Contents|
+|---|---|
+|`README.md`|What the files are and the commands that drive the window|
+|`functions.tsv`|address, size, name, original name, caller count, callee count|
+|`names.tsv`|`0xADDRESS<TAB>name` for every function — editable|
+|`callgraph.txt`|every function with what it calls and who calls it (once the graph is built)|
+|`view.txt`|the screen in words: tab, function, C line, the call tree shown|
+|`c/0x<address>.c`|Ghidra C of each function decompiled this session, with current names (`c/<library>-0x….c` for library functions)|
+
+Editing a name in `names.tsv` and saving renames that function live: the worker
+checks the file's size/mtime twice a second, and the frame thread applies only lines
+whose name differs from the current one. After any rename (window, CLI or file) the
+mirror is rewritten, so the files always show current names. For about 1.5 s after a
+rename the window ignores reads of the old file, so an in-flight read cannot undo it;
+an edit saved in that window can be overwritten. Use `rename-batch` when an agent
+needs an atomic, acknowledged rename. Writes go through the same coalescing atomic
+writer as project metadata.
 
 ## Persistence
 
@@ -386,6 +483,9 @@ saving/reloading the binary.
 |`src/reverse/control.zig`|Unix socket accept loop, SPSC command/reply handoff, blocking CLI client|
 |`src/reverse/ui.zig`|Project menu, mouse+keyboard picker, symbol sidebar, assembly pane, jump keys, control dispatch|
 |`src/reverse/cli.zig`|`nitro re` window options, CLI wrappers, project listing|
+|`src/reverse/callgraph.zig`|Whole-image call graph from `objdump -d`: branch parser, compressed caller/callee adjacency|
+|`src/reverse/callview.zig`|Call-chain canvas: expansion budgets, spine layout, springs, camera, hit tests, drawing, agent text/JSON|
+|`src/reverse/mirror.zig`|Agent mirror file formats and the `names.tsv` edit parser|
 |`src/reverse/root.zig`|Test aggregator and public imports|
 |`src/reverse/test_support.zig`|Fixture discovery, bounded tool capture, env isolation|
 |`src/reverse/fixture_tests.zig`|Real-ELF protection/stripping/exports assertions|
@@ -418,11 +518,16 @@ interaction set is stable.
   Address/global renames affect the C pane; objdump operand text is not rewritten with
   variable names. If r2ghidra is missing, the pane and `decompiler_error` say so instead of
   falling back to misleading pseudo-C.
-- **Cross references are radare2 `axtj` results, not a call graph.** `x` resolves the
-  identifier's address and lists callers/data references with the instruction each one
-  came from; several hit the picker, a single hit jumps straight there. There is no
-  reverse call tree, no per-instruction xref column, and no data/section/type browser.
-  Stripped recovery is a call-target heuristic: it can include PLT stubs or miss leaf
+- **Cross references are radare2 `axtj` results; the call graph is direct calls only.**
+  `x` resolves the identifier's address and lists callers/data references with the
+  instruction each one came from; several hit the picker, a single hit jumps straight
+  there. The call-chain view covers direct, tail and GOT-indirect calls in the analysed
+  binary; calls through registers or vtables are invisible, a library is not analysed
+  internally, and `objdump` output above 256 MiB is refused. There is no
+  per-instruction xref column and no data/section/type browser.
+- **No pinch zoom.** The vendored SDL 3.2 has no pinch events; zoom with Ctrl+wheel or
+  `=`/`-`.
+- **Stripped recovery is a call-target heuristic:** it can include PLT stubs or miss leaf
   functions, and it is not a full function-boundary analysis.
 - **No relocations/base address adjustment.** libc symbols show their link-time addresses;
   ASLR slide is not applied to labels.

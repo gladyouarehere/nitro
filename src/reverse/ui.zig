@@ -23,6 +23,9 @@ const analysis = @import("analysis.zig");
 const projects = @import("projects.zig");
 const preferences = @import("preferences.zig");
 const control = @import("control.zig");
+const callgraph = @import("callgraph.zig");
+const callview = @import("callview.zig");
+const mirror = @import("mirror.zig");
 
 pub const Options = struct {
     max_frames: ?u64 = null,
@@ -158,7 +161,7 @@ fn rowLabelX(row: Row, font_px: u32) f32 {
 /// Which pane owns keyboard input. Clicking a pane moves it here; the sidebar
 /// owns the filter field, the C pane owns its x/d commands, and the assembly
 /// pane deliberately consumes no text.
-const Focus = enum { sidebar, assembly, decompilation };
+const Focus = enum { sidebar, assembly, decompilation, calls };
 const SelectedToken = struct { line: usize, annotation: usize };
 const RenameKind = enum { symbol, address, variable, type };
 const RenameState = struct {
@@ -208,22 +211,57 @@ const TextSelection = struct {
     }
 };
 
-const ContextAction = enum { rename, change_type, copy, copy_relative_address, copy_absolute_address };
+const ContextAction = enum { rename, change_type, copy, copy_relative_address, copy_absolute_address, call_chain, open_node, recenter_node };
 const ContextMenu = struct {
     x: f32,
     y: f32,
     w: f32,
     h: f32,
-    actions: [3]ContextAction = undefined,
-    labels: [3][]const u8 = undefined,
+    actions: [5]ContextAction = undefined,
+    labels: [5][]const u8 = undefined,
     /// Address shown right-aligned on the row; null for text actions.
-    addresses: [3]?u64 = .{ null, null, null },
+    addresses: [5]?u64 = .{ null, null, null, null, null },
     count: u8 = 0,
     /// Annotation index for `.rename`; also fingers the token for Copy.
     annotation: ?usize = null,
     /// Original type spelling for `.change_type`.
     type_name: ?[]u8 = null,
+    /// Function `.call_chain` opens; borrowed from the project while open.
+    chain_target: ?model.Target = null,
+    /// Call-view card `.open_node` / `.recenter_node` act on.
+    graph_node: ?u32 = null,
 };
+
+/// "Call chain for <name>?" with Yes preselected, so a stray `c` never
+/// replaces the view by itself.
+const Confirm = struct {
+    location: model.CodeLocation,
+    raw_name: []u8,
+    display: []u8,
+    yes: bool = true,
+
+    fn deinit(self: *Confirm, allocator: std.mem.Allocator) void {
+        allocator.free(self.raw_name);
+        allocator.free(self.display);
+    }
+};
+
+/// One call-chain tab. `view` waits for the session call graph; the center
+/// is kept by location so a rename never retargets it.
+const CallTab = struct {
+    location: model.CodeLocation,
+    raw_name: []u8,
+    view: ?callview.Tab = null,
+    /// The center is an import no indexed library exports.
+    missing: bool = false,
+
+    fn deinit(self: *CallTab, allocator: std.mem.Allocator) void {
+        allocator.free(self.raw_name);
+        if (self.view) |*view| view.deinit(allocator);
+    }
+};
+
+const CanvasDrag = struct { x: f32, y: f32, moved: bool = false };
 
 const LineSpan = struct { annotation: usize, start: usize, end: usize };
 
@@ -312,6 +350,46 @@ const Session = struct {
     /// Right-click menu for rename/type change/copy.
     context_menu: ?ContextMenu = null,
     context_hover: ?usize = null,
+    /// Main-area tabs: 0 is the assembly pane, n shows `call_tabs[n - 1]`
+    /// in its place. The C pane stays beside both as the preview.
+    call_tabs: std.ArrayList(CallTab) = .empty,
+    active_tab: usize = 0,
+    /// Whole-binary call graph, built on the first call-chain request.
+    call_graph: ?callview.Graph = null,
+    call_graph_token: u64 = 0,
+    call_graph_building: bool = false,
+    call_graph_error: ?[]u8 = null,
+    ui_time: f32 = 0,
+    /// Function on screen when a call tab took over; leaving the call view
+    /// without opening a card brings it back.
+    call_home: ?model.CodeLocation = null,
+    confirm: ?Confirm = null,
+    /// Seconds until the selected card is previewed; keyboard walks debounce
+    /// so arrowing through cards does not start a Ghidra run per card.
+    preview_delay: ?f32 = null,
+    /// A click previews at once; only keyboard walks wait.
+    preview_now: bool = false,
+    /// Call instruction the preview should land the C cursor on.
+    pending_call_site: ?u64 = null,
+    canvas_drag: ?CanvasDrag = null,
+    /// Last clicked instruction, for `c` on a call line.
+    asm_cursor_address: ?u64 = null,
+    /// Drawable size of the last frame, for keyboard actions that need the
+    /// canvas geometry.
+    frame_width: f32 = 1280,
+    frame_height: f32 = 800,
+    /// Agent mirror directory (`mirror.zig`); null when it cannot be named.
+    mirror_dir: ?[]u8 = null,
+    /// Names or the graph changed: rewrite the mirror on the next tick.
+    mirror_dirty: bool = false,
+    mirror_clock: f32 = 0,
+    mirror_view_hash: u64 = 0,
+    names_stamp: analysis.FileStamp = .{},
+    names_token: u64 = 0,
+    names_pending: bool = false,
+    /// Our own names.tsv write may not have landed yet; reading the file
+    /// before then would undo a rename just made in the window.
+    names_quiet_until: f32 = 0,
 
     const Hover = struct {
         menu_row: ?usize = null,
@@ -366,6 +444,9 @@ const Session = struct {
         if (self.decomp_error) |message| self.allocator.free(message);
         if (self.renaming) |*rename| rename.deinit(self.allocator);
         self.closeContextMenu();
+        self.resetCallState();
+        self.call_tabs.deinit(self.allocator);
+        if (self.mirror_dir) |dir| self.allocator.free(dir);
         self.history.deinit();
         if (self.project) |*project| project.deinit();
         if (self.meta_path) |path| self.allocator.free(path);
@@ -373,6 +454,27 @@ const Session = struct {
         if (self.control) |server| server.destroy();
         self.analysis.destroy();
         self.allocator.free(self.cwd);
+    }
+
+    /// Drops every call tab, the graph and any pending confirmation: they
+    /// index the current binary's symbols.
+    fn resetCallState(self: *Session) void {
+        for (self.call_tabs.items) |*tab| tab.deinit(self.allocator);
+        self.call_tabs.clearRetainingCapacity();
+        self.active_tab = 0;
+        if (self.call_graph) |*graph| graph.deinit(self.allocator);
+        self.call_graph = null;
+        self.call_graph_token +%= 1;
+        self.call_graph_building = false;
+        if (self.call_graph_error) |message| self.allocator.free(message);
+        self.call_graph_error = null;
+        if (self.confirm) |*confirm| confirm.deinit(self.allocator);
+        self.confirm = null;
+        self.call_home = null;
+        self.preview_delay = null;
+        self.pending_call_site = null;
+        self.canvas_drag = null;
+        if (self.focus == .calls) self.focus = .assembly;
     }
 
     fn reloadProjects(self: *Session) !void {
@@ -455,6 +557,8 @@ const Session = struct {
         self.selection = null;
         self.selecting = false;
         self.closeContextMenu();
+        self.resetCallState();
+        self.asm_cursor_address = null;
         self.disasm_token +%= 1;
         self.decomp_token +%= 1;
         self.analyzing = false;
@@ -495,6 +599,13 @@ const Session = struct {
         self.generation +%= 1;
         try self.analysis.analyze(self.generation, absolute);
         self.meta_path = meta_path;
+        if (self.mirror_dir) |dir| self.allocator.free(dir);
+        self.mirror_dir = mirror.dirFor(self.allocator, absolute) catch null;
+        self.mirror_dirty = false;
+        self.mirror_view_hash = 0;
+        self.names_stamp = .{};
+        self.names_token +%= 1;
+        self.names_pending = false;
         self.local_meta_path = local_meta_path;
         self.project = project;
         self.mode = .project;
@@ -511,6 +622,13 @@ const Session = struct {
 
     fn persistMeta(self: *Session) !void {
         const project = if (self.project) |*value| value else return;
+        // Every rename passes through here; the agent mirror follows. Until
+        // the rewritten names.tsv lands, an in-flight or new read of the old
+        // file must not count as an edit (it would undo this rename).
+        self.mirror_dirty = true;
+        self.names_quiet_until = self.ui_time + 1.5;
+        self.names_token +%= 1;
+        self.names_pending = false;
         var snapshot = try projects.Snapshot.init(self.allocator, project);
         defer snapshot.deinit(self.allocator);
         if (self.meta_path) |path| {
@@ -598,6 +716,11 @@ const Session = struct {
                     self.rebuildRows();
                     self.selectInitialSymbol();
                     self.setStatusFmt(false, "{d} functions, {d} linked libraries, {d} strings", .{ project.app_symbols.len, project.libraries.len, project.strings.len });
+                    if (mirror.readme(self.allocator, project)) |bytes| {
+                        defer self.allocator.free(bytes);
+                        self.mirrorWrite("README.md", bytes);
+                    } else |_| {}
+                    self.mirror_dirty = true;
                 }
                 result.deinit(self.allocator);
             },
@@ -648,6 +771,8 @@ const Session = struct {
                     project.setDecompilation(result.address, result.decompilation);
                     result.decompilation = .{};
                     self.decompilationArrived();
+                    self.applyCallSiteHighlight();
+                    self.mirrorDecompilation();
                     self.setStatusFmt(false, "{s} decompiled", .{result.label});
                 }
                 result.deinit(self.allocator);
@@ -679,10 +804,173 @@ const Session = struct {
                     };
                 }
             },
+            .callgraph => |value| {
+                var result = value;
+                if (result.token != self.call_graph_token) {
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                self.call_graph_building = false;
+                if (result.err) |message| {
+                    result.err = null;
+                    if (self.call_graph_error) |old| self.allocator.free(old);
+                    self.call_graph_error = message;
+                    self.setStatus(true, message);
+                    result.deinit(self.allocator);
+                    continue;
+                }
+                const graph = callview.Graph.init(self.allocator, result.graph) catch {
+                    result.deinit(self.allocator);
+                    self.setStatus(true, "out of memory building the call view");
+                    continue;
+                };
+                result.graph = .{};
+                result.deinit(self.allocator);
+                self.call_graph = graph;
+                self.mirror_dirty = true;
+                for (self.call_tabs.items) |*tab| self.attachCallView(tab);
+                const data = &self.call_graph.?.data;
+                self.setStatusFmt(false, "call graph: {d} functions, {d} imports, {d} calls{s}", .{
+                    data.function_count,
+                    data.externals.len,
+                    data.out.len,
+                    if (data.truncated) " (truncated)" else "",
+                });
+            },
+            .file => |value| {
+                var result = value;
+                defer result.deinit(self.allocator);
+                if (result.token != self.names_token) continue;
+                self.names_pending = false;
+                // A read issued before our own write landed holds stale names.
+                if (self.ui_time < self.names_quiet_until) continue;
+                self.names_stamp = result.stamp;
+                if (result.bytes) |bytes| self.applyNamesFile(bytes);
+            },
         };
         if (self.analysis.takeSaveError())
             self.setStatus(true, "Project save failed; changes remain in memory");
     }
+
+    // ---- agent mirror ----------------------------------------------------
+
+    fn mirrorWrite(self: *Session, name: []const u8, bytes: []const u8) void {
+        const dir = self.mirror_dir orelse return;
+        const path = std.fs.path.join(self.allocator, &.{ dir, name }) catch return;
+        defer self.allocator.free(path);
+        self.analysis.save(path, bytes) catch {};
+    }
+
+    fn mirrorDecompilation(self: *Session) void {
+        if (self.mirror_dir == null) return;
+        const project = if (self.project) |*value| value else return;
+        if (project.decompilation == null) return;
+        const bytes = mirror.decompiled(self.allocator, project, self.selection_library) catch return;
+        defer self.allocator.free(bytes);
+        var name_buf: [160]u8 = undefined;
+        const name = if (project.libraryIdentity(self.selection_library)) |library|
+            std.fmt.bufPrint(&name_buf, "c/{s}-0x{x}.c", .{ library, project.decompilation_address }) catch return
+        else
+            std.fmt.bufPrint(&name_buf, "c/0x{x}.c", .{project.decompilation_address}) catch return;
+        self.mirrorWrite(name, bytes);
+    }
+
+    /// Names, functions and the call graph after a rename or new data.
+    fn writeMirror(self: *Session) void {
+        self.mirror_dirty = false;
+        if (self.mirror_dir == null or self.analyzing) return;
+        const project = if (self.project) |*value| value else return;
+        if (mirror.names(self.allocator, project)) |bytes| {
+            defer self.allocator.free(bytes);
+            self.mirrorWrite("names.tsv", bytes);
+            self.names_quiet_until = self.ui_time + 1.0;
+        } else |_| {}
+        const graph: ?*callview.Graph = if (self.call_graph) |*value| value else null;
+        if (mirror.functions(self.allocator, project, graph)) |bytes| {
+            defer self.allocator.free(bytes);
+            self.mirrorWrite("functions.tsv", bytes);
+        } else |_| {}
+        if (graph) |g| if (mirror.callgraphText(self.allocator, project, g)) |bytes| {
+            defer self.allocator.free(bytes);
+            self.mirrorWrite("callgraph.txt", bytes);
+        } else |_| {};
+        self.mirrorDecompilation();
+    }
+
+    /// Twice a second: pending mirror writes, `view.txt` when the screen
+    /// changed, and a stamp check of the editable `names.tsv`.
+    fn tickMirror(self: *Session, dt: f32) void {
+        if (self.mirror_dir == null or self.project == null) return;
+        self.mirror_clock += dt;
+        if (self.mirror_clock < 0.5) return;
+        self.mirror_clock = 0;
+        if (self.mirror_dirty) self.writeMirror();
+        if (self.analyzing) return;
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        self.writeViewText(&out.writer) catch return;
+        const hash = std.hash.Wyhash.hash(0, out.written());
+        if (hash != self.mirror_view_hash) {
+            self.mirror_view_hash = hash;
+            self.mirrorWrite("view.txt", out.written());
+        }
+        if (!self.names_pending and self.ui_time >= self.names_quiet_until) {
+            const path = std.fs.path.join(self.allocator, &.{ self.mirror_dir.?, "names.tsv" }) catch return;
+            defer self.allocator.free(path);
+            self.names_token +%= 1;
+            self.analysis.readFile(self.names_token, path, self.names_stamp, mirror.max_names_bytes) catch return;
+            self.names_pending = true;
+        }
+    }
+
+    /// An agent (or a person) edited names.tsv: apply what changed.
+    fn applyNamesFile(self: *Session, bytes: []const u8) void {
+        const project = if (self.project) |*value| value else return;
+        const edits = mirror.changedNames(self.allocator, project, bytes) catch return;
+        defer self.allocator.free(edits);
+        if (edits.len == 0) return;
+        var applied: usize = 0;
+        for (edits) |edit| {
+            project.putAddressRename(edit.address, edit.name, null) catch continue;
+            applied += 1;
+        }
+        if (applied == 0) return;
+        self.rebuildRows();
+        if (project.assembly_label.len != 0 and self.selection_library == null) {
+            if (project.targetByLocation(project.assembly_address, null)) |current|
+                project.relabelAssembly(current.display_name) catch {};
+        }
+        self.persistMeta() catch {
+            self.setStatus(true, "Project save failed; changes remain in memory");
+            return;
+        };
+        self.setStatusFmt(false, "names.tsv: renamed {d} function{s}", .{ applied, if (applied == 1) "" else "s" });
+    }
+
+    /// `view.txt`: the screen in words, same facts as the `view` command.
+    fn writeViewText(self: *Session, w: *std.Io.Writer) !void {
+        const project = if (self.project) |*value| value else return;
+        try w.print("tab: {s}\n", .{if (self.active_tab == 0) "assembly" else "calls"});
+        if (project.targetByLocation(self.selection_address, self.selection_library)) |target| {
+            try w.print("function: {s}  0x{x}", .{ target.display_name, target.address });
+            if (project.libraryIdentity(target.library_index)) |library| try w.print("  [{s}]", .{library});
+            try w.writeByte('\n');
+        }
+        if (self.decomp_cursor_line) |line| {
+            var rendered: std.ArrayList(u8) = .empty;
+            defer rendered.deinit(self.allocator);
+            var spans: std.ArrayList(LineSpan) = .empty;
+            defer spans.deinit(self.allocator);
+            try self.renderDecompLine(self.allocator, line, &rendered, &spans);
+            try w.print("c line {d}: {s}\n", .{ line + 1, std.mem.trim(u8, rendered.items, " \t") });
+        }
+        const tab = self.activeCallTab() orelse return;
+        const view = if (tab.view) |*value| value else return;
+        const graph = if (self.call_graph) |*value| value else return;
+        try w.writeAll("\n");
+        try view.writeText(w, graph, project);
+    }
+
     fn decompilationArrived(self: *Session) void {
         const assembly_address: ?u64 = if (self.focus == .assembly and self.decomp_cursor_line == null and self.linked_asm_addresses.items.len == 1)
             self.linked_asm_addresses.items[0]
@@ -704,6 +992,473 @@ const Session = struct {
         self.refreshLinkedAsmAddresses();
     }
 
+    // ---- call chains -----------------------------------------------------
+
+    fn requestCallGraph(self: *Session) void {
+        if (self.call_graph != null or self.call_graph_building) return;
+        const project = if (self.project) |*value| value else return;
+        if (project.app_symbols.len == 0) return;
+        const spans = self.allocator.alloc(callgraph.Span, project.app_symbols.len) catch {
+            self.setStatus(true, "out of memory requesting the call graph");
+            return;
+        };
+        for (project.app_symbols, spans) |symbol, *span| span.* = .{ .address = symbol.address, .size = symbol.size };
+        if (self.call_graph_error) |message| self.allocator.free(message);
+        self.call_graph_error = null;
+        self.call_graph_token +%= 1;
+        self.call_graph_building = true;
+        self.analysis.callGraph(self.call_graph_token, project.binary_path, spans) catch {
+            self.call_graph_building = false;
+            self.setStatus(true, "could not queue the call graph");
+        };
+    }
+
+    fn attachCallView(self: *Session, tab: *CallTab) void {
+        if (tab.view != null) return;
+        const graph = if (self.call_graph) |*value| value else return;
+        const project = if (self.project) |*value| value else return;
+        const node = graph.nodeFor(project, tab.location, tab.raw_name) orelse {
+            tab.missing = true;
+            return;
+        };
+        tab.view = callview.Tab.init(node);
+    }
+
+    fn activeCallTab(self: *Session) ?*CallTab {
+        if (self.active_tab == 0 or self.active_tab > self.call_tabs.items.len) return null;
+        return &self.call_tabs.items[self.active_tab - 1];
+    }
+
+    fn activeCallView(self: *Session) ?*callview.Tab {
+        const tab = self.activeCallTab() orelse return null;
+        return if (tab.view) |*view| view else null;
+    }
+
+    /// Where `c` points: the call on the clicked instruction or C line (or
+    /// the clicked function name), else the function being read.
+    fn callChainTarget(self: *Session) ?model.Target {
+        const project = if (self.project) |*value| value else return null;
+        switch (self.focus) {
+            .assembly => if (self.asm_cursor_address) |address| {
+                for (project.assembly) |line| {
+                    if (line.address != address) continue;
+                    if (callgraph.parseInstruction(address, line.text)) |branch| {
+                        if (!branch.indirect) {
+                            if (project.targetAnywhere(branch.target)) |target| return target;
+                        }
+                        if (branch.label.len != 0 and std.mem.indexOfScalar(u8, branch.label, '+') == null) {
+                            if (project.findSymbol(callgraph.baseName(branch.label))) |target| return target;
+                        }
+                    }
+                    break;
+                }
+            },
+            .decompilation => if (project.decompilation) |decompilation| {
+                var candidates: [2]?model.DecompAnnotation = .{ null, null };
+                if (self.decomp_selected) |selected| {
+                    if (selected.annotation < decompilation.annotations.len) candidates[0] = decompilation.annotations[selected.annotation];
+                }
+                if (self.decomp_cursor_line) |line| if (decompilation.lineRange(line)) |range| {
+                    for (decompilation.annotations) |annotation| {
+                        if (annotation.kind != .function or annotation.end <= range.start or annotation.start >= range.end) continue;
+                        candidates[1] = annotation;
+                        break;
+                    }
+                };
+                for (candidates) |candidate| {
+                    const annotation = candidate orelse continue;
+                    if (annotation.kind != .function) continue;
+                    if (annotation.address) |address| {
+                        if (project.targetAnywhere(address)) |target| return target;
+                    }
+                    // Imports are annotated with their PLT address and an
+                    // r2 name (`sym.imp.printf`): resolve them by name.
+                    if (project.findSymbol(model.stripSymbolPrefix(annotation.name))) |target| return target;
+                }
+            },
+            .sidebar, .calls => {},
+        }
+        return project.targetByLocation(self.selection_address, self.selection_library);
+    }
+
+    fn askCallChain(self: *Session, target: model.Target) void {
+        if (self.confirm) |*old| old.deinit(self.allocator);
+        self.confirm = null;
+        const raw = self.allocator.dupe(u8, target.raw_name) catch return;
+        const display = self.allocator.dupe(u8, target.display_name) catch {
+            self.allocator.free(raw);
+            return;
+        };
+        self.confirm = .{ .location = .{ .address = target.address, .library = target.library_index }, .raw_name = raw, .display = display };
+        // Start building while the question is on screen.
+        self.requestCallGraph();
+    }
+
+    fn dismissConfirm(self: *Session) void {
+        if (self.confirm) |*confirm| confirm.deinit(self.allocator);
+        self.confirm = null;
+    }
+
+    fn applyConfirm(self: *Session) void {
+        const confirm = self.confirm orelse return;
+        self.confirm = null;
+        self.allocator.free(confirm.display);
+        if (!confirm.yes) {
+            self.allocator.free(confirm.raw_name);
+            return;
+        }
+        self.openCallTab(confirm.location, confirm.raw_name);
+    }
+
+    fn handleConfirmEvent(self: *Session, event: harness_mod.InputEvent) void {
+        const confirm = if (self.confirm) |*value| value else return;
+        switch (event) {
+            .cursor_left => confirm.yes = true,
+            .cursor_right => confirm.yes = false,
+            .completion_accept => confirm.yes = !confirm.yes,
+            .insert_text => |text| if (text.len == 1) switch (text[0]) {
+                'y', 'Y' => {
+                    confirm.yes = true;
+                    self.applyConfirm();
+                },
+                'n', 'N' => self.dismissConfirm(),
+                'h' => confirm.yes = true,
+                'l' => confirm.yes = false,
+                else => {},
+            },
+            .newline => self.applyConfirm(),
+            .completion_dismiss => self.dismissConfirm(),
+            else => {},
+        }
+    }
+
+    /// Takes ownership of `raw_name`. A tab already centered there is reused.
+    fn openCallTab(self: *Session, location: model.CodeLocation, raw_name: []u8) void {
+        for (self.call_tabs.items, 0..) |tab, index| {
+            if (!tab.location.eql(location)) continue;
+            self.allocator.free(raw_name);
+            self.selectTab(index + 1);
+            return;
+        }
+        self.call_tabs.append(self.allocator, .{ .location = location, .raw_name = raw_name }) catch {
+            self.allocator.free(raw_name);
+            self.setStatus(true, "could not open a call-chain tab");
+            return;
+        };
+        self.attachCallView(&self.call_tabs.items[self.call_tabs.items.len - 1]);
+        self.requestCallGraph();
+        self.selectTab(self.call_tabs.items.len);
+    }
+
+    fn selectTab(self: *Session, index: usize) void {
+        if (index > self.call_tabs.items.len) return;
+        self.preview_delay = null;
+        self.canvas_drag = null;
+        if (index == self.active_tab) {
+            self.focus = if (index == 0) .assembly else .calls;
+            return;
+        }
+        const from_assembly = self.active_tab == 0;
+        self.active_tab = index;
+        if (index == 0) {
+            self.focus = .assembly;
+            self.restoreCallHome();
+            return;
+        }
+        if (from_assembly) self.call_home = .{ .address = self.selection_address, .library = self.selection_library };
+        self.focus = .calls;
+        // Bring the C pane back to this tab's selection.
+        if (self.activeCallView()) |view| view.selection_changed = true;
+    }
+
+    fn cycleTab(self: *Session) void {
+        if (self.call_tabs.items.len == 0) return;
+        self.selectTab((self.active_tab + 1) % (self.call_tabs.items.len + 1));
+    }
+
+    fn closeTab(self: *Session, index: usize) void {
+        if (index == 0 or index > self.call_tabs.items.len) return;
+        const was_active = self.active_tab == index;
+        self.call_tabs.items[index - 1].deinit(self.allocator);
+        _ = self.call_tabs.orderedRemove(index - 1);
+        if (!was_active) {
+            if (self.active_tab > index) self.active_tab -= 1;
+            return;
+        }
+        if (self.call_tabs.items.len == 0) {
+            self.active_tab = 0;
+            self.focus = .assembly;
+            self.restoreCallHome();
+            return;
+        }
+        self.active_tab = @min(index, self.call_tabs.items.len);
+        self.focus = .calls;
+        if (self.activeCallView()) |view| view.selection_changed = true;
+    }
+
+    /// Leaving the call view without opening a card returns to the function
+    /// that was on screen before it.
+    fn restoreCallHome(self: *Session) void {
+        const home = self.call_home orelse return;
+        self.call_home = null;
+        if (home.address == self.selection_address and home.library == self.selection_library) return;
+        const project = if (self.project) |*value| value else return;
+        const target = project.targetByLocation(home.address, home.library) orelse return;
+        self.jumpTo(target, false);
+    }
+
+    /// Per-frame: layout on change, springs, debounced preview.
+    fn updateCallView(self: *Session, dt: f32) void {
+        self.ui_time += dt;
+        const project = if (self.project) |*value| value else return;
+        const graph = if (self.call_graph) |*value| value else return;
+        const view = self.activeCallView() orelse return;
+        view.ensureBuilt(self.allocator, graph, project, @floatFromInt(self.options.font_px)) catch {
+            self.setStatus(true, "out of memory laying out the call view");
+            return;
+        };
+        view.update(dt);
+        if (view.selection_changed) {
+            view.selection_changed = false;
+            self.preview_delay = if (self.preview_now) 0 else 0.18;
+            self.preview_now = false;
+        }
+        if (self.preview_delay) |delay| {
+            const left = delay - dt;
+            if (left > 0) {
+                self.preview_delay = left;
+            } else {
+                self.preview_delay = null;
+                self.previewSelected();
+            }
+        }
+    }
+
+    fn previewSelected(self: *Session) void {
+        const project = if (self.project) |*value| value else return;
+        const graph = if (self.call_graph) |*value| value else return;
+        const view = self.activeCallView() orelse return;
+        const node = view.selectedNode() orelse return;
+        const target = graph.target(project, node.graph_node) orelse {
+            self.setStatusFmt(false, "{s} is imported from a library that is not indexed", .{graph.label(project, node.graph_node)});
+            return;
+        };
+        const site = view.previewSite();
+        self.jumpTo(target, false);
+        self.pending_call_site = site;
+        self.applyCallSiteHighlight();
+    }
+
+    /// Enter / double-click: the card becomes the function on screen, as a
+    /// recorded jump, and the assembly tab returns.
+    fn commitSelected(self: *Session) void {
+        const project = if (self.project) |*value| value else return;
+        const graph = if (self.call_graph) |*value| value else return;
+        const view = self.activeCallView() orelse return;
+        const node = view.selectedNode() orelse return;
+        const target = graph.target(project, node.graph_node) orelse {
+            self.setStatusFmt(true, "{s} has no code in the analysed files", .{graph.label(project, node.graph_node)});
+            return;
+        };
+        const site = view.previewSite();
+        self.jumpTo(target, false);
+        self.history.record(target) catch {};
+        self.pending_call_site = site;
+        self.applyCallSiteHighlight();
+        self.call_home = null;
+        self.preview_delay = null;
+        self.active_tab = 0;
+        self.focus = .assembly;
+        self.setStatusFmt(false, "opened {s}", .{target.display_name});
+    }
+
+    /// Lands the C cursor on the call the preview leads through, once the
+    /// decompilation is on screen (now, or when it arrives).
+    fn applyCallSiteHighlight(self: *Session) void {
+        const site = self.pending_call_site orelse return;
+        const project = if (self.project) |*value| value else return;
+        const decompilation = project.decompilation orelse return;
+        self.pending_call_site = null;
+        var line = decompilation.lineForAddress(site);
+        if (line == null) {
+            // No annotation at the call itself: the closest statement before it.
+            var best: ?model.DecompAnnotation = null;
+            for (decompilation.annotations) |annotation| {
+                const address = annotation.address orelse continue;
+                if (address > site or address < project.decompilation_address) continue;
+                if (best == null or address > best.?.address.?) best = annotation;
+            }
+            if (best) |annotation| line = decompilation.lineAt(annotation.start);
+        }
+        const found = line orelse return;
+        self.decomp_cursor_line = found;
+        self.decomp_selected = null;
+        self.decomp_scroll = found -| 4;
+        self.refreshLinkedAsmAddresses();
+        self.focusAssembly(site);
+    }
+
+    fn recenterCallView(self: *Session, index: u32) void {
+        const project = if (self.project) |*value| value else return;
+        const graph = if (self.call_graph) |*value| value else return;
+        const tab = self.activeCallTab() orelse return;
+        const view = if (tab.view) |*value| value else return;
+        if (index >= view.nodes.items.len) return;
+        const graph_node = view.nodes.items[index].graph_node;
+        view.recenter(index);
+        // The tab is now about the new center: label and identity follow.
+        if (graph.target(project, graph_node)) |target| {
+            const raw = self.allocator.dupe(u8, target.raw_name) catch return;
+            self.allocator.free(tab.raw_name);
+            tab.raw_name = raw;
+            tab.location = .{ .address = target.address, .library = target.library_index };
+        }
+    }
+
+    fn canvasRect(self: *const Session, width: f32, height: f32) batcher_mod.Rect {
+        const split = self.layout.contentSplit(self.options.font_px, width, height);
+        const top = headerRuleY(self.options.font_px) + 1;
+        return .{ .x = split.asm_x, .y = top, .w = split.asm_w, .h = @max(0, split.asm_bottom - top) };
+    }
+
+    const TabHit = struct { index: usize, close: bool };
+    const TabExtent = struct { w: f32, close: f32 };
+
+    fn tabLabel(self: *const Session, buf: []u8, short: []u8, index: usize) []const u8 {
+        if (index == 0) return "Assembly";
+        const tab = self.call_tabs.items[index - 1];
+        const name = if (self.project) |*project|
+            project.displayForAddress(tab.location.address, tab.location.library) orelse tab.raw_name
+        else
+            tab.raw_name;
+        const label = std.fmt.bufPrint(buf, "↕ {s}", .{name}) catch return "↕";
+        return callview.truncate(short, label, 26);
+    }
+
+    fn tabExtent(self: *const Session, index: usize) TabExtent {
+        var buf: [256]u8 = undefined;
+        var short: [256]u8 = undefined;
+        const label = self.tabLabel(&buf, &short, index);
+        const cell = decompCellWidth(self.options.font_px);
+        const cells: f32 = @floatFromInt(std.unicode.utf8CountCodepoints(label) catch label.len);
+        const close: f32 = if (index == 0) 0 else cell * 2.6;
+        return .{ .w = cells * cell + 26 + close, .close = close };
+    }
+
+    /// The main-area tab strip shares the assembly pane's header band; it
+    /// exists only once a call tab is open.
+    fn tabAt(self: *const Session, width: f32, height: f32, px: f32, py: f32) ?TabHit {
+        if (self.call_tabs.items.len == 0 or py > headerRuleY(self.options.font_px)) return null;
+        const split = self.layout.contentSplit(self.options.font_px, width, height);
+        var x = split.asm_x;
+        for (0..self.call_tabs.items.len + 1) |index| {
+            const extent = self.tabExtent(index);
+            if (px >= x and px < x + extent.w)
+                return .{ .index = index, .close = extent.close > 0 and px >= x + extent.w - extent.close };
+            x += extent.w + 4;
+        }
+        return null;
+    }
+
+    fn handleConfirmMouse(self: *Session, event: harness_mod.InputEvent, scale: f32, width: f32, height: f32) void {
+        const confirm = if (self.confirm) |*value| value else return;
+        const layout = confirmLayout(width, height, self.options.font_px);
+        switch (event) {
+            .mouse_motion => |mouse| {
+                const px = mouse.x * scale;
+                const py = mouse.y * scale;
+                self.pointer = .{ px, py };
+                if (rectContains(layout.yes, px, py)) confirm.yes = true;
+                if (rectContains(layout.no, px, py)) confirm.yes = false;
+            },
+            .mouse_button_down => |mouse| {
+                if (mouse.button != platform_mod.c.SDL_BUTTON_LEFT) return;
+                const px = mouse.x * scale;
+                const py = mouse.y * scale;
+                if (rectContains(layout.yes, px, py)) {
+                    confirm.yes = true;
+                    self.applyConfirm();
+                } else if (rectContains(layout.no, px, py) or !rectContains(layout.panel, px, py)) {
+                    self.dismissConfirm();
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn pointerInCanvas(self: *const Session, width: f32, height: f32, px: f32, py: f32) bool {
+        if (self.active_tab == 0 or self.active_tab > self.call_tabs.items.len) return false;
+        const rect = self.canvasRect(width, height);
+        return px >= rect.x and px <= rect.x + rect.w and py >= rect.y and py <= rect.y + rect.h;
+    }
+
+    /// Keys while the call canvas owns focus. Up is the future, down the past.
+    fn handleCallsEvent(self: *Session, event: harness_mod.InputEvent, width: f32, height: f32) bool {
+        const rect = self.canvasRect(width, height);
+        const view = self.activeCallView();
+        switch (event) {
+            .cursor_up => if (view) |v| v.navigate(rect, .up),
+            .cursor_down => if (view) |v| v.navigate(rect, .down),
+            .cursor_left => if (view) |v| v.navigate(rect, .left),
+            .cursor_right => if (view) |v| v.navigate(rect, .right),
+            .cursor_home => if (view) |v| v.fit(rect, true),
+            .newline => self.commitSelected(),
+            .completion_dismiss => self.selectTab(0),
+            .completion_accept => self.cycleTab(),
+            .terminal_control => |byte| {
+                if (byte != 23) return false;
+                self.closeTab(self.active_tab);
+            },
+            .insert_text => |text| {
+                if (text.len != 1) return true;
+                const v = view orelse return true;
+                switch (text[0]) {
+                    'k' => v.navigate(rect, .up),
+                    'j' => v.navigate(rect, .down),
+                    'h' => v.navigate(rect, .left),
+                    'l' => v.navigate(rect, .right),
+                    'f', '0' => v.fit(rect, true),
+                    '=', '+' => v.zoomBy(1.25),
+                    '-' => v.zoomBy(0.8),
+                    'c' => self.recenterCallView(v.selected),
+                    ' ' => {
+                        const node = v.selectedNode() orelse return true;
+                        const direction: callview.Direction = if (node.direction == .center)
+                            (if (v.callees_range.hidden != 0 or v.callers_range.hidden == 0) .callee else .caller)
+                        else
+                            node.direction;
+                        v.toggle(self.allocator, v.selected, direction) catch {};
+                    },
+                    else => {},
+                }
+            },
+            else => return false,
+        }
+        return true;
+    }
+
+    fn handleCanvasPress(self: *Session, width: f32, height: f32, px: f32, py: f32, clicks: u8) void {
+        self.focus = .calls;
+        self.selection = null;
+        self.selecting = false;
+        const rect = self.canvasRect(width, height);
+        if (self.activeCallView()) |view| {
+            if (view.badgeAt(rect, px, py)) |badge| {
+                view.toggle(self.allocator, badge.index, badge.direction) catch {};
+                return;
+            }
+            if (view.nodeAt(rect, px, py)) |index| {
+                view.select(index);
+                self.preview_now = true;
+                if (clicks >= 2) {
+                    self.commitSelected();
+                    return;
+                }
+            }
+        }
+        // Any press can become a pan: the canvas follows the pointer.
+        self.canvas_drag = .{ .x = px, .y = py };
+    }
 
     fn freeXrefs(self: *Session) void {
         for (self.xrefs) |*xref| xref.deinit(self.allocator);
@@ -790,6 +1545,10 @@ const Session = struct {
         }
         self.cursor_row = if (previous) |old| self.findRowLike(old) orelse 0 else 0;
         self.clampScroll();
+        // Renames land here too; call cards re-measure their labels.
+        for (self.call_tabs.items) |*tab| if (tab.view) |*view| {
+            view.dirty = true;
+        };
     }
 
     /// Printable input belongs to whichever pane was clicked last. The C pane
@@ -798,9 +1557,21 @@ const Session = struct {
     fn typeText(self: *Session, text: []const u8) void {
         switch (self.focus) {
             .sidebar => self.appendFilter(text),
-            .decompilation => _ = self.handleDecompCommand(text),
-            .assembly => {},
+            .decompilation => if (!self.handleDecompCommand(text)) self.handleCallChainKey(text),
+            .assembly => self.handleCallChainKey(text),
+            .calls => {},
         }
+    }
+
+    /// `c` in the assembly or C pane asks for the call chain of the call
+    /// under the cursor, else of the function being read.
+    fn handleCallChainKey(self: *Session, text: []const u8) void {
+        if (!std.mem.eql(u8, text, "c")) return;
+        const target = self.callChainTarget() orelse {
+            self.setStatus(true, "select a function first");
+            return;
+        };
+        self.askCallChain(target);
     }
 
     fn appendFilter(self: *Session, text: []const u8) void {
@@ -868,6 +1639,9 @@ const Session = struct {
 
     fn jumpTo(self: *Session, target: model.Target, record: bool) void {
         if (self.project == null) return;
+        self.pending_call_site = null;
+        // An explicit navigation supersedes the call view's way back.
+        if (record) self.call_home = null;
         // Re-picking the function already on screen must not tear it down and
         // refetch identical panes; a failed request can be retried.
         if (self.selection_address == target.address and
@@ -1379,7 +2153,151 @@ const Session = struct {
             self.setStatusFmt(false, "renamed {s} → {s}", .{ variable, name });
             return self.replyJson(.{ .ok = true, .function = target.display_name, .variable = variable, .name = name });
         }
+        if (std.mem.eql(u8, command, "callgraph")) return self.callGraphReply(root);
+        if (std.mem.eql(u8, command, "view")) return self.viewReply();
+        if (std.mem.eql(u8, command, "rename-batch")) return self.renameBatchReply(root);
         return self.errorReply("unknown command");
+    }
+
+    /// The call tree for one function, as text and as nested JSON, with
+    /// every rename applied. `open: true` also shows it to the human.
+    fn callGraphReply(self: *Session, root: std.json.ObjectMap) []u8 {
+        const project = if (self.project) |*value| value else return self.errorReply("no project is open");
+        if (self.analyzing) return self.replyJson(.{ .ok = true, .building = true });
+        const target = if (jsonString(root.get("symbol")) orelse jsonString(root.get("address"))) |query|
+            project.findSymbol(query) orelse return self.errorReply("symbol not found")
+        else
+            project.targetByLocation(self.selection_address, self.selection_library) orelse return self.errorReply("no symbol selected");
+        const location = model.CodeLocation{ .address = target.address, .library = target.library_index };
+        if (jsonBool(root.get("open")) orelse false) {
+            const raw = self.allocator.dupe(u8, target.raw_name) catch return self.errorReply("out of memory");
+            self.openCallTab(location, raw);
+        }
+        const graph = if (self.call_graph) |*value| value else {
+            if (self.call_graph_error) |message| {
+                if (!self.call_graph_building) return self.errorReply(message);
+            } else self.requestCallGraph();
+            return self.replyJson(.{ .ok = true, .building = true });
+        };
+        const node = graph.nodeFor(project, location, target.raw_name) orelse return self.errorReply("not in the call graph");
+        var tab = callview.Tab.init(node);
+        defer tab.deinit(self.allocator);
+        tab.limits.up = @intCast(std.math.clamp(jsonInteger(root.get("up")) orelse 10, 1, 32));
+        tab.limits.down = @intCast(std.math.clamp(jsonInteger(root.get("down")) orelse 3, 1, 16));
+        tab.ensureBuilt(self.allocator, graph, project, 16) catch return self.errorReply("out of memory");
+        return self.treeReply(&tab, graph, project);
+    }
+
+    fn treeReply(self: *Session, tab: *const callview.Tab, graph: *callview.Graph, project: *const model.Project) []u8 {
+        var text: std.Io.Writer.Allocating = .init(self.allocator);
+        defer text.deinit();
+        tab.writeText(&text.writer, graph, project) catch return self.errorReply("out of memory");
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        var s: std.json.Stringify = .{ .writer = &out.writer };
+        writeTree(&s, tab, graph, project, text.written()) catch return self.errorReply("out of memory");
+        return out.toOwnedSlice() catch self.fallbackErrorReply();
+    }
+
+    /// What the human is looking at, so "rename everything from A to D"
+    /// can refer to the screen: active tab, function, C line, call tree.
+    fn viewReply(self: *Session) []u8 {
+        const project = if (self.project) |*value| value else return self.errorReply("no project is open");
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        var s: std.json.Stringify = .{ .writer = &out.writer };
+        self.writeView(&s, project) catch return self.errorReply("out of memory");
+        return out.toOwnedSlice() catch self.fallbackErrorReply();
+    }
+
+    fn writeView(self: *Session, s: *std.json.Stringify, project: *model.Project) !void {
+        try s.beginObject();
+        try s.objectField("ok");
+        try s.write(true);
+        try s.objectField("tab");
+        try s.write(if (self.active_tab == 0) "assembly" else "calls");
+        try s.objectField("tabs");
+        try s.beginArray();
+        for (0..self.call_tabs.items.len + 1) |index| {
+            var buf: [256]u8 = undefined;
+            var short: [256]u8 = undefined;
+            try s.write(self.tabLabel(&buf, &short, index));
+        }
+        try s.endArray();
+        try s.objectField("function");
+        try s.write(if (project.targetByLocation(self.selection_address, self.selection_library)) |target| symbolDto(project, target) else null);
+        try s.objectField("decompiling");
+        try s.write(self.decompiling);
+        try s.objectField("c_line");
+        try s.write(self.decomp_cursor_line);
+        try s.objectField("c_line_text");
+        if (self.decomp_cursor_line) |line| {
+            var rendered: std.ArrayList(u8) = .empty;
+            defer rendered.deinit(self.allocator);
+            var spans: std.ArrayList(LineSpan) = .empty;
+            defer spans.deinit(self.allocator);
+            try self.renderDecompLine(self.allocator, line, &rendered, &spans);
+            try s.write(rendered.items);
+        } else try s.write(null);
+        try s.objectField("calls");
+        const tab = self.activeCallTab();
+        if (tab != null and tab.?.view != null and self.call_graph != null) {
+            const view = &tab.?.view.?;
+            const graph = &self.call_graph.?;
+            var text: std.Io.Writer.Allocating = .init(self.allocator);
+            defer text.deinit();
+            try view.writeText(&text.writer, graph, project);
+            try writeTree(s, view, graph, project, text.written());
+        } else try s.write(null);
+        try s.endObject();
+    }
+
+    /// Many renames in one step, one metadata write: what an agent naming a
+    /// whole call chain sends.
+    fn renameBatchReply(self: *Session, root: std.json.ObjectMap) []u8 {
+        const project = if (self.project) |*value| value else return self.errorReply("no project is open");
+        const list = switch (root.get("renames") orelse return self.errorReply("rename-batch requires renames")) {
+            .array => |array| array,
+            else => return self.errorReply("renames must be an array"),
+        };
+        const Result = struct { query: []const u8, name: []const u8, ok: bool, @"error": ?[]const u8 = null };
+        var results: std.ArrayList(Result) = .empty;
+        defer results.deinit(self.allocator);
+        var applied: usize = 0;
+        for (list.items) |item| {
+            const object = switch (item) {
+                .object => |value| value,
+                else => {
+                    results.append(self.allocator, .{ .query = "", .name = "", .ok = false, .@"error" = "entry must be an object" }) catch return self.errorReply("out of memory");
+                    continue;
+                },
+            };
+            const name = jsonString(object.get("name")) orelse "";
+            const query = jsonString(object.get("symbol")) orelse jsonString(object.get("address")) orelse "";
+            const failure: ?[]const u8 = blk: {
+                if (name.len == 0 or name.len > 512) break :blk "name must be 1-512 bytes";
+                if (jsonString(object.get("symbol"))) |symbol| {
+                    const found = project.findSymbol(symbol) orelse break :blk "symbol not found";
+                    project.putAddressRename(found.address, name, found.library_index) catch break :blk "rename rejected";
+                } else if (jsonAddress(object.get("address"))) |address| {
+                    project.putAddressRename(address, name, null) catch break :blk "rename rejected";
+                } else break :blk "entry needs symbol or address";
+                break :blk null;
+            };
+            if (failure == null) applied += 1;
+            results.append(self.allocator, .{ .query = query, .name = name, .ok = failure == null, .@"error" = failure }) catch return self.errorReply("out of memory");
+        }
+        if (applied != 0) {
+            self.rebuildRows();
+            if (project.assembly_label.len != 0) {
+                if (project.targetByLocation(project.assembly_address, self.selection_library)) |current|
+                    project.relabelAssembly(current.display_name) catch {};
+            }
+            self.selection = null;
+            self.persistMeta() catch return self.saveFailureReply();
+            self.setStatusFmt(false, "renamed {d} symbols", .{applied});
+        }
+        return self.replyJson(.{ .ok = applied == list.items.len, .applied = applied, .results = results.items });
     }
 
     fn replyJson(self: *Session, value: anytype) []u8 {
@@ -1427,6 +2345,7 @@ const Session = struct {
             .decompiling = self.decompiling,
             .decompiled = if (self.project) |*project| project.decompilation != null else false,
             .decompiler_error = if (self.decomp_error) |message| message else null,
+            .mirror = self.mirror_dir,
         });
     }
 
@@ -1554,6 +2473,19 @@ const Session = struct {
             self.handlePickerEvent(event, platform);
             return;
         }
+        if (self.confirm != null) {
+            self.handleConfirmEvent(event);
+            return;
+        }
+        if (self.mode == .project and self.call_tabs.items.len != 0) switch (event) {
+            // M-1 is the assembly tab, M-2.. the call-chain tabs.
+            .workspace_switch => |slot| {
+                self.selectTab(slot);
+                return;
+            },
+            else => {},
+        };
+        if (self.mode == .project and self.focus == .calls and self.handleCallsEvent(event, self.frame_width, self.frame_height)) return;
         if (self.handlePaneNavigation(event)) return;
         switch (jumpActionFor(event)) {
             .none => {},
@@ -1575,9 +2507,13 @@ const Session = struct {
                 }
             },
             .backspace => if (self.mode == .project and self.focus == .sidebar) self.backspaceFilter(),
-            // Tab flips between the symbol and string lists.
-            .completion_accept => if (self.mode == .project and self.focus == .sidebar) {
-                self.switchTab(if (self.sidebar_tab == .symbols) .strings else .symbols);
+            // Tab flips between the symbol and string lists; in the code
+            // panes it walks the main-area tabs.
+            .completion_accept => if (self.mode == .project) {
+                if (self.focus == .sidebar)
+                    self.switchTab(if (self.sidebar_tab == .symbols) .strings else .symbols)
+                else
+                    self.cycleTab();
             },
             .clipboard_copy => self.copySelection(platform),
             .completion_dismiss => {
@@ -1588,7 +2524,7 @@ const Session = struct {
                         self.selection = null;
                         self.selecting = false;
                     } else if (self.focus == .decompilation) {
-                        self.focus = .assembly;
+                        self.focus = if (self.active_tab != 0) .calls else .assembly;
                         self.decomp_selected = null;
                         self.decomp_cursor_line = null;
                         self.linked_asm_addresses.clearRetainingCapacity();
@@ -1735,6 +2671,10 @@ const Session = struct {
 
     fn handleMouse(self: *Session, event: harness_mod.InputEvent, platform: *platform_mod.Window, width: f32, height: f32) void {
         if (self.renaming != null) return;
+        if (self.confirm != null) {
+            self.handleConfirmMouse(event, drawableScale(platform), width, height);
+            return;
+        }
         const scale = drawableScale(platform);
         switch (event) {
             .mouse_motion => |mouse| {
@@ -1757,6 +2697,11 @@ const Session = struct {
                     self.layout.dragTo(divider, self.options.font_px, width, height, px, py);
                     return;
                 }
+                if (self.canvas_drag) |*drag| {
+                    if (self.activeCallView()) |view| view.panBy(px - drag.x, py - drag.y);
+                    drag.* = .{ .x = px, .y = py, .moved = true };
+                    return;
+                }
                 self.hovered_divider = if (self.mode == .project)
                     self.layout.dividerAt(self.options.font_px, width, height, px, py)
                 else
@@ -1773,6 +2718,12 @@ const Session = struct {
                         self.hover.over_sidebar = px < self.layout.sidebarWidth(width, height, self.options.font_px);
                         const pinned = self.pinnedLibrariesRect(width, height);
                         self.hover.pinned_libraries = !self.libraries_open and px >= pinned.x and px <= pinned.x + pinned.w and py >= pinned.y and py <= pinned.y + pinned.h;
+                        if (self.activeCallView()) |view| {
+                            view.hovered = if (self.pointerInCanvas(width, height, px, py))
+                                view.nodeAt(self.canvasRect(width, height), px, py)
+                            else
+                                null;
+                        }
                     },
                 }
             },
@@ -1796,6 +2747,16 @@ const Session = struct {
                     if (self.layout.beginDrag(self.options.font_px, width, height, px, py)) |divider| {
                         self.dragging_divider = divider;
                         self.hovered_divider = divider;
+                        return;
+                    }
+                }
+                if (self.mode == .project) {
+                    if (self.tabAt(width, height, px, py)) |hit| {
+                        if (hit.close) self.closeTab(hit.index) else self.selectTab(hit.index);
+                        return;
+                    }
+                    if (self.pointerInCanvas(width, height, px, py)) {
+                        self.handleCanvasPress(width, height, px, py, mouse.clicks);
                         return;
                     }
                 }
@@ -1867,6 +2828,7 @@ const Session = struct {
             },
             .mouse_button_up => {
                 self.selecting = false;
+                self.canvas_drag = null;
                 if (self.selection) |selection| {
                     if (selection.anchor.line == selection.cursor.line and
                         selection.anchor.column == selection.cursor.column)
@@ -1886,6 +2848,17 @@ const Session = struct {
             },
             .mouse_wheel => |wheel| {
                 self.closeContextMenu();
+                if (self.mode == .project and self.pointerInCanvas(width, height, wheel.mouse_x * scale, wheel.mouse_y * scale)) {
+                    if (self.activeCallView()) |view| {
+                        // Ctrl+wheel zooms about the pointer; plain wheel and
+                        // two-finger scrolling pan. shortcut: no pinch, vendored SDL 3.2 lacks pinch events; add when SDL >= 3.4.
+                        if (platform_mod.c.SDL_GetModState() & platform_mod.c.SDL_KMOD_CTRL != 0)
+                            view.zoomAt(self.canvasRect(width, height), @exp(wheel.y * 0.18), wheel.mouse_x * scale, wheel.mouse_y * scale)
+                        else
+                            view.panBy(-wheel.x * 60, wheel.y * 60);
+                    }
+                    return;
+                }
                 if (wheel.y == 0) return;
                 const px = wheel.mouse_x * scale;
                 self.wheel_rows += -wheel.y * 3.0;
@@ -1949,7 +2922,7 @@ const Session = struct {
     }
 
     fn handlePaneNavigation(self: *Session, event: harness_mod.InputEvent) bool {
-        if (self.mode != .project or self.focus == .sidebar) return false;
+        if (self.mode != .project or self.focus == .sidebar or self.focus == .calls) return false;
         const project = self.project orelse return false;
         const scroll = if (self.focus == .decompilation) &self.decomp_scroll else &self.asm_scroll;
         const count = if (self.focus == .decompilation)
@@ -2006,6 +2979,7 @@ const Session = struct {
         const split = self.layout.contentSplit(self.options.font_px, width, height);
         const index = asmLineAt(split, self.options.font_px, self.asm_scroll, project.assembly.len, px, py) orelse return;
         const address = project.assembly[index].address;
+        self.asm_cursor_address = address;
         const line = if (project.decompilation) |decompilation|
             decompilation.lineForAddress(address)
         else
@@ -2294,8 +3268,27 @@ const Session = struct {
             // Library exports are reported relative to their own ELF image
             // base (zero); the main binary's non-PIE base is parsed on open.
             const base = if (row.library == null) project.image_base else 0;
+            if (row.kind != .string_entry) {
+                if (project.targetByLocation(row.address, row.library)) |target| {
+                    menu.chain_target = target;
+                    pushContextItem(&menu, .call_chain, "Call chain");
+                }
+            }
             pushContextAddressItem(&menu, .copy_relative_address, "Copy relative address", row.address -| base);
             pushContextAddressItem(&menu, .copy_absolute_address, "Copy absolute address", row.address);
+        } else if (self.pointerInCanvas(width, height, px, py)) {
+            self.focus = .calls;
+            const project = if (self.project) |*value| value else return;
+            const graph = if (self.call_graph) |*value| value else return;
+            const view = self.activeCallView() orelse return;
+            const index = view.nodeAt(self.canvasRect(width, height), px, py) orelse return;
+            view.select(index);
+            self.preview_now = true;
+            menu.graph_node = index;
+            pushContextItem(&menu, .open_node, "Open function");
+            if (index != 0) pushContextItem(&menu, .recenter_node, "Center here");
+            if (graph.target(project, view.nodes.items[index].graph_node)) |target|
+                pushContextAddressItem(&menu, .copy_absolute_address, "Copy address", target.address);
         } else if (pointerInDecomp(split, px, py)) {
             self.focus = .decompilation;
             const project = if (self.project) |*value| value else return;
@@ -2332,6 +3325,10 @@ const Session = struct {
             } else {
                 self.selection = null;
             }
+            if (self.callChainTarget()) |target| {
+                menu.chain_target = target;
+                pushContextItem(&menu, .call_chain, "Call chain");
+            }
             if (menu.count == 0) return;
             menu.annotation = if (self.decomp_selected) |selected| selected.annotation else null;
         } else if (px >= split.asm_x and px <= split.asm_x + split.asm_w and py >= asmRowsTop(self.options.font_px) and py <= split.asm_bottom) {
@@ -2341,6 +3338,7 @@ const Session = struct {
             var rendered: std.ArrayList(u8) = .empty;
             defer rendered.deinit(self.allocator);
             appendAsmDisplay(self.allocator, &rendered, project.assembly[line]) catch return;
+            self.asm_cursor_address = project.assembly[line].address;
             const column: usize = @intFromFloat(@floor(@max(0, px - split.asm_x) / decompCellWidth(self.options.font_px)));
             const clamped = byteColumnAt(rendered.items, column);
             if (wordAt(rendered.items, clamped)) |word| {
@@ -2348,6 +3346,10 @@ const Session = struct {
                 pushContextItem(&menu, .copy, "Copy");
             } else {
                 self.selection = null;
+            }
+            if (self.callChainTarget()) |target| {
+                menu.chain_target = target;
+                pushContextItem(&menu, .call_chain, "Call chain");
             }
             if (menu.count == 0) return;
         } else {
@@ -2400,6 +3402,12 @@ const Session = struct {
             .copy_relative_address, .copy_absolute_address => {
                 if (menu.addresses[index]) |address| if (platform) |window| self.copyAddress(window, address);
             },
+            .call_chain => if (menu.chain_target) |target| self.askCallChain(target),
+            .open_node => if (menu.graph_node) |node| {
+                if (self.activeCallView()) |view| view.select(node);
+                self.commitSelected();
+            },
+            .recenter_node => if (menu.graph_node) |node| self.recenterCallView(node),
         }
         self.closeContextMenu();
     }
@@ -3135,6 +4143,31 @@ fn jsonAddress(value: ?std.json.Value) ?u64 {
     };
 }
 
+fn jsonBool(value: ?std.json.Value) ?bool {
+    return switch (value orelse return null) {
+        .bool => |flag| flag,
+        else => null,
+    };
+}
+
+fn jsonInteger(value: ?std.json.Value) ?i64 {
+    return switch (value orelse return null) {
+        .integer => |integer| integer,
+        else => null,
+    };
+}
+
+fn writeTree(s: *std.json.Stringify, tab: *const callview.Tab, graph: *callview.Graph, project: *const model.Project, text: []const u8) !void {
+    try s.beginObject();
+    try s.objectField("ok");
+    try s.write(true);
+    try s.objectField("text");
+    try s.write(text);
+    try s.objectField("tree");
+    try tab.writeJson(s, graph, project);
+    try s.endObject();
+}
+
 const SymbolDto = struct {
     name: []const u8,
     raw: []const u8,
@@ -3236,6 +4269,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
             .focus_lost => session.cancelPointerGesture(),
             else => {},
         };
+        session.frame_width = frame.width;
+        session.frame_height = frame.height;
         var adapter = input_mod.Platform{ .win = app.winPtr().* };
         adapter.translate(frame.events, &translated_events);
         for (translated_events.items) |event| {
@@ -3256,6 +4291,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !Stats {
             }
         }
 
+        session.updateCallView(frame.dt_s);
+        session.tickMirror(frame.dt_s);
         const arena = app.arena.allocator();
         try drawFrame(&session, arena, &app.batcher, &app.font, frame.width, frame.height);
         if (hosted) modes_mod.draw(arena, &app.batcher, &app.font, session.options.font_px, frame.width, frame.height);
@@ -3315,6 +4352,7 @@ fn drawFrame(
     try drawContextMenu(session, arena, batcher, font);
     try drawStatusBar(session, arena, batcher, font, width, height);
     try drawRenameOverlay(session, arena, batcher, font, width, height);
+    try drawConfirmOverlay(session, arena, batcher, font, width, height);
 }
 
 fn drawMenu(
@@ -3464,7 +4502,11 @@ fn drawProject(
             .libraries_header, .library => if (row.kind == .library) library_color else accent_color,
             .app_symbol, .library_symbol, .string_entry => if (active) accent_color else text_color,
         };
-        const name_width = try drawText(arena, batcher, font, row.name, x, y + baselineOffset(session.options.font_px), name_color);
+        // Emit only the glyphs the row can show: long C++ names would
+        // otherwise spend thousands of quads under the scissor.
+        const visible_cells: usize = @intFromFloat(@max(0, (sidebar_w - x) / decompCellWidth(session.options.font_px)) + 2);
+        const shown_name = row.name[0..byteColumnAt(row.name, visible_cells)];
+        const name_width = try drawText(arena, batcher, font, shown_name, x, y + baselineOffset(session.options.font_px), name_color);
         if (row.kind == .libraries_header) {
             var libraries_count_buf: [24]u8 = undefined;
             const libraries_count = std.fmt.bufPrint(&libraries_count_buf, "({d})", .{project.libraries.len}) catch "";
@@ -3500,7 +4542,12 @@ fn drawProject(
     batcher.popScissor();
 
     const split = session.layout.contentSplit(session.options.font_px, width, height);
-    try drawAssemblyPane(session, arena, batcher, font, project, split);
+    var label_x = split.asm_x;
+    if (session.call_tabs.items.len != 0) label_x = try drawTabStrip(session, arena, batcher, font, split) + 18;
+    if (session.activeCallTab() != null)
+        try drawCallPane(session, arena, batcher, font, project, split, width, height)
+    else
+        try drawAssemblyPane(session, arena, batcher, font, project, split, label_x);
     try drawDecompilerPane(session, arena, batcher, font, project, split);
     drawDividerHighlight(session, batcher, width, height);
 }
@@ -3516,6 +4563,139 @@ fn drawDividerHighlight(session: *const Session, batcher: *batcher_mod.Batcher, 
         batcher.quad(.{ .x = line.x, .y = line.y - 1, .w = line.w, .h = 3 }, accent_color);
 }
 
+/// Main-area tabs in the assembly header band; returns the strip's right edge.
+fn drawTabStrip(
+    session: *Session,
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    split: ContentSplit,
+) !f32 {
+    const font_px = session.options.font_px;
+    const rule_y = headerRuleY(font_px);
+    const baseline = contentHeaderBaseline(font_px);
+    batcher.pushScissor(.{ .x = split.asm_x, .y = 0, .w = split.asm_w, .h = rule_y + 1 });
+    defer batcher.popScissor();
+    var x = split.asm_x;
+    for (0..session.call_tabs.items.len + 1) |index| {
+        const extent = session.tabExtent(index);
+        const active = index == session.active_tab;
+        if (active) {
+            batcher.quad(.{ .x = x, .y = 3, .w = extent.w, .h = rule_y - 3 }, panel_color);
+            batcher.quad(.{ .x = x, .y = rule_y - 2, .w = extent.w, .h = 2 }, accent_color);
+        }
+        var buf: [256]u8 = undefined;
+        var short: [256]u8 = undefined;
+        const label = session.tabLabel(&buf, &short, index);
+        _ = try drawText(arena, batcher, font, label, x + 12, baseline, if (active) text_color else muted_color);
+        if (extent.close > 0)
+            _ = try drawText(arena, batcher, font, "×", x + extent.w - extent.close + decompCellWidth(font_px) * 0.5, baseline, muted_color);
+        x += extent.w + 4;
+    }
+    return x;
+}
+
+fn drawCallPane(
+    session: *Session,
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    project: *model.Project,
+    split: ContentSplit,
+    width: f32,
+    height: f32,
+) !void {
+    const rect = session.canvasRect(width, height);
+    batcher.quad(.{ .x = split.asm_x, .y = headerRuleY(session.options.font_px), .w = split.asm_w, .h = 1 }, border_color);
+    const tab = session.activeCallTab() orelse return;
+    if (tab.view) |*view| if (session.call_graph) |*graph| {
+        var painter = callview.Painter.init(arena, batcher, font, session.options.font_px);
+        view.draw(&painter, rect, graph, project, session.focus == .calls);
+        return;
+    };
+    batcher.quad(rect, .{ 0x0d, 0x10, 0x16, 255 });
+    var buf: [320]u8 = undefined;
+    const message = if (tab.missing)
+        std.fmt.bufPrint(&buf, "{s} is imported from a library that is not indexed; nothing to chart.", .{tab.raw_name}) catch ""
+    else if (session.call_graph_error) |failure|
+        failure
+    else blk: {
+        const dots = [_][]const u8{ "", ".", "..", "..." };
+        const phase: usize = @intFromFloat(@mod(session.ui_time * 3, 4));
+        break :blk std.fmt.bufPrint(&buf, "Building the call graph{s}", .{dots[phase]}) catch "";
+    };
+    const message_width = try textWidth(arena, font, message);
+    batcher.pushScissor(rect);
+    defer batcher.popScissor();
+    _ = try drawText(arena, batcher, font, message, rect.x + @max(16, (rect.w - message_width) * 0.5), rect.y + rect.h * 0.45, if (session.call_graph_error != null) error_color else muted_color);
+}
+
+const ConfirmLayout = struct { panel: batcher_mod.Rect, yes: batcher_mod.Rect, no: batcher_mod.Rect };
+
+fn confirmLayout(width: f32, height: f32, font_px: u32) ConfirmLayout {
+    const line_h = lineHeight(font_px);
+    const pad: f32 = 20;
+    const panel_w = @min(width - 32, @max(400, width * 0.3));
+    const button_h = line_h + 12;
+    const button_w = @as(f32, @floatFromInt(font_px)) * 6;
+    const panel_h = pad * 2 + line_h * 2.3 + 16 + button_h + line_h * 1.3;
+    const x = (width - panel_w) * 0.5;
+    const y = (height - panel_h) * 0.5;
+    const buttons_y = y + pad + line_h * 2.3 + 16;
+    return .{
+        .panel = .{ .x = x, .y = y, .w = panel_w, .h = panel_h },
+        .yes = .{ .x = x + panel_w * 0.5 - button_w - 8, .y = buttons_y, .w = button_w, .h = button_h },
+        .no = .{ .x = x + panel_w * 0.5 + 8, .y = buttons_y, .w = button_w, .h = button_h },
+    };
+}
+
+fn rectContains(rect: batcher_mod.Rect, px: f32, py: f32) bool {
+    return px >= rect.x and px <= rect.x + rect.w and py >= rect.y and py <= rect.y + rect.h;
+}
+
+fn drawConfirmOverlay(
+    session: *Session,
+    arena: std.mem.Allocator,
+    batcher: *batcher_mod.Batcher,
+    font: *outline_mod.Font,
+    width: f32,
+    height: f32,
+) !void {
+    const confirm = session.confirm orelse return;
+    const layout = confirmLayout(width, height, session.options.font_px);
+    const font_px = session.options.font_px;
+    const line_h = lineHeight(font_px);
+    var painter = callview.Painter.init(arena, batcher, font, font_px);
+    batcher.quad(.{ .x = 0, .y = 0, .w = width, .h = height }, .{ 0x05, 0x07, 0x0a, 0x8c });
+    const panel = layout.panel;
+    painter.rounded(.{ .x = panel.x - 1, .y = panel.y - 1, .w = panel.w + 2, .h = panel.h + 2 }, 11, border_color);
+    painter.rounded(panel, 10, panel_color);
+    const pad: f32 = 20;
+    _ = try drawText(arena, batcher, font, "Call chain for", panel.x + pad, panel.y + pad + baselineOffset(font_px), muted_color);
+    var name_buf: [256]u8 = undefined;
+    const cells: usize = @intFromFloat(@max(8, (panel.w - pad * 2) / decompCellWidth(font_px) - 1));
+    const name = callview.truncate(&name_buf, confirm.display, cells);
+    var title_buf: [272]u8 = undefined;
+    const title = std.fmt.bufPrint(&title_buf, "{s}?", .{name}) catch name;
+    _ = try drawText(arena, batcher, font, title, panel.x + pad, panel.y + pad + line_h * 1.15 + baselineOffset(font_px), accent_color);
+    for ([_]bool{ true, false }) |is_yes| {
+        const rect = if (is_yes) layout.yes else layout.no;
+        const chosen = confirm.yes == is_yes;
+        if (chosen) {
+            painter.rounded(rect, 7, accent_color);
+        } else {
+            painter.rounded(rect, 7, border_color);
+            painter.rounded(.{ .x = rect.x + 1.5, .y = rect.y + 1.5, .w = rect.w - 3, .h = rect.h - 3 }, 5.5, panel_color);
+        }
+        const label = if (is_yes) "Yes" else "No";
+        const label_width = try textWidth(arena, font, label);
+        _ = try drawText(arena, batcher, font, label, rect.x + (rect.w - label_width) * 0.5, rect.y + rect.h * 0.5 + afterBaseline(font_px), if (chosen) background else text_color);
+    }
+    const hint = "Enter confirm · ←/→ choose · Esc cancel";
+    const hint_width = try textWidth(arena, font, hint);
+    _ = try drawText(arena, batcher, font, hint, panel.x + (panel.w - hint_width) * 0.5, layout.yes.y + layout.yes.h + line_h * 0.9 + baselineOffset(font_px) * 0.5, muted_color);
+}
+
 fn drawAssemblyPane(
     session: *Session,
     arena: std.mem.Allocator,
@@ -3523,13 +4703,14 @@ fn drawAssemblyPane(
     font: *outline_mod.Font,
     project: *model.Project,
     split: ContentSplit,
+    label_x: f32,
 ) !void {
     batcher.pushScissor(.{ .x = split.asm_x, .y = 0, .w = split.asm_w, .h = split.asm_bottom });
     defer batcher.popScissor();
     const content_x = split.asm_x;
     const header_y = contentHeaderBaseline(session.options.font_px);
     if (project.assembly_label.len != 0) {
-        var header_x = content_x + try drawText(arena, batcher, font, project.assembly_label, content_x, header_y, accent_color) + 24;
+        var header_x = label_x + try drawText(arena, batcher, font, project.assembly_label, label_x, header_y, accent_color) + 24;
         var address_buf: [24]u8 = undefined;
         const address = model.formatAddress(&address_buf, project.assembly_address);
         header_x += try drawText(arena, batcher, font, address, header_x, header_y, address_color) + 24;
@@ -3538,7 +4719,7 @@ fn drawAssemblyPane(
                 _ = try drawText(arena, batcher, font, project.libraries[library_index].name, header_x, header_y, library_color);
         }
     } else {
-        _ = try drawText(arena, batcher, font, if (session.analyzing) "Analyzing…" else "Select a symbol", content_x, header_y, muted_color);
+        _ = try drawText(arena, batcher, font, if (session.analyzing) "Analyzing…" else "Select a symbol", label_x, header_y, muted_color);
     }
     const asm_top = asmRowsTop(session.options.font_px);
     batcher.quad(.{ .x = content_x, .y = headerRuleY(session.options.font_px), .w = split.asm_w, .h = 1 }, border_color);
@@ -4126,8 +5307,10 @@ fn drawStatusBar(
     const baseline = y + status_h * 0.5 + afterBaseline(session.options.font_px);
     const hints = if (session.mode == .menu)
         "M-q projects · ↑/↓ · Enter open · Esc quit"
+    else if (session.focus == .calls)
+        "drag/wheel pan · ctrl+wheel zoom · arrows walk (↑ future) · space expand · c center · Enter open · f fit · Esc back"
     else
-        "drag select · right-click menu · x refs · d define · M-x rename · Esc back";
+        "drag select · right-click menu · x refs · d define · c call chain · M-x rename · Esc back";
     var message_x = width - 16;
     if (session.status_len != 0) {
         const message_width = try textWidth(arena, font, session.statusText());
@@ -4302,6 +5485,84 @@ fn waitSessionAssembly(session: *Session) !void {
 
 fn parseReply(allocator: std.mem.Allocator, reply: []const u8) !std.json.Parsed(std.json.Value) {
     return std.json.parseFromSlice(std.json.Value, allocator, reply, .{ .allocate = .alloc_always });
+}
+
+test "call chain: c asks first, the tab previews walks, Enter opens and Esc returns home" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const fixture = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(fixture);
+    support.clearLocalMeta(io, allocator, fixture);
+    defer support.clearLocalMeta(io, allocator, fixture);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const config = try std.fmt.allocPrint(allocator, "{s}/re", .{dir_buffer[0..len]});
+    defer allocator.free(config);
+    support.setEnv("NITRO_RE_CONFIG", config);
+    defer support.unsetEnv("NITRO_RE_CONFIG");
+
+    var session = try Session.init(allocator, io, .{ .control = false });
+    defer session.deinit();
+    try session.openBinary(fixture);
+    try waitSessionAnalysis(&session);
+    const main = session.project.?.findSymbol("main").?;
+    session.jumpTo(main, true);
+    try waitSessionAssembly(&session);
+
+    // `c` on main's call to packet_parse asks about packet_parse, Yes first.
+    session.focus = .assembly;
+    for (session.project.?.assembly) |line| {
+        if (std.mem.startsWith(u8, line.text, "call") and std.mem.indexOf(u8, line.text, "<packet_parse>") != null) {
+            session.asm_cursor_address = line.address;
+            break;
+        }
+    }
+    try testing.expect(session.asm_cursor_address != null);
+    session.typeText("c");
+    try testing.expectEqualStrings("packet_parse", session.confirm.?.display);
+    try testing.expect(session.confirm.?.yes);
+    session.handleConfirmEvent(.newline);
+    try testing.expect(session.confirm == null);
+    try testing.expectEqual(@as(usize, 1), session.active_tab);
+    try testing.expectEqual(Focus.calls, session.focus);
+
+    for (0..60_000) |_| {
+        session.pollAnalysis();
+        if (session.call_graph != null or session.call_graph_error != null) break;
+        std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    try testing.expect(session.call_graph != null);
+    session.updateCallView(0.016);
+    const view = session.activeCallView().?;
+    try testing.expectEqualStrings("packet_parse", session.call_graph.?.label(&session.project.?, view.nodes.items[0].graph_node));
+
+    // Up walks into the future; the C pane follows after the debounce.
+    try testing.expect(session.handleCallsEvent(.cursor_up, 1280, 800));
+    const callee = view.selectedNode().?.*;
+    try testing.expectEqual(callview.Direction.callee, callee.direction);
+    session.updateCallView(0.05);
+    session.updateCallView(0.3);
+    const callee_target = session.call_graph.?.target(&session.project.?, callee.graph_node).?;
+    try testing.expectEqual(callee_target.address, session.selection_address);
+
+    // Enter makes it the function on screen as a recorded jump.
+    try testing.expect(session.handleCallsEvent(.newline, 1280, 800));
+    try testing.expectEqual(@as(usize, 0), session.active_tab);
+    try testing.expectEqual(callee_target.address, session.history.items.items[session.history.index].address);
+
+    // Back in the tab, previewing a caller and pressing Esc returns home.
+    session.selectTab(1);
+    try testing.expect(session.handleCallsEvent(.cursor_down, 1280, 800));
+    try testing.expect(session.handleCallsEvent(.cursor_down, 1280, 800));
+    session.updateCallView(0.05);
+    session.updateCallView(0.3);
+    try testing.expect(session.selection_address != callee_target.address);
+    try testing.expect(session.handleCallsEvent(.completion_dismiss, 1280, 800));
+    try testing.expectEqual(@as(usize, 0), session.active_tab);
+    try testing.expectEqual(callee_target.address, session.selection_address);
 }
 
 test "decompiler split follows landscape width and nested rows indent" {
@@ -4622,8 +5883,8 @@ test "selection highlight and context menu draw through the frame batcher" {
         .y = 40,
         .w = 180,
         .h = 60,
-        .actions = .{ .rename, .copy, .copy },
-        .labels = .{ "Rename variable", "Copy", "" },
+        .actions = .{ .rename, .copy, .copy, .copy, .copy },
+        .labels = .{ "Rename variable", "Copy", "", "", "" },
         .count = 2,
         .annotation = 0,
     };
@@ -5077,8 +6338,8 @@ test "sidebar tabs and the live filter drive symbols and strings" {
     try testing.expectEqual(@as(usize, 0), session.filter.items.len);
     try testing.expect(session.rows.items.len >= session.project.?.app_symbols.len);
 
-    // Right-clicking a symbol offers both address forms and shows the value
-    // on the row; hover no longer reveals addresses.
+    // Right-clicking a symbol offers its call chain and both address forms
+    // with the value on the row; hover no longer reveals addresses.
     const first_symbol = session.rows.items[0];
     try testing.expectEqual(RowKind.app_symbol, first_symbol.kind);
     try testing.expect(first_symbol.address != 0);
@@ -5088,13 +6349,15 @@ test "sidebar tabs and the live filter drive symbols and strings" {
     session.openContextMenu(1280, 800, 40, row_y);
     try testing.expect(session.context_menu != null);
     const menu = session.context_menu.?;
-    try testing.expectEqual(@as(u8, 2), menu.count);
-    try testing.expectEqual(ContextAction.copy_relative_address, menu.actions[0]);
-    try testing.expectEqual(ContextAction.copy_absolute_address, menu.actions[1]);
-    try testing.expectEqualStrings("Copy relative address", menu.labels[0]);
-    try testing.expectEqualStrings("Copy absolute address", menu.labels[1]);
-    try testing.expectEqual(@as(?u64, relative), menu.addresses[0]);
-    try testing.expectEqual(@as(?u64, first_symbol.address), menu.addresses[1]);
+    try testing.expectEqual(@as(u8, 3), menu.count);
+    try testing.expectEqual(ContextAction.call_chain, menu.actions[0]);
+    try testing.expectEqual(first_symbol.address, menu.chain_target.?.address);
+    try testing.expectEqual(ContextAction.copy_relative_address, menu.actions[1]);
+    try testing.expectEqual(ContextAction.copy_absolute_address, menu.actions[2]);
+    try testing.expectEqualStrings("Copy relative address", menu.labels[1]);
+    try testing.expectEqualStrings("Copy absolute address", menu.labels[2]);
+    try testing.expectEqual(@as(?u64, relative), menu.addresses[1]);
+    try testing.expectEqual(@as(?u64, first_symbol.address), menu.addresses[2]);
     try testing.expect(menu.w > 160);
     session.closeContextMenu();
     session.project.?.image_base = 0;

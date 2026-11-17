@@ -130,6 +130,13 @@ nitro re decompile [SYMBOL]                     # complete Ghidra C via r2ghidra
 nitro re disassembly [SYMBOL]                   # live targeted Intel disassembly JSON
 nitro re rename SYMBOL NAME | rename-var SYMBOL OLD NEW
                                                 # symbol/address and C local/parameter renames persist
+nitro re rename-batch < pairs.txt               # many renames, one step: stdin lines "OLD NEW" (OLD = name or 0xADDR)
+nitro re callgraph [SYMBOL] [--up N] [--down N] [--open]
+                                                # call tree (callers below, callees above) as text + JSON;
+                                                #   --open shows it as a call-chain tab (c / right-click → Call chain in the UI)
+nitro re view                                   # what the RE window shows: tab, function, C line, call tree
+                                                # agent mirror: status.mirror dir with names.tsv (editable, live), functions.tsv,
+                                                #   callgraph.txt, view.txt, c/0x<addr>.c
 nitro .                                         # detached editor in the caller's current directory
 nitro myproject/src                             # open that directory as the startup workspace
 nitro myproject/src/main.c                       # open main.c; Explorer starts in src; Back opens myproject
@@ -973,7 +980,9 @@ nitro/
 │   ├── scheme/        # stateful Chez swank child, s-expression protocol, and worker-thread client
 │   ├── clojure/       # stateful Babashka/Clojure evaluator script and worker-thread client
 │   ├── reverse/       # RE project menu, symbol/assembly view, jump history, binutils worker,
-│   │                  #   project registry, JSON-lines agent control socket, and real C/C++ fixtures
+│   │                  #   project registry, JSON-lines agent control socket, and real C/C++ fixtures,
+│   │                  #   callgraph.zig (objdump call graph) + callview.zig (call-chain canvas tab),
+│   │                  #   mirror.zig (live plain-file project mirror for agents)
 │   └── ai/            # sidecar protocol + editor-side sidecar client (Phase 4)
 └── sidecar/           # AI sidecar binary (Phase 4)
 ```

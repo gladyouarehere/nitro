@@ -324,10 +324,42 @@ pub const Batcher = struct {
         self.op_open = false;
     }
 
+    /// Solid band from (x0,y0) to (x1,y1), `width` pixels across. The solid
+    /// pipeline draws any convex quad without culling, so connectors and
+    /// curves (as short segments) need no extra GPU pipeline.
+    pub fn segment(self: *Batcher, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: [4]u8) void {
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const len = @sqrt(dx * dx + dy * dy);
+        if (!(len > 1e-4) or !(width > 0)) return;
+        const nx = -dy / len * width * 0.5;
+        const ny = dx / len * width * 0.5;
+        self.emitCorners(.solid, .{
+            .{ x0 + nx, y0 + ny }, .{ x1 + nx, y1 + ny },
+            .{ x1 - nx, y1 - ny }, .{ x0 - nx, y0 - ny },
+        }, .{ .u0 = 0, .v0 = 0, .u1 = 0, .v1 = 0 }, color);
+    }
+
+    /// Quads emitted since the last reset/finish; callers drawing unbounded
+    /// content check it against `max_quads` instead of hitting the panic.
+    pub fn quadCount(self: *const Batcher) usize {
+        return self.vertices.items.len / 4;
+    }
+
+    pub const max_quads: usize = (std.math.maxInt(u16) + 1) / 4;
+
     /// Core emit for both pipelines. Geometry (frozen): 4 vertices
     /// v0..v3 = (x0,y0),(x1,y0),(x1,y1),(x0,y1) and 6 indices
     /// 0,1,2,0,2,3 — CW winding in y-down pixel space.
     fn emit(self: *Batcher, pipeline: Pipeline, r: Rect, uv: UvRect, color: [4]u8) void {
+        const x0 = r.x;
+        const y0 = r.y;
+        const x1 = r.x + r.w;
+        const y1 = r.y + r.h;
+        self.emitCorners(pipeline, .{ .{ x0, y0 }, .{ x1, y0 }, .{ x1, y1 }, .{ x0, y1 } }, uv, color);
+    }
+
+    fn emitCorners(self: *Batcher, pipeline: Pipeline, corners: [4][2]f32, uv: UvRect, color: [4]u8) void {
         const scissor = self.activeScissor();
         if (self.op_open and (pipeline != self.op_pipeline or !std.meta.eql(scissor, self.op_scissor))) {
             self.closeOp();
@@ -347,16 +379,12 @@ pub const Batcher = struct {
         }
         const base: u16 = @intCast(base_len);
 
-        const x0 = r.x;
-        const y0 = r.y;
-        const x1 = r.x + r.w;
-        const y1 = r.y + r.h;
         self.vertices.ensureUnusedCapacity(self.allocator, 4) catch @panic("batcher: OOM growing vertex buffer");
         self.vertices.appendSliceAssumeCapacity(&.{
-            .{ .pos = .{ x0, y0 }, .uv = .{ uv.u0, uv.v0 }, .color = color },
-            .{ .pos = .{ x1, y0 }, .uv = .{ uv.u1, uv.v0 }, .color = color },
-            .{ .pos = .{ x1, y1 }, .uv = .{ uv.u1, uv.v1 }, .color = color },
-            .{ .pos = .{ x0, y1 }, .uv = .{ uv.u0, uv.v1 }, .color = color },
+            .{ .pos = corners[0], .uv = .{ uv.u0, uv.v0 }, .color = color },
+            .{ .pos = corners[1], .uv = .{ uv.u1, uv.v0 }, .color = color },
+            .{ .pos = corners[2], .uv = .{ uv.u1, uv.v1 }, .color = color },
+            .{ .pos = corners[3], .uv = .{ uv.u0, uv.v1 }, .color = color },
         });
         self.indices.ensureUnusedCapacity(self.allocator, 6) catch @panic("batcher: OOM growing index buffer");
         self.indices.appendSliceAssumeCapacity(&.{
@@ -366,6 +394,16 @@ pub const Batcher = struct {
         self.op_index_count += 6;
     }
 };
+
+test "segment emits a band of the requested width around its axis" {
+    var b = Batcher.init(std.testing.allocator);
+    defer b.deinit();
+    b.segment(0, 0, 10, 0, 2, .{ 9, 9, 9, 255 });
+    b.segment(5, 5, 5, 5, 2, .{ 9, 9, 9, 255 }); // degenerate: nothing
+    try std.testing.expectEqual(@as(usize, 1), b.quadCount());
+    const expected = [_][2]f32{ .{ 0, 1 }, .{ 10, 1 }, .{ 10, -1 }, .{ 0, -1 } };
+    for (b.vertices.items, expected) |vertex, pos| try std.testing.expectEqual(pos, vertex.pos);
+}
 
 const testing = std.testing;
 

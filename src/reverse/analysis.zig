@@ -11,6 +11,7 @@ const std = @import("std");
 const model = @import("model.zig");
 const projects = @import("projects.zig");
 const spsc = @import("../core/spsc.zig");
+const callgraph = @import("callgraph.zig");
 
 pub const max_nm_bytes: usize = 64 * 1024 * 1024;
 pub const max_objdump_bytes: usize = 256 * 1024 * 1024;
@@ -89,11 +90,47 @@ pub const XrefsResult = struct {
     }
 };
 
+pub const CallGraphResult = struct {
+    token: u64,
+    graph: callgraph.CallGraph = .{},
+    err: ?[]u8 = null,
+
+    pub fn deinit(self: *CallGraphResult, allocator: std.mem.Allocator) void {
+        self.graph.deinit(allocator);
+        if (self.err) |message| allocator.free(message);
+    }
+};
+
+/// Size and modification time; a changed stamp means the file was written.
+pub const FileStamp = struct { size: u64 = 0, mtime: i96 = 0 };
+
+pub const FileResult = struct {
+    token: u64,
+    stamp: FileStamp = .{},
+    /// Null when the file is missing or unchanged since the request's stamp.
+    bytes: ?[]u8 = null,
+
+    pub fn deinit(self: *FileResult, allocator: std.mem.Allocator) void {
+        if (self.bytes) |bytes| allocator.free(bytes);
+    }
+};
+
 pub const Event = union(enum) {
     analysis: AnalysisResult,
     disassembly: DisassemblyResult,
     decompilation: DecompilationResult,
     xrefs: XrefsResult,
+    callgraph: CallGraphResult,
+    file: FileResult,
+
+    pub fn deinit(self: Event, allocator: std.mem.Allocator) void {
+        switch (self) {
+            inline else => |value| {
+                var owned = value;
+                owned.deinit(allocator);
+            },
+        }
+    }
 };
 
 const Request = union(enum) {
@@ -115,6 +152,11 @@ const Request = union(enum) {
         library_index: ?usize,
     },
     xrefs: struct { token: u64, path: []u8, address: u64 },
+    /// `spans` is owned by the request (`Project.app_symbols` extents).
+    callgraph: struct { token: u64, path: []u8, spans: []callgraph.Span },
+    /// Reads `path` when its stamp differs from `stamp` (the agent mirror's
+    /// editable names file); IO stays off the frame thread.
+    read_file: struct { token: u64, path: []u8, stamp: FileStamp, limit: usize },
 };
 
 fn freeRequest(allocator: std.mem.Allocator, request: Request) void {
@@ -129,6 +171,11 @@ fn freeRequest(allocator: std.mem.Allocator, request: Request) void {
             allocator.free(job.label);
         },
         .xrefs => |job| allocator.free(job.path),
+        .callgraph => |job| {
+            allocator.free(job.path);
+            allocator.free(job.spans);
+        },
+        .read_file => |job| allocator.free(job.path),
     }
 }
 
@@ -257,6 +304,24 @@ pub const Worker = struct {
         try self.requests.push(request);
     }
 
+    /// Takes ownership of `spans` (allocated with the worker's allocator),
+    /// also when queueing fails.
+    pub fn callGraph(self: *Worker, token: u64, path: []const u8, spans: []callgraph.Span) !void {
+        const owned_path = self.allocator.dupe(u8, path) catch |err| {
+            self.allocator.free(spans);
+            return err;
+        };
+        const request: Request = .{ .callgraph = .{ .token = token, .path = owned_path, .spans = spans } };
+        errdefer freeRequest(self.allocator, request);
+        try self.requests.push(request);
+    }
+
+    pub fn readFile(self: *Worker, token: u64, path: []const u8, stamp: FileStamp, limit: usize) !void {
+        const request: Request = .{ .read_file = .{ .token = token, .path = try self.allocator.dupe(u8, path), .stamp = stamp, .limit = limit } };
+        errdefer freeRequest(self.allocator, request);
+        try self.requests.push(request);
+    }
+
     /// Replaces any not-yet-written bytes for `path`.
     pub fn save(self: *Worker, path: []const u8, bytes: []const u8) !void {
         const owned = try self.allocator.dupe(u8, bytes);
@@ -295,24 +360,7 @@ pub const Worker = struct {
     }
 
     fn freeEvent(self: *Worker, event: Event) void {
-        switch (event) {
-            .analysis => |value| {
-                var owned = value;
-                owned.deinit(self.allocator);
-            },
-            .disassembly => |value| {
-                var owned = value;
-                owned.deinit(self.allocator);
-            },
-            .decompilation => |value| {
-                var owned = value;
-                owned.deinit(self.allocator);
-            },
-            .xrefs => |value| {
-                var owned = value;
-                owned.deinit(self.allocator);
-            },
-        }
+        event.deinit(self.allocator);
     }
 
     fn publish(self: *Worker, event: Event) void {
@@ -399,6 +447,28 @@ pub const Worker = struct {
                     };
                     self.allocator.free(job.path);
                     self.publish(.{ .xrefs = result });
+                },
+                .callgraph => |job| {
+                    var result = CallGraphResult{ .token = job.token };
+                    result.graph = callGraphPath(self.allocator, self.io, job.path, job.spans) catch |err| blk: {
+                        result.err = callGraphErrorMessage(self.allocator, err);
+                        break :blk .{};
+                    };
+                    self.allocator.free(job.path);
+                    self.allocator.free(job.spans);
+                    self.publish(.{ .callgraph = result });
+                },
+                .read_file => |job| {
+                    var result = FileResult{ .token = job.token, .stamp = job.stamp };
+                    if (std.Io.Dir.cwd().statFile(self.io, job.path, .{})) |stat| {
+                        const stamp = FileStamp{ .size = stat.size, .mtime = stat.mtime.nanoseconds };
+                        if (!std.meta.eql(stamp, job.stamp)) {
+                            result.stamp = stamp;
+                            result.bytes = std.Io.Dir.cwd().readFileAlloc(self.io, job.path, self.allocator, .limited(job.limit)) catch null;
+                        }
+                    } else |_| {}
+                    self.allocator.free(job.path);
+                    self.publish(.{ .file = result });
                 },
             }
         }
@@ -669,6 +739,29 @@ fn disassemblePath(
     return lines;
 }
 
+/// The whole image once, no Intel syntax (only branch targets are read), so
+/// every later caller/callee query is an in-memory lookup.
+fn callGraphPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, spans: []const callgraph.Span) !callgraph.CallGraph {
+    const argv = [_][]const u8{ "objdump", "-d", "-C", "--no-show-raw-insn", path };
+    // shortcut: objdump output is captured whole (256 MiB cap); stream-parse it if larger binaries matter.
+    const objdump = runToolTimeout(allocator, io, &argv, max_objdump_bytes, 120 * std.time.ns_per_s, null) catch |err| switch (err) {
+        error.FileNotFound => return error.MissingObjdump,
+        else => return err,
+    };
+    defer objdump.deinit(allocator);
+    if (!objdump.success) return error.ObjdumpFailed;
+    return callgraph.build(allocator, objdump.stdout, spans);
+}
+
+fn callGraphErrorMessage(allocator: std.mem.Allocator, err: anyerror) ?[]u8 {
+    return switch (err) {
+        error.MissingObjdump => allocator.dupe(u8, "objdump is required for the call graph") catch null,
+        error.StreamTooLong => allocator.dupe(u8, "binary too large for the call graph (objdump output over 256 MiB)") catch null,
+        error.ObjdumpFailed => allocator.dupe(u8, "objdump could not disassemble this file") catch null,
+        else => std.fmt.allocPrint(allocator, "call graph failed: {s}", .{@errorName(err)}) catch null,
+    };
+}
+
 test "disassembly rejects overflowing addresses before launching tools" {
     try std.testing.expectError(error.AddressOutOfRange, disassemblePath(std.testing.allocator, undefined, "unused", std.math.maxInt(u64), 1));
 }
@@ -825,14 +918,7 @@ test "worker analysis and targeted disassembly are safe to drive headless" {
                 try testing.expect(result.lines.len != 0);
                 return;
             },
-            .decompilation => |value| {
-                var result = value;
-                result.deinit(testing.allocator);
-            },
-            .xrefs => |value| {
-                var result = value;
-                result.deinit(testing.allocator);
-            },
+            else => event.deinit(testing.allocator),
         };
         std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
     }
@@ -881,18 +967,7 @@ fn waitAnalysis(
                 }
                 return value;
             },
-            .disassembly => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
-            .decompilation => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
-            .xrefs => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
+            else => event.deinit(allocator),
         };
         std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
     }
@@ -916,18 +991,7 @@ fn waitDisassembly(
                 }
                 return value;
             },
-            .analysis => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
-            .decompilation => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
-            .xrefs => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
+            else => event.deinit(allocator),
         };
         std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
     }
@@ -951,18 +1015,7 @@ fn waitDecompilation(
                 }
                 return value;
             },
-            .analysis => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
-            .disassembly => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
-            .xrefs => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
+            else => event.deinit(allocator),
         };
         std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
     }
@@ -1013,22 +1066,38 @@ fn waitXrefs(
                 }
                 return value;
             },
-            .analysis => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
-            .disassembly => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
-            .decompilation => |value| {
-                var stale = value;
-                stale.deinit(allocator);
-            },
+            else => event.deinit(allocator),
         };
         std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
     }
     return error.XrefsTimedOut;
+}
+
+test "fixture call graph links main to its callees and libc imports" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const path = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(path);
+    var analysis = try analyzePath(allocator, io, path);
+    defer analysis.deinit(allocator);
+    const spans = try allocator.alloc(callgraph.Span, analysis.app_symbols.len);
+    defer allocator.free(spans);
+    for (analysis.app_symbols, spans) |symbol, *span| span.* = .{ .address = symbol.address, .size = symbol.size };
+    var graph = try callGraphPath(allocator, io, path, spans);
+    defer graph.deinit(allocator);
+    var main_index: ?u32 = null;
+    var packet_index: ?u32 = null;
+    for (analysis.app_symbols, 0..) |symbol, index| {
+        if (std.mem.eql(u8, symbol.raw_name, "main")) main_index = @intCast(index);
+        if (std.mem.eql(u8, symbol.raw_name, "packet_parse")) packet_index = @intCast(index);
+    }
+    const main = main_index orelse return error.MissingFixtureSymbol;
+    const packet = packet_index orelse return error.MissingFixtureSymbol;
+    try testing.expect(std.mem.indexOfScalar(u32, graph.callers(packet), main) != null);
+    try testing.expect(std.mem.indexOfScalar(u32, graph.callees(main), packet) != null);
+    const stack_fail = graph.findExternal("__stack_chk_fail") orelse return error.MissingImport;
+    try testing.expect(std.mem.indexOfScalar(u32, graph.callers(stack_fail), main) != null);
 }
 
 fn findTestSymbol(symbols: []const model.Symbol, name: []const u8) ?*const model.Symbol {
