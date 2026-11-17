@@ -238,7 +238,7 @@ structure: which functions it reaches, how it gets there, and which of them read
 or write it. It opens as a `↝ name` tab in the same canvas as call chains.
 
 - **Start one** with `t` in the assembly or C pane (or right-click → **Trace
-  data / parameter / return value / constant**; sidebar rows too). A "Trace
+  data / parameter / return value / constant / variable**; sidebar rows too). A "Trace
   name?" dialog asks first, like the call chain, and the trace already runs
   while it is shown. What `t` traces depends on the token:
 
@@ -248,6 +248,7 @@ or write it. It opens as a `↝ name` tab in the same canvas as call chains.
   |C parameter|that parameter of the function on screen (`param`, slot = C position)|
   |call / C function name / sidebar function|its return value, into every caller (`result`); imports work by name|
   |C or assembly constant|every instruction using that immediate (`constant`)|
+  |C local variable|its value at the assignment that reaches the clicked occurrence: that occurrence when it is assigned (`x = …`, `x += …`), else the nearest assignment above, else the first below (`local`). The seed is the last register/stack-defining instruction on that C line's addresses, followed forward and backward. A local never assigned in C (an array whose address is passed) has nothing to trace|
 
 - **Reading it.** Below the seed is where the data **comes from**, above it is
   where it **flows to**; the two sides are separate edge sets, so a function

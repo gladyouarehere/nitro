@@ -42,6 +42,10 @@ pub const Seed = union(enum) {
     result: u32,
     /// An immediate constant.
     constant: u64,
+    /// A local variable at its assignment: whatever the last instruction in
+    /// `lo..hi` (inclusive) of `function` that defines a register or stack
+    /// slot leaves there.
+    local: struct { function: u32, lo: u64, hi: u64 },
 };
 
 pub const EdgeKind = enum(u8) { arg, ret, load, store, use, global };
@@ -312,6 +316,23 @@ const Insn = struct {
         return false;
     }
 };
+
+/// Where an instruction leaves the value it computes (a local seed).
+const Dest = union(enum) { reg: u8, slot: i64 };
+
+fn defOf(insn: *const Insn) ?Dest {
+    switch (insn.op) {
+        .call, .muldiv => return .{ .reg = 0 },
+        .move, .cmove, .lea, .arith, .pop, .setcc => {},
+        else => return null,
+    }
+    if (insn.n == 0) return null;
+    return switch (insn.ops[0].kind) {
+        .reg => if (insn.ops[0].reg == rsp or insn.ops[0].reg == rbp) null else .{ .reg = insn.ops[0].reg },
+        .mem => if (insn.loc == .stack) .{ .slot = insn.loc.stack } else null,
+        else => null,
+    };
+}
 
 const prefixes = [_][]const u8{ "lock", "rep", "repz", "repe", "repnz", "repne", "bnd", "notrack", "data16", "addr32", "cs", "ds", "es", "ss", "fs", "gs", "xacquire", "xrelease" };
 
@@ -1207,7 +1228,7 @@ const EdgeKey = struct { from: u32, to: u32, kind: EdgeKind, index: u8, backward
 const RawEdge = struct { from: u32, to: u32, site: u64, info: EdgeInfo, backward: bool };
 const GlobalUse = struct { key: u64, function: u32 };
 
-const BackKind = enum(u8) { ret, args, stores };
+const BackKind = enum(u8) { ret, args, stores, local };
 const BackItem = struct { kind: BackKind, function: u32, callee: u32 = 0, index: u8 = 0, lo: u64 = 0, hi: u64 = 0 };
 const Want = struct { insn: u32, kind: enum(u8) { reg, slot, operand }, reg: u8 = 0, slot: i64 = 0 };
 
@@ -1238,6 +1259,9 @@ const Tracer = struct {
     /// Edges recorded now explain where the data comes from.
     backward_phase: bool = false,
     truncated: bool = false,
+    /// Local seeds: the defining instruction and where it leaves the value.
+    def_site: u64 = 0,
+    def: Dest = .{ .reg = 0 },
 
     fn init(arena: std.mem.Allocator, prog: *const Program, seed: Seed) !Tracer {
         const nodes = prog.calls.nodeCount() + 1;
@@ -1345,6 +1369,16 @@ const Tracer = struct {
             try self.addEdgeDir(function, self.seed_node, site, .{ .kind = kind }, true);
     }
 
+    /// Adds `flags` to wherever the local seed's instruction leaves its value.
+    fn markDef(self: *Tracer, s: *State, flags: u8) void {
+        switch (self.def) {
+            .reg => |r| s.setReg(r, s.reg(r) | flags),
+            .slot => |slot| if (!s.set(false, stackKey(slot), s.get(false, stackKey(slot)) | flags)) {
+                self.truncated = true;
+            },
+        }
+    }
+
     // ---- seeds -----------------------------------------------------------
 
     fn start(self: *Tracer) !void {
@@ -1382,6 +1416,21 @@ const Tracer = struct {
                 self.center = self.seed_node;
                 self.seed_label = try std.fmt.allocPrint(self.arena, "0x{x}", .{value});
                 for (self.prog.refsIn(value, value +| 1)) |ref| if (ref.immediate) try self.enqueue(ref.function);
+            },
+            .local => |local| {
+                if (local.function >= self.funcs.len) return error.SeedNotFound;
+                const f = try self.func(local.function) orelse return error.SeedNotFound;
+                var i = f.insns.len;
+                self.def = while (i > 0) {
+                    i -= 1;
+                    const insn = &f.insns[i];
+                    if (insn.address < local.lo or insn.address > local.hi) continue;
+                    if (defOf(insn)) |dest| break dest;
+                } else return error.SeedNotFound;
+                self.def_site = f.insns[i].address;
+                self.center = local.function;
+                try self.enqueue(local.function);
+                try self.enqueueBack(.{ .kind = .local, .function = local.function });
             },
         }
     }
@@ -1425,7 +1474,13 @@ const Tracer = struct {
             }
             var s = states[b].?;
             const block = f.blocks[b];
-            for (f.insns[block.first..block.end]) |*insn| try self.stepForward(fid, insn, &s);
+            for (f.insns[block.first..block.end]) |*insn| {
+                try self.stepForward(fid, insn, &s);
+                if (self.seed == .local and fid == self.seed.local.function and insn.address == self.def_site) {
+                    self.markDef(&s, V | SEED);
+                    self.note(fid, insn.address);
+                }
+            }
             for (block.succ) |succ| {
                 if (states[succ]) |*existing| {
                     const joined = existing.join(&s);
@@ -1782,9 +1837,11 @@ const Tracer = struct {
                     self.note(fid, insn.address);
                     if (insn.n >= 2) try wants.append(self.arena, .{ .insn = at, .kind = .operand });
                 },
+                // Wanted at the defining instruction itself, during the walk.
+                .local => {},
             }
         }
-        if (wants.items.len == 0) return;
+        if (wants.items.len == 0 and item.kind != .local) return;
 
         const states = try self.arena.alloc(?State, f.blocks.len);
         defer self.arena.free(states);
@@ -1812,6 +1869,7 @@ const Tracer = struct {
             while (i > block.first) {
                 i -= 1;
                 const insn = &f.insns[i];
+                if (item.kind == .local and insn.address == self.def_site) self.markDef(&s, V);
                 try self.stepBackward(fid, insn, &s);
                 for (wants.items) |want| {
                     if (want.insn != i) continue;
@@ -2337,4 +2395,22 @@ test "result and constant seeds" {
     try testing.expectEqual(EdgeKind.use, constant.edge(seed, 7).?.kind);
     try testing.expectEqual(access_read, constant.flow.access[7]);
     try testing.expectEqual(@as(usize, 1), constant.graph.callees(seed).len);
+}
+
+test "a local seed starts at its assignment and follows the value both ways" {
+    var program = try sampleProgram();
+    defer program.deinit(testing.allocator);
+    // caller's `local = get_config();` line: the call and the spill to [rbp-0x4].
+    var spill = try program.trace(testing.allocator, .{ .local = .{ .function = 5, .lo = 0x1058, .hi = 0x105d } });
+    defer spill.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 5), spill.flow.center);
+    try testing.expectEqual(EdgeKind.ret, spill.flow.edgeIn(&spill.graph, 0, 5).?.kind); // comes from get_config
+    try testing.expectEqual(EdgeKind.arg, spill.flow.edge(&spill.graph, 5, 3).?.kind); // reloaded into twice()
+    try testing.expectEqual(EdgeKind.arg, spill.flow.edge(&spill.graph, 5, 2).?.kind); // twice's result into store()
+    // A register local: `edi = twice(...)` reaches store() and comes from twice().
+    var reg = try program.trace(testing.allocator, .{ .local = .{ .function = 5, .lo = 0x106d, .hi = 0x106d } });
+    defer reg.deinit(testing.allocator);
+    try testing.expectEqual(EdgeKind.arg, reg.flow.edge(&reg.graph, 5, 2).?.kind);
+    try testing.expectEqual(EdgeKind.ret, reg.flow.edgeIn(&reg.graph, 3, 5).?.kind);
+    try testing.expectError(error.SeedNotFound, program.trace(testing.allocator, .{ .local = .{ .function = 5, .lo = 0x1080, .hi = 0x1080 } }));
 }

@@ -765,6 +765,36 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-17 — RE value traces start from C local variables
+- Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
+- Did: `t` / right-click → **Trace variable** on a C local (`value`, `iVar1`,
+  `var_30h`). User report: right-click on a local showed no trace item and `t`
+  did nothing, because `traceTarget` returned null for `.local`. New seed
+  `dataflow.Seed.local {function, lo, hi}`: the last register/stack-defining
+  instruction in that address range is the definition; the forward pass adds
+  V|SEED to its destination right after it, the backward pass wants it right
+  before stepping over it (a call → `ret` edge from the callee). The UI picks
+  the assignment reaching the clicked occurrence (itself, else nearest above,
+  else first below; `x = …`/`x op= …`, not `*x =`/`==`) and passes that C line's
+  addresses that exist in the function's assembly (global annotations carry data
+  addresses). Bottom bar hint now lists `t trace value`.
+- Changed/deleted: `src/reverse/dataflow.zig`, `src/reverse/analysis.zig`
+  (`TraceSeed.local`, `lo`/`hi` in the key), `src/reverse/ui.zig`,
+  `REVERSE_ENGINEERING.md`.
+- Verified: `zig build test --summary all` → 25/25 steps, 881/883 passed (2
+  skipped). New tests: dataflow local seed (stack spill + register def, both
+  directions, no-def range → SeedNotFound); `assignsLocal`; UI end-to-end on
+  `demo_debug` (injected r2ghidra-shaped C, `t` on a non-assigned use → local
+  seed at the `call encode_packet`, real worker trace shows `encode_packet →
+  main` ret). Temporarily breaking the UI expectation made it fail (expected
+  8473, found 8472), so it runs. Real r2ghidra `pdgj` on `demo_debug` main
+  confirmed the `value = encode_packet(…)` line carries offsets 0x2109/0x2118
+  plus the callee's 0x1e80 (filtered).
+- Notes/deviations: a local whose value never comes from a C assignment (an
+  array passed by address, e.g. `&var_b0h`) still has nothing to trace; its
+  contents would need out-parameter tracking (open challenge 2). Agent `trace`
+  command has no local variant yet. System install needs a sudo password.
+
 ## 2026-11-17 — RE value traces: own data-flow engine, R/W trace tabs, agent command
 - Phase: 7 — Goal: Programs on the same stack (RE prototype feature; no roadmap checkbox)
 - Did: static value tracing across functions. `dataflow.zig` decodes the

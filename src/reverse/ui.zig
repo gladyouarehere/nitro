@@ -283,6 +283,7 @@ const TraceTarget = struct {
             .param => "Trace parameter",
             .result => "Trace return value",
             .constant => "Trace constant",
+            .local => "Trace variable",
         };
     }
 };
@@ -1836,7 +1837,7 @@ const Session = struct {
     fn handleCallChainKey(self: *Session, text: []const u8) void {
         if (std.mem.eql(u8, text, "t")) {
             const target = self.traceTarget() orelse {
-                self.setStatus(true, "nothing to trace here: pick a global, parameter, call or constant");
+                self.setStatus(true, "nothing to trace here: pick an assigned variable, global, parameter, call or constant");
                 return;
             };
             self.askTrace(target);
@@ -1902,7 +1903,27 @@ const Session = struct {
                         const value = parseConstant(text) orelse return null;
                         return TraceTarget.init(self.allocator, .{ .kind = .constant, .value = value }, text);
                     },
-                    .local, .other => return null,
+                    .local => {
+                        const assigned = decompilation.annotations[localAssignment(decompilation, index) orelse return null];
+                        var addresses: std.ArrayList(u64) = .empty;
+                        defer addresses.deinit(self.allocator);
+                        decompilation.appendLineAddresses(self.allocator, decompilation.lineAt(assigned.start), &addresses) catch return null;
+                        // Only this function's instructions; global annotations carry data addresses.
+                        var lo: u64 = std.math.maxInt(u64);
+                        var hi: u64 = 0;
+                        for (addresses.items) |address| for (project.assembly) |line| {
+                            if (line.address != address) continue;
+                            lo = @min(lo, address);
+                            hi = @max(hi, address);
+                            break;
+                        };
+                        if (lo > hi) return null;
+                        const function = project.targetByLocation(project.decompilation_address, null) orelse return null;
+                        const display = project.decompTokenName(project.decompilation_address, annotation, null);
+                        const title = std.fmt.bufPrint(&title_buf, "{s} (in {s})", .{ display, function.display_name }) catch display;
+                        return TraceTarget.init(self.allocator, .{ .kind = .local, .value = function.address, .lo = lo, .hi = hi }, title);
+                    },
+                    .other => return null,
                 }
             },
             .assembly => {
@@ -4675,6 +4696,46 @@ fn landingSite(view: *const callview.Tab, graph: *const callview.Graph) ?u64 {
     return view.previewSite();
 }
 
+/// The occurrence of local `index` whose assignment gives it the value
+/// there: itself when assigned, else the nearest assignment before it, else
+/// the first after it (a loop variable read above its update).
+fn localAssignment(decompilation: *const model.Decompilation, index: usize) ?usize {
+    const clicked = decompilation.annotations[index];
+    var before: ?usize = null;
+    var after: ?usize = null;
+    for (decompilation.annotations, 0..) |annotation, i| {
+        if (annotation.kind != .local or !std.mem.eql(u8, annotation.name, clicked.name)) continue;
+        if (!assignsLocal(decompilation.code, annotation.start, annotation.end)) continue;
+        if (i == index) return i;
+        if (annotation.start < clicked.start) {
+            if (before == null or annotation.start > decompilation.annotations[before.?].start) before = i;
+        } else if (after == null or annotation.start < decompilation.annotations[after.?].start) after = i;
+    }
+    return before orelse after;
+}
+
+/// `name = …` or `name op= …` at code[start..end]; not `*name = …` (a store
+/// through it) and not `==`.
+fn assignsLocal(code: []const u8, start: usize, end: usize) bool {
+    var b = @min(start, code.len);
+    while (b > 0 and (code[b - 1] == ' ' or code[b - 1] == '\t')) b -= 1;
+    if (b > 0 and (code[b - 1] == '*' or code[b - 1] == '.')) return false;
+    var e = @min(end, code.len);
+    while (e < code.len and (code[e] == ' ' or code[e] == '\t')) e += 1;
+    if (e < code.len and std.mem.indexOfScalar(u8, "+-*/%&|^", code[e]) != null) e += 1;
+    return e < code.len and code[e] == '=' and (e + 1 == code.len or code[e + 1] != '=');
+}
+
+test "local assignments: plain, compound and declared; not comparisons or stores through it" {
+    try testing.expect(assignsLocal("x = f();", 0, 1));
+    try testing.expect(assignsLocal("  x += 2;", 2, 3));
+    try testing.expect(assignsLocal("int x = 5;", 4, 5));
+    try testing.expect(!assignsLocal("if (x == 2)", 4, 5));
+    try testing.expect(!assignsLocal("*x = 1;", 1, 2));
+    try testing.expect(!assignsLocal("f(x);", 2, 3));
+    try testing.expect(!assignsLocal("x <= y", 0, 1));
+}
+
 /// C position of a parameter in the decompiled signature, as a trace
 /// parameter slot. shortcut: assumes integer/pointer parameters; float
 /// parameters live in xmm slots (see REVERSE_ENGINEERING.md open challenges).
@@ -6146,6 +6207,75 @@ test "call chain: c asks first, the tab previews walks, Enter opens and Esc retu
     try testing.expect(session.handleCallsEvent(.completion_dismiss, 1280, 800));
     try testing.expectEqual(@as(usize, 0), session.active_tab);
     try testing.expectEqual(callee_target.address, session.selection_address);
+}
+
+test "t on a C local traces the value from its assignment" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const fixture = try support.requireFixture(allocator, "demo_debug");
+    defer allocator.free(fixture);
+    support.clearLocalMeta(io, allocator, fixture);
+    defer support.clearLocalMeta(io, allocator, fixture);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &dir_buffer);
+    const config = try std.fmt.allocPrint(allocator, "{s}/re", .{dir_buffer[0..len]});
+    defer allocator.free(config);
+    support.setEnv("NITRO_RE_CONFIG", config);
+    defer support.unsetEnv("NITRO_RE_CONFIG");
+
+    var session = try Session.init(allocator, io, .{ .control = false });
+    defer session.deinit();
+    try session.openBinary(fixture);
+    try waitSessionAnalysis(&session);
+    const main = session.project.?.findSymbol("main").?;
+    session.jumpTo(main, true);
+    try waitSessionAssembly(&session);
+    const call = for (session.project.?.assembly) |line| {
+        if (std.mem.startsWith(u8, line.text, "call") and std.mem.indexOf(u8, line.text, "<encode_packet>") != null) break line.address;
+    } else return error.TestUnexpectedResult;
+
+    // r2ghidra's shape: the assignment's offsets point at the call; the
+    // clicked occurrence (the argument) is not itself assigned.
+    const json = try std.fmt.allocPrint(allocator,
+        \\{{"code":"int main()\n{{\n  int value;\n  value = encode_packet(buf);\n  use(value);\n}}\n","annotations":[
+        \\{{"start":4,"end":8,"type":"function_name","name":"sym.main","offset":{d}}},
+        \\{{"start":19,"end":24,"type":"local_variable","name":"value"}},
+        \\{{"start":28,"end":33,"type":"local_variable","name":"value"}},
+        \\{{"start":34,"end":35,"type":"offset","offset":{d}}},
+        \\{{"start":62,"end":67,"type":"local_variable","name":"value"}}]}}
+    , .{ main.address, call });
+    defer allocator.free(json);
+    var decompilation = try model.parseDecompilation(allocator, json);
+    defer decompilation.deinit(allocator);
+    session.project.?.setDecompilation(main.address, decompilation);
+    decompilation = .{};
+
+    session.focus = .decompilation;
+    const annotations = session.project.?.decompilation.?.annotations;
+    const use = for (annotations, 0..) |annotation, index| {
+        if (annotation.kind == .local and annotation.start == 62) break index;
+    } else return error.TestUnexpectedResult;
+    session.decomp_selected = .{ .line = 4, .annotation = use };
+    session.typeText("t");
+    const trace = session.confirm.?.trace.?;
+    try testing.expect(trace.seed.kind == .local);
+    try testing.expectEqual(call, trace.seed.hi);
+    const key = trace.seed.key(); // the confirmation frees `trace` once answered
+    session.handleConfirmEvent(.newline);
+
+    for (0..60_000) |_| {
+        session.pollAnalysis();
+        if (session.traceEntry(key)) |entry| if (entry.graph != null or entry.err != null) break;
+        std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    const graph = &session.traceEntry(key).?.graph.?;
+    const encode = session.project.?.findSymbol("encode_packet").?;
+    const encode_node = graph.nodeFor(&session.project.?, .{ .address = encode.address, .library = null }, encode.raw_name).?;
+    // The value comes back from encode_packet into main.
+    try testing.expectEqual(@import("dataflow.zig").EdgeKind.ret, graph.edgeInfo(encode_node, graph.flow.?.center, true).?.kind);
 }
 
 test "decompiler split follows landscape width and nested rows indent" {

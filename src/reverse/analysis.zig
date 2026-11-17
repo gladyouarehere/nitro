@@ -104,11 +104,14 @@ pub const CallGraphResult = struct {
 
 /// What a value trace starts from, as the UI names it.
 pub const TraceSeed = struct {
-    kind: enum(u8) { memory, param, result, constant },
-    /// Data address, function address (param/result) or the constant itself.
+    kind: enum(u8) { memory, param, result, constant, local },
+    /// Data address, function address (param/result/local) or the constant itself.
     value: u64,
     /// Parameter slot (`dataflow.param_count` layout).
     index: u8 = 0,
+    /// Local: instruction addresses of the C line that assigns it.
+    lo: u64 = 0,
+    hi: u64 = 0,
     /// Symbol name: widens a memory seed to the whole symbol; names an
     /// import for a result seed.
     name: []const u8 = "",
@@ -117,6 +120,8 @@ pub const TraceSeed = struct {
         var hasher = std.hash.Wyhash.init(0x7472_6163_65);
         hasher.update(&.{ @intFromEnum(self.kind), self.index });
         hasher.update(std.mem.asBytes(&self.value));
+        hasher.update(std.mem.asBytes(&self.lo));
+        hasher.update(std.mem.asBytes(&self.hi));
         hasher.update(self.name);
         return hasher.final();
     }
@@ -401,6 +406,7 @@ pub const Worker = struct {
             .param => .{ .param = .{ .function = program.functionAt(seed.value) orelse return error.SeedNotFound, .index = seed.index } },
             .result => .{ .result = program.functionAt(seed.value) orelse program.externalNode(seed.name) orelse return error.SeedNotFound },
             .constant => .{ .constant = seed.value },
+            .local => .{ .local = .{ .function = program.functionAt(seed.value) orelse return error.SeedNotFound, .lo = seed.lo, .hi = seed.hi } },
         };
         return program.trace(self.allocator, resolved);
     }
