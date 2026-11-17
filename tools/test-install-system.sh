@@ -88,4 +88,5 @@ SH
   "$prefix/bin/nitro" --foreground
 fi
 python3 "$(dirname -- "$installer")/test-launcher.py"
+python3 "$(dirname -- "$installer")/visual/test-routing.py"
 echo 'System installer checks passed (paths with spaces, modes, repeat builds, running upgrades, legacy launchers, detached launches, invalid inputs, custom prefixes, DESTDIR, privilege handoff).'

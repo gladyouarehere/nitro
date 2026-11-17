@@ -18,3 +18,6 @@ node_modules/
 
 # Generated project symbol index.
 /tags
+
+# Agent harness session exports.
+/omp-session-*.html

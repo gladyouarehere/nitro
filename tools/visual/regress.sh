@@ -4,11 +4,10 @@
 #
 # Scenes render inside /tmp/nitro-visual/fixture — a tiny source tree this
 # script generates itself, so repository churn (adding a file, editing a doc)
-# can never invalidate a golden. The window is routed to workspace 10, floated
-# and size-pinned with Hyprland dispatchers, because `hl.window_rule` evaluated
-# through hyprctl is a silent no-op on this build (2026-09-11, see PROGRESS.md)
-# and a tiled window's geometry depends on whatever else shares the slot. The
-# comparison crops the two live regions out of every capture — the scripted-run
+# can never invalidate a golden. Each smoke window is routed to workspace 10,
+# floated and size-pinned by its exact pid through with-routing.sh; existing
+# editors and windows launched during the test are never matched.
+# The comparison crops the two live regions out of every capture — the scripted-run
 # performance strip (reports its own frame timings, so it differs every run)
 # and the bottom bar (local clock) — and hashes the remaining band against
 # tools/visual/golden/<scene>.png. Same binary, same GPU, same monitor scale:
@@ -25,6 +24,7 @@
 set -u
 cd "$(dirname "$0")/../.."
 NITRO="$PWD/zig-out/bin/nitro"
+ROUTER="$PWD/tools/visual/with-routing.sh"
 WORK=/tmp/nitro-visual
 FIXTURE=$WORK/fixture
 GOLDEN=tools/visual/golden
@@ -40,20 +40,6 @@ esac
 command -v magick >/dev/null || { echo "magick is required (crop + hash input)"; exit 2; }
 command -v hyprctl >/dev/null || { echo "hyprctl is required (workspace routing)"; exit 2; }
 [ -x "$NITRO" ] || { echo "missing $NITRO — run zig build -Doptimize=ReleaseFast first"; exit 2; }
-# The routing rule is compositor-global: while it exists it also catches a nitro
-# window the user launches, sending it to workspace 10 unfocusable (2026-11-16).
-# Never install it on top of a live window.
-if hyprctl clients -j 2>/dev/null | python3 -c '
-import json, sys
-try:
-    clients = json.load(sys.stdin)
-except Exception:
-    sys.exit(1)
-sys.exit(0 if any(c.get("class") == "nitro" for c in clients) else 1)
-'; then
-  echo "a nitro window is already open — refusing to install the compositor-global routing rule" >&2
-  exit 3
-fi
 
 # --- fixture ----------------------------------------------------------------
 # Deterministic content; "gamma" appears twice so the search scene has real
@@ -81,51 +67,6 @@ Gamma notes
 
 gamma again, for the search scene.
 EOF
-# --- routing ----------------------------------------------------------------
-# `hl.window_rule` evaluated through hyprctl registers a persistent runtime
-# rule (it dies on the next `hyprctl reload`, which the exit trap performs).
-# Two quirks make a clients(5)-based verification useless: the listed size is
-# logical, and the window quietly disappears from `hyprctl clients` a couple
-# of seconds after mapping even though the surface stays alive and the
-# swapchain capture reads back fine. So the rule is installed blind and the
-# per-scene dimension guard (2560x1600 = 1280x800 logical at this monitor's
-# 2x scale) is the routing check: a window the rule missed tiles on the
-# current workspace, the capture changes size, and the run fails loudly.
-install_rule() {
-  hyprctl eval 'hl.window_rule({ match = { class = "^nitro$" }, workspace = "10 silent", no_focus = true, no_initial_focus = true, float = true, size = "1280 800" })' >/dev/null 2>&1
-}
-# Cleanup is not optional: the rule is compositor-global, so it must be dropped
-# on success, failure, and signals alike, and a window it caught must be
-# reported (it stays unfocusable on workspace 10 even after the rule is gone).
-cleanup_routing() {
-  status=$?
-  hyprctl reload >/dev/null 2>&1
-  hyprctl configerrors >/dev/null 2>&1
-  strays=$(hyprctl clients -j 2>/dev/null | python3 -c '
-import json, sys
-try:
-    clients = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-for client in clients:
-    if client.get("class") != "nitro":
-        continue
-    workspace = client.get("workspace") or {}
-    name = str(workspace.get("name") or workspace.get("id"))
-    if name == "10":
-        print(client.get("pid", 0), name, client.get("title", ""))
-')
-  if [ -n "$strays" ]; then
-    echo "WARNING: nitro window(s) still parked on workspace 10 after cleanup:" >&2
-    echo "$strays" >&2
-    echo "close the smoke window with: hyprctl dispatch closewindow class:^nitro\$" >&2
-  fi
-  exit $status
-}
-trap cleanup_routing EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
 
 # --- scenes -----------------------------------------------------------------
 # The script column uses | as the action separator, so scenes are kept in two
@@ -143,7 +84,17 @@ CAP=1340
 CROP_W=2560; CROP_H=1434; CROP_X=0; CROP_Y=136
 fail=0
 i=0
-install_rule
+run_pid=""
+cleanup_run() {
+  if [[ -n "$run_pid" ]]; then
+    kill -TERM "$run_pid" 2>/dev/null || true
+    wait "$run_pid" 2>/dev/null || true
+  fi
+}
+trap cleanup_run EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 rm -rf "$WORK/run"; mkdir -p "$WORK/run"
 for scene in "${SCENE_NAMES[@]}"; do
   if [ -n "$ONE" ] && [ "$scene" != "$ONE" ]; then i=$((i+1)); continue; fi
@@ -153,22 +104,23 @@ for scene in "${SCENE_NAMES[@]}"; do
   [ -n "$script" ] && script_args=(--script "$script")
   scene_dir="$FIXTURE"
   case "$scene" in tree_parent|tree_forward) scene_dir="$FIXTURE/sub" ;; esac
-  ( cd "$scene_dir" && exec "$NITRO" run --no-session --frames "$FRAMES" --window ${W}x${H} \
+  ( cd "$scene_dir" && exec "$ROUTER" --size ${W}x${H} -- \
+      "$NITRO" run --no-session --frames "$FRAMES" --window ${W}x${H} \
       --file "$FIXTURE/alpha.md" \
       "${script_args[@]}" --capture "$WORK/run/$scene.png" --capture-frame "$CAP" \
       > "$log" 2>&1 ) &
   run_pid=$!
-  wait $run_pid || { echo "[$scene] RUN FAIL (exit $?) — see $log"; fail=1; continue; }
-  # Dimension guard first: the rule pins the floating window to exactly
-  # WxH logical, and the golden band is only comparable at the same scale.
-  # Anything else means the rule missed (window tiled) or the monitor scale
-  # changed; both need eyes before any hash comparison can mean anything.
+  run_status=0
+  wait "$run_pid" || run_status=$?
+  run_pid=""
+  if [[ "$run_status" != 0 ]]; then echo "[$scene] RUN FAIL (exit $run_status) — see $log"; fail=1; continue; fi
+  # Compare only captures at the pinned logical size and expected monitor scale.
   dims=$(python3 -c "
 import struct
 d=open('$WORK/run/$scene.png','rb').read(33)
 print('%dx%d' % struct.unpack('>II', d[16:24]))")
   if [ "$dims" != "$((W*2))x$((H*2))" ]; then
-    echo "[$scene] SIZE FAIL: capture is $dims, expected $((W*2))x$((H*2)) (2x scale) — routing rule missed or monitor scale changed"
+    echo "[$scene] SIZE FAIL: capture is $dims, expected $((W*2))x$((H*2)) (2x scale) — PID sizing failed or monitor scale changed"
     fail=1; continue
   fi
   # -strip: ImageMagick embeds per-file creation timestamps in tEXt chunks,
