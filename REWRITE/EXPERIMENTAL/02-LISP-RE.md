@@ -105,7 +105,9 @@ tick the box in `~/nitro/REWRITE/EXPERIMENTAL/README.md`.
 
 ### L-0. Branch, clean slate, oracle, documents
 
-1. In `~/Projects/nitroreverse` (R-A1 done): `git switch -c experimental main`.
+1. R-A1 done. Create the worktree (E9):
+   `git -C ~/Projects/nitroreverse worktree add -b experimental ~/Projects/nitroreverse-experimental main`.
+   Work only in `~/Projects/nitroreverse-experimental`.
 2. One commit deleting `src/*.zig` and `src/compat/`. A second, move-only commit moving
    `src/testdata/` to `tests/fixtures/src/`. Then adapt `tools/build-fixtures.sh`:
    - line 10: the source path becomes `$script_dir/../tests/fixtures/src`;
@@ -123,7 +125,7 @@ tick the box in `~/nitro/REWRITE/EXPERIMENTAL/README.md`.
      - commands; layout.
    - **`GOAL.md`:** vision, decisions, the verb table, L-1…L-11 as unchecked items.
    - **`README.md`**, **`DEPENDENCIES.md`** (SBCL, a C compiler for fixtures, binutils,
-     radare2 + r2ghidra, the sibling `../nitrostack` on `experimental`), **`PROGRESS.md`**
+     radare2 + r2ghidra, the sibling worktree `../nitrostack-experimental`), **`PROGRESS.md`**
      (fresh).
 5. `git push -u origin experimental`.
 

@@ -56,7 +56,7 @@ tick the README board. Push starts with S-A8 (the remote stays untouched until v
 
 1. Run `05-MANIFEST.md` §1 with `REPO=nitrostack` and
    `git filter-repo --force --paths-from-file ~/nitro/REWRITE/paths/stack.paths`.
-2. Check: `git ls-files | diff - ~/nitro/REWRITE/paths/expected/stack.files` prints nothing.
+2. Check: `git ls-files | diff - ~/nitro/REWRITE/paths/expected/nitrostack.files` prints nothing.
 3. Check that the renames happened: `git log --follow --oneline src/widgets/picker.zig | wc -l`
    is greater than 1, and the same for `examples/demo/demo.zig`.
 4. Write `PROGRESS.md` with the "Current Status" block and the first entry:

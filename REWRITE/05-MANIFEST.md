@@ -8,9 +8,9 @@ them. If the two ever disagree, the files win: fix this document (rule M1).
 | `paths/stack.paths` | `git filter-repo --force --paths-from-file` for nitrostack |
 | `paths/reverse.paths` | same, for nitroreverse |
 | `paths/edit.exclude` | `git filter-repo --force --invert-paths --paths-from-file` for nitroedit |
-| `paths/expected/stack.files` | exact sorted `git ls-files` after filtering nitrostack (1673 lines) |
-| `paths/expected/reverse.files` | same, nitroreverse (26 lines) |
-| `paths/expected/edit.files` | same, nitroedit (316 lines) |
+| `paths/expected/nitrostack.files` | exact sorted `git ls-files` after filtering nitrostack (1673 lines) |
+| `paths/expected/nitroreverse.files` | same, nitroreverse (26 lines) |
+| `paths/expected/nitroedit.files` | same, nitroedit (316 lines) |
 
 These lists were simulated on 2026-11-17 against `git ls-tree -r 0b1bfc48`, which has 2012
 files:
@@ -40,25 +40,33 @@ git -C ~/Projects clone --no-local --single-branch --branch feature/reverse-engi
 cd ~/Projects/$REPO
 git checkout -B main $SOURCE
 git branch -D feature/reverse-engineering
+git remote remove origin           # otherwise filter-repo turns origin's branches back into local ones
 git filter-repo --force --paths-from-file ~/nitro/REWRITE/paths/stack.paths   # per-repo command
 git ls-files | diff - ~/nitro/REWRITE/paths/expected/$REPO.files && echo "file list OK"
-git log --oneline | wc -l          # record in PROGRESS: number of preserved commits
-git remote -v                      # filter-repo removes the old origin; must print nothing
+git for-each-ref --format='%(refname)'   # must print only refs/heads/main
+git log --oneline | wc -l          # record in PROGRESS: preserved commits (dry run: 53 / 68 / 174)
+git remote -v                      # must print nothing
 git remote add origin ssh://git@codeberg.org/waterfall/$REPO.git
 git ls-remote origin               # must print nothing (an empty remote); otherwise STOP
 ```
 
-**If the file-list diff fails only on renamed paths** (old names present, new names
-missing): filter-repo applied the `old==>new` lines differently than planned. This could
-not be tested on 2026-11-17 because filter-repo was not installed. Run one extra pass per
-rename, `git filter-repo --force --path-rename OLD:NEW`, for each `==>` line of the repo's
-path file, in file order, then diff again. Any other difference: stop and ask (M10).
+**Dry run (2026-11-17, git-filter-repo `c1511bf3728f`, on scratch clones).** This exact
+procedure produced, for all three repos:
+- a file list identical to the expected list, renames included (one pass);
+- only `refs/heads/main`, a clean tree, and 53 (nitrostack), 68 (nitroreverse) and
+  174 (nitroedit) commits;
+- rename history that follows the moved files, for example
+  `git log --follow src/widgets/picker.zig` shows 10 commits.
+
+Without the `git remote remove origin` line, filter-repo re-created a local
+`feature/reverse-engineering` branch from the remote-tracking ref. If any check differs
+from these numbers, stop and ask (M10).
 
 Do not push yet. Each repo's last Phase A goal (S-A8, R-A7, E-A8) does the first push,
 after verification.
 
-`--force` is needed because the `checkout -B` and `branch -D` above make the clone
-"not fresh" in filter-repo's eyes. That is safe only because it is a disposable clone
+`--force` is needed because the `checkout -B`, `branch -D` and `remote remove` above make
+the clone "not fresh" in filter-repo's eyes. That is safe only because it is a disposable clone
 (rule M3).
 
 ## 2. nitrostack: the 74 files outside `vendor/`
@@ -134,7 +142,7 @@ Each copy keeps its history. Each copy is then trimmed to its own repo at HEAD.
 
 ## 6. nitroedit: the 175 files outside `vendor/` (everything else)
 
-The exact list is `paths/expected/edit.files`. In groups:
+The exact list is `paths/expected/nitroedit.files`. In groups:
 
 - **Root:** `AGENTS.md`, `GOAL.md`, `PROGRESS.md`, `README.md`, `DEPENDENCIES.md`,
   `EXTENDING.md`, `THIRD_PARTY.md`, `LICENSE`, `BUGS/1.md`, `tasks.md`, `build.zig`,

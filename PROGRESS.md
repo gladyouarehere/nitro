@@ -779,6 +779,36 @@
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
 
+## 2026-11-17 — REWRITE: git-filter-repo dry run; procedure fixes; worktrees
+- Phase: 7 — Goal: Programs on the same stack (repository split, planning only)
+- Did:
+  - Ran all three extractions on scratch clones with the user-installed
+    git-filter-repo `c1511bf3728f`. File lists match the expected lists exactly,
+    renames included, in one pass.
+  - Fixed two procedure bugs the dry run exposed:
+    - the expected lists were named `stack/reverse/edit.files` while the procedure
+      diffs `$REPO.files`; they are renamed to `nitrostack/nitroreverse/nitroedit.files`;
+    - filter-repo re-created a local `feature/reverse-engineering` branch from origin's
+      remote-tracking ref; the procedure now runs `git remote remove origin` before
+      filtering and checks that only `refs/heads/main` remains.
+  - Added EXPERIMENTAL rule E9: the experimental branches live in their own git worktrees
+    (`~/Projects/nitrostack-experimental`, `~/Projects/nitroreverse-experimental`), so
+    main-plan and experimental agents can run in parallel; the X12 library path changes
+    to match.
+  - Marked the R-A and E-A goals as parallel after S-A8.
+- Changed/deleted: renamed `REWRITE/paths/expected/{stack,reverse,edit}.files` to
+  `{nitrostack,nitroreverse,nitroedit}.files`. Modified `REWRITE/{README,00-DECISIONS,01-NITROSTACK,02-NITROREVERSE,03-NITROEDIT,05-MANIFEST}.md`,
+  `REWRITE/paths/{stack.paths,reverse.paths,edit.exclude}`,
+  `REWRITE/EXPERIMENTAL/{README,00-DECISIONS,01-C-STACK,02-LISP-RE}.md` and
+  `PROGRESS.md`.
+- Verified:
+  - the corrected `05-MANIFEST.md` §1 procedure, run twice on scratch clones, gives
+    identical file lists (1673 / 26 / 316), only `refs/heads/main`, clean trees, and
+    53 / 68 / 174 commits;
+  - `git log --follow src/widgets/picker.zig` shows 10 commits;
+  - `git ls-remote` on all three Codeberg repos: reachable, no refs (empty).
+- Notes/deviations: scratch clones deleted; `~/nitro` and `~/Projects` untouched.
+
 ## 2026-11-17 — REWRITE: user answers Q1–Q3 recorded
 - Phase: 7 — Goal: Programs on the same stack (repository split, planning only)
 - Did: recorded the user's answers in the plans.

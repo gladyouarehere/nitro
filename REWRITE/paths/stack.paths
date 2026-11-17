@@ -1,7 +1,7 @@
 # nitrostack: git filter-repo --force --paths-from-file ~/nitro/REWRITE/paths/stack.paths
 # Source commit: 0b1bfc4809e6e7940cf99a4461ef8df705975b17 (README "Source").
 # A path line keeps that path. Each "old==>new" rename comes directly after its path line.
-# Expected result: `git ls-files` equals ~/nitro/REWRITE/paths/expected/stack.files (1673 files).
+# Expected result: `git ls-files` equals ~/nitro/REWRITE/paths/expected/nitrostack.files (1673 files).
 build.zig
 build.zig.zon
 build_sdl3_sources.zig

@@ -8,12 +8,16 @@ too.
 
 ## X1. Branches and starting points
 
-- **nitrostack:** `git switch -c experimental main` once S-A1 is done. The branch's first
+- **nitrostack:** once S-A1 is done, create the branch in its own worktree (E9):
+  `git -C ~/Projects/nitrostack worktree add -b experimental ~/Projects/nitrostack-experimental main`.
+  The branch's first
   commit deletes the Zig sources, `build.zig`, `build.zig.zon`, `build_sdl3_sources.zig`,
   `vendor/SDL3/` (1453 files) and `vendor/Vulkan-Headers/`. It keeps
   `vendor/fonts/`, `vendor/stb/stb_truetype.h`, `vendor/SDL3-windows-3.4.14/` (for C-8),
   and `src/gpu/shaders/*.glsl` / `*.hlsl` as porting sources.
-- **nitroreverse:** `git switch -c experimental main` once R-A1 is done. The first commit
+- **nitroreverse:** once R-A1 is done:
+  `git -C ~/Projects/nitroreverse worktree add -b experimental ~/Projects/nitroreverse-experimental main`.
+  The first commit
   deletes `src/*.zig` and `src/compat/`. It keeps `src/testdata/`, which moves to
   `tests/fixtures/src/`, plus `tools/build-fixtures.sh` and `REVERSE_ENGINEERING.md` as
   the behaviour spec.
@@ -162,7 +166,8 @@ callers.
 - **Library:** load `libnitrostack` **at startup, not at build time**, because a saved
   image would otherwise reopen a path baked in during the build. Resolution order:
   1. `$NITROSTACK_LIB`;
-  2. `../nitrostack/build/libnitrostack.so` relative to the repo, for development;
+  2. `../nitrostack-experimental/build/libnitrostack.so` relative to the worktree, for
+     development;
   3. later, a path beside the installed executable.
 - **Float traps:** SBCL traps floating-point exceptions by default; SDL and GPU drivers
   can raise them. The frame thread runs foreign calls with traps masked

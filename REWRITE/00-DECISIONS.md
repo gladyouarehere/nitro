@@ -73,9 +73,9 @@ re-check it (rule M1).
   are in `05-MANIFEST.md`.
 - **Why:** blame and `git log --follow` keep years of context. filter-repo keeps every
   commit that touched a selected path, with its message and date.
-- **Facts:** `git-filter-repo` is **not installed** on this host (checked 2026-11-17). Arch
-  package `extra/git-filter-repo 2.47.0-3`. The user installs it:
-  `! sudo pacman -S git-filter-repo`.
+- **Facts:** `git-filter-repo` is installed (`/usr/bin/git-filter-repo`, version
+  `c1511bf3728f`, 2026-11-17). A dry run of the exact `05-MANIFEST.md` §1 procedure on
+  scratch clones produced all three expected file lists exactly (§1 "Dry run").
 - **Limit:** history from before a file's earlier rename is cut, unless the old path is
   also listed. This is accepted.
 - **Never** run filter-repo in `~/nitro` (rule M3). It rewrites the repository in place.

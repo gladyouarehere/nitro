@@ -2,7 +2,7 @@
 # Source commit: 0b1bfc4809e6e7940cf99a4461ef8df705975b17 (README "Source").
 # Everything at SOURCE EXCEPT these paths. They go to nitrostack, go to nitroreverse, or are
 # not carried (05-MANIFEST.md §4). No renames.
-# Expected result: `git ls-files` equals ~/nitro/REWRITE/paths/expected/edit.files (316 files).
+# Expected result: `git ls-files` equals ~/nitro/REWRITE/paths/expected/nitroedit.files (316 files).
 build_sdl3_sources.zig
 src/platform/
 src/gpu/

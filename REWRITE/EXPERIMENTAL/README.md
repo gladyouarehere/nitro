@@ -33,11 +33,11 @@ Lisp for everything else.
 
 ## Branches and repos
 
-| Repo | Branch | What gets built | Starts from |
-|---|---|---|---|
-| nitrostack | `experimental` | `libnitrostack` (C17, SDL_gpu), `nitrostack-demo`, `nitrostack-gallery` | `main` after S-A1 (the Zig code stays on `main` as the reference) |
-| nitroreverse | `experimental` | `nitroreverse` as an SBCL executable | `main` after R-A1 (the Zig code stays on `main`) |
-| nitroedit | none | nothing in this experiment (see `03-EDITOR.md`) | |
+| Repo | Branch | Working directory (a git worktree, E9) | What gets built | Starts from |
+|---|---|---|---|---|
+| nitrostack | `experimental` | `~/Projects/nitrostack-experimental` | `libnitrostack` (C17, SDL_gpu), `nitrostack-demo`, `nitrostack-gallery` | `main` after S-A1 (the Zig code stays on `main` as the reference) |
+| nitroreverse | `experimental` | `~/Projects/nitroreverse-experimental` | `nitroreverse` as an SBCL executable | `main` after R-A1 (the Zig code stays on `main`) |
+| nitroedit | none | — | nothing in this experiment (see `03-EDITOR.md`) | |
 
 `main` keeps going independently (Phase A). `experimental` is merged into `main` only by an
 explicit user decision (L-11). Until then, nothing on `main` depends on `experimental`.
@@ -63,8 +63,9 @@ Shared with the main plan, and also binding here:
 
 > Read `~/nitro/REWRITE/EXPERIMENTAL/README.md`, `00-DECISIONS.md` and `01-C-STACK.md`
 > (or `02-LISP-RE.md`) completely, and `~/nitro/REWRITE/04-WIDGETS.md` when the goal
-> builds a widget. Execute the first unchecked goal below that belongs to that repo, on
-> its `experimental` branch. Verify, log in that repo's `PROGRESS.md`, commit, push the
+> builds a widget. Execute the first unchecked goal below that belongs to that repo, in
+> its experimental worktree (`~/Projects/nitrostack-experimental` or
+> `~/Projects/nitroreverse-experimental`). Verify, log in that repo's `PROGRESS.md`, commit, push the
 > `experimental` branch, then tick the box here and commit that in `~/nitro`.
 
 ## Status board
@@ -133,6 +134,12 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
   fixture binaries.
 - **E8 Stop and ask** (= M10): at the L-2 gate; when a dependency would need network
   access at build time; when a decision in `00-DECISIONS.md` turns out to be wrong.
+- **E9 One worktree per branch, so agents can run in parallel.**
+  - `~/Projects/nitrostack` and `~/Projects/nitroreverse` stay on `main` for the main-plan
+    agents.
+  - The experimental branches live in the worktrees from the table above, created in
+    C-0 and L-0 with `git worktree add`.
+  - Never `git switch` branches inside another agent's working directory.
 
 ## Prerequisites on this host (checked 2026-11-17)
 
@@ -145,4 +152,4 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 | `gcc`, `clang`, `make`, `pkg-config` | installed |
 | `glslangValidator` | installed (SPIR-V) |
 | `dxc`, `spirv-cross` | **not installed**; available in Arch `extra` (`directx-shader-compiler` 1.10.2605.37, `spirv-cross` 1.4.363). Needed only for C-8 (Windows) |
-| `git-filter-repo` | **not installed**; needed by S-A1 and R-A1 first (main plan) |
+| `git-filter-repo` | installed (`c1511bf3728f`); dry run of all three extractions passed (`../05-MANIFEST.md` §1) |

@@ -3,7 +3,8 @@
 Read first: `README.md`, `00-DECISIONS.md`, and `05-MANIFEST.md` §1, §5, §6, §8, §9a.
 Phase B also needs `04-WIDGETS.md` and the matching nitrostack round.
 
-**Prerequisites:** S-A8 is ticked; R-A7 is ticked (README board order).
+**Prerequisites:** S-A8 is ticked. The R-A and E-A goals are independent and may run in
+parallel; X-A1 needs both.
 
 ## Mission and boundary
 
@@ -41,7 +42,7 @@ The same tree as nitro, minus the stack and reverse parts:
 
 1. Run `05-MANIFEST.md` §1 with `REPO=nitroedit` and
    `git filter-repo --force --invert-paths --paths-from-file ~/nitro/REWRITE/paths/edit.exclude`.
-2. Check `git ls-files | diff - ~/nitro/REWRITE/paths/expected/edit.files`: no output
+2. Check `git ls-files | diff - ~/nitro/REWRITE/paths/expected/nitroedit.files`: no output
    (316 files).
 3. `PROGRESS.md` is still nitro's 6160-line log at this point. Leave it until E-A7. Put
    the session log for E-A1…E-A6 in a temporary `MIGRATION-LOG.md`, which E-A7 folds

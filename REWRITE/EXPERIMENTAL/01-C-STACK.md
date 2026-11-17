@@ -77,7 +77,9 @@ tick the box in `~/nitro/REWRITE/EXPERIMENTAL/README.md`.
 
 ### C-0. Branch, clean slate, documents
 
-1. In `~/Projects/nitrostack` (S-A1 done): `git switch -c experimental main`.
+1. S-A1 done. Create the worktree (E9):
+   `git -C ~/Projects/nitrostack worktree add -b experimental ~/Projects/nitrostack-experimental main`.
+   Work only in `~/Projects/nitrostack-experimental`.
 2. One commit, "experimental: start the C stack", deleting:
    - all `src/**/*.zig`, `examples/demo/demo.zig`, `build.zig`, `build.zig.zon`,
      `build_sdl3_sources.zig`;

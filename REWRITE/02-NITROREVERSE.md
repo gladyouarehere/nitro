@@ -53,7 +53,7 @@ nitroreverse/
 1. Run `05-MANIFEST.md` §1 with `REPO=nitroreverse` and
    `git filter-repo --force --paths-from-file ~/nitro/REWRITE/paths/reverse.paths`.
 2. Check:
-   - `git ls-files | diff - ~/nitro/REWRITE/paths/expected/reverse.files` prints nothing
+   - `git ls-files | diff - ~/nitro/REWRITE/paths/expected/nitroreverse.files` prints nothing
      (26 files);
    - `git log --follow --oneline src/ui.zig | wc -l` is greater than 1;
    - the same holds for `src/compat/keymap.zig`.

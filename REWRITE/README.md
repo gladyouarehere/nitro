@@ -84,7 +84,7 @@ target repo's commit hash, like this:
 - [ ] **R-A5** Tests and fixtures: parity count (02 §R-A5)
 - [ ] **R-A6** Documents, provisioning, install (02 §R-A6)
 - [ ] **R-A7** nitroreverse Phase A verification and first push (02 §R-A7)
-- [ ] **E-A1** Create nitroedit from history (03 §E-A1)
+- [ ] **E-A1** Create nitroedit from history (03 §E-A1). *The E-A goals may run in parallel with the R-A goals once S-A8 is ticked (different repos); X-A1 needs both.*
 - [ ] **E-A2** Build on `../nitrostack` (03 §E-A2)
 - [ ] **E-A3** Rewrite stack imports (03 §E-A3)
 - [ ] **E-A4** Remove reverse dispatch and the mode host (03 §E-A4)

@@ -2,7 +2,7 @@
 # Source commit: 0b1bfc4809e6e7940cf99a4461ef8df705975b17 (README "Source").
 # src/reverse/ is flattened into src/. The three editor input files become the temporary
 # compat copy (D1), which W-0.R deletes. They also stay in nitroedit.
-# Expected result: `git ls-files` equals ~/nitro/REWRITE/paths/expected/reverse.files (26 files).
+# Expected result: `git ls-files` equals ~/nitro/REWRITE/paths/expected/nitroreverse.files (26 files).
 LICENSE
 .gitignore
 .gitattributes
