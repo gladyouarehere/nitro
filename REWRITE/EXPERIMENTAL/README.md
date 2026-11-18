@@ -91,7 +91,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
   - [x] C-6.7 ConfirmDialog (2026-11-18, nitrostack@ddbd9dbd)
   - [x] C-6.8 TabStrip + TabStack (2026-11-18, nitrostack@b9c2956d)
   - [x] C-6.9 Toast, ProgressCard, StatusBar (2026-11-18, nitrostack@f5d98d7a)
-  - [ ] C-6.10 Text rules
+  - [x] C-6.10 Text rules (2026-11-18, nitrostack@7a11b19d)
 - [ ] **C-7** CodeView: the read-only code pane widget (01 §C-7)
 - [ ] **C-8** Windows build (01 §C-8). *Optional, later.*
 - [ ] **C-9** Performance comparison with the Zig stack (01 §C-9)
