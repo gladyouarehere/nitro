@@ -83,7 +83,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 - [x] **C-5** Theme, input actions, focus, widget foundations, gallery and goldens (01 §C-5; 2026-11-18, nitrostack@a6022524)
 - [ ] **C-6** Widgets, in the order the RE needs them (01 §C-6):
   - [x] C-6.1 Split (2026-11-18, nitrostack@12bdb0a)
-  - [ ] C-6.2 ScrollView
+  - [x] C-6.2 ScrollView (2026-11-18, nitrostack@914bfd20)
   - [ ] C-6.3 TreeView
   - [ ] C-6.4 ListView + Picker
   - [ ] C-6.5 TextField
