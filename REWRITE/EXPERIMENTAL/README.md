@@ -1,7 +1,7 @@
 # EXPERIMENTAL: a C graphical stack and a Common Lisp reverse-engineering program
 
-**Status:** The C stack draws solid quads and analytic text (C-3). C-4 is next:
-springs, idle skipping, scripted input and frame stats. Nothing here changes the
+**Status:** The C stack has springs, idle skipping, scripted input and frame
+stats (C-4). C-5 is next. Nothing here changes the
 main plan in `REWRITE/` (Phase A on `main`); the experiment lives on separate
 **`experimental`** branches (D18).
 
@@ -79,7 +79,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 - [x] **C-1** Build system, window, SDL_gpu device, clear/present/resize, pacing, capture, flags (01 §C-1; 2026-11-17, nitrostack@194df6c4)
 - [x] **C-2** Batcher and solid quads; demo port (01 §C-2; 2026-11-18, nitrostack@4e564378)
 - [x] **C-3** Analytic text: outlines, glyph shaders, shaping and layout (01 §C-3; 2026-11-18, nitrostack@4f9f45ff)
-- [ ] **C-4** Springs, idle skipping, script driver (01 §C-4)
+- [x] **C-4** Springs, idle skipping, script driver and stats (01 §C-4; 2026-11-18, nitrostack@87b44513)
 - [ ] **C-5** Theme, input actions, focus, widget foundations, gallery and goldens (01 §C-5).
 - [ ] **C-6** Widgets, in the order the RE needs them (01 §C-6):
   - [ ] C-6.1 Split
