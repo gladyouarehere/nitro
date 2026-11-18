@@ -77,7 +77,7 @@ target repo's commit hash, like this:
 - [ ] **S-A6** Tools and provisioning scripts (01 §S-A6)
 - [ ] **S-A7** nitrostack documents (01 §S-A7)
 - [ ] **S-A8** nitrostack Phase A verification and first push (01 §S-A8)
-- [ ] **R-A1** Create nitroreverse from history (02 §R-A1)
+- [x] **R-A1** Create nitroreverse from history (02 §R-A1) (2026-11-18, nitroreverse@af704363; local only, run before S-A8 on the user's instruction)
 - [ ] **R-A2** Build on `../nitrostack` (02 §R-A2)
 - [ ] **R-A3** Rewrite imports, compat input, drop the mode host (02 §R-A3)
 - [ ] **R-A4** `nitroreverse` entry point and CLI rename (02 §R-A4)
