@@ -1,7 +1,7 @@
 # EXPERIMENTAL: a C graphical stack and a Common Lisp reverse-engineering program
 
 **Status:** The C stack has canonical theme and input actions, pane focus,
-event routing, and SDL_gpu gallery goldens (C-5). C-6 is not started. Nothing here changes the
+event routing, SDL_gpu gallery goldens (C-5) and all ten C-6 widgets. C-7 (CodeView) is next. Nothing here changes the
 main plan in `REWRITE/` (Phase A on `main`); the experiment lives on separate
 **`experimental`** branches (D18).
 
@@ -81,7 +81,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 - [x] **C-3** Analytic text: outlines, glyph shaders, shaping and layout (01 §C-3; 2026-11-18, nitrostack@4f9f45ff)
 - [x] **C-4** Springs, idle skipping, script driver and stats (01 §C-4; 2026-11-18, nitrostack@87b44513)
 - [x] **C-5** Theme, input actions, focus, widget foundations, gallery and goldens (01 §C-5; 2026-11-18, nitrostack@a6022524)
-- [x] **C-6** Widgets, in the order the RE needs them (01 §C-6): (2026-11-18, nitrostack@7a11b19d)
+- [x] **C-6** Widgets, in the order the RE needs them (01 §C-6; 2026-11-18, nitrostack@7a11b19d):
   - [x] C-6.1 Split (2026-11-18, nitrostack@12bdb0a)
   - [x] C-6.2 ScrollView (2026-11-18, nitrostack@914bfd20)
   - [x] C-6.3 TreeView (2026-11-18, nitrostack@dd2e0e6c)
