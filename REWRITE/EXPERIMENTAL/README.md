@@ -84,7 +84,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 - [ ] **C-6** Widgets, in the order the RE needs them (01 §C-6):
   - [x] C-6.1 Split (2026-11-18, nitrostack@12bdb0a)
   - [x] C-6.2 ScrollView (2026-11-18, nitrostack@914bfd20)
-  - [ ] C-6.3 TreeView
+  - [x] C-6.3 TreeView (2026-11-18, nitrostack@dd2e0e6c)
   - [ ] C-6.4 ListView + Picker
   - [x] C-6.5 TextField (2026-11-18, nitrostack@32dae0c9)
   - [ ] C-6.6 ContextMenu + MenuBar
