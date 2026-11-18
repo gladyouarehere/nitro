@@ -90,7 +90,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
   - [x] C-6.6 ContextMenu + MenuBar (2026-11-18, nitrostack@318afe09)
   - [x] C-6.7 ConfirmDialog (2026-11-18, nitrostack@ddbd9dbd)
   - [x] C-6.8 TabStrip + TabStack (2026-11-18, nitrostack@b9c2956d)
-  - [ ] C-6.9 Toast, ProgressCard, StatusBar
+  - [x] C-6.9 Toast, ProgressCard, StatusBar (2026-11-18, nitrostack@f5d98d7a)
   - [ ] C-6.10 Text rules
 - [ ] **C-7** CodeView: the read-only code pane widget (01 §C-7)
 - [ ] **C-8** Windows build (01 §C-8). *Optional, later.*
