@@ -1,7 +1,7 @@
 # EXPERIMENTAL: a C graphical stack and a Common Lisp reverse-engineering program
 
 **Status:** The C stack has canonical theme and input actions, pane focus,
-event routing, SDL_gpu gallery goldens (C-5) and all ten C-6 widgets. C-7 (CodeView) is next. Nothing here changes the
+event routing, SDL_gpu gallery goldens (C-5), all ten C-6 widgets, the read-only CodeView (C-7) and a measured comparison with the Zig stack (C-9); the optional Windows build (C-8) was skipped. Nothing here changes the
 main plan in `REWRITE/` (Phase A on `main`); the experiment lives on separate
 **`experimental`** branches (D18).
 
@@ -93,7 +93,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
   - [x] C-6.9 Toast, ProgressCard, StatusBar (2026-11-18, nitrostack@f5d98d7a)
   - [x] C-6.10 Text rules (2026-11-18, nitrostack@7a11b19d)
 - [x] **C-7** CodeView: the read-only code pane widget (01 §C-7) (2026-11-18, nitrostack@21974a87)
-- [ ] **C-8** Windows build (01 §C-8). *Optional, later.*
+- [ ] **C-8** Windows build (01 §C-8). *Optional, later; skipped by the user on 2026-11-18.*
 - [x] **C-9** Performance comparison with the Zig stack (01 §C-9) (2026-11-18, nitrostack@d1990f6d)
 
 ### Lisp reverse-engineering program (nitroreverse@experimental)
