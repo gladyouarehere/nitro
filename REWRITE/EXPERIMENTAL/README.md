@@ -94,7 +94,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
   - [x] C-6.10 Text rules (2026-11-18, nitrostack@7a11b19d)
 - [x] **C-7** CodeView: the read-only code pane widget (01 §C-7) (2026-11-18, nitrostack@21974a87)
 - [ ] **C-8** Windows build (01 §C-8). *Optional, later.*
-- [ ] **C-9** Performance comparison with the Zig stack (01 §C-9)
+- [x] **C-9** Performance comparison with the Zig stack (01 §C-9) (2026-11-18, nitrostack@d1990f6d)
 
 ### Lisp reverse-engineering program (nitroreverse@experimental)
 
