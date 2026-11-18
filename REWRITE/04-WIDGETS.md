@@ -548,3 +548,41 @@ document, RE's assembly and C panes) and call the stack for:
 
 **Changes vs today:** RE jumps gain the landing flash. RE's word definition may change if
 it differs from the editor's (record which identifiers change).
+
+## §11. CodeView: the read-only code pane (W-11)
+
+Written in nitrostack experimental C-7 (2026-11-18) so both ports share it.
+
+- **Today, RE:** `drawAssemblyPane` (`ui.zig` 5466) and `drawDecompilerPane` (5551):
+  monospace rows (`asmLineHeight` 1.35 em, `decompCellWidth` 0.6 em), an address column,
+  word marks in six colours behind text (`drawWordMarks` 5650, `mark_colors` 86), a settled
+  hover word, selection by `selectRange`/`copySelection` (3783–3851), columns from
+  `decompColumnAt` 3567 / `asmColumnAt` 3758; integer scrolling, no landing flash.
+- **Today, editor:** no read-only pane; the document implements the §10 rules itself.
+
+**Canonical:**
+
+| Behaviour | Rule |
+|---|---|
+| Rows | per frame the app supplies only the visible rows: a gutter label (an address), the row text, sorted spans (byte range, syntax token, optional mark index 0–5) and flags (dim context, tint, current) |
+| Geometry | monospace: row height round(1.35 em), cell 0.6 em, tabs to 4-column stops; the gutter is `gutter_columns` cells plus padding |
+| Scrolling | §2: spring-driven, wheel under the pointer (dx scrolls horizontally), Up/Down/Page/Home/End scroll the focused pane |
+| Click | left press → outcome `clicked(row, byte_column, span)`; it clears any selection and starts a drag selection |
+| Drag | extends the selection across rows → `selection_changed`; focus follows the §0 drag rule |
+| Double-click | §0 rule; selects the word (§10 word) → `selection_changed` |
+| Right click | `context_requested(row, byte_column, span)`; the selection is kept |
+| Hover word | §10: after 350 ms, every whole-word occurrence in the visible rows gets the quiet `hover_match` background |
+| Word marks | span mark index 0–5 draws the RE mark colours (amber, green, pink, cyan, violet, orange) as theme tokens |
+| Copy | Ctrl+C with a selection → outcome `copy`; the app passes rows covering the selection to the copy call, which writes the clipboard (multi-row text joined by newlines) |
+| Jump landing | §10: centre the row (snap on a document switch) and flash an accent band fading over 700 ms |
+| Zoom | per pane: Ctrl+= / Ctrl+- / Ctrl+0 when focused, Ctrl+wheel under the pointer; the top row stays in place |
+| Document switch | snaps scroll to the top, clears selection, hover and flash |
+
+**Changes vs today:**
+- RE: smooth scrolling; the landing flash; Ctrl+wheel zoom per pane; hover uses the editor
+  `hover_match` colour instead of `hover_word_color`; the clicked-word box/underline becomes
+  an app mark if RE still wants it.
+- Editor: none (it keeps its own document surface).
+
+**Decided while implementing:** the app supplies visible rows only (no callbacks, no copy of
+large documents); copy is an outcome so the app can supply rows outside the viewport.
