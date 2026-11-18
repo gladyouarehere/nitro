@@ -82,7 +82,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 - [x] **C-4** Springs, idle skipping, script driver and stats (01 §C-4; 2026-11-18, nitrostack@87b44513)
 - [x] **C-5** Theme, input actions, focus, widget foundations, gallery and goldens (01 §C-5; 2026-11-18, nitrostack@a6022524)
 - [ ] **C-6** Widgets, in the order the RE needs them (01 §C-6):
-  - [ ] C-6.1 Split
+  - [x] C-6.1 Split (2026-11-18, nitrostack@12bdb0a)
   - [ ] C-6.2 ScrollView
   - [ ] C-6.3 TreeView
   - [ ] C-6.4 ListView + Picker
