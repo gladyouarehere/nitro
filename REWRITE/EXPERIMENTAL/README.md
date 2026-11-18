@@ -86,7 +86,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
   - [x] C-6.2 ScrollView (2026-11-18, nitrostack@914bfd20)
   - [ ] C-6.3 TreeView
   - [ ] C-6.4 ListView + Picker
-  - [ ] C-6.5 TextField
+  - [x] C-6.5 TextField (2026-11-18, nitrostack@32dae0c9)
   - [ ] C-6.6 ContextMenu + MenuBar
   - [ ] C-6.7 ConfirmDialog
   - [ ] C-6.8 TabStrip + TabStack
