@@ -98,7 +98,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 
 ### Lisp reverse-engineering program (nitroreverse@experimental)
 
-- [ ] **L-0** Branch, clean slate, oracle worktree, documents (02 §L-0). *Needs R-A1.*
+- [x] **L-0** Branch, clean slate, oracle worktree, documents (02 §L-0). *Needs R-A1.* (2026-11-18, nitroreverse@fc371f8b)
 - [ ] **L-1** SBCL project skeleton, vendored dependencies, executable, tests (02 §L-1)
 - [ ] **L-2** FFI to the C stack + **GC and frame-time spike: decision gate** (02 §L-2). *Needs C-3.* **Stop and report to the user.**
 - [ ] **L-3** Core: frame-thread rule, verb layer, undo timeline, agent and REPL sockets (02 §L-3)
