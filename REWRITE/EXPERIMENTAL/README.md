@@ -88,7 +88,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
   - [x] C-6.4 ListView + Picker (2026-11-18, nitrostack@04e8b424)
   - [x] C-6.5 TextField (2026-11-18, nitrostack@32dae0c9)
   - [x] C-6.6 ContextMenu + MenuBar (2026-11-18, nitrostack@318afe09)
-  - [ ] C-6.7 ConfirmDialog
+  - [x] C-6.7 ConfirmDialog (2026-11-18, nitrostack@ddbd9dbd)
   - [ ] C-6.8 TabStrip + TabStack
   - [ ] C-6.9 Toast, ProgressCard, StatusBar
   - [ ] C-6.10 Text rules
