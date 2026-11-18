@@ -103,7 +103,7 @@ The two tracks run in parallel. Cross-track dependencies are marked *Needs …*:
 - [x] **L-2** FFI to the C stack + **GC and frame-time spike: decision gate** (02 §L-2). *Needs C-3.* (measured 2026-11-18, nitroreverse@a5fcbd55; user authorized continuing with unchanged GC settings; remeasure on real analysis results in L-4)
 - [x] **L-3** Core: frame-thread rule, verb layer, undo timeline, agent and REPL sockets (02 §L-3; 2026-11-18, nitroreverse@891b363732)
 - [x] **L-4** Model and binutils analysis, with parity against the Zig oracle (02 §L-4; 2026-11-18, nitroreverse@e5d20b21d7)
-- [ ] **L-5** Decompiler worker and pane cache (02 §L-5)
+- [x] **L-5** Decompiler worker and pane cache (02 §L-5; 2026-11-18, nitroreverse@be082a4729)
 - [ ] **L-6** Persistence: same files as today, round-trip parity (02 §L-6)
 - [ ] **L-7** Renames, types, highlights, agent mirror (02 §L-7)
 - [ ] **L-8** UI on stack widgets (02 §L-8). *Needs C-6 and C-7.*
