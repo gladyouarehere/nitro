@@ -67,8 +67,8 @@ pub const Client = struct {
         self.next_id += 1;
         return id;
     }
-    pub fn interrupt(self: *Client) !void {
-        try self.send(.{ .op = "interrupt", .session = self.session });
+    pub fn interrupt(self: *Client, id: u64) !void {
+        try self.send(.{ .op = "interrupt", .session = self.session, .id = id });
     }
     pub fn restart(self: *Client) !void {
         const session = self.session + 1;

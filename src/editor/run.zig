@@ -1106,7 +1106,7 @@ test "Python indent normalization preserves statement cursor and is undoable" {
     const source = "if x:\n    if y:\n        work()\n";
     try editor.insertText(source);
     try editor.cursorTo(29);
-    try normalizePythonIndentation(&editor);
+    try normalizePythonIndentation(&editor, 0, editor.buffer.length());
     const bytes = try editor.buffer.bytes(testing.allocator);
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings("if x:\n\tif y:\n\t\twork()\n", bytes);
@@ -1510,8 +1510,8 @@ fn modalOpenText(text: []const u8, cursor: usize, above: bool, language: ?[]cons
     return out[0 .. count + 1];
 }
 
-fn normalizePythonIndentation(editor: *state_mod.EditorState) !void {
-    const text = try editor.buffer.bytes(editor.allocator);
+fn normalizePythonIndentation(editor: *state_mod.EditorState, start: usize, end: usize) !void {
+    const text = try editor.buffer.slice(editor.allocator, .{ .start = start, .end = end });
     defer editor.allocator.free(text);
     var prefixes = std.mem.splitScalar(u8, text, '\n');
     var spaces_found = false;
@@ -1531,7 +1531,7 @@ fn normalizePythonIndentation(editor: *state_mod.EditorState) !void {
     defer ops.deinit(editor.allocator);
     var old_lines = std.mem.splitScalar(u8, text, '\n');
     var new_lines = std.mem.splitScalar(u8, normalized, '\n');
-    var old_start: usize = 0;
+    var old_start = start;
     while (old_lines.next()) |old| {
         const new = new_lines.next().?;
         const before = python_indent.prefix(old, 0).end;
@@ -8609,6 +8609,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 visual_blocks = &.{};
                 visual_block_anchor = null;
             }
+            if (notebook_mod.isNotebook(open_path) and (event == .cursor_add_up or event == .cursor_add_down)) {
+                status_message = "Secondary carets are not supported in notebook cells";
+                continue;
+            }
             if (notebook_canvas.enabled and notebook_mod.isNotebook(open_path) and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_canvas.generation == h.editor().history.generation()) {
                 const current = h.display();
                 if (try notebook_canvas_mod.routeInput(notebook_canvas, h.editor(), event, current.lines, current.line_offsets, current.cursor_line)) {
@@ -8624,7 +8628,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         (modal.mode == .normal and bytes.len == 1 and std.mem.indexOfScalar(u8, "oO><", bytes[0]) != null),
                     else => false,
                 };
-                if (edits_indent and !(event == .completion_accept and lsp_completion.validAt(h.editor().history.generation(), h.editor().cursor))) try normalizePythonIndentation(h.editor());
+                if (edits_indent and !(event == .completion_accept and lsp_completion.validAt(h.editor().history.generation(), h.editor().cursor))) {
+                    if (!notebook_mod.isNotebook(open_path)) {
+                        try normalizePythonIndentation(h.editor(), 0, h.editor().buffer.length());
+                    } else if (notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path)) {
+                        const current = h.display();
+                        const cell = notebook_canvas.cellAtLine(current.cursor_line);
+                        if (cell != null and notebook_canvas.cells[cell.?].kind == .code) {
+                            if (notebook_canvas.editBounds(current.lines, current.line_offsets, current.cursor_line)) |bounds| {
+                                try normalizePythonIndentation(h.editor(), bounds.start, bounds.end);
+                                _ = try refreshDisplayIfStale(&h);
+                            }
+                        }
+                    }
+                }
             }
             // Escape and caret navigation dismiss suggestions for this
             // document generation. Escape also reaches Vim's modal exit.

@@ -118,14 +118,20 @@ fn lineEnd(text: []const u8, start: usize) usize {
 pub fn capsuleStart(python: []const u8) ?usize {
     var lex: Lex = .{};
     var kind: Kind = .code;
+    var saw_marker = false;
     var owned = false;
     var owned_namespace: ?[]const u8 = null;
     var pos: usize = 0;
     while (pos < python.len) {
         const end = lineEnd(python, pos);
         const line = python[pos..end];
+        if (std.mem.startsWith(u8, line, footer_family)) {
+            if (lex.quote == 0) return pos;
+            // The first newly inserted cell can have a marker but no identity yet.
+            if ((end == python.len or end + 1 == python.len) and
+                (owned or (saw_marker and std.mem.startsWith(u8, line, footer_prefix)))) return pos;
+        }
         if (lex.quote == 0 or owned) {
-            if (std.mem.startsWith(u8, line, footer_family) and (lex.quote == 0 or (owned and (end == python.len or end + 1 == python.len)))) return pos;
             if (marker(line)) |m| {
                 const namespace = identityNamespace(m.id);
                 const owned_marker = if (namespace) |n| if (owned_namespace) |owned_prefix| std.mem.eql(u8, n, owned_prefix) else false else false;
@@ -138,6 +144,7 @@ pub fn capsuleStart(python: []const u8) ?usize {
                     owned = true;
                     if (owned_namespace == null) owned_namespace = namespace;
                 }
+                saw_marker = true;
                 kind = m.kind;
                 lex = .{};
                 pos = if (end < python.len) end + 1 else end;
@@ -845,6 +852,23 @@ test "invalid capsules unsupported formats and non Python kernels fail explicitl
     try std.testing.expectError(error.UnsupportedNotebookFormat, toPython(a, "{\"nbformat\":3,\"nbformat_minor\":0}"));
     try std.testing.expectError(error.NonPythonNotebook, toPython(a, "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{\"kernelspec\":{\"name\":\"julia\",\"language\":\"julia\"}},\"cells\":[]}"));
     try std.testing.expectError(error.InvalidNotebookJson, toPython(a, "{"));
+}
+
+test "unfinished first inserted cell cannot absorb an empty notebook's preservation footer" {
+    const a = std.testing.allocator;
+    const footer = try toPython(a, "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{\"keep\":true},\"cells\":[]}");
+    defer a.free(footer);
+    const python = try std.mem.concat(a, u8, &.{ "# %%\ns = \"\"\"\n", footer });
+    defer a.free(python);
+    const json = try toNotebook(a, python);
+    defer a.free(json);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const root = try parseJson(arena.allocator(), json);
+    try expectValueEqual(.{ .bool = true }, (try field(root, "metadata")).object.get("keep").?);
+    const cells = (try field(root, "cells")).array.items;
+    try std.testing.expectEqual(@as(usize, 1), cells.len);
+    try std.testing.expectEqualStrings("s = \"\"\"\n", (try field(cells[0], "source")).string);
 }
 
 test "empty notebooks and exact trailing newlines remain distinct" {

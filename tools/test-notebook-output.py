@@ -43,14 +43,18 @@ with tempfile.TemporaryDirectory(prefix='nitro-output-') as work:
                 event = events.get(timeout=30)
                 if event is None:
                     raise RuntimeError('Bridge exited: ' + stderr.read_text())
-                if event['kind'] == 'failure':
-                    raise RuntimeError(event['text'])
                 if event['kind'] == kind and (request is None or event['id'] == request):
                     return event
-        def execute(request, code):
-            process.stdin.write(json.dumps(dict(op='execute', id=request, session=1,
-                tag=dict(buffer_id=1, version=request, cell_id=request), source=code)) + '\n')
+                if event['kind'] == 'failure':
+                    raise RuntimeError(event['text'])
+        def send(*requests):
+            process.stdin.write(''.join(json.dumps(request) + '\n' for request in requests))
             process.stdin.flush()
+        def execution(request, code, session=1):
+            return dict(op='execute', id=request, session=session,
+                        tag=dict(buffer_id=1, version=request, cell_id=request), source=code)
+        def execute(request, code):
+            send(execution(request, code))
             result = wait('complete', request)
             assert result['ok'] and result['execution_count'] == request, result
             return result
@@ -59,8 +63,11 @@ with tempfile.TemporaryDirectory(prefix='nitro-output-') as work:
             assert all(mime not in value.get('data', {}) for value in values), values
             return values
         try:
-            wait('ready')
-            result = execute(1, "learning_rate = 1e-2\nlearning_rate")
+            send(execution(100, 'cancelled_cell_ran = True'), dict(op='interrupt', id=100, session=1))
+            cancelled = wait('failure', 100)
+            assert 'cancelled before execution' in cancelled['text'], cancelled
+            print('PASS: Stop cancels a cell queued during cold startup')
+            result = execute(1, "assert 'cancelled_cell_ran' not in globals()\nlearning_rate = 1e-2\nlearning_rate")
             values = outputs(result)
             assert len(values) == 1 and values[0]['output_type'] == 'execute_result'
             assert values[0]['data']['text/plain'] == '0.01' and result['text'] == '0.01'
@@ -85,6 +92,23 @@ with tempfile.TemporaryDirectory(prefix='nitro-output-') as work:
                 print('PASS: NumPy results retain their ordinary readable representation')
             else:
                 print('SKIP: optional NumPy scenario')
+            count = 7 if importlib.util.find_spec('numpy') else 6
+            result = execute(count, "display({'text/plain': ['one\\n', 'two']}, raw=True)")
+            assert result['text'] == 'one\ntwo' and outputs(result)[0]['data']['text/plain'] == ['one\n', 'two']
+            print('PASS: multiline raw MIME renders as text without changing its saved payload')
+
+            send(execution(101, "import time\nprint('running', flush=True)\ntime.sleep(30)"))
+            assert wait('output', 101)['text'].strip() == 'running'
+            send(dict(op='interrupt', id=101, session=1))
+            interrupted = wait('complete', 101)
+            assert not interrupted['ok'] and outputs(interrupted)[-1]['ename'] == 'KeyboardInterrupt', interrupted
+            print('PASS: Stop interrupts active execution')
+
+            send(dict(op='restart', session=2), execution(102, "'learning_rate' in globals()", session=2))
+            restarted = wait('complete', 102)
+            assert restarted['session'] == 2 and restarted['ok'] and restarted['execution_count'] == 1, restarted
+            assert restarted['text'] == 'False', restarted
+            print('PASS: Run immediately after Restart executes in the fresh namespace')
         finally:
             try:
                 process.stdin.write('{"op":"shutdown"}\n')

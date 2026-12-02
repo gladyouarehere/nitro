@@ -342,6 +342,8 @@ cell boundaries; Backspace/Delete cannot erase them from a cell's source edge.
 Mouse placement, dragging, selection, diagnostics, IME and completion placement
 share the canvas's source-row coordinates. Source/output/undo remain ordinary
 buffer transactions, and explicit save still writes notebook JSON.
+Indentation normalization stays within the edited code cell. Secondary carets
+are disabled on the native canvas so they cannot edit hidden cell boundaries.
 
 Code cells show their own text results, errors and plots directly under the source.
 Click the copy icon in a text output to copy the complete preview; the icon turns
@@ -406,7 +408,7 @@ produce an interpreter-specific remedy; Nitro does not install them automaticall
 | `notebook run cell` | Ctrl+Enter; run the current code cell without moving |
 | `notebook run cell and advance` | Shift+Enter; run and select the next cell, creating one at the end |
 | `notebook run all` | Execute code cells in source order; skip Markdown/raw and stop at the first error |
-| `notebook interrupt` | Interrupt active execution and stop run-all |
+| `notebook interrupt` | Cancel a queued cell or interrupt active execution and stop run-all |
 | `notebook restart kernel` | Start a fresh namespace and reject old-session replies |
 | `notebook next cell` / `notebook previous cell` | Move between cell sources |
 | `notebook insert code cell` / `notebook insert markdown cell` | Insert an undoable cell boundary |

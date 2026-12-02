@@ -20,6 +20,7 @@ manager = None
 session = 1
 restarting = threading.Event()
 restart_request = None
+interrupt_request = None
 emit_lock = threading.Lock()
 control_lock = threading.Lock()
 display_cells = {}
@@ -36,7 +37,7 @@ def emit(kind, request=None, **fields):
 
 
 def reader():
-    global restart_request
+    global restart_request, interrupt_request
     while not stopping.is_set():
         line = sys.stdin.buffer.readline(MAX_LINE + 1)
         if not line:
@@ -53,8 +54,8 @@ def reader():
                 stopping.set()
                 return
             if op == 'interrupt':
-                if manager:
-                    manager.interrupt_kernel()
+                with control_lock:
+                    interrupt_request = (request['session'], request['id'])
                 continue
             if op == 'restart':
                 with control_lock:
@@ -66,6 +67,15 @@ def reader():
             emit('failure', request, text='Notebook execution queue is full (16 requests)', ok=False)
         except Exception as exc:
             emit('failure', text=str(exc), ok=False)
+
+
+def take_interrupt(request):
+    global interrupt_request
+    with control_lock:
+        if interrupt_request != (request['session'], request['id']):
+            return False
+        interrupt_request = None
+        return True
 
 
 def kill_kernel():
@@ -124,7 +134,11 @@ def readable(outputs):
             chunks.append('\n'.join(output['traceback']) or
                           (output['ename'] + ': ' + output['evalue']))
         else:
-            chunks.append(output.get('data', {}).get('text/plain', ''))
+            text = output.get('data', {}).get('text/plain', '')
+            if isinstance(text, list):
+                text = ''.join(part for part in text if isinstance(part, str))
+            if isinstance(text, str):
+                chunks.append(text)
     return re.sub(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))', '', '\n'.join(chunks))
 
 def cell_key(request):
@@ -208,6 +222,9 @@ def late_output(message):
 
 
 def execute(client, request):
+    if take_interrupt(request):
+        emit('failure', request, text='Cell cancelled before execution', ok=False)
+        return True
     if not manager.is_alive():
         emit('failure', request, text='Jupyter kernel is stopped; restart it before executing', ok=False)
         return True
@@ -217,11 +234,15 @@ def execute(client, request):
     record = dict(request=request, outputs=outputs, display_ids=display_ids, count=None, msg_id=msg_id)
     display_cells.pop(cell_key(request), None)
     count, reply, idle, pending_clear, limited = None, None, False, False, False
+    interruptible = False
     limit_deadline = None
     emit('status', request, text='busy')
     while not stopping.is_set() and not (idle and reply is not None):
         if restarting.is_set():
             return False
+        # A SIGINT before Jupyter begins handling this request can be ignored.
+        if interruptible and not idle and take_interrupt(request):
+            manager.interrupt_kernel()
         if limited and limit_deadline is not None and time.monotonic() > limit_deadline:
             kill_kernel()
             record['count'] = count
@@ -247,7 +268,9 @@ def execute(client, request):
             continue
         content, kind = message['content'], message['msg_type']
         if kind == 'status':
-            idle = content.get('execution_state') == 'idle'
+            state = content.get('execution_state')
+            interruptible = state == 'busy'
+            idle = state == 'idle'
             continue
         if kind == 'execute_input':
             count = content.get('execution_count')
@@ -347,29 +370,35 @@ def main():
     try:
         client = start_kernel()
         emit('ready', text='Jupyter kernel ready', ok=True)
+        request = None
         while not stopping.is_set():
             if restarting.is_set():
                 with control_lock:
-                    request = restart_request
+                    next_session = restart_request['session']
                     restarting.clear()
                 client.stop_channels()
                 kill_kernel()
                 display_cells.clear()
-                session = request['session']
+                session = next_session
                 client = start_kernel()
                 emit('ready', text='Jupyter kernel restarted', ok=True)
                 continue
-            try:
-                request = requests.get(timeout=0.05)
-            except queue.Empty:
-                for _ in range(32):
-                    try:
-                        late_output(client.get_iopub_msg(timeout=0.001))
-                    except queue.Empty:
-                        break
+            if request is None:
+                try:
+                    request = requests.get(timeout=0.05)
+                except queue.Empty:
+                    for _ in range(32):
+                        try:
+                            late_output(client.get_iopub_msg(timeout=0.001))
+                        except queue.Empty:
+                            break
+                    continue
+            # A new-session run can wake requests.get() after Restart arrived.
+            if restarting.is_set():
                 continue
             if request.get('op') == 'execute' and request.get('session') == session:
                 execute(client, request)
+            request = None
     except ImportError as exc:
         emit('failure', text='Selected Python lacks Jupyter dependencies: ' + str(exc) +
              '\nInstall explicitly with: ' + sys.executable + ' -m pip install ipykernel jupyter_client', ok=False)

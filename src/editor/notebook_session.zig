@@ -104,7 +104,8 @@ pub const Session = struct {
     }
     pub fn interrupt(self: *Session) !void {
         self.run_all = false;
-        if (self.client) |client| try client.interrupt() else return error.NoKernel;
+        const pending = self.pending orelse return error.NoKernel;
+        if (self.client) |client| try client.interrupt(pending.request) else return error.NoKernel;
     }
     pub fn restart(self: *Session) !void {
         self.pending = null;
@@ -235,7 +236,9 @@ fn replaceAt(editor: *state.EditorState, old: []const u8, new: []const u8, label
     try editor.cursorTo(target_cursor);
 }
 fn projectedCursor(allocator: std.mem.Allocator, old: []const u8, new: []const u8, cursor: usize) !usize {
-    if (codec.capsuleStart(old) != null) return @min(cursor, new.len);
+    if (codec.capsuleStart(old)) |footer| {
+        if (cursor <= footer and std.mem.startsWith(u8, new, old[0..cursor])) return cursor;
+    }
     const before = try codec.parseCells(allocator, old);
     defer codec.freeCells(allocator, before);
     const after = try codec.parseCells(allocator, new);
