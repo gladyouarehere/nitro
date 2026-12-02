@@ -71,7 +71,7 @@ Provision a fresh Arch/CachyOS machine (idempotent; `--check` reports without in
 ./install_arch_dependencies.sh --with-zig   # also install pinned zig 0.17.0 (sha256-verified tarball)
 ./install_arch_dependencies.sh --with-ime   # also install fcitx5, for IME/CJK verification (risk #9)
 # --with-lsp and --with-languages remain accepted as compatibility no-ops;
-# language support installs on first open after one Yes/No/Never prompt
+# language support installs on first open after one Install / Not now / Never ask prompt
 ```
 
 Provision Fedora x86_64 using the existing Zig 0.17.0 on PATH:
@@ -388,7 +388,7 @@ next whole-word occurrence of the word under the cursor, wrapping; while an AI
 timeline is visible the same chords scrub the timeline instead.
 For `.py` and `.pyi`, syntax highlighting uses the vendored Python grammar and
 the managed Pyright server. The first Python file opened in a Nitro session
-runs the language-support check; **Yes** on its prompt provisions Pyright, Ruff,
+runs the language-support check; **Install** on its prompt provisions Pyright, Ruff,
 and Black on a worker. The editor remains interactive while it runs, and the
 server starts automatically when ready. In M-x, `lsp status` reports startup/readiness,
 `lsp restart` reopens the configured server, F12 / `lsp goto definition` opens
@@ -399,7 +399,7 @@ with their container) and lists them in the fuzzy picker with kind, container an
 Enter jumps to the symbol's name and centers it. `./install_arch_dependencies.sh`,
 `./install_fedora_dependencies.sh`, and `./install_debian_dependencies.sh` provide
 editor prerequisites only; language support installs from the first-open
-**Yes / No / Never** prompt or M-x `install language support`. **Never** persists
+**Install / Not now / Never ask** prompt or M-x `install language support`. **Never ask** persists
 in `nitro/language-support/declined`, and scripted `--frames` runs never prompt.
 Zig highlighting uses tree-sitter-zig, which no distribution packages: on Linux the first
 `.zig` open prompts once, then **Yes** runs the embedded `src/editor/zig_grammar_install.sh` on a worker (pinned release,
@@ -409,7 +409,7 @@ shows a spinner, the current step (download, verify, compile, install; the scrip
 `.zig-install-stage`, polled by the worker) and an easing progress bar; a toast reports success
 or failure. Work the user waits on is centered; incidental toasts stay at the top right. Every
 open `.zig` buffer reparses with the grammar as soon as it lands; setup installers run the same script.
-On Linux, opening the first Go file prompts once; **Yes** starts the background
+On Linux, opening the first Go file prompts once; **Install** starts the background
 check/install of Go, gofmt and the complete managed Go toolbox. The editor
 starts gopls as soon as it is available, while optional tools finish. Setup
 scripts no longer install Go. Existing commands are retained; missing tools are

@@ -13,6 +13,8 @@ const Spring = @import("../ui/spring.zig").Spring;
 
 const ink: [4]u8 = .{ 222, 228, 239, 255 };
 const muted: [4]u8 = .{ 134, 150, 173, 255 };
+const canvas_bg: [4]u8 = .{ 17, 21, 29, 255 };
+const toolbar_widths = [_]f32{ 3.55, 2.45, 3.15, 3.15, 3.15, 2.7 };
 pub const codecRange = struct { start: usize, end: usize };
 const green: [4]u8 = .{ 145, 218, 172, 255 };
 const red: [4]u8 = .{ 241, 143, 148, 255 };
@@ -69,8 +71,12 @@ pub const Model = struct {
     copied_output: ?u64 = null,
     geometry_key: ?[12]u64 = null,
 
+    fn compactToolbar(self: *const Model) bool {
+        return self.card_w < self.row * 20.5;
+    }
+
     pub fn toolbarHeight(self: *const Model) f32 {
-        return self.row * (if (self.rect.w < self.row * 22) @as(f32, 3.7) else 2.5);
+        return if (self.count == 0) 0 else self.row * (if (self.compactToolbar()) @as(f32, 3.6) else 2.35);
     }
     pub fn bodyRect(self: *const Model) ui.Rect {
         return .{ .x = self.rect.x, .y = self.rect.y + self.toolbarHeight(), .w = self.rect.w, .h = @max(0, self.rect.h - self.toolbarHeight()) };
@@ -246,18 +252,44 @@ pub const Model = struct {
     pub fn plotWidth(self: *const Model, plot: outputs.Plot) f32 {
         return @min(self.textWidth(), @as(f32, @floatFromInt(plot.width)));
     }
-    pub fn buttonRect(self: *const Model, index: usize) ui.Rect {
-        const gap = self.row * 0.25;
-        const available = @max(1, self.rect.w - 2 * gap);
-        const columns: usize = if (self.rect.w < self.row * 22) 3 else 6;
-        const w = @min(self.row * 4.1, (available - @as(f32, @floatFromInt(columns - 1)) * gap) / @as(f32, @floatFromInt(columns)));
-        return .{ .x = self.rect.x + gap + @as(f32, @floatFromInt(index % columns)) * (w + gap), .y = self.rect.y + self.row * (0.2 + @as(f32, @floatFromInt(index / columns)) * 1.2), .w = @max(1, w), .h = self.row * 1.05 };
+    fn buttonRect(self: *const Model, index: usize) ui.Rect {
+        const row = self.row;
+        const gap = row * 0.2;
+        if (self.compactToolbar()) {
+            const w = @max(0, @min(row * 3.6, (self.card_w - 2 * gap) / 3));
+            return .{ .x = self.card_x + @as(f32, @floatFromInt(index % 3)) * (w + gap), .y = self.rect.y + row * (0.25 + @as(f32, @floatFromInt(index / 3)) * 1.25), .w = w, .h = row };
+        }
+        var x = self.card_x;
+        for (toolbar_widths[0..index], 1..) |w, next| x += row * w + if (next == 3 or next == 5) row * 0.55 else gap;
+        return .{ .x = x, .y = self.rect.y + row * 0.25, .w = row * toolbar_widths[index], .h = row };
+    }
+
+    fn emptyCard(self: *const Model) ui.Rect {
+        const w = @min(self.card_w, self.row * 21);
+        const h = @min(self.rect.h, self.row * 6.1);
+        return .{ .x = self.rect.x + (self.rect.w - w) * 0.5, .y = self.rect.y + (self.rect.h - h) * 0.36, .w = w, .h = h };
+    }
+
+    fn emptyButtonRect(self: *const Model, index: usize) ui.Rect {
+        const card = self.emptyCard();
+        const gap = @min(card.w * 0.04, self.row * 0.35);
+        const w = @min(self.row * 5, (card.w - 3 * gap) * 0.5);
+        return .{ .x = card.x + (card.w - 2 * w - gap) * 0.5 + @as(f32, @floatFromInt(index)) * (w + gap), .y = card.y + card.h * 0.72, .w = w, .h = card.h * 0.17 };
+    }
+
+    fn runRect(self: *const Model, top: f32) ui.Rect {
+        return .{ .x = self.card_x + self.row * 0.35, .y = top + self.row * 0.35, .w = self.row * 1.05, .h = self.row };
     }
     pub fn copyRect(self: *const Model, cell: Cell, scroll: f32) ui.Rect {
         return .{ .x = self.textLeft() + self.textWidth() - self.row * 1.2, .y = self.bodyRect().y + cell.output_top - scroll + self.row * 0.1, .w = self.row, .h = self.row };
     }
     pub fn actionAt(self: *const Model, x: f32, y: f32, scroll: f32) Action {
         if (!contains(self.rect, x, y)) return .none;
+        if (self.count == 0) {
+            if (contains(self.emptyButtonRect(0), x, y)) return .insert_code;
+            if (contains(self.emptyButtonRect(1), x, y)) return .insert_markdown;
+            return .none;
+        }
         if (y < self.bodyRect().y) {
             for (0..6) |i| if (contains(self.buttonRect(i), x, y)) return switch (i) {
                 0 => .run_all,
@@ -267,13 +299,13 @@ pub const Model = struct {
                 4 => .insert_markdown,
                 else => .clear,
             };
-            return .{ .select = self.selected };
+            return .none;
         }
         const local = y - self.bodyRect().y + scroll;
         for (self.cells[0..self.count], 0..) |cell, i| {
             if (cell.has_text and contains(self.copyRect(cell, scroll), x, y)) return .{ .copy = i };
             if (local >= cell.top and local < cell.source_top) {
-                if (x < self.textLeft() and cell.kind == .code) return .{ .run = i };
+                if (cell.kind == .code and contains(self.runRect(self.bodyRect().y + cell.top - scroll), x, y)) return .{ .run = i };
                 if (cell.kind == .markdown) return .{ .edit = i };
                 return .{ .select = i };
             }
@@ -296,23 +328,59 @@ fn text(arena: std.mem.Allocator, batch: *ui.Batcher, font: *outline.Font, bytes
     while (end > 0 and end < bytes.len and (bytes[end] & 0xc0) == 0x80) end -= 1;
     const cps = try shape.decode(arena, bytes[0..end]);
     const placed = try shape.layoutLine(arena, font, cps, x, y);
+    emitText(batch, placed, 0, color);
+}
+
+fn emitText(batch: *ui.Batcher, placed: []const shape.PlacedGlyph, x: f32, color: [4]u8) void {
     for (placed) |p| {
         if (p.glyph.curve_count == 0) continue;
-        batch.glyph(.{ .x = p.x, .y = p.y, .w = p.glyph.width, .h = p.glyph.height }, p.glyph.curve_first, p.glyph.curve_count, color);
+        batch.glyph(.{ .x = x + p.x, .y = p.y, .w = p.glyph.width, .h = p.glyph.height }, p.glyph.curve_first, p.glyph.curve_count, color);
     }
+}
+
+fn centeredText(arena: std.mem.Allocator, batch: *ui.Batcher, font: *outline.Font, label: []const u8, rect: ui.Rect, baseline: f32, color: [4]u8) !void {
+    const placed = try shape.layoutLine(arena, font, try shape.decode(arena, label), 0, baseline);
+    if (placed.len == 0) return;
+    const last = placed[placed.len - 1];
+    const width = last.x - last.glyph.bearing_x + last.glyph.advance;
+    if (width <= rect.w) {
+        emitText(batch, placed, rect.x + (rect.w - width) * 0.5, color);
+        return;
+    }
+    const parent = batch.activeScissor();
+    const x = @max(rect.x, parent.x);
+    const y = @max(rect.y, parent.y);
+    batch.pushScissor(.{ .x = x, .y = y, .w = @max(0, @min(rect.x + rect.w, parent.x + parent.w) - x), .h = @max(0, @min(rect.y + rect.h, parent.y + parent.h) - y) });
+    defer batch.popScissor();
+    emitText(batch, placed, rect.x, color);
 }
 
 pub fn draw(model: *const Model, arena: std.mem.Allocator, batch: *ui.Batcher, font: *outline.Font, result: ?*const outputs.Result, scroll: f32, size: f32, pending: ?usize, focused: bool) !void {
     const rect = model.bodyRect();
-    batch.quad(rect, .{ 17, 21, 29, 255 });
+    batch.quad(rect, canvas_bg);
     batch.pushScissor(rect);
     defer batch.popScissor();
     if (model.count == 0) {
-        const y = rect.y + model.row * 2;
-        try text(arena, batch, font, "A fresh notebook", model.card_x + model.row, y, ink);
-        font.setPixelHeight(size * 0.8);
-        try text(arena, batch, font, "Add a code or text cell above to begin.", model.card_x + model.row, y + model.row * 1.4, muted);
+        const card = model.emptyCard();
+        const scale = @min(@as(f32, 1), @min(card.h / (model.row * 6.1), card.w / (model.row * 12)));
+        if (scale <= 0 or card.w <= 2 or card.h <= 2) return;
+        style.rounded(batch, card, style.border);
+        style.rounded(batch, .{ .x = card.x + 1, .y = card.y + 1, .w = card.w - 2, .h = card.h - 2 }, style.background);
+        const mark_y = card.y + card.h * 0.23;
+        const mark_scale = size * scale / 11;
+        style.rounded(batch, .{ .x = card.x + card.w * 0.5 - 13 * mark_scale, .y = mark_y - 13 * mark_scale, .w = 26 * mark_scale, .h = 26 * mark_scale }, style.selected);
+        style.page(batch, card.x + card.w * 0.5 - 8.5 * mark_scale, mark_y, mark_scale, style.accent);
+        font.setPixelHeight(size * scale);
+        try centeredText(arena, batch, font, "Start a notebook", card, card.y + card.h * 0.46, ink);
+        font.setPixelHeight(size * scale * 0.78);
+        try centeredText(arena, batch, font, "Add your first cell to begin.", card, card.y + card.h * 0.61, muted);
+        for ([_][]const u8{ "+ Code cell", "+ Text cell" }, 0..) |label, i| {
+            const button = model.emptyButtonRect(i);
+            style.rounded(batch, button, if (i == 0) style.selected else style.surface);
+            try centeredText(arena, batch, font, label, button, button.y + button.h * 0.5 + size * scale * 0.23, if (i == 0) style.accent else ink);
+        }
         font.setPixelHeight(size);
+        return;
     }
     for (model.cells[0..model.count], 0..) |cell, index| {
         const top = rect.y + cell.top - scroll;
@@ -324,17 +392,17 @@ pub fn draw(model: *const Model, arena: std.mem.Allocator, batch: *ui.Batcher, f
         const busy = pending == index;
         const accent = if (busy) style.accent else if (value != null and value.?.failed) red else if (value != null and value.?.count != null) green else muted;
         const header_y = top + model.row * 0.35;
-        const button = ui.Rect{ .x = r.x + model.row * 0.35, .y = header_y, .w = model.row * 1.05, .h = model.row };
-        style.rounded(batch, button, if (busy) .{ 43, 67, 98, 255 } else .{ 35, 45, 59, 255 });
+        const button = model.runRect(top);
+        if (cell.kind == .code) style.rounded(batch, button, if (busy) style.selected else style.surface);
         font.setPixelHeight(size * 0.8);
-        try text(arena, batch, font, if (cell.kind == .code) (if (busy) "··" else "▷") else if (cell.kind == .markdown) "M" else "R", button.x + model.row * 0.22, button.y + size * 0.85, accent);
+        try centeredText(arena, batch, font, if (cell.kind == .code) (if (busy) "··" else "▶") else if (cell.kind == .markdown) "M" else "R", button, button.y + button.h * 0.5 + size * 0.23, accent);
         var label: [96]u8 = undefined;
         const kind = switch (cell.kind) {
             .code => "Python",
             .markdown => "Markdown",
             .raw => "Raw text",
         };
-        const title = std.fmt.bufPrint(&label, "{s}  /  {d:0>2}", .{ kind, index + 1 }) catch kind;
+        const title = std.fmt.bufPrint(&label, "{s} · {d:0>2}", .{ kind, index + 1 }) catch kind;
         try text(arena, batch, font, title, model.textLeft(), header_y + size * 0.85, muted);
         var count: [48]u8 = undefined;
         const status = if (cell.kind == .markdown) (if (cell.preview) "Edit" else "Done") else if (busy) "Running" else if (value != null and value.?.failed) "Error" else if (value != null and value.?.count != null) std.fmt.bufPrint(&count, "In [{d}]", .{value.?.count.?}) catch "Done" else "Not run";
@@ -418,32 +486,34 @@ fn drawOutput(arena: std.mem.Allocator, batch: *ui.Batcher, font: *outline.Font,
 }
 
 pub fn drawToolbar(model: *const Model, arena: std.mem.Allocator, batch: *ui.Batcher, font: *outline.Font, size: f32, busy: bool, started: bool, interpreter: []const u8) !void {
+    if (model.count == 0) return;
     const r = model.rect;
-    batch.pushScissor(.{ .x = r.x, .y = r.y, .w = r.w, .h = @min(r.h, model.toolbarHeight()) });
+    const height = @min(r.h, model.toolbarHeight());
+    batch.pushScissor(.{ .x = r.x, .y = r.y, .w = r.w, .h = height });
     defer batch.popScissor();
-    batch.quad(.{ .x = r.x, .y = r.y, .w = r.w, .h = model.toolbarHeight() }, .{ 24, 30, 40, 255 });
-    font.setPixelHeight(size * 0.78);
-    const labels = [_][]const u8{ "▷ Run all", "Stop", "Restart", "+ Code", "+ Text", "Clear" };
+    batch.quad(.{ .x = r.x, .y = r.y, .w = r.w, .h = height }, canvas_bg);
+    font.setPixelHeight(size * 0.77);
+    defer font.setPixelHeight(size);
+    const labels = [_][]const u8{ "▶ Run all", "Stop", "Restart", "+ Code", "+ Text", "Clear" };
     const small = [_][]const u8{ "Run", "Stop", "Reset", "+ Py", "+ Md", "Clear" };
     for (labels, 0..) |label, i| {
         const button = model.buttonRect(i);
-        style.rounded(batch, button, if (i == 0) .{ 37, 60, 82, 255 } else .{ 32, 40, 53, 255 });
-        batch.pushScissor(button);
-        try text(arena, batch, font, if (button.w < model.row * 3) small[i] else label, button.x + model.row * 0.3, button.y + size * 0.92, if (i == 0) style.accent else if ((i == 1 and !busy) or (i == 2 and !started)) muted else ink);
-        batch.popScissor();
+        const disabled = (i == 1 and !busy) or (i == 2 and !started);
+        const primary = i == 0 and !busy;
+        if (!disabled) style.rounded(batch, button, if (primary) style.selected else style.surface);
+        const shown = if (button.w < model.row * 2.9 and (i == 0 or i == 2 or i == 3 or i == 4)) small[i] else label;
+        try centeredText(arena, batch, font, shown, button, button.y + button.h * 0.5 + size * 0.22, if (primary) style.accent else if (disabled or (i == 0 and busy)) muted else ink);
     }
-    const y = r.y + model.toolbarHeight() - model.row * 0.43;
-    style.rounded(batch, .{ .x = r.x + model.row * 0.45, .y = y - size * 0.4, .w = size * 0.28, .h = size * 0.28 }, if (busy) style.accent else if (started) green else muted);
+    const y = r.y + height - model.row * 0.38;
+    const dot = size * 0.25;
+    style.rounded(batch, .{ .x = model.card_x + model.row * 0.13, .y = y - size * 0.4, .w = dot, .h = dot }, if (busy) style.accent else if (started) green else muted);
     var status: [512]u8 = undefined;
-    const kernel = if (r.w < model.row * 22)
+    const kernel = if (model.overflow) "More than 4096 cells · Export Python to see all cells" else if (model.compactToolbar())
         std.fmt.bufPrint(&status, "{s} · {d} {s}", .{ if (busy) "Running" else if (started) "Ready" else "Not started", model.count, if (model.count == 1) "cell" else "cells" }) catch "Notebook"
     else
         std.fmt.bufPrint(&status, "{s} · {s} · {d} {s}", .{ if (busy) "Running" else if (started) "Kernel ready" else "Kernel not started", std.fs.path.basename(interpreter), model.count, if (model.count == 1) "cell" else "cells" }) catch "Notebook";
-    try text(arena, batch, font, kernel, r.x + model.row * 0.9, y, muted);
-    if (r.w > model.row * 34) try text(arena, batch, font, "Ctrl+Enter  run    Shift+Enter  next", r.x + r.w - model.row * 15.5, y, muted);
-    if (model.overflow) try text(arena, batch, font, "Notebook exceeds 4096 visual cells; export Python to view all cells", r.x + model.row, y, red);
-    font.setPixelHeight(size);
-    batch.quad(.{ .x = r.x, .y = r.y + model.toolbarHeight() - 1, .w = r.w, .h = 1 }, .{ 48, 59, 76, 255 });
+    try text(arena, batch, font, kernel, model.card_x + model.row * 0.6, y, if (model.overflow) red else muted);
+    batch.quad(.{ .x = model.card_x, .y = r.y + height - 1, .w = model.card_w, .h = 1 }, style.border);
 }
 
 test "notebook geometry shares pointer rows with source rows across inline outputs" {
@@ -467,6 +537,16 @@ test "notebook marker-like strings stay in the same cell and footer is excluded"
     try std.testing.expect(!model.hidden(2));
     try std.testing.expect(model.hidden(7));
     for (0..6) |i| try std.testing.expect(model.buttonRect(i).x + model.buttonRect(i).w <= model.rect.w);
+}
+
+test "empty notebook buttons add the chosen cell without a hidden toolbar" {
+    var model = Model{};
+    model.rebuild(&.{}, 0, .{ .x = 160, .y = 40, .w = 190, .h = 300 }, 28, null, null, 0, 1);
+    for ([_]std.meta.Tag(Action){ .insert_code, .insert_markdown }, 0..) |expected, i| {
+        const button = model.emptyButtonRect(i);
+        try std.testing.expectEqual(expected, std.meta.activeTag(model.actionAt(button.x + button.w * 0.5, button.y + button.h * 0.5, 0)));
+    }
+    try std.testing.expect(model.actionAt(165, 45, 0) == .none);
 }
 
 /// A visual cell is its own text editor. Structural markers/footer cannot be

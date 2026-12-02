@@ -1646,6 +1646,13 @@
 
 ## Log
 
+## 2026-12-02 — Notebook chrome and language setup polish
+- Phase: 6.1 — Goal: Native visual notebook canvas
+- Did: replaced the empty toolbar with a centered card and direct code/text actions. Grouped and aligned the populated toolbar with its cells, muted inactive actions, tightened per-cell run hit testing, and moved notifications below the toolbar. Replaced the overflowing first-open language prompt with a bounded modal; drawing and mouse choices share the same button rectangles.
+- Changed/deleted: `src/editor/notebook_canvas.zig`, `src/editor/run.zig`, `AGENTS.md`, `EXTENDING.md`, `README.md`, `PROGRESS.md`.
+- Verified: scoped `zig fmt --check` and `zig build -Dsystem-install=false --prefix /tmp/nitro-notebook-review.HwrkXo/polish-build --summary all --verbose` (22/22 steps); `zig test` with the editor build's module arguments and filters for notebook button geometry, language-prompt clicks, copy feedback and toasts (19/19). Native Wayland/Vulkan smokes at 560, 672 and 1260 logical pixels: inspected empty, wrapped, wide and real first-open Python prompt captures, clicked both empty-state actions and saved typed source, and confirmed the visible Never ask button persisted only in an isolated profile. Hyprland mapped all test windows directly to workspace 10 without focusing them and none remained. The compact debug smoke measured frame p50/p99 1.16/4.97 ms; add-code input-process→submit p99 was 2.65 ms over 9 samples, not a latency benchmark.
+- Notes/deviations: captures in `/tmp/nitro-notebook-review.HwrkXo/polish/{empty,compact,wide,prompt}/frame.png`. Installed binary, user files, and provisioning behavior were not changed. Windows was not run.
+
 ## 2026-12-02 — Native notebook readiness audit
 - Phase: 6.1 — Goal: Native Python notebook workflow and canvas
 - Did: tested real Jupyter execution and native Wayland/Vulkan presentation. Fixed Stop during kernel startup, Run immediately after Restart, multiline raw text MIME, source-caret placement after recording an inserted cell's output, and preservation of the first unfinished cell's notebook metadata. Limited indentation normalization to the edited native code cell and disabled secondary carets on the canvas so they cannot touch hidden markers.

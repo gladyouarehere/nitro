@@ -245,14 +245,14 @@ Markdown, and Rust use managed tree-sitter grammars built with the language;
 system grammar packages are accepted when present.
 The provisioner installs only generic build/install prerequisites (a C compiler,
 make, curl, tar/xz, Node/npm). The first open of a language runs a check on a
-worker and presents a centered **Yes / No / Never** prompt:
+worker and presents a centered **Install / Not now / Never ask** prompt:
 
 ```text
-Install Python support ?   [ Yes ] [ No ] [ Never ]
+Install Python support?   [ Install ] [ Not now ] [ Never ask ]
 ```
 
-**Yes** installs just that language into `$XDG_DATA_HOME/nitro`; **No** skips it
-for this session; **Never** is remembered in
+**Install** adds just that language into `$XDG_DATA_HOME/nitro`; **Not now**
+skips it for this session; **Never ask** is remembered in
 `nitro/language-support/declined` and stops asking across sessions. The same
 install is available on demand through `M-x install language support`: with a
 typed file open it installs that file's language; with no typed file it opens a
@@ -279,7 +279,7 @@ Compiler-backed servers come from your distribution: `clang` (C/C++), `zls`,
 `rust-analyzer`, `gopls`, `lua-language-server`, and `shellcheck` for bash
 diagnostics.
 
-On Linux, the first Go file offers to install the Go toolbox; **Yes** starts the
+On Linux, the first Go file offers to install the Go toolbox; **Install** starts the
 same worker installer. Arch and Fedora setup no longer install it. Missing Go itself
 is installed from a SHA-256-verified official archive; an existing toolchain
 and existing commands are retained. Go includes `gofmt`, `go doc`, `go test`,
@@ -329,8 +329,8 @@ open, a real diagnostic or hover, then teardown — by:
 
 Open `.ipynb` directly into the native notebook canvas. Code, Markdown and raw
 cells have their own cards; markers and preservation data stay hidden. Each code
-cell has a clickable run control, execution count and state. The toolbar offers
-Run all, Stop, Restart, + Code, + Text and Clear, and wraps on narrow panes.
+cell has a clickable run control, execution count and state. The toolbar aligns
+with the cell cards and groups execution and insertion controls. It wraps on narrow panes.
 Outputs and PNG plots stay directly beneath the cell that produced them. Cell
 selection, execution activity and newly completed text outputs use critically
 damped springs; output animation does not change the document's layout.
@@ -386,8 +386,8 @@ and `notebook export ipynb` export the **current unsaved buffer** to the sibling
 filename, also without replacing an existing file.
 Headless conversion accepts notebooks up to 16 MiB and Python projections up to
 64 MiB, including their self-contained preservation footer.
-For an empty notebook, use M-x `notebook insert code cell` to create the first
-editable body before typing.
+For an empty notebook, click **+ Code cell** or **+ Text cell** in the empty-state
+card. The equivalent `notebook insert … cell` commands are also available in M-x.
 
 Execution requires `ipykernel` and `jupyter_client` in the selected Python environment:
 

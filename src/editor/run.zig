@@ -2144,14 +2144,37 @@ pub fn pickerRowAt(panel: PickerRect, font_px: u32, py: f32) ?usize {
 /// persisted so this language stops asking across sessions.
 pub const LanguagePromptChoice = enum { yes, no, never };
 
-pub fn languagePromptChoiceAt(rect: ClosePromptRect, font_px: u32, px: f32, py: f32) ?LanguagePromptChoice {
-    const button_y = rect.y + 2 * picker_pad_px + 2 * lineHeight(font_px);
-    if (py < button_y or py > button_y + lineHeight(font_px)) return null;
-    if (px < rect.x or px > rect.x + rect.w) return null;
-    const third = rect.w / 3;
-    if (px < rect.x + third) return .yes;
-    if (px < rect.x + 2 * third) return .no;
-    return .never;
+const LanguagePromptLayout = struct {
+    rect: batcher_mod.Rect,
+    row: f32,
+
+    fn button(self: LanguagePromptLayout, choice: LanguagePromptChoice) batcher_mod.Rect {
+        const pad = self.row * 0.7;
+        const gap = self.row * 0.3;
+        const w = (self.rect.w - 2 * pad - 2 * gap) / 3;
+        return .{
+            .x = self.rect.x + pad + @as(f32, @floatFromInt(@backingInt(choice))) * (w + gap),
+            .y = self.rect.y + self.row * 4.65,
+            .w = w,
+            .h = self.row * 1.12,
+        };
+    }
+};
+
+fn languagePromptLayout(viewport_w: f32, viewport_h: f32, font_px: u32) LanguagePromptLayout {
+    const available_w = @max(1, viewport_w - 24);
+    const available_h = @max(1, viewport_h - 24);
+    const row = @min(lineHeight(font_px), @min(available_w / 19, available_h / 7.1));
+    const w = @min(available_w, @max(460, row * 19));
+    const h = row * 7.1;
+    return .{ .rect = .{ .x = @round((viewport_w - w) * 0.5), .y = @round((viewport_h - h) * 0.5), .w = w, .h = h }, .row = row };
+}
+
+fn languagePromptChoiceAt(layout: LanguagePromptLayout, px: f32, py: f32) ?LanguagePromptChoice {
+    for ([_]LanguagePromptChoice{ .yes, .no, .never }) |choice| {
+        if (pointInRect(px, py, layout.button(choice))) return choice;
+    }
+    return null;
 }
 
 /// Human-facing name for a catalog id. The installer uses the exact id.
@@ -7228,7 +7251,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const rect = pickerPanelRect(viewport_w_now, doc_left, chrome_layout_font_px, contentTopPxShown(chrome_layout_font_px, metrics_shown), picker.window().count);
                     viewports.picker = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h };
                 }
-                if ((close_prompt_open or language_prompt_open) and pointInRect(px, py, closePromptRect(viewport_w_now, @floatFromInt(size[1]), chrome_layout_font_px))) continue;
+                if (language_prompt_open or (close_prompt_open and pointInRect(px, py, closePromptRect(viewport_w_now, @floatFromInt(size[1]), chrome_layout_font_px)))) continue;
                 if (!picker.open and documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .find = find.isOpen(), .agent_prompt = agent_prompt_open, .language_prompt = language_prompt_open }) and lsp_completion.visible()) {
                     const caret = renderedCaretAt(cursor_x_spring.value, cursor_y_spring.value, scroll_spring.value, if (notebook_canvas.enabled) notebook_canvas.textLeft() else doc_left + line_gutter_px - scroll_x_spring.value, if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else top);
                     if (completionPanelLayout(viewport_w_now, doc_left, top, bottom - terminal_height, lineHeight(layout_font_px), caret, lsp_completion.items.len, lsp_completion.selected, lsp_completion.scroll)) |layout| viewports.completion = .{ .x = layout.rect.x, .y = layout.rect.y, .w = layout.rect.w, .h = layout.rect.h };
@@ -7980,12 +8003,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             const scale = windowScale(&platform);
                             const px = mouse.x * scale;
                             const py = mouse.y * scale;
-                            const rect = closePromptRect(
+                            const layout = languagePromptLayout(
                                 @floatFromInt(platform.pixelSize()[0]),
                                 @floatFromInt(platform.pixelSize()[1]),
                                 chrome_layout_font_px,
                             );
-                            if (languagePromptChoiceAt(rect, chrome_layout_font_px, px, py)) |choice| {
+                            if (languagePromptChoiceAt(layout, px, py)) |choice| {
                                 language_prompt_choice = choice;
                                 try events.append(allocator, .newline);
                             }
@@ -8851,7 +8874,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     if (status_message.len != 0 and !picker.open and !close_prompt_open and !language_prompt_open) {
                         const viewport_w_now: f32 = @floatFromInt(platform.pixelSize()[0]);
                         const estimated_text_width = @as(f32, @floatFromInt(status_message.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62;
-                        const rect = toastRect(viewport_w_now, chrome_layout_font_px, estimated_text_width, contentTopPxShown(chrome_layout_font_px, metrics_shown));
+                        const top = if (notebook_canvas.enabled and notebook_canvas.count != 0) notebook_canvas.bodyRect().y else contentTopPxShown(chrome_layout_font_px, metrics_shown);
+                        const rect = toastRect(viewport_w_now, chrome_layout_font_px, estimated_text_width, top);
                         if (px >= rect.x and px <= rect.x + rect.w and
                             py >= rect.y and py <= rect.y + rect.h)
                         {
@@ -8942,6 +8966,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         if (action != .none) {
                             file_tree.focused = false;
                             mouse_drag_active = false;
+                            if ((action == .interrupt and !notebook_session.busy()) or
+                                (action == .restart and notebook_session.client == null) or
+                                (action == .run_all and notebook_session.busy())) continue;
                             if (action == .copy) {
                                 const cell = notebook_canvas.cells[action.copy];
                                 if (cell.output) |output_index| if (notebook_result) |*result| {
@@ -9202,7 +9229,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const px = mouse.x * scale;
                         const viewport_w_now: f32 = @floatFromInt(platform.pixelSize()[0]);
                         const estimated_text_width = @as(f32, @floatFromInt(status_message.len)) * @as(f32, @floatFromInt(chrome_layout_font_px)) * 0.62;
-                        const rect = toastRect(viewport_w_now, chrome_layout_font_px, estimated_text_width, contentTopPxShown(chrome_layout_font_px, metrics_shown));
+                        const top = if (notebook_canvas.enabled and notebook_canvas.count != 0) notebook_canvas.bodyRect().y else contentTopPxShown(chrome_layout_font_px, metrics_shown);
+                        const rect = toastRect(viewport_w_now, chrome_layout_font_px, estimated_text_width, top);
                         status_selection_end = statusByteAtX(status_message, px, rect.text_x, rect.text_w);
                         continue;
                     }
@@ -13483,7 +13511,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         if (status_message.len != 0 and !picker.open and !close_prompt_open and !language_prompt_open) {
             const toast_cps = try shape.decode(arena, status_message);
             const toast_text_width = try shape.runWidth(&font, toast_cps, &.{});
-            const rect = toastRect(viewport_w, chrome_layout_font_px, toast_text_width, contentTopPxShown(chrome_layout_font_px, metrics_shown));
+            const top = if (notebook_canvas.enabled and notebook_canvas.count != 0) notebook_canvas.bodyRect().y else contentTopPxShown(chrome_layout_font_px, metrics_shown);
+            const rect = toastRect(viewport_w, chrome_layout_font_px, toast_text_width, top);
             batcher.quad(
                 .{ .x = rect.x - 1, .y = rect.y - 1, .w = rect.w + 2, .h = rect.h + 2 },
                 picker_border_color,
@@ -13767,57 +13796,45 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             batcher.popScissor();
         }
         if (language_prompt_open) {
-            const prompt = closePromptRect(
-                @floatFromInt(px_size[0]),
-                @floatFromInt(px_size[1]),
-                chrome_layout_font_px,
-            );
-            const line_h = chrome_line_h_px;
-            batcher.quad(
-                .{ .x = prompt.x - 2, .y = prompt.y - 2, .w = prompt.w + 4, .h = prompt.h + 4 },
-                picker_border_color,
-            );
-            batcher.quad(
-                .{ .x = prompt.x, .y = prompt.y, .w = prompt.w, .h = prompt.h },
-                picker_panel_color,
-            );
+            const layout = languagePromptLayout(viewport_w, @floatFromInt(px_size[1]), chrome_layout_font_px);
+            const prompt = layout.rect;
+            const line = layout.row;
+            const pad = line * 0.7;
+            const px = line / line_height_scale;
+            const x = prompt.x + pad;
+            const right = prompt.x + prompt.w - pad;
+            batcher.quad(.{ .x = 0, .y = 0, .w = viewport_w, .h = @floatFromInt(px_size[1]) }, .{ 7, 10, 16, 164 });
+            tree_style.rounded(&batcher, .{ .x = prompt.x, .y = prompt.y + 6, .w = prompt.w, .h = prompt.h }, tree_style.toolbar_shadow);
+            tree_style.rounded(&batcher, prompt, tree_style.border);
+            tree_style.rounded(&batcher, .{ .x = prompt.x + 1, .y = prompt.y + 1, .w = prompt.w - 2, .h = prompt.h - 2 }, tree_style.background);
+            batcher.pushScissor(prompt);
             var title_buf: [128]u8 = undefined;
-            const title = std.fmt.bufPrint(&title_buf, "Install {s} support ?", .{
+            const title = std.fmt.bufPrint(&title_buf, "Install {s} support?", .{
                 languageDisplayName(language_prompt_name_buf[0..language_prompt_name_len], &language_display_buf),
-            }) catch "Install language support ?";
-            _ = try drawText(
-                arena,
-                &batcher,
-                &font,
-                title,
-                prompt.x + picker_pad_px,
-                prompt.y + picker_pad_px + baselineOffset(chrome_layout_font_px),
-                cursor_color,
-            );
-            _ = try drawText(
-                arena,
-                &batcher,
-                &font,
-                "Everything installs into ~/.local/share/nitro.",
-                prompt.x + picker_pad_px,
-                prompt.y + picker_pad_px + line_h + baselineOffset(chrome_layout_font_px),
-                picker_detail_color,
-            );
-            const button_y = prompt.y + 2 * picker_pad_px + 2 * line_h;
-            const button_w = (prompt.w - 4 * picker_pad_px) / 3;
-            const labels = [_][]const u8{ "Yes", "No", "Never ask" };
+            }) catch "Install language support?";
+            const title_y = prompt.y + line * 1.46;
+            font.setPixelHeight(px * 0.69);
+            try drawTreeLabel(arena, &batcher, &font, "LANGUAGE SETUP", x, prompt.y + pad, right, line, line * 0.52, tree_style.accent);
+            font.setPixelHeight(px);
+            try drawTreeLabel(arena, &batcher, &font, title, x, title_y, right, line, line * 0.78, cursor_color);
+            font.setPixelHeight(px * 0.8);
+            try drawTreeLabel(arena, &batcher, &font, "Adds optional editor tools.", x, prompt.y + line * 2.71, right, line, line * 0.66, tree_style.muted);
+            try drawTreeLabel(arena, &batcher, &font, "Install later from M-x.", x, prompt.y + line * 3.43, right, line, line * 0.66, tree_style.muted);
+            batcher.quad(.{ .x = x, .y = prompt.y + line * 4.36, .w = right - x, .h = 1 }, tree_style.border);
+            const labels = [_][]const u8{ "Install", "Not now", "Never ask" };
             const choices = [_]LanguagePromptChoice{ .yes, .no, .never };
-            for (labels, choices, 0..) |label, choice, i| {
-                const x = prompt.x + picker_pad_px + @as(f32, @floatFromInt(i)) * (button_w + picker_pad_px);
-                if (language_prompt_choice == choice) {
-                    batcher.quad(
-                        .{ .x = x - 2, .y = button_y - 1, .w = button_w + 4, .h = line_h + 2 },
-                        picker_selected_color,
-                    );
-                }
-                _ = try drawText(arena, &batcher, &font, label, x, button_y + baselineOffset(chrome_layout_font_px), if (language_prompt_choice == choice) cursor_color else text_color);
+            for (labels, choices) |label, choice| {
+                const button = layout.button(choice);
+                const selected = choice == language_prompt_choice;
+                tree_style.rounded(&batcher, button, if (selected) tree_style.selected else tree_style.surface);
+                const width = try shape.runWidth(&font, try shape.decode(arena, label), &.{});
+                const label_x = button.x + @max(line * 0.15, (button.w - width) * 0.5);
+                try drawTreeLabel(arena, &batcher, &font, label, label_x, button.y, button.x + button.w - line * 0.15, button.h, line * 0.73, if (selected) tree_style.accent else text_color);
             }
-            _ = try drawText(arena, &batcher, &font, "y/n/d or ←/→", prompt.x + picker_pad_px, prompt.y + prompt.h - picker_pad_px, picker_detail_color);
+            font.setPixelHeight(px * 0.68);
+            try drawTreeLabel(arena, &batcher, &font, "←/→ choose    Enter confirm", x, prompt.y + line * 6.05, right, line, line * 0.52, tree_style.muted);
+            font.setPixelHeight(@floatFromInt(chrome_layout_font_px));
+            batcher.popScissor();
         }
         if (close_prompt_open) {
             const prompt = closePromptRect(
@@ -16011,13 +16028,16 @@ test "close protocol exits clean, warns once per generation, discards on repeat"
     try testing.expectEqual(.warn, closeDecision(true, 7, 8));
     try testing.expectEqual(.exit, closeDecision(false, 7, 8));
 }
-test "language prompt splits its button row into yes, no and never" {
-    const rect = closePromptRect(800, 600, 20);
-    const y = rect.y + 2 * picker_pad_px + 2 * lineHeight(20) + 1;
-    try testing.expectEqual(LanguagePromptChoice.yes, languagePromptChoiceAt(rect, 20, rect.x + rect.w / 6, y).?);
-    try testing.expectEqual(LanguagePromptChoice.no, languagePromptChoiceAt(rect, 20, rect.x + rect.w / 2, y).?);
-    try testing.expectEqual(LanguagePromptChoice.never, languagePromptChoiceAt(rect, 20, rect.x + rect.w * 5 / 6, y).?);
-    try testing.expectEqual(@as(?LanguagePromptChoice, null), languagePromptChoiceAt(rect, 20, rect.x, rect.y));
+test "language prompt clicks match its visible buttons at narrow high zoom" {
+    const layout = languagePromptLayout(320, 240, 56);
+    try testing.expect(layout.rect.x >= 0 and layout.rect.x + layout.rect.w <= 320);
+    try testing.expect(layout.rect.y >= 0 and layout.rect.y + layout.rect.h <= 240);
+    for ([_]LanguagePromptChoice{ .yes, .no, .never }) |choice| {
+        const button = layout.button(choice);
+        const y = button.y + button.h * 0.5;
+        try testing.expectEqual(choice, languagePromptChoiceAt(layout, button.x + button.w * 0.5, y).?);
+        try testing.expectEqual(@as(?LanguagePromptChoice, null), languagePromptChoiceAt(layout, button.x - 1, y));
+    }
 }
 
 test "language prompt labels use the catalog spelling" {

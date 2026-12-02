@@ -134,7 +134,7 @@ Files are matched by extension. A language gets its language server, its
 tree-sitter grammar, or both. When a grammar is unavailable the file stays
 editable as plain text and every server feature still works. Nothing is
 downloaded at editor install time: opening the first file of a language offers
-**Yes / No / Never** to install only that language's support.
+**Install / Not now / Never ask** for that language's support.
 
 | Language | Extensions | Language server | Highlighting |
 |---|---|---|---|
