@@ -6,6 +6,7 @@
 //! only reads the atomic status and resolves already-installed executable
 //! paths when it needs to spawn a server or formatter.
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const Status = enum(u8) {
     idle,
@@ -24,6 +25,9 @@ pub const Runtime = struct {
     environ_map: ?*const std.process.Environ.Map,
     status_value: std.atomic.Value(u8) = .init(@backingInt(Status.idle)),
     worker: ?std.Thread = null,
+    running: std.atomic.Value(bool) = .init(true),
+    process_mutex: std.Io.Mutex = .init,
+    process_id: c_int = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -38,6 +42,12 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Runtime) void {
+        self.running.store(false, .release);
+        if (builtin.os.tag == .linux) {
+            self.process_mutex.lockUncancelable(self.io);
+            if (self.process_id != 0) _ = kill(-self.process_id, 9);
+            self.process_mutex.unlock(self.io);
+        }
         if (self.worker) |thread| {
             thread.join();
             self.worker = null;
@@ -68,6 +78,14 @@ pub const Runtime = struct {
         self.worker = worker;
     }
 
+    pub fn retry(self: *Runtime) void {
+        if (self.status() != .failed) return self.ensure();
+        if (self.worker) |thread| thread.join();
+        self.worker = null;
+        self.status_value.store(@backingInt(Status.idle), .release);
+        self.ensure();
+    }
+
     fn workerMain(self: *Runtime) void {
         const ok = self.install() catch false;
         self.status_value.store(
@@ -77,25 +95,19 @@ pub const Runtime = struct {
     }
 
     fn install(self: *Runtime) !bool {
-        if (!formatterAvailable(self.allocator, "ruff")) {
+        if (!formatterAvailable(self.allocator, self.environ_map, "ruff") and
+            !formatterAvailable(self.allocator, self.environ_map, "black"))
+        {
             self.markInstalling();
             const uv = [_][]const u8{ "uv", "tool", "install", "--force", "ruff" };
             if (!self.runCommand(&uv)) return false;
         }
-        if (!formatterAvailable(self.allocator, "ruff")) return false;
+        if (!formatterAvailable(self.allocator, self.environ_map, "ruff") and
+            !formatterAvailable(self.allocator, self.environ_map, "black")) return false;
 
-        // Black is the documented fallback. Ruff is the required formatter;
-        // a Black failure does not make an otherwise working Python save path
-        // unusable.
-        if (!formatterAvailable(self.allocator, "black")) {
+        if (!lspAvailable(self.allocator, self.environ_map)) {
             self.markInstalling();
-            const uv = [_][]const u8{ "uv", "tool", "install", "--force", "black" };
-            _ = self.runCommand(&uv);
-        }
-
-        if (!lspAvailable(self.allocator)) {
-            self.markInstalling();
-            const data_home = try dataHome(self.allocator);
+            const data_home = try dataHome(self.allocator, self.environ_map);
             defer self.allocator.free(data_home);
             const destination = try std.fmt.allocPrint(self.allocator, "{s}/nitro/lsp", .{data_home});
             defer self.allocator.free(destination);
@@ -104,7 +116,7 @@ pub const Runtime = struct {
                 "install",
                 "--prefix",
                 destination,
-                "--no-save",
+                "--save-exact",
                 "--ignore-scripts",
                 "--no-audit",
                 "--no-fund",
@@ -112,7 +124,7 @@ pub const Runtime = struct {
             };
             if (!self.runCommand(&npm)) return false;
         }
-        return lspAvailable(self.allocator);
+        return lspAvailable(self.allocator, self.environ_map);
     }
 
     fn markInstalling(self: *Runtime) void {
@@ -120,6 +132,7 @@ pub const Runtime = struct {
     }
 
     fn runCommand(self: *Runtime, argv: []const []const u8) bool {
+        if (builtin.os.tag == .linux) return self.runCommandLinux(argv);
         const result = std.process.run(self.allocator, self.io, .{
             .argv = argv,
             .stdout_limit = allocator_limit,
@@ -133,6 +146,46 @@ pub const Runtime = struct {
             else => false,
         };
     }
+
+    fn runCommandLinux(self: *Runtime, argv: []const []const u8) bool {
+        self.process_mutex.lockUncancelable(self.io);
+        if (!self.running.load(.acquire)) {
+            self.process_mutex.unlock(self.io);
+            return false;
+        }
+        var child = std.process.spawn(self.io, .{
+            .argv = argv,
+            .environ_map = self.environ_map,
+            .pgid = 0,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch {
+            self.process_mutex.unlock(self.io);
+            return false;
+        };
+        self.process_id = child.id.?;
+        self.process_mutex.unlock(self.io);
+        while (true) {
+            self.process_mutex.lockUncancelable(self.io);
+            var result: c_int = 0;
+            const reaped = waitpid(self.process_id, &result, 1);
+            if (reaped < 0 and std.posix.errno(reaped) == .INTR) {
+                self.process_mutex.unlock(self.io);
+                continue;
+            }
+            if (reaped != 0) {
+                self.process_id = 0;
+                child.id = null;
+                self.process_mutex.unlock(self.io);
+                const bits: u32 = @bitCast(result);
+                return reaped > 0 and std.os.linux.W.IFEXITED(bits) and std.os.linux.W.EXITSTATUS(bits) == 0;
+            }
+            self.process_mutex.unlock(self.io);
+            const pause: std.c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&pause, null);
+        }
+    }
 };
 
 /// Finds a user-local formatter without trusting the launcher's PATH. uv's
@@ -140,35 +193,47 @@ pub const Runtime = struct {
 /// honored when present, then PATH remains the normal fallback for distro-
 /// installed tools.
 pub fn findFormatter(allocator: std.mem.Allocator, name: []const u8) !?[:0]u8 {
-    if (std.c.getenv("UV_TOOL_BIN_DIR")) |raw| {
-        if (try executableIn(allocator, std.mem.span(raw), name)) |path| return path;
+    return findFormatterIn(allocator, null, name);
+}
+
+fn findFormatterIn(allocator: std.mem.Allocator, environ: ?*const std.process.Environ.Map, name: []const u8) !?[:0]u8 {
+    if (env(environ, "UV_TOOL_BIN_DIR")) |directory| {
+        if (try executableIn(allocator, directory, name)) |path| return path;
     }
-    if (std.c.getenv("XDG_BIN_HOME")) |raw| {
-        if (try executableIn(allocator, std.mem.span(raw), name)) |path| return path;
+    if (env(environ, "XDG_BIN_HOME")) |directory| {
+        if (try executableIn(allocator, directory, name)) |path| return path;
     }
-    if (std.c.getenv("HOME")) |raw| {
-        const local_bin = try std.fmt.allocPrint(allocator, "{s}/.local/bin", .{std.mem.span(raw)});
+    if (env(environ, "HOME")) |home| {
+        const local_bin = try std.fmt.allocPrint(allocator, "{s}/.local/bin", .{home});
         defer allocator.free(local_bin);
         if (try executableIn(allocator, local_bin, name)) |path| return path;
     }
-    if (std.c.getenv("PATH")) |raw| {
-        var directories = std.mem.splitScalar(u8, std.mem.span(raw), ':');
+    return executableOnPath(allocator, environ, name);
+}
+
+fn executableOnPath(allocator: std.mem.Allocator, environ: ?*const std.process.Environ.Map, name: []const u8) !?[:0]u8 {
+    if (env(environ, "PATH")) |path| {
+        var directories = std.mem.splitScalar(u8, path, ':');
         while (directories.next()) |directory| {
             if (directory.len == 0) continue;
-            if (try executableIn(allocator, directory, name)) |path| return path;
+            if (try executableIn(allocator, directory, name)) |candidate| return candidate;
         }
     }
     return null;
 }
 
-fn formatterAvailable(allocator: std.mem.Allocator, name: []const u8) bool {
-    const path = findFormatter(allocator, name) catch return false;
+fn formatterAvailable(allocator: std.mem.Allocator, environ: ?*const std.process.Environ.Map, name: []const u8) bool {
+    const path = findFormatterIn(allocator, environ, name) catch return false;
     if (path) |owned| allocator.free(owned);
     return path != null;
 }
 
-fn lspAvailable(allocator: std.mem.Allocator) bool {
-    const root = dataHome(allocator) catch return false;
+fn lspAvailable(allocator: std.mem.Allocator, environ: ?*const std.process.Environ.Map) bool {
+    if (executableOnPath(allocator, environ, "pyright-langserver") catch null) |path| {
+        allocator.free(path);
+        return true;
+    }
+    const root = dataHome(allocator, environ) catch return false;
     defer allocator.free(root);
     const path = std.fmt.allocPrintSentinel(
         allocator,
@@ -180,9 +245,16 @@ fn lspAvailable(allocator: std.mem.Allocator) bool {
     return std.c.access(path, 1) == 0;
 }
 
-fn dataHome(allocator: std.mem.Allocator) ![]u8 {
-    if (std.c.getenv("XDG_DATA_HOME")) |raw| return allocator.dupe(u8, std.mem.span(raw));
-    if (std.c.getenv("HOME")) |raw| return std.fmt.allocPrint(allocator, "{s}/.local/share", .{std.mem.span(raw)});
+fn env(environ: ?*const std.process.Environ.Map, name: [:0]const u8) ?[]const u8 {
+    if (environ) |map| return map.get(name);
+    return if (std.c.getenv(name)) |raw| std.mem.span(raw) else null;
+}
+
+fn dataHome(allocator: std.mem.Allocator, environ: ?*const std.process.Environ.Map) ![]u8 {
+    if (env(environ, "XDG_DATA_HOME")) |root| {
+        if (root.len != 0) return allocator.dupe(u8, root);
+    }
+    if (env(environ, "HOME")) |home| return std.fmt.allocPrint(allocator, "{s}/.local/share", .{home});
     return error.HomeUnavailable;
 }
 
@@ -193,9 +265,70 @@ fn executableIn(allocator: std.mem.Allocator, directory: []const u8, name: []con
     return null;
 }
 
+extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
+extern "c" fn kill(pid: c_int, signal: c_int) c_int;
+
 test "formatter lookup prefers an executable user-local candidate" {
     // This test only checks the resolver's contract when the candidate is
     // absent; it never mutates PATH or invokes a package manager.
     const path = try findFormatter(std.testing.allocator, "nitro-test-formatter-that-does-not-exist");
     try std.testing.expect(path == null);
+}
+
+test "accepted Python tooling retry reuses PATH server and Black without downloads" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    var environment = std.process.Environ.Map.init(t.allocator);
+    defer environment.deinit();
+    try environment.put("HOME", root);
+    try environment.put("PATH", root);
+    try environment.put("XDG_DATA_HOME", root);
+    // Executable lookup follows the Io backend's environment, not the map.
+    const block = try environment.createPosixBlock(t.allocator, .{});
+    defer block.deinit(t.allocator);
+    var threaded = std.Io.Threaded.init(t.allocator, .{ .environ = .{ .block = block } });
+    defer threaded.deinit();
+    var runtime = Runtime.init(t.allocator, threaded.io(), &environment);
+    defer runtime.deinit();
+    runtime.ensure();
+    for (0..2000) |_| {
+        if (runtime.status() == .failed) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expectEqual(Status.failed, runtime.status());
+    for ([_][]const u8{ "black", "pyright-langserver" }) |name| {
+        const file = try tmp.dir.createFile(t.io, name, .{ .permissions = .fromMode(0o755) });
+        file.close(t.io);
+    }
+    runtime.retry();
+    for (0..2000) |_| {
+        if (runtime.status() == .ready) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expectEqual(Status.ready, runtime.status());
+    try t.expect(!runtime.runCommand(&.{ "/bin/sh", "-c", "exit 7" }));
+}
+
+test "Python shutdown cancels package-manager descendants" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const Worker = struct {
+        fn run(runtime: *Runtime) void {
+            _ = runtime.runCommand(&.{ "/bin/sh", "-c", "/bin/sleep 30" });
+        }
+    };
+    var runtime = Runtime.init(t.allocator, t.io, null);
+    runtime.worker = try std.Thread.spawn(.{}, Worker.run, .{&runtime});
+    for (0..2000) |_| {
+        runtime.process_mutex.lockUncancelable(t.io);
+        const started = runtime.process_id != 0;
+        runtime.process_mutex.unlock(t.io);
+        if (started) break;
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    runtime.deinit();
 }

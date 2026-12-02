@@ -6,7 +6,7 @@
 #
 # Exit codes: 0 support is ready, 1 missing but automatically installable,
 # 2 missing system tooling that only the distribution can provide.
-set -uo pipefail
+set -euo pipefail
 
 readonly DATA="${XDG_DATA_HOME:-$HOME/.local/share}/nitro"
 readonly LSP_DIR="$DATA/lsp"
@@ -116,13 +116,27 @@ check_grammar() {
   if grammar_present "$name"; then ready "tree-sitter $name"; else need "tree-sitter $name grammar"; fi
 }
 
-zls_present() { [[ -x "$LSP_BIN/zls" ]] || have zls; }
+zls_present() {
+  local executable="$LSP_BIN/zls"
+  if [[ ! -x $executable ]]; then executable=$(command -v zls) || return 1; fi
+  [[ $("$executable" --version 2>/dev/null) == "$ZLS_VERSION" ]]
+}
 pyright_present() { [[ -x "$LSP_BIN/pyright-langserver" ]] || have pyright-langserver; }
 gopls_present() { [[ -x "$DATA/go/bin/gopls" ]] || have gopls; }
 gofmt_present() { [[ -x "$DATA/go/bin/gofmt" ]] || have gofmt; }
 lua_server_present() { [[ -x "$LSP_BIN/lua-language-server" ]] || have lua-language-server; }
 bb_present() { [[ -x "$LANG_BIN/bb" ]] || have bb; }
-chez_present() { [[ -x "$LANG_BIN/scheme" ]] || have scheme; }
+chez_present() { [[ -x "$LANG_BIN/scheme" ]] || have scheme || have petite || have chez || have chezscheme; }
+rust_analyzer_present() {
+  local executable
+  executable=$(command -v rust-analyzer) || return 1
+  # Rustup's proxy exists even when the component is not installed.
+  if have rustup && [[ $executable -ef $(command -v rustup) ]]; then
+    rustup which rust-analyzer >/dev/null 2>&1
+  else
+    return 0
+  fi
+}
 
 npm_server() {
   local server=$1
@@ -164,7 +178,7 @@ check_case() {
       check_grammar markdown
       ;;
     rust)
-      if have rust-analyzer; then
+      if rust_analyzer_present; then
         ready "rust-analyzer"
       elif have rustup; then
         need "rust-analyzer (rustup component)"
@@ -217,6 +231,11 @@ require_tools() {
   done
 }
 
+require_binary_platform() {
+  [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] ||
+    refuse "the managed $language binary requires x86_64 Linux; install it with your system package manager"
+}
+
 compiler() {
   local candidate
   for candidate in "${CC:-}" clang cc gcc; do
@@ -235,12 +254,13 @@ download() {
 install_npm() {
   require_tools npm
   mkdir -p "$LSP_DIR"
-  npm install --prefix "$LSP_DIR" --no-save --ignore-scripts --no-audit --no-fund "$@"
+  npm install --prefix "$LSP_DIR" --save-exact --ignore-scripts --no-audit --no-fund "$@"
 }
 
 install_zls() {
-  local work archive
+  local archive
   if zls_present; then printf 'ZLS %s is already installed.\n' "$ZLS_VERSION"; return; fi
+  require_binary_platform
   archive="$work/zls.tar.xz"
   download "$ZLS_URL" "$ZLS_SHA256" "$archive"
   mkdir -p "$LSP_DIR" "$LSP_BIN" "$work/extract"
@@ -250,8 +270,9 @@ install_zls() {
 }
 
 install_bb() {
-  local work archive
+  local archive
   if bb_present; then printf 'Babashka %s is already installed.\n' "$BB_VERSION"; return; fi
+  require_binary_platform
   archive="$work/$BB_ARCHIVE"
   download "$BB_URL" "$BB_SHA256" "$archive"
   tar -xzf "$archive" -C "$work" bb
@@ -260,7 +281,7 @@ install_bb() {
 }
 
 install_chez() {
-  local work archive compiler_name jobs
+  local archive compiler_name jobs
   if chez_present; then printf 'Chez Scheme %s is already installed.\n' "$CHEZ_VERSION"; return; fi
   require_tools make
   compiler_name=$(compiler) || exit 2
@@ -280,8 +301,9 @@ install_chez() {
 }
 
 install_lua() {
-  local work archive
+  local archive
   if lua_server_present; then printf 'lua-language-server is already installed.\n'; return; fi
+  require_binary_platform
   archive="$work/lua.tar.gz"
   download "$LUA_URL" "$LUA_SHA256" "$archive"
   mkdir -p "$LUA_PREFIX" "$LSP_BIN"
@@ -292,10 +314,10 @@ install_lua() {
 }
 
 install_grammar() {
-  local name=$1 entry version sha url source_dir work archive source cc
+  local name=$1 entry version sha url source_dir archive source cc
   entry=$(grammar_entry "$name") || refuse "unknown grammar: $name"
   IFS='|' read -r _ version sha url source_dir <<<"$entry"
-  if grammar_ok "$name"; then printf 'tree-sitter %s %s is already installed.\n' "$name" "$version"; return; fi
+  if grammar_present "$name"; then printf 'tree-sitter %s is already installed.\n' "$name"; return; fi
   require_tools tar
   cc=$(compiler) || exit 2
   archive="$work/$name.tar.gz"
@@ -319,7 +341,6 @@ install_grammar() {
 install_case() {
   rm -f "$MESSAGE_FILE"
   work=$(mktemp -d)
-  set -euo pipefail
   case "$language" in
     python|go)
       refuse "$language tooling is installed by the editor itself"
@@ -337,7 +358,7 @@ install_case() {
       install_grammar markdown
       ;;
     rust)
-      if ! have rust-analyzer; then
+      if ! rust_analyzer_present; then
         have rustup || refuse 'Rust support needs rust-analyzer; install Rust and run: rustup component add rust-analyzer'
         rustup component add rust-analyzer
       fi

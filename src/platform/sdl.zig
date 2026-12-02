@@ -259,10 +259,22 @@ pub const Window = struct {
             },
             c.SDL_EVENT_TEXT_INPUT => {
                 if (ev.text.text) |text| {
-                    const bytes = appendText(self.allocator, text_buf, std.mem.span(text)) catch |err| {
+                    const old_base = @intFromPtr(text_buf.items.ptr);
+                    const offset = text_buf.items.len;
+                    text_buf.appendSlice(self.allocator, std.mem.span(text)) catch |err| {
                         std.log.err("dropping text input on allocation failure: {s}", .{@errorName(err)});
                         return;
                     };
+                    if (old_base != @intFromPtr(text_buf.items.ptr)) {
+                        for (events.items) |*event| {
+                            if (event.* != .text) continue;
+                            const address = @intFromPtr(event.text.ptr);
+                            if (address < old_base or address - old_base > offset) continue;
+                            const start = address - old_base;
+                            event.text = text_buf.items[start..][0..event.text.len];
+                        }
+                    }
+                    const bytes = text_buf.items[offset..];
                     events.append(self.allocator, .{ .text = bytes }) catch |err| {
                         std.log.err("dropping text input on allocation failure: {s}", .{@errorName(err)});
                     };
@@ -385,14 +397,6 @@ pub const Window = struct {
         return result;
     }
 };
-
-/// Appends the UTF-8 bytes of `text` to `text_buf` and returns the exact slice
-/// (no allocation beyond the copy).
-pub fn appendText(gpa: std.mem.Allocator, text_buf: *std.ArrayList(u8), text: []const u8) ![]const u8 {
-    const offset = text_buf.items.len;
-    try text_buf.appendSlice(gpa, text);
-    return text_buf.items[offset..];
-}
 
 /// Replaces the owned composition text with a fresh dup and sets the commit
 /// cursor. An empty `text` clears the composition. Composition updates emit no
@@ -603,6 +607,15 @@ test "text input borrows the caller's buffer in order" {
     try testing.expectEqualStrings("🚀 nitro", events.items[1].text);
     try testing.expectEqualStrings("é🚀 nitro", text_buf.items);
     try testing.expect(events.items[0].text.ptr != events.items[1].text.ptr);
+    try events.append(testing.allocator, .{ .text = "injected" });
+    var burst: [4097]u8 = @splat('x');
+    burst[4096] = 0;
+    ev.text.text = &burst;
+    _ = pumpEvent(&window, ev, &events, &text_buf);
+    try testing.expectEqualStrings("é", events.items[0].text);
+    try testing.expectEqualStrings("🚀 nitro", events.items[1].text);
+    try testing.expectEqualStrings("injected", events.items[2].text);
+    try testing.expectEqualStrings(burst[0..4096], events.items[3].text);
 }
 
 test "updateComposition replaces and clears owned text" {

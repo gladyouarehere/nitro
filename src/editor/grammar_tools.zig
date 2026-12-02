@@ -81,6 +81,14 @@ pub const Runtime = struct {
         };
     }
 
+    pub fn retry(self: *Runtime) void {
+        if (self.status() != .failed) return self.ensure();
+        if (self.worker) |thread| thread.join();
+        self.worker = null;
+        self.state.store(.idle, .release);
+        self.ensure();
+    }
+
     /// Whether a missing grammar is being built right now, and how far along.
     pub fn progress(self: *const Runtime) ?Progress {
         if (!self.building.load(.acquire) or self.status() != .installing) return null;
@@ -229,6 +237,17 @@ test "grammar install runs once, signals one reload, and cancels its subprocess"
     }
     try t.expectEqual(Status.failed, failing.status());
     try t.expect(!failing.takeReload());
+    failing.worker.?.join();
+    failing.worker = null;
+    failing.script = "exit 0";
+    failing.retry();
+    for (0..2000) |_| {
+        if (failing.status() == .ready) break;
+        try t.expect(failing.status() != .failed);
+        try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+    }
+    try t.expectEqual(Status.ready, failing.status());
+    try t.expect(failing.takeReload());
     failing.deinit();
 
     var slow = try Runtime.init(t.allocator, t.io, &environment);

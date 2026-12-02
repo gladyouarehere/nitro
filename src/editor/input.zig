@@ -20,12 +20,6 @@ pub const Binding = keymap.Binding;
 pub const BindingContext = keymap.BindingContext;
 pub const matchBinding = keymap.matchBinding;
 
-/// Appends the UTF-8 bytes of `text` to `text_buf` and returns the editor's
-/// insert event borrowing those exact bytes.
-pub fn insertTextEvent(gpa: std.mem.Allocator, text_buf: *std.ArrayList(u8), text: []const u8) !harness.InputEvent {
-    return .{ .insert_text = try sdl.appendText(gpa, text_buf, text) };
-}
-
 pub const Platform = struct {
     win: sdl.Window,
     bindings: []const Binding = &.{},

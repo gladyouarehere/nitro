@@ -7,6 +7,9 @@ A Linux-first, GPU-owned, AI-native code editor. Zig + SDL3 on top of raw Vulkan
 > daily, and every feature below has been exercised by hand, but there are no
 > releases, no stability promises, and no API or config compatibility yet.
 
+The `editor-only` branch contains the text editor and its tools, without the
+reverse-engineering program or the program switcher. Run `nitro` to open the editor.
+
 ## Building
 
 Requires Zig **0.17.0**. Linux needs X11 and Wayland client headers, plus a

@@ -4138,6 +4138,12 @@ fn closeActiveBuffer(
 fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extensions_mod.Runtime, path: []const u8) !*highlight_mod.Highlighter {
     if (extensions.language(path)) |language| {
         if (language.grammar) |grammar| {
+            // The catalog may have selected a system path before a lazy install.
+            const managed = try language_support_mod.installedGrammar(allocator, io, grammar, null);
+            defer if (managed) |paths| {
+                allocator.free(paths.library);
+                allocator.free(paths.query);
+            };
             const builtin: ?highlight_mod.Builtin = if (std.mem.eql(u8, grammar, "builtin:c"))
                 .c
             else if (std.mem.eql(u8, grammar, "builtin:cpp"))
@@ -4164,7 +4170,7 @@ fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extension
                 @embedFile("../extensions/scheme/highlights.scm")
             else if (builtin == .clojure)
                 @embedFile("../extensions/clojure/highlights.scm")
-            else if (language.query_file) |query_path| blk: {
+            else if (if (managed) |paths| @as(?[]const u8, paths.query) else language.query_file) |query_path| blk: {
                 owned_query = std.Io.Dir.cwd().readFileAlloc(io, query_path, allocator, .limited(1024 * 1024)) catch |err| {
                     // A managed grammar not yet installed is expected: its
                     // first-open installer may still be running.
@@ -4176,7 +4182,7 @@ fn createSyntax(allocator: std.mem.Allocator, io: std.Io, extensions: *extension
             } else null;
             if (query) |source| {
                 return highlight_mod.Highlighter.createGrammar(allocator, true, .{
-                    .library = if (builtin == null) grammar else null,
+                    .library = if (builtin == null) (if (managed) |paths| paths.library else grammar) else null,
                     .symbol = language.symbol,
                     .query = source,
                     .builtin = builtin orelse .c,
@@ -6675,23 +6681,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // from .initializing, so the real startup must reset it.
         lsp_phase = .initializing;
         lsp_language = if (extensions.language(path)) |language| language.name else null;
-        if (isPythonPath(path)) {
-            python_tooling.ensure();
-        } else if (usesGoTools(&extensions, path)) {
-            go_tooling.ensure();
-        } else {
-            lsp_client = startLanguageServer(
-                allocator,
-                io,
-                &extensions,
-                path,
-                project_root,
-                if (python_environment) |*environment| environment else null,
-                lsp_lifecycle,
-                &go_tooling,
-            );
-            if (lsp_client == null and !lsp_lifecycle.pending) lsp_phase = .failed;
-        }
+        // Opening a file may use installed tools, never grant install permission.
+        lsp_client = startLanguageServer(
+            allocator,
+            io,
+            &extensions,
+            path,
+            project_root,
+            if (python_environment) |*environment| environment else null,
+            lsp_lifecycle,
+            &go_tooling,
+        );
+        if (lsp_client == null and !lsp_lifecycle.pending) lsp_phase = .failed;
     }
     // Lisp-family files prewarm their evaluator before the frame loop.
     // Process creation never lands in the first M-e input latency sample.
@@ -6901,10 +6902,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (script_cursor < actions.len) {
                 switch (actions[script_cursor]) {
                     .key => |event| try events.append(allocator, event),
-                    .text => |text| try events.append(
-                        allocator,
-                        try platform_mod.insertTextEvent(allocator, &text_buf, text),
-                    ),
+                    .text => |text| try events.append(allocator, .{ .insert_text = text }),
                     .resize => |size| {
                         _ = platform_mod.c.SDL_SetWindowSize(
                             sdlWindow(&platform),
@@ -6923,8 +6921,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 // split multi-byte characters and trip the UTF-8 guard).
                 var len: usize = 1;
                 while (demo_frames + len < demo.len and (demo[demo_frames + len] & 0xC0) == 0x80) len += 1;
-                const ev = try platform_mod.insertTextEvent(allocator, &text_buf, demo[demo_frames .. demo_frames + len]);
-                try events.append(allocator, ev);
+                try events.append(allocator, .{ .insert_text = demo[demo_frames .. demo_frames + len] });
                 demo_frames += len;
             }
         }
@@ -11092,7 +11089,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     buffer.highlight.destroy();
                     buffer.highlight = syntax;
                 };
-            } else if (support.explicit and support.status != .missing) {
+            } else if ((support.explicit or support.status == .system or support.status == .failed) and support.status != .missing) {
                 if (support.message.len != 0 and support.message.len <= language_status_buf.len) {
                     @memcpy(language_status_buf[0..support.message.len], support.message);
                     status_message = language_status_buf[0..support.message.len];
@@ -11409,7 +11406,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .checking => "Checking Go tools…",
                     .installing => "Installing Go tools…",
                     .ready => "Go tools ready",
-                    .failed => "Go tools setup failed — see nitro/go/install.log; lsp restart retries",
+                    .failed => "Go tools setup failed — see nitro/go/install.log; install language support retries",
                 };
             };
         }
@@ -11433,13 +11430,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
             } else if (go_status == .failed) {
                 lsp_phase = .failed;
-                status_message = "Go setup failed — check network and nitro/go/install.log; lsp restart retries";
+                status_message = "Go setup failed — check nitro/go/install.log; install language support retries";
             }
         };
 
-        // Python tooling is provisioned after the file-open event on a worker.
-        // Once it is ready, start the same LSP path used by every other
-        // language; no package-manager work is allowed on this frame thread.
+        // Only an accepted language-support install starts this worker.
+        // Already-installed servers start through the ordinary open/restart path.
         if (open_path) |path| if (navigation_mode == .lsp and isPythonPath(path) and lsp_client == null and !lsp_lifecycle.pending and lsp_phase == .initializing) {
             switch (python_tooling.status()) {
                 .ready => {
@@ -14089,9 +14085,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 if (open_path) |path| {
                     lsp_language = if (extensions.language(path)) |language| language.name else null;
                     const needs_go = usesGoTools(&extensions, path);
-                    if (needs_go) go_tooling.retry();
-                    wait_for_tools = (isPythonPath(path) and python_tooling.status() != .ready) or
-                        (needs_go and go_tooling.serverPath() == null);
+                    wait_for_tools = (isPythonPath(path) and
+                        (python_tooling.status() == .checking or python_tooling.status() == .installing)) or
+                        (needs_go and go_tooling.serverPath() == null and
+                            (go_tooling.status() == .checking or go_tooling.status() == .installing));
                     lsp_client = if (wait_for_tools)
                         null
                     else

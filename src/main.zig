@@ -79,7 +79,7 @@ fn isLoginProvider(name: []const u8) bool {
 
 fn isEditorPathArgument(arg: []const u8) bool {
     if (std.mem.startsWith(u8, arg, "-")) return false;
-    for ([_][]const u8{ "run", "stream", "ghost", "morph", "replay", "graph", "demo", "login", "logout", "auth", "extensions", "lsp-check", "notebook", "version", "re" }) |command| {
+    for ([_][]const u8{ "run", "stream", "ghost", "morph", "replay", "graph", "demo", "login", "logout", "auth", "extensions", "lsp-check", "notebook", "version" }) |command| {
         if (std.mem.eql(u8, arg, command)) return false;
     }
     return true;

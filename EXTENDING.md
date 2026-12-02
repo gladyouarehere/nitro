@@ -303,7 +303,7 @@ Managed commands live in `${XDG_DATA_HOME:-~/.local/share}/nitro/go/bin` and
 missing user commands are linked into `${XDG_BIN_HOME:-~/.local/bin}`. Nitro
 resolves gopls and its Go compiler directly, so a GUI launcher needs no PATH
 changes. Install failures retain working tools and report details in
-`nitro/go/install.log` under that data directory; M-x `lsp restart` retries.
+`nitro/go/install.log` under that data directory; M-x `install language support` retries.
 For manual installation or an offline availability check:
 
 ```sh

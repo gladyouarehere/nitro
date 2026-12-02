@@ -1,6 +1,9 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Editor-only branch (2026-12-02).** This branch starts directly in the
+  editor and does not include the separate reverse-engineering program,
+  program switcher, or reverse build/test dependencies.
 - **`zig build` refreshes the `nitro` on PATH (2026-11-17).** A user install
   earlier on PATH than `/usr/local` (here `~/.local`) is refreshed by the
   automatic install step too, instead of silently shadowing the new build.
@@ -1642,6 +1645,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-12-02 — Standalone editor development branch
+- Phase: 7 — Goal: Programs on the same stack (editor-only branch)
+- Did: Branched from `main`, carried over editor language provisioning, native text-input lifetime fixes, and installer/smoke tooling from the later branch. Removed the leftover reservation of `re` as a CLI command, so it can be opened as an ordinary filename. No reverse program or mode host was imported.
+- Changed/deleted: imported editor and provisioning changes in `caaaf75f`, `277b8489`, `b7dc6f5e`, `48f8a34c`; ported `src/editor/{grammar_tools,input,keymap,language_support,python_tools,run}.zig`, `src/editor/language_support_install.sh`, `src/platform/sdl.zig`; updated `src/main.zig`, `AGENTS.md`, `EXTENDING.md`, `README.md`, and this log.
+- Verified: `zig build test install -Dsystem-install=false --summary all` succeeded (44/44 steps, 745 passed, 2 skipped); `bash -n` passed for the Arch, Debian and Fedora installers. The local binary's `--help` lists no `re` command. Wayland/Vulkan smokes in an isolated profile opened a bare editor window, then `nitro re --frames 24 --type 'iEditor ✓: ' --no-ui-state --no-session` edited and saved a file named `re` as text. Debug scripted smoke: frame p50/p99 1.11/25.17 ms; input-process→submit p99 24.85 ms over 11 samples, not a latency benchmark.
+- Notes/deviations: No changes to either `main` or `feature/reverse-engineering`, and no replacement of the user's installed binary.
 
 ## 2026-11-17 — `zig build` refreshes the installation `nitro` on PATH starts
 - Phase: 7 — Goal: build/install tooling fix (user report)
