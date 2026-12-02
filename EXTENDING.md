@@ -389,19 +389,22 @@ Headless conversion accepts notebooks up to 16 MiB and Python projections up to
 For an empty notebook, click **+ Code cell** or **+ Text cell** in the empty-state
 card. The equivalent `notebook insert … cell` commands are also available in M-x.
 
-Execution requires `ipykernel` and `jupyter_client` in the selected Python environment:
+Execution requires `ipykernel` and `jupyter_client` in the selected Python environment.
+For a new project environment on Linux:
 
 ```sh
+python3 -m venv .venv
 .venv/bin/python -m pip install ipykernel jupyter_client
-NITRO_PYTHON=.venv/bin/python nitro analysis.ipynb
+nitro analysis.ipynb
 ```
 
 Use an absolute `NITRO_PYTHON` path when launching a file outside the current
 directory. Without an override, Nitro selects the startup project's `.venv`/`venv`
 or global interpreter. Built-in Pyright receives the same selected interpreter,
 so notebook imports resolve against the execution environment. Matplotlib and
-other analysis libraries remain project dependencies. Missing execution dependencies
-produce an interpreter-specific remedy; Nitro does not install them automatically.
+other analysis libraries remain project dependencies. If startup reports missing
+Jupyter packages, install them in the Python named in the notification and run
+the cell again. Nitro does not install them automatically.
 
 | Command | Behavior |
 |---|---|

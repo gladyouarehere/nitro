@@ -364,9 +364,9 @@ def execute(client, request):
 
 def main():
     global session
-    threading.Thread(target=shutdown_watchdog, daemon=True).start()
+    watchdog = threading.Thread(target=shutdown_watchdog, daemon=True)
+    watchdog.start()
     threading.Thread(target=reader, daemon=True).start()
-    client = None
     try:
         client = start_kernel()
         emit('ready', text='Jupyter kernel ready', ok=True)
@@ -399,16 +399,17 @@ def main():
             if request.get('op') == 'execute' and request.get('session') == session:
                 execute(client, request)
             request = None
-    except ImportError as exc:
-        emit('failure', text='Selected Python lacks Jupyter dependencies: ' + str(exc) +
-             '\nInstall explicitly with: ' + sys.executable + ' -m pip install ipykernel jupyter_client', ok=False)
     except Exception as exc:
-        emit('failure', text='Jupyter bridge failed: ' + str(exc), ok=False)
+        if isinstance(exc, ModuleNotFoundError) and exc.name in ('ipykernel', 'jupyter_client'):
+            emit('exited', text='Install ipykernel and jupyter_client in the selected Python, then run again. '
+                 'Python: ' + sys.executable, ok=False)
+        else:
+            emit('exited', text='Jupyter bridge failed: ' + str(exc), ok=False)
     finally:
         stopping.set()
-        if client:
-            client.stop_channels()
-        kill_kernel()
+        # The watchdog reaps the kernel and exits without finalizing Python
+        # while the daemon reader can still be blocked on buffered stdin.
+        watchdog.join()
 
 
 if __name__ == '__main__':

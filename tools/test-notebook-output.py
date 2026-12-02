@@ -25,6 +25,19 @@ root = Path(__file__).resolve().parent.parent
 source = (root / 'src/editor/notebook_kernel.py').read_text()
 mime = 'application/vnd.nitro.lens+json'
 with tempfile.TemporaryDirectory(prefix='nitro-output-') as work:
+    # Keep stdin open so the bridge does not treat the probe as a shutdown.
+    with subprocess.Popen([sys.executable, '-I', '-S', '-u', '-B', '-c', source],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, cwd=work) as probe:
+        try:
+            assert probe.wait(timeout=8) == 0, probe.stderr.read()
+        finally:
+            if probe.poll() is None:
+                probe.kill()
+        events = [json.loads(line) for line in probe.stdout]
+        assert len(events) == 1 and events[0]['kind'] == 'exited', events
+        assert 'Install ipykernel and jupyter_client' in events[0]['text'] and sys.executable in events[0]['text'], events
+        print('PASS: missing Jupyter dependencies produce one actionable terminal event')
     stderr = Path(work) / 'bridge.log'
     with stderr.open('w') as log:
         process = subprocess.Popen([sys.executable, '-u', '-B', '-c', source],
@@ -45,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix='nitro-output-') as work:
                     raise RuntimeError('Bridge exited: ' + stderr.read_text())
                 if event['kind'] == kind and (request is None or event['id'] == request):
                     return event
-                if event['kind'] == 'failure':
+                if event['kind'] in ('failure', 'exited'):
                     raise RuntimeError(event['text'])
         def send(*requests):
             process.stdin.write(''.join(json.dumps(request) + '\n' for request in requests))

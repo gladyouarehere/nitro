@@ -88,7 +88,7 @@ pub const Client = struct {
     }
     pub fn nextEvent(self: *Client) ?Event {
         while (self.inbound.pop()) |event| {
-            if (event.session == self.session or event.kind == .exited or (event.kind == .failure and event.session == 0)) return event;
+            if (event.session == self.session or event.kind == .exited) return event;
             freeEvent(self.allocator, &event);
         }
         return null;
@@ -104,25 +104,33 @@ pub const Client = struct {
         freeEvent(self.allocator, &event);
         return false;
     }
-    fn failure(self: *Client, text: []const u8) void {
-        var event = makeEvent(self.allocator, .failure, text) catch return;
-        event.session = 0;
-        _ = self.push(event);
-    }
     fn workerMain(self: *Client) void {
-        self.runWorker() catch |err| {
-            var buf: [256]u8 = undefined;
-            const message = std.fmt.bufPrint(&buf, "Jupyter worker failed: {s}", .{@errorName(err)}) catch "Jupyter worker failed";
-            self.failure(message);
+        var buf: [256]u8 = undefined;
+        var text: []const u8 = "Jupyter bridge exited";
+        const reported = self.runWorker() catch |err| reported: {
+            text = if (err == error.FileNotFound)
+                std.fmt.bufPrint(&buf, "Python executable not found: {s}. Check NITRO_PYTHON.", .{self.interpreter}) catch "Python executable not found. Check NITRO_PYTHON."
+            else
+                std.fmt.bufPrint(&buf, "Jupyter worker failed: {s}", .{@errorName(err)}) catch "Jupyter worker failed";
+            break :reported false;
         };
-        if (self.running.load(.acquire)) {
-            if (makeEvent(self.allocator, .exited, "Jupyter bridge exited")) |event| {
+        if (!reported and self.running.load(.acquire)) {
+            if (makeEvent(self.allocator, .exited, text)) |event| {
                 _ = self.push(event);
             } else |_| {}
         }
         self.running.store(false, .release);
     }
-    fn runWorker(self: *Client) !void {
+
+    fn sendQueued(self: *Client, pipe: *lsp.PipeTransport) !void {
+        while (self.outbound.pop()) |entry| {
+            defer self.allocator.free(entry.data);
+            try self.writePipe(pipe, entry.data, false);
+        }
+    }
+
+    // True when the bridge already supplied a terminal diagnostic.
+    fn runWorker(self: *Client) !bool {
         var child = try std.process.spawn(self.io, .{
             .argv = &.{ self.interpreter, "-u", "-B", "-c", script },
             .cwd = .{ .path = self.project_root },
@@ -148,15 +156,17 @@ pub const Client = struct {
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(self.allocator);
         var bytes: [8192]u8 = undefined;
+        var write_error: ?anyerror = null;
         while (self.running.load(.acquire)) {
-            while (self.outbound.pop()) |entry| {
-                defer self.allocator.free(entry.data);
-                try self.writePipe(pipe, entry.data, false);
-            }
+            if (write_error == null) self.sendQueued(pipe) catch |err| {
+                // A failed startup can close stdin with its reason still queued on stdout.
+                write_error = err;
+            };
             const n = transport.readFn(transport.ctx, &bytes) catch |err| {
-                if (err == error.EndOfStream) return;
+                if (err == error.EndOfStream) return if (write_error) |failure_err| failure_err else false;
                 return err;
             };
+            if (n == 0) if (write_error) |err| return err;
             for (bytes[0..n]) |byte| {
                 if (byte == '\n') {
                     const event = try parseEvent(self.allocator, line.items);
@@ -167,10 +177,9 @@ pub const Client = struct {
                     errdefer if (!delivered) freeEvent(self.allocator, &event);
                     while (self.running.load(.acquire)) {
                         self.inbound.push(event) catch {
-                            while (self.outbound.pop()) |entry| {
-                                defer self.allocator.free(entry.data);
-                                try self.writePipe(pipe, entry.data, false);
-                            }
+                            if (write_error == null) self.sendQueued(pipe) catch |err| {
+                                write_error = err;
+                            };
                             sleepMs(2);
                             continue;
                         };
@@ -181,12 +190,14 @@ pub const Client = struct {
                         freeEvent(self.allocator, &event);
                         break;
                     }
+                    if (event.kind == .exited) return true;
                 } else {
                     if (line.items.len >= max_event_bytes) return error.ProtocolLimitExceeded;
                     try line.append(self.allocator, byte);
                 }
             }
         }
+        return false;
     }
     fn shutdownBridge(self: *Client, pipe: *lsp.PipeTransport) void {
         self.writePipe(pipe, "{\"op\":\"shutdown\"}\n", true) catch {};

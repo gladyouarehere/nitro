@@ -1646,6 +1646,13 @@
 
 ## Log
 
+## 2026-12-02 — Actionable notebook kernel startup errors
+- Phase: 6.1 — Goal: Native Python notebook workflow
+- Did: preserved one terminal diagnostic through bridge exit, even with a queued write to closed stdin. Missing Jupyter packages name the selected Python; a missing interpreter names the path and `NITRO_PYTHON`. The bridge watchdog now owns shutdown so a blocked stdin reader cannot crash Python finalization. Provisioned the local project's ignored `.venv` with `ipykernel` 7.4.0 and `jupyter_client` 8.10.0; system Python and the user's notebook were untouched.
+- Changed/deleted: `src/editor/notebook_kernel.{py,zig}`, `src/editor/notebook_session.zig`, `tools/test-notebook-output.py`, `EXTENDING.md`, `PROGRESS.md`.
+- Verified: scoped `zig fmt --check`, `zig build -Dsystem-install=false --prefix /tmp/nitro-notebook-review.HwrkXo/kernel-build-debug --summary all --verbose` (22/22), scoped `zig test` with the build module arguments (16/16), and `tools/test-notebook-output.py --strict` in the isolated Jupyter/NumPy interpreter (9 checks). Native Wayland/Vulkan smokes on workspace 10 verified `3+3` → `6` with automatic project interpreter selection, missing packages and missing interpreter diagnostics, original bytes preserved on both failures, and no focus event or remaining test window. `tools/install-system.sh` refreshed the existing `~/.local` installation; `cmp` matched the verified binary and `nitro version` succeeded.
+- Notes/deviations: interpreter discovery happens at startup, so running editor windows must be reopened after saving work. Captures in `/tmp/nitro-notebook-review.HwrkXo/kernel-startup/`. Verified native Debug build; no Windows runtime check or ReleaseFast result.
+
 ## 2026-12-02 — Notebook chrome and language setup polish
 - Phase: 6.1 — Goal: Native visual notebook canvas
 - Did: replaced the empty toolbar with a centered card and direct code/text actions. Grouped and aligned the populated toolbar with its cells, muted inactive actions, tightened per-cell run hit testing, and moved notifications below the toolbar. Replaced the overflowing first-open language prompt with a bounded modal; drawing and mouse choices share the same button rectangles.

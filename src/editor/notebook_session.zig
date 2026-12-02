@@ -129,7 +129,11 @@ pub const Session = struct {
                 self.revision +%= 1;
                 var shown = @min(event.text.len, 3000);
                 while (shown > 0 and shown < event.text.len and (event.text[shown] & 0xc0) == 0x80) shown -= 1;
-                message = std.fmt.bufPrint(&self.error_text, "Notebook kernel ({s}): {s}", .{ interpreter, if (shown != 0) event.text[0..shown] else if (event.kind == .exited) "kernel exited; run or restart explicitly" else "request failed" }) catch "Notebook kernel failed";
+                const reason = if (shown != 0) event.text[0..shown] else if (event.kind == .exited) "kernel exited; run again" else "request failed";
+                message = if (event.kind == .exited)
+                    std.fmt.bufPrint(&self.error_text, "Notebook: {s}", .{reason}) catch "Notebook kernel exited"
+                else
+                    std.fmt.bufPrint(&self.error_text, "Notebook kernel ({s}): {s}", .{ interpreter, reason }) catch "Notebook kernel failed";
                 if (event.kind == .exited) {
                     try self.retirer.retire(client);
                     self.client = null;
