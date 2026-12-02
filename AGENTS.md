@@ -118,9 +118,9 @@ zig build --prefix /tmp/nitro-stage # custom prefixes disable automatic system i
 zig build test-install           # installer + terminal lifecycle checks (Python 3, disposable prefixes; no sudo)
 zig build test                   # unit tests + real C/C++ RE fixture binaries (use --summary all)
 tools/reverse/build-fixtures.sh "$(command -v zig)" .zig-cache/re-fixtures # rebuild fixtures manually
-nitro                                           # branch default: detached reverse-engineering project menu
-nitro run                                       # detached editor; returns immediately
-nitro re                                        # same reverse-engineering project menu
+nitro                                           # detached editor (default)
+nitro run                                       # editor, attached to the terminal
+nitro re                                        # reverse-engineering project menu
 nitro re --project PATH                         # open a binary in the RE surface
 nitro re projects|status|symbols [FILTER]|goto SYMBOL|open PATH|ctl JSON
                                                 # JSON-lines control of the running RE window (live updates)
@@ -962,7 +962,7 @@ nitro/
 ├── examples/          # experiment_lab.ipynb: native data inspection and persistent experimental comparisons
 ├── vendor/            # hash-pinned: Vulkan-Headers, SDL3 Windows devel/runtime, stb, Lua, tree-sitter + grammars
 ├── src/
-│   ├── main.zig       # dispatch: default=reverse (branch), run, re, demo, stream, ghost, replay, graph, version
+│   ├── main.zig       # dispatch: editor by default, run, re, demo, stream, ghost, replay, graph, version
 │   ├── core/          # headless harness: input queue → editor core → display list; SPSC primitive; math.zig (Vec3/Mat4/Camera)
 │   ├── platform/      # generic SDL3 window: generic input events, IME composition, clipboard, pointer capture, display sizes
 │   ├── framework/     # reusable program layer: root.zig public API, app.zig (window+renderer+batcher+font), pacing.zig, demo.zig

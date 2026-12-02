@@ -12,16 +12,13 @@ things live over a JSON-lines socket.
 ## Entry points
 
 ```sh
-nitro                               # this branch's default: RE project menu
-nitro run                           # ordinary editor (edit a file, restore the directory session)
-nitro re                            # the same RE project menu
+nitro                               # ordinary editor (restores the directory session)
+nitro run                           # ordinary editor, attached to the terminal
+nitro re                            # reverse-engineering project menu
 nitro re --project PATH             # open a binary immediately
 nitro re --project PATH --frames 300 --capture re.png --window 1280x800
 ```
 
-Plain `nitro` is the branch's default surface on purpose: the prototype should boot where
-the demonstration starts. Because that replaces the editor's historical bare-launch
-behavior, review it before merging the branch into `main`; `nitro run` is the escape hatch.
 `nitro re` starts on the project menu, not on the last project.
 
 ## What works

@@ -168,16 +168,7 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.iterateAllocator(init.gpa);
     defer args.deinit();
     _ = args.next(); // program name
-    const sub = args.next() orelse {
-        // Branch prototype default: a bare launch is the reverse-engineering
-        // surface. `nitro run` (without arguments) remains the editor.
-        if (comptime modes.available) {
-            try modes_setup.run(init.gpa, init.io, init.minimal.environ, init.environ_map, .reverse, .{}, .{});
-        } else {
-            reverse.runWindow(init.gpa, init.io, init.environ_map, .{}) catch |err| return err;
-        }
-        return;
-    };
+    const sub = args.next() orelse "run";
     if (std.mem.eql(u8, sub, "re")) {
         var list: std.ArrayList([]const u8) = .empty;
         defer list.deinit(init.gpa);

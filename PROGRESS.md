@@ -1,6 +1,8 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Editor is the default launch again (2026-12-02).** Bare `nitro` uses the
+  same editor path as `nitro run`. Use `nitro re` for the reverse-engineering menu.
 - **Repository split planned (2026-11-17).** `REWRITE/` holds the plan to split
   nitro into `nitrostack` (shared GUI stack), `nitroedit` and `nitroreverse` in
   `~/Projects`, starting from SOURCE `0b1bfc48`. No source code changed. This repo
@@ -157,8 +159,8 @@
   file's language or opens a language picker when no typed file is open.
   764/795 tests pass (31 skips); real Vulkan captures verified the picker,
   the first-open prompt, and a C/C++ system-tool toast.
-- **Reverse-engineering prototype (2026-11-16).** `nitro re` (and this branch's bare
-  `nitro`) opens a project menu over `~/.config/nitro/re/projects`, analyzes an executable
+- **Reverse-engineering prototype (2026-11-16).** `nitro re` opens a project
+  menu over `~/.config/nitro/re/projects`, analyzes an executable
   or library with binutils on a worker, lists application functions with hover-only
   addresses, a Symbols/Strings tab pair, a sidebar-owned filter field (Escape clears it; content clicks stop keystrokes from reaching it),
   a **Strings** view of printable runs mapped to virtual addresses, and a default-expanded
@@ -778,6 +780,13 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-12-02 — Start in the editor by default
+- Phase: 7 — Goal: Programs on the same stack (startup target)
+- Did: Restored the editor as the no-argument CLI and desktop launch target by reusing the `run` path. `nitro re` still opens the reverse-engineering menu.
+- Changed/deleted: `src/main.zig`, `AGENTS.md`, `REVERSE_ENGINEERING.md`, `PROGRESS.md`.
+- Verified: `zig build -Dsystem-install=false --summary all` passed 24/24 steps. `./tools/install-system.sh ./zig-out/bin/nitro ./zig-out/bin/sidecar "$HOME/.local"` updated the active installation. With a temporary profile and PID-scoped routing, `nitro --foreground` presented 3 editor frames and `nitro --foreground re --control "$tmp/re.sock"` presented 11 RE menu frames; both closed normally.
+- Notes/deviations: The initial `zig build -Doptimize=fast -Dsystem-install=false` timed out after 180 s. The verified and installed build is Debug, matching the prior editor installation.
 
 ## 2026-11-17 — REWRITE: git-filter-repo dry run; procedure fixes; worktrees
 - Phase: 7 — Goal: Programs on the same stack (repository split, planning only)
