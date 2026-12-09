@@ -595,6 +595,77 @@ fn nextUtf8Boundary(bytes: []const u8, cursor: usize) usize {
     return at;
 }
 
+/// Ctrl+E's inline instruction box. It lives in the document pane, anchored
+/// under the cursor's line, and owns the keyboard until Enter or Escape.
+/// Byte-cursor like CreatePrompt, but a prompt is text for the model: control
+/// bytes and invalid UTF-8 are refused rather than silently carried.
+const EditPrompt = struct {
+    bytes: [edit_prompt_capacity]u8 = undefined,
+    len: usize = 0,
+    cursor: usize = 0,
+
+    fn open(self: *EditPrompt) void {
+        self.len = 0;
+        self.cursor = 0;
+    }
+
+    fn close(self: *EditPrompt) void {
+        self.len = 0;
+        self.cursor = 0;
+    }
+
+    fn text(self: *const EditPrompt) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    fn insert(self: *EditPrompt, input: []const u8) bool {
+        if (input.len == 0) return true;
+        if (!std.unicode.utf8ValidateSlice(input)) return false;
+        if (std.mem.indexOfAny(u8, input, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f") != null) return false;
+        if (input.len > self.bytes.len - self.len) return false;
+        std.mem.copyBackwards(u8, self.bytes[self.cursor + input.len .. self.len + input.len], self.bytes[self.cursor..self.len]);
+        @memcpy(self.bytes[self.cursor .. self.cursor + input.len], input);
+        self.len += input.len;
+        self.cursor += input.len;
+        return true;
+    }
+
+    fn backspace(self: *EditPrompt) void {
+        if (self.cursor == 0) return;
+        const start = previousUtf8Boundary(self.bytes[0..self.len], self.cursor);
+        std.mem.copyForwards(u8, self.bytes[start..self.len], self.bytes[self.cursor..self.len]);
+        self.len -= self.cursor - start;
+        self.cursor = start;
+    }
+
+    fn delete(self: *EditPrompt) void {
+        if (self.cursor >= self.len) return;
+        const delete_end = nextUtf8Boundary(self.bytes[0..self.len], self.cursor);
+        std.mem.copyForwards(u8, self.bytes[self.cursor..self.len], self.bytes[delete_end..self.len]);
+        self.len -= delete_end - self.cursor;
+    }
+
+    fn left(self: *EditPrompt) void {
+        self.cursor = previousUtf8Boundary(self.bytes[0..self.len], self.cursor);
+    }
+
+    fn right(self: *EditPrompt) void {
+        self.cursor = nextUtf8Boundary(self.bytes[0..self.len], self.cursor);
+    }
+
+    fn home(self: *EditPrompt) void {
+        self.cursor = 0;
+    }
+
+    fn end(self: *EditPrompt) void {
+        self.cursor = self.len;
+    }
+};
+
+/// Long enough for a sentence or two of instruction; the wire copies at most
+/// one prompt buffer, so this also bounds a single edit request.
+pub const edit_prompt_capacity: usize = 1024;
+
 const agent_workspace_mod = @import("agent_workspace.zig");
 const remote_runtime_mod = @import("remote_runtime.zig");
 // Version lives in main (the exe root); a file-level import cycle on a
@@ -4919,8 +4990,10 @@ pub const edit_demo_cursor: usize = std.mem.indexOf(u8, edit_demo_seed, "    con
 /// Issues one live AI edit request for the cursor's current line and arms
 /// `controller` for its stream: requestEdit -> controller.begin, then the
 /// ghost proposal is cancelled so a staged edit and a ghost never render
-/// together. The document copy is the documented request-assembly exception
-/// (same v1 posture as issueCompletion / LSP didChange).
+/// together. `instruction` is what the user typed in Ctrl+E's box; empty
+/// means the plain "rewrite this line" request. The document copy is the
+/// documented request-assembly exception (same v1 posture as issueCompletion
+/// / LSP didChange).
 fn issueEdit(
     allocator: std.mem.Allocator,
     client: *ai_client_mod.Client,
@@ -4930,17 +5003,19 @@ fn issueEdit(
     provider: ai_protocol.Provider,
     model: []const u8,
     base_url: ?[]const u8,
+    instruction: []const u8,
 ) !void {
     const document = try editor.buffer.bytes(allocator);
     defer allocator.free(document);
     const range = currentLineRange(document, editor.cursor);
-    const id = try client.requestEdit(
+    const id = try client.requestEditWithInstruction(
         provider,
         model,
         base_url,
         document,
         range.start,
         range.end,
+        instruction,
     );
     errdefer client.cancel(id);
     try controller.begin(id, range.start, range.end);
@@ -4966,6 +5041,17 @@ fn providerAuthenticated(authenticated: []const ai_protocol.Provider, wanted: ai
         if (available == wanted) return true;
     }
     return false;
+}
+
+/// Why Ctrl+E cannot open its instruction box right now, or null when it
+/// can. A sidecar that is still starting is allowed: submitting queues the
+/// edit until the handshake lands.
+fn editUnavailable(ai_client: ?*ai_client_mod.Client, ai_provider: ?ai_protocol.Provider, demo: bool) ?[]const u8 {
+    if (demo) return "AI edit is owned by the offline demo in this run";
+    const client = ai_client orelse return "AI edit unavailable — the AI sidecar is not running (--no-ai or a failed start)";
+    if (!client.server_alive) return "AI edit unavailable — the AI sidecar exited";
+    if (client.ready and ai_provider == null) return "AI edit unavailable — sign in with nitro login chatgpt|claude (Codex and Claude Code logins are reused)";
+    return null;
 }
 
 /// Degrade-not-die for the live edit path: one stderr line per session,
@@ -5171,6 +5257,7 @@ pub const FocusState = struct {
     remote_prompt: bool = false,
     create_prompt: bool = false,
     agent_prompt: bool = false,
+    edit_prompt: bool = false,
     close_prompt: bool = false,
     language_prompt: bool = false,
 };
@@ -5188,6 +5275,7 @@ pub fn documentFocused(state: FocusState) bool {
         !state.remote_prompt and
         !state.create_prompt and
         !state.agent_prompt and
+        !state.edit_prompt and
         !state.close_prompt and
         !state.language_prompt;
 }
@@ -5211,6 +5299,7 @@ test "late completion responses cannot reclaim dismissed moved or unfocused inpu
         .{ .create_prompt = true },
         .{ .remote_prompt = true },
         .{ .agent_prompt = true },
+        .{ .edit_prompt = true },
         .{ .close_prompt = true },
         .{ .pane_kind = .chat },
     }) |focus| try testing.expect(!completionResponseCurrent(7, 7, 3, 4, 3, 4, documentFocused(focus)));
@@ -6876,6 +6965,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var hunk_arena_growths: u64 = 0;
     var edit_warning_reported = false;
     var edit_requested = false;
+    // Ctrl+E's inline instruction box. `edit_prompt_requested` is set by the
+    // key or the palette and opened after the event batch, so both entry
+    // points share the same availability checks.
+    var edit_prompt_open = false;
+    var edit_prompt_requested = false;
+    var edit_prompt: EditPrompt = .{};
+    var edit_instruction: [edit_prompt_capacity]u8 = undefined;
+    var edit_instruction_len: usize = 0;
     // Ctrl+E pressed before the sidecar finished its handshake: issue the
     // edit as soon as a provider is resolved instead of dropping the key.
     var edit_pending_ready = false;
@@ -7088,6 +7185,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .tree = file_tree.focused,
                     .find = find.isOpen(),
                     .agent_prompt = agent_prompt_open,
+                    .edit_prompt = edit_prompt_open,
                     .language_prompt = language_prompt_open,
                 }) and !picker.open and !close_prompt_open and !language_prompt_open and modal.mode != .command_line;
                 if (!python_document) event = .newline;
@@ -7110,6 +7208,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .remote_prompt = remote_connect_prompt.kind != null,
                     .create_prompt = create_prompt.kind != null,
                     .agent_prompt = agent_prompt_open,
+                    .edit_prompt = edit_prompt_open,
                     .close_prompt = close_prompt_open,
                     .language_prompt = language_prompt_open,
                 });
@@ -7323,7 +7422,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     viewports.picker = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h };
                 }
                 if (language_prompt_open or (close_prompt_open and pointInRect(px, py, closePromptRect(viewport_w_now, @floatFromInt(size[1]), chrome_layout_font_px)))) continue;
-                if (!picker.open and documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .find = find.isOpen(), .agent_prompt = agent_prompt_open, .language_prompt = language_prompt_open }) and lsp_completion.visible()) {
+                if (!picker.open and documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .find = find.isOpen(), .agent_prompt = agent_prompt_open, .edit_prompt = edit_prompt_open, .language_prompt = language_prompt_open }) and lsp_completion.visible()) {
                     const caret = renderedCaretAt(cursor_x_spring.value, cursor_y_spring.value, scroll_spring.value, if (notebook_canvas.enabled) notebook_canvas.textLeft() else doc_left + line_gutter_px - scroll_x_spring.value, if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else top);
                     if (completionPanelLayout(viewport_w_now, doc_left, top, bottom - terminal_height, lineHeight(layout_font_px), caret, lsp_completion.items.len, lsp_completion.selected, lsp_completion.scroll)) |layout| viewports.completion = .{ .x = layout.rect.x, .y = layout.rect.y, .w = layout.rect.w, .h = layout.rect.h };
                 }
@@ -8403,6 +8502,46 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 continue;
             }
+            // Ctrl+E's inline box owns the keyboard exactly like Ctrl+K's
+            // prompt: nothing typed here reaches the document. Enter submits
+            // the instruction with the streaming edit; Escape cancels.
+            if (edit_prompt_open) {
+                var submit_edit_prompt = false;
+                switch (event) {
+                    .insert_text => |text| {
+                        if (!edit_prompt.insert(text)) {
+                            status_message = if (!std.unicode.utf8ValidateSlice(text))
+                                "prompt must be valid UTF-8"
+                            else
+                                "prompt is too large";
+                        }
+                    },
+                    .backspace => edit_prompt.backspace(),
+                    .delete_forward => edit_prompt.delete(),
+                    .cursor_left => edit_prompt.left(),
+                    .cursor_right => edit_prompt.right(),
+                    .cursor_home => edit_prompt.home(),
+                    .cursor_end => edit_prompt.end(),
+                    .newline, .edit_request => submit_edit_prompt = true,
+                    .completion_dismiss => {
+                        edit_prompt_open = false;
+                        edit_prompt.close();
+                        status_message = "AI edit cancelled";
+                    },
+                    .mouse_button_down, .mouse_button_up, .mouse_motion, .mouse_wheel => {},
+                    else => {},
+                }
+                if (submit_edit_prompt) {
+                    // Copy now: the store may outlive this prompt if the
+                    // sidecar handshake is still in flight.
+                    edit_instruction_len = edit_prompt.len;
+                    @memcpy(edit_instruction[0..edit_instruction_len], edit_prompt.text());
+                    edit_prompt_open = false;
+                    edit_prompt.close();
+                    edit_requested = true;
+                }
+                continue;
+            }
             // Ctrl-K/Ctrl-L open a bounded prompt owned by the interaction
             // model. Prompt keystrokes never reach EditorState.
             if (agent_prompt_open) {
@@ -9475,12 +9614,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     }
                 },
                 .agent_inline_request => {
-                    file_tree.focused = false;
-                    agent_workspace_slot = active_workspace;
-                    agent_prompt_surface = .@"inline";
-                    agent_prompt_open = true;
-                    agent.clearPrompt();
-                    status_message = "inline prompt (Enter submits, Escape cancels)";
+                    // The inline request is the same instruction box Ctrl+E
+                    // opens in the document: one prompt, one edit pipeline.
+                    edit_prompt_requested = true;
                 },
                 .chat_request => {
                     file_tree.focused = false;
@@ -10278,7 +10414,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         _ = agent_workspace.scrub(1);
                     }
                 },
-                .edit_request => edit_requested = true,
+                .edit_request => edit_prompt_requested = true,
                 .save => save_requested = true,
                 .format_buffer => {
                     if (open_path) |path| {
@@ -10607,26 +10743,52 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         edit_observed_cursor = completion_cursor;
         edit_observed_generation = completion_generation;
 
-        // Ctrl+E trigger: one live AI edit for the cursor's current line.
-        // The scripted --stream demo and the offline --edit smoke own the
-        // pipeline exclusively, and issuing cancels any ghost so staged text
-        // and ghost never render together. Every unavailable state says why
-        // instead of ignoring the key.
+        // Ctrl+E (and Ctrl+K) open the inline instruction box under the
+        // cursor's line. Opening is delayed to here so both entry points run
+        // the same availability checks; the box itself owns the keyboard.
+        if (edit_prompt_requested) {
+            edit_prompt_requested = false;
+            if (editUnavailable(ai_client, ai_provider, options.stream_demo != null or options.edit_demo != null)) |message| {
+                status_message = message;
+            } else if (!edit_prompt_open) {
+                if (edit_controller.active()) {
+                    status_message = "finish or dismiss the current AI edit first";
+                } else {
+                    edit_prompt.open();
+                    edit_prompt_open = true;
+                    // The box's placeholder already explains the keys; a
+                    // toast here would cover the code the user is looking at.
+                    status_message = "";
+                }
+            }
+        }
+
+        // Submission trigger: one live AI edit for the cursor's current line,
+        // carrying whatever the user typed (empty means plain rewrite). The
+        // scripted --stream demo and the offline --edit smoke own the pipeline
+        // exclusively, and issuing cancels any ghost so staged text and ghost
+        // never render together.
         if (edit_requested) {
             edit_requested = false;
+            const instruction = edit_instruction[0..edit_instruction_len];
             if (ai_client == null) {
                 status_message = "AI edit unavailable — the AI sidecar is not running (--no-ai or a failed start)";
+                edit_instruction_len = 0;
             } else if (options.stream_demo != null or options.edit_demo != null) {
                 status_message = "AI edit is owned by the offline demo in this run";
+                edit_instruction_len = 0;
             } else if (edit_controller.active()) {
                 // A stream is already on screen; keep it.
+                edit_instruction_len = 0;
             } else if (!ai_client.?.server_alive) {
                 status_message = "AI edit unavailable — the AI sidecar exited";
+                edit_instruction_len = 0;
             } else if (!ai_client.?.ready) {
                 edit_pending_ready = true;
                 status_message = "AI edit queued — waiting for the AI sidecar";
             } else if (ai_provider == null) {
                 status_message = "AI edit unavailable — sign in with nitro login chatgpt|claude (Codex/Claude Code logins are reused)";
+                edit_instruction_len = 0;
             } else if (issueEdit(
                 allocator,
                 ai_client.?,
@@ -10636,7 +10798,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 ai_provider.?,
                 ai_model,
                 options.ai_base_url,
+                instruction,
             )) |_| {
+                edit_instruction_len = 0;
                 agent_workspace.beginRequest(
                     edit_controller.request_id,
                     .@"inline",
@@ -10659,6 +10823,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             } else |err| {
                 editWarn(&edit_warning_reported, err);
                 status_message = "AI edit could not be queued";
+                edit_instruction_len = 0;
             }
         }
 
@@ -11659,6 +11824,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .remote_prompt = remote_connect_prompt.kind != null,
                     .create_prompt = create_prompt.kind != null,
                     .agent_prompt = agent_prompt_open,
+                    .edit_prompt = edit_prompt_open,
                     .close_prompt = close_prompt_open,
                     .language_prompt = language_prompt_open,
                 });
@@ -12490,7 +12656,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 null
         else
             null;
-        if (notebook_canvas.enabled) try notebook_canvas_mod.draw(notebook_canvas, arena, &batcher, &font, notebook_cache, scroll_spring.value, editor_font_px, if (notebook_session.pending) |pending| pending.index else null, documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .picker = picker.open, .find = find.isOpen(), .remote_prompt = remote_connect_prompt.kind != null, .create_prompt = create_prompt.kind != null, .agent_prompt = agent_prompt_open, .close_prompt = close_prompt_open, .language_prompt = language_prompt_open }));
+        if (notebook_canvas.enabled) try notebook_canvas_mod.draw(notebook_canvas, arena, &batcher, &font, notebook_cache, scroll_spring.value, editor_font_px, if (notebook_session.pending) |pending| pending.index else null, documentFocused(.{ .pane_kind = pane_tree.activeKind(), .terminal = terminal.focused, .tree_visible = file_tree.isVisible(), .tree = file_tree.focused, .picker = picker.open, .find = find.isOpen(), .remote_prompt = remote_connect_prompt.kind != null, .create_prompt = create_prompt.kind != null, .agent_prompt = agent_prompt_open, .edit_prompt = edit_prompt_open, .close_prompt = close_prompt_open, .language_prompt = language_prompt_open }));
         // Source text scrolled sideways starts left of its area; the gutter
         // is drawn first, outside the text clip, so text never covers it.
         const text_left = if (notebook_canvas.enabled) content_left else content_left - scroll_x_spring.value;
@@ -12958,6 +13124,61 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .{ .x = caret.x, .y = caret.y, .w = primary_cursor_width, .h = line_h_px },
                 caret_color,
             );
+        }
+
+        // Ctrl+E's inline instruction box: anchored under the caret's line so
+        // the request is visually tied to the code it will replace. It is
+        // drawn as document content (rounded panel + accent outline) rather
+        // than a centered dialog: the user keeps seeing the line being edited.
+        if (edit_prompt_open) {
+            const box_h = line_h_px + 10;
+            const caret_line_top = content_top_px + @as(f32, @floatFromInt(display.cursor_line)) * line_h_px - scroll_spring.value;
+            var box_y = caret_line_top + line_h_px + 4;
+            if (box_y + box_h > content_top_px + content_h_px) box_y = caret_line_top - box_h - 4;
+            const pane_right = @as(f32, @floatFromInt(px_size[0])) - if (notebook_chat_shown) chat_width_px else @as(f32, 0);
+            const box_x = @max(content_left + 6, text_left);
+            const box_w = @max(220, @min(640, pane_right - box_x - 18));
+            const box = batcher_mod.Rect{ .x = box_x, .y = box_y, .w = box_w, .h = box_h };
+            tree_style.rounded(&batcher, box, picker_panel_color);
+            tree_style.outline(&batcher, box, 1, tree_style.accent);
+            const baseline = box.y + 5 + baselineOffset(layout_font_px);
+            _ = try drawText(arena, &batcher, &font, "AI", box.x + 12, baseline, tree_style.accent);
+            const text_x = box.x + 46;
+            const text_w = @max(40, box.x + box.w - text_x - 12);
+            const prompt_text = edit_prompt.text();
+            const prompt_cps = try shape.decode(arena, prompt_text);
+            const cursor_cp = codepointIndexOf(prompt_text, edit_prompt.cursor);
+            const cursor_w = shape.runWidth(&font, prompt_cps[0..cursor_cp], &.{}) catch 0;
+            // Scroll horizontally so the caret never leaves the box, exactly
+            // like the picker's query field.
+            const text_scroll = @max(0, cursor_w + 2 - text_w);
+            batcher.pushScissor(.{ .x = text_x, .y = box.y + 4, .w = text_w, .h = box.h - 8 });
+            if (prompt_text.len == 0) {
+                _ = try drawText(arena, &batcher, &font, "Describe the change — Enter to apply, Esc to cancel", text_x, baseline, picker_detail_color);
+            } else {
+                const placed = try shape.layoutRun(arena, &font, prompt_cps, &.{}, text_x - text_scroll, baseline);
+                for (placed) |p| {
+                    if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
+                    batcher.glyph(
+                        .{
+                            .x = p.x,
+                            .y = p.y,
+                            .w = p.glyph.width,
+                            .h = p.glyph.height,
+                        },
+                        p.glyph.curve_first,
+                        p.glyph.curve_count,
+                        cursor_color,
+                    );
+                }
+            }
+            batcher.popScissor();
+            if (blink_visible_now) {
+                batcher.quad(
+                    .{ .x = text_x + cursor_w - text_scroll, .y = box.y + 5, .w = 2, .h = box.h - 10 },
+                    caret_color,
+                );
+            }
         }
 
         // -- 8. IME composition --------------------------------------------
@@ -17127,10 +17348,38 @@ test "keyboard owner hides the document caret behind focused surfaces" {
         .{ .remote_prompt = true },
         .{ .create_prompt = true },
         .{ .agent_prompt = true },
+        .{ .edit_prompt = true },
         .{ .close_prompt = true },
     }) |state| try testing.expect(!documentFocused(state));
     // A stale focus bit on a hidden tree cannot steal the visible editor.
     try testing.expect(documentFocused(.{ .tree_visible = false, .tree = true }));
+}
+
+test "inline edit prompt edits on codepoint boundaries and refuses bad text" {
+    var prompt: EditPrompt = .{};
+    prompt.open();
+    try testing.expect(prompt.insert("h\u{e9}llo"));
+    try testing.expectEqualStrings("h\u{e9}llo", prompt.text());
+    prompt.backspace();
+    try testing.expectEqualStrings("h\u{e9}ll", prompt.text());
+    prompt.home();
+    prompt.right(); // past 'h'
+    prompt.right(); // past '\u{e9}' as one codepoint
+    try testing.expect(prompt.insert("X"));
+    try testing.expectEqualStrings("h\u{e9}Xll", prompt.text());
+    prompt.delete();
+    try testing.expectEqualStrings("h\u{e9}Xl", prompt.text());
+    try testing.expect(!prompt.insert("\n"));
+    try testing.expect(!prompt.insert("\xff"));
+    try testing.expectEqualStrings("h\u{e9}Xl", prompt.text());
+    // Capacity is a byte bound and never splits the input it accepted.
+    const full = try testing.allocator.alloc(u8, edit_prompt_capacity + 1);
+    defer testing.allocator.free(full);
+    @memset(full, 'a');
+    var fresh: EditPrompt = .{};
+    fresh.open();
+    try testing.expect(fresh.insert(full[0..edit_prompt_capacity]));
+    try testing.expect(!fresh.insert("b"));
 }
 
 test "repeated direct Enter edits refresh before a later letter" {

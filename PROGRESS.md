@@ -2,12 +2,14 @@
 
 ## Current Status
 - **Live AI edits use the installed Codex / Claude Code logins (2026-12-09).**
-  Ctrl+E and Ctrl+Space work in an interactive launch with whichever provider
+  Ctrl+E opens an inline instruction box under the cursor's line (type the
+  change, Enter submits, Escape cancels; empty means a plain rewrite) and
+  Ctrl+Space works in an interactive launch with whichever provider
   is already signed in (Nitro login, Codex CLI, or Claude Code); the sidecar
   resolves the default model from the tool's own configuration and claims the
   tool's installed client version, which both backends gate on. `--no-ai`
-  disables it; deterministic `--frames` runs stay explicit-only. 790/792 tests
-  pass (2 skips) — 748 editor, 42 sidecar.
+  disables it; deterministic `--frames` runs stay explicit-only. 792/794 tests
+  pass (2 skips) — 750 editor, 42 sidecar.
 - **Editor-only branch (2026-12-02).** This branch starts directly in the
   editor and does not include the separate reverse-engineering program,
   program switcher, or reverse build/test dependencies.
@@ -617,6 +619,40 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-12-09 — Ctrl+E opens an inline instruction box under the line
+- Phase: 4 — Goal: Streaming AI edits (inline instruction prompt)
+- Did: Ctrl+E no longer submits an unqualified rewrite. It opens a one-line
+  prompt panel anchored directly under the cursor's line in the document:
+  type an instruction ("double the result", "make it constexpr"), Enter
+  submits, Escape cancels, and an empty box still means the plain rewrite.
+  Backspace/Delete/Left/Right/Home/End edit the instruction on UTF-8
+  boundaries; control bytes and invalid UTF-8 are refused, and the 1 KiB
+  buffer bounds one request. The streamed edit request now carries the
+  instruction in an `<INSTRUCTION>` marker (`requestEditWithInstruction`);
+  Ctrl+K's palette command opens the same box, so there is one inline
+  prompt and one streaming pipeline. The prompt joins the focus predicate,
+  so the document caret, IME target and completion menu are suppressed
+  while it is open, and the box scrolls horizontally to keep its caret
+  visible. Opening is deferred until after the event batch so the key and
+  the palette share availability checks; submitting before the sidecar
+  handshake queues the edit rather than dropping it.
+- Changed/deleted: src/ai/client.zig, src/editor/run.zig, AGENTS.md, PROGRESS.md.
+- Verified: `zig build -Dsystem-install=false` succeeds; `zig build test --summary all`
+  passes 750/752 editor tests (2 environment skips) and 42/42 sidecar tests.
+  Scripted native Wayland captures: `C-e|wait:1|type:double the result and
+  keep it on one line|wait:1|enter` against the real chatgpt leg reports
+  `edit_visible_frames=1756 hunks=2 control_draw_frames=175`, and the
+  captured frame shows the model's instructed replacement in review.
+  A second capture with the cursor on line 3 and `C-e|...|type:make it
+  constexpr` shows the rounded box under that line with the typed text and
+  caret while the document itself is unchanged.
+- Notes/deviations: the prompt is drawn from the document's own line height
+  and scroll spring, so it tracks the line it targets instead of using a
+  centered dialog. If the line is at the bottom of the viewport the box
+  flips above it. The chat prompt (Ctrl+L) still uses the older agent
+  interaction; only the inline path routes through the instruction-aware
+  streaming edit.
 
 ## 2026-12-09 — Ctrl+E works with Codex and Claude Code logins
 - Phase: 4 — Goal: Streaming AI edits (provider onboarding revision)

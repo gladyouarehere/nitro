@@ -303,22 +303,54 @@ pub const Client = struct {
         start: usize,
         end: usize,
     ) !i64 {
+        return self.requestEditWithInstruction(provider, model, base_url, document, start, end, "");
+    }
+
+    /// Same request with an instruction typed by the user (Ctrl+E's inline
+    /// box). The instruction is wrapped in its own marker so the model can
+    /// tell the user's request apart from the surrounding source; an empty or
+    /// whitespace-only instruction produces the plain rewrite prompt.
+    pub fn requestEditWithInstruction(
+        self: *Client,
+        provider: protocol.Provider,
+        model: []const u8,
+        base_url: ?[]const u8,
+        document: []const u8,
+        start: usize,
+        end: usize,
+        instruction: []const u8,
+    ) !i64 {
         if (start > end or end > document.len) return error.OutOfBounds;
         if (!isCodepointBoundary(document, start) or !isCodepointBoundary(document, end)) {
             return error.NotCodepointBoundary;
         }
         if (end - start > context_bytes) return error.TargetTooLarge;
+        if (!std.unicode.utf8ValidateSlice(instruction)) return error.InvalidInstruction;
         const before_start = boundaryAtOrAfter(document, start -| context_bytes);
         const after_end = boundaryAtOrBefore(document, @min(document.len, end + context_bytes));
-        const prompt = try std.fmt.allocPrint(
-            self.allocator,
-            "Rewrite the marked target range. Return only the exact replacement bytes for " ++
-                "<TARGET>, with no markdown fences, no explanation, and no surrounding " ++
-                "context. An empty target means the exact text to insert at that point." ++
-                "\n\n<CONTEXT_BEFORE>{s}</CONTEXT_BEFORE><TARGET>{s}</TARGET>" ++
-                "<CONTEXT_AFTER>{s}</CONTEXT_AFTER>",
-            .{ document[before_start..start], document[start..end], document[end..after_end] },
-        );
+        const wanted = std.mem.trim(u8, instruction, " \t\r\n");
+        const prompt = if (wanted.len == 0)
+            try std.fmt.allocPrint(
+                self.allocator,
+                "Rewrite the marked target range. Return only the exact replacement bytes for " ++
+                    "<TARGET>, with no markdown fences, no explanation, and no surrounding " ++
+                    "context. An empty target means the exact text to insert at that point." ++
+                    "\n\n<CONTEXT_BEFORE>{s}</CONTEXT_BEFORE><TARGET>{s}</TARGET>" ++
+                    "<CONTEXT_AFTER>{s}</CONTEXT_AFTER>",
+                .{ document[before_start..start], document[start..end], document[end..after_end] },
+            )
+        else
+            try std.fmt.allocPrint(
+                self.allocator,
+                "Rewrite the marked target range as the user asked. The user's request is the " ++
+                    "instruction between <INSTRUCTION> markers. Return only the exact replacement " ++
+                    "bytes for <TARGET>, with no markdown fences, no explanation, and no " ++
+                    "surrounding context. An empty target means the exact text to insert at that " ++
+                    "point.\n<INSTRUCTION>{s}</INSTRUCTION>" ++
+                    "\n\n<CONTEXT_BEFORE>{s}</CONTEXT_BEFORE><TARGET>{s}</TARGET>" ++
+                    "<CONTEXT_AFTER>{s}</CONTEXT_AFTER>",
+                .{ wanted, document[before_start..start], document[start..end], document[end..after_end] },
+            );
         return self.enqueueGenerate(provider, model, base_url, prompt);
     }
 
@@ -638,4 +670,41 @@ test "requestEdit refuses unstageable ranges and queues a UTF-8-safe streaming r
     try client.recv_ring.push(.{ .chunk = new_chunk });
     try testing.expectEqualStrings("new", client.nextEvent().?.chunk.text());
     try testing.expectEqual(@as(u64, 1), client.stale_events_dropped);
+}
+
+test "an inline edit instruction reaches the model in its own marker" {
+    var client = Client.init(testing.allocator);
+    defer client.deinit();
+
+    const document = "before\nold line\nafter";
+    const start = "before\n".len;
+    const end = start + "old line".len;
+    const id = try client.requestEditWithInstruction(
+        .openai,
+        "model-x",
+        null,
+        document,
+        start,
+        end,
+        "  make it return a bool  ",
+    );
+    const queued = client.send_ring.pop().?;
+    defer queued.deinit(testing.allocator);
+    const prompt = queued.generate.messages[0].content;
+    try testing.expect(id == queued.generate.id);
+    try testing.expect(std.mem.indexOf(u8, prompt, "<INSTRUCTION>make it return a bool</INSTRUCTION>") != null);
+    try testing.expect(std.mem.indexOf(u8, prompt, "<TARGET>old line</TARGET>") != null);
+
+    // Whitespace-only instructions fall back to the plain rewrite wording.
+    const plain = try client.requestEditWithInstruction(.openai, "model-x", null, document, start, end, " \t\n ");
+    const plain_queued = client.send_ring.pop().?;
+    defer plain_queued.deinit(testing.allocator);
+    try testing.expect(plain == plain_queued.generate.id);
+    try testing.expect(std.mem.indexOf(u8, plain_queued.generate.messages[0].content, "<INSTRUCTION>") == null);
+
+    // Invalid UTF-8 would corrupt the JSON wire; refuse it before queuing.
+    try testing.expectError(
+        error.InvalidInstruction,
+        client.requestEditWithInstruction(.openai, "model-x", null, document, start, end, "\xff"),
+    );
 }
