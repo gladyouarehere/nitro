@@ -44,6 +44,9 @@ pub const max_concurrent_requests: usize = 8;
 /// Upper bound on a whole (non-streamed) provider response body.
 const max_response_bytes: usize = 16 * 1024 * 1024;
 
+/// Upper bound on the provider's error explanation echoed in a failure.
+const max_error_detail_bytes: usize = 2048;
+
 /// Upper bound for tests waiting on asynchronous worker output.
 const Fd = if (@import("builtin").os.tag == .windows) ?std.posix.fd_t else std.posix.fd_t;
 const no_fd: Fd = if (@import("builtin").os.tag == .windows) null else 0;
@@ -376,6 +379,20 @@ pub const Session = struct {
             return;
         }
 
+        // The editor may leave the model empty and let the sidecar choose the
+        // provider's default. That keeps model names in one place — the
+        // sidecar already knows the installed CLI's configuration.
+        if (request.model.len == 0) {
+            const resolved = self.keys.defaultModel(request.provider) orelse {
+                defer request.deinit(self.gpa);
+                try self.emitIdFailure(id, .invalid_request, "no model selected for this provider (pass --ai-model)");
+                return;
+            };
+            const copy = try self.gpa.dupe(u8, resolved);
+            self.gpa.free(request.model);
+            request.model = copy;
+        }
+
         self.mutex.lockUncancelable(self.io);
         if (self.seen.contains(id)) {
             // Duplicate of an id that already received (or holds) a terminal:
@@ -569,7 +586,7 @@ pub const Session = struct {
 
         const credential = session.keys.forProvider(request.provider);
         if (credential == null and keys_mod.Keys.required(request.provider)) {
-            return failOwned(gpa, .missing_api_key, "no credential resolved for this provider (run `nitro login openrouter|chatgpt|claude`, or set an API key)");
+            return failOwned(gpa, .missing_api_key, "no credential resolved for this provider (sign in with `nitro login openrouter|chatgpt|claude`, set an API key, or sign in to Codex CLI / Claude Code)");
         }
 
         const url = provider_mod.buildUrl(gpa, request.provider, request.base_url) catch |err| switch (err) {
@@ -587,11 +604,25 @@ pub const Session = struct {
 
         var headers: provider_mod.Headers = .{};
         defer headers.deinit();
-        headers.build(request.provider, credential, oauth, session.keys.accountId(request.provider), request.model) catch
-            return failOwned(gpa, .internal, "credential exceeded header size");
+        headers.build(
+            request.provider,
+            credential,
+            oauth,
+            session.keys.accountId(request.provider),
+            request.model,
+            session.keys.clientVersion(request.provider),
+        ) catch return failOwned(gpa, .internal, "credential exceeded header size");
 
+        var typed_headers: std.http.Client.Request.Headers = .{
+            // A streamed token should arrive as it is produced. Compression
+            // adds a flate buffer between the provider's flush and our
+            // decoder; identity keeps the delta path direct.
+            .accept_encoding = .{ .override = "identity" },
+        };
+        if (headers.user_agent) |agent| typed_headers.user_agent = .{ .override = agent };
         var req = session.client.request(.POST, uri, .{
             .redirect_behavior = .not_allowed,
+            .headers = typed_headers,
             .extra_headers = headers.slice(),
         }) catch return failOwned(gpa, .connect_failed, "provider connection failed");
         defer req.deinit();
@@ -627,17 +658,52 @@ pub const Session = struct {
             if (slot.cancel.load(.seq_cst)) return .{ .cancelled = .{ .usage = null } };
             return failOwned(gpa, .connect_failed, @errorName(err));
         };
+        var transfer_buf: [16384]u8 = undefined;
+        // `identity` is requested, but a server is allowed to compress
+        // anyway: decompress whatever Content-Encoding it chose instead of
+        // feeding flate/zstd bytes to the SSE parser.
+        const decompress_len: usize = switch (response.head.content_encoding) {
+            .identity => 0,
+            .zstd => std.compress.zstd.default_window_len,
+            else => std.compress.flate.max_window_len,
+        };
+        const decompress_buf = gpa.alloc(u8, decompress_len) catch
+            return failOwned(gpa, .internal, "allocation failed");
+        defer gpa.free(decompress_buf);
+        var decompress: std.http.Decompress = undefined;
+        const body_reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
         if (@backingInt(response.head.status) / 100 != 2) {
             const status = response.head.status;
-            const msg = std.fmt.allocPrint(gpa, "provider answered HTTP {d} {s}", .{
-                @backingInt(status),
-                status.phrase() orelse "",
-            }) catch return failOwned(gpa, .internal, "allocation failed");
+            // A status alone is useless for "why did the model not run".
+            // Include the provider's own explanation, bounded and redacted:
+            // it is the only place that names a rejected parameter, model
+            // version, or missing scope.
+            const detail = body_reader.allocRemaining(gpa, .limited(max_error_detail_bytes)) catch null;
+            defer if (detail) |bytes| gpa.free(bytes);
+            const cleaned: ?[]u8 = if (detail) |bytes|
+                session.keys.redact(gpa, std.mem.trim(u8, bytes, " \t\r\n")) catch null
+            else
+                null;
+            defer if (cleaned) |text| gpa.free(text);
+            const msg = if (cleaned) |text|
+                if (text.len != 0)
+                    std.fmt.allocPrint(gpa, "provider answered HTTP {d} {s}: {s}", .{
+                        @backingInt(status),
+                        status.phrase() orelse "",
+                        text,
+                    }) catch return failOwned(gpa, .internal, "allocation failed")
+                else
+                    std.fmt.allocPrint(gpa, "provider answered HTTP {d} {s}", .{
+                        @backingInt(status),
+                        status.phrase() orelse "",
+                    }) catch return failOwned(gpa, .internal, "allocation failed")
+            else
+                std.fmt.allocPrint(gpa, "provider answered HTTP {d} {s}", .{
+                    @backingInt(status),
+                    status.phrase() orelse "",
+                }) catch return failOwned(gpa, .internal, "allocation failed");
             return .{ .fail = .{ .code = .http_status, .message = msg } };
         }
-
-        var transfer_buf: [16384]u8 = undefined;
-        const body_reader = response.reader(&transfer_buf);
 
         if (!request.stream) {
             const bytes = body_reader.allocRemaining(gpa, .limited(max_response_bytes)) catch |err| switch (err) {
@@ -1136,6 +1202,47 @@ test "anthropic-shaped stream: event decoding end to end" {
     try testing.expectEqualStrings("Bonjour", view.text.items);
     try view.expectTerminalOnce();
     try testing.expectEqual(protocol.FinishReason.stop, view.finish_reason.?);
+}
+
+test "an empty model is resolved from the provider default" {
+    var harness = try Harness.start();
+    defer harness.stop();
+    // The fake server switches to its Anthropic script only when this marker
+    // reaches the request body, so the successful stream proves the empty
+    // model was replaced before the provider call.
+    harness.keys.anthropic_default_model = try testing.allocator.dupe(u8, "anthropic-marker");
+    const fake = try FakeServer.start(testing.allocator, testing.io);
+    defer fake.stop();
+    var base_buf: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buf, "http://127.0.0.1:{d}", .{fake.port()});
+
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(testing.allocator);
+    try helloLine(testing.allocator, &input);
+    try generateLine(testing.allocator, &input, 12, .anthropic, "", base);
+    try harness.runInput(input.items);
+
+    var view: StreamView = .{};
+    defer view.deinit();
+    try view.fold(&harness.capture, 12);
+    try testing.expectEqualStrings("Bonjour", view.text.items);
+    try view.expectTerminalOnce();
+}
+
+test "an empty model with no provider default is refused before dialing" {
+    var harness = try Harness.start();
+    defer harness.stop();
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(testing.allocator);
+    try helloLine(testing.allocator, &input);
+    try generateLine(testing.allocator, &input, 13, .openrouter, "", "http://127.0.0.1:9");
+    try harness.runInput(input.items);
+
+    var view: StreamView = .{};
+    defer view.deinit();
+    try view.fold(&harness.capture, 13);
+    try testing.expectEqual(@as(usize, 1), view.terminals);
+    try testing.expectEqual(protocol.ErrorCode.invalid_request, view.failure_code.?);
 }
 
 test "chunk-boundary-hostile stream and a non-streamed request through one session" {

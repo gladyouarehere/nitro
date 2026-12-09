@@ -657,11 +657,16 @@ pub const RunOptions = struct {
     ghost_demo: ?[]const u8 = null,
     /// Accept `ghost_demo` on this presented-frame index.
     ghost_accept_frame: ?u64 = null,
-    /// Optional real sidecar completion configuration. When `ai_model` is
-    /// present, Ctrl+Space and the idle debounce issue streamed requests.
-    ai_provider: ai_protocol.Provider = .llama_cpp,
+    /// Optional real sidecar configuration. Without `--ai-model` or
+    /// `--ai-provider`, an interactive session still starts the sidecar and
+    /// uses whichever provider already has a login (Nitro's own store, Codex
+    /// CLI, or Claude Code). Deterministic `--frames` runs keep the old
+    /// explicit-only behavior.
+    ai_provider: ?ai_protocol.Provider = null,
     ai_model: ?[]const u8 = null,
     ai_base_url: ?[]const u8 = null,
+    /// `--no-ai` disables the sidecar entirely, including auto-detection.
+    ai_disabled: bool = false,
     /// Null selects the daemon beside the actual editor executable.
     sidecar_path: ?[]const u8 = null,
     /// Process environment handed to the spawned sidecar child (the Io spawn
@@ -1175,6 +1180,11 @@ pub const RunStats = struct {
     ghost_cancellations: u64 = 0,
     ghost_request_drops: u64 = 0,
     ai_active: bool = false,
+    /// Provider and model this session resolved (explicit or auto-detected).
+    /// Null unless the sidecar is alive; the model stays null when the
+    /// sidecar filled in its own provider default.
+    ai_provider: ?[]const u8 = null,
+    ai_model: ?[]const u8 = null,
     /// Live streaming-edit and post-stream review evidence. These stay zero
     /// for non-edit runs, preserving their exact stats line.
     edit_visible_frames: u64 = 0,
@@ -4760,6 +4770,14 @@ pub fn formatRunStatsLine(buf: []u8, stats: RunStats) []const u8 {
             },
         ) catch return buf[0..end];
         end += tail.len;
+        if (stats.ai_provider) |provider| {
+            const tail2 = std.fmt.bufPrint(
+                buf[end..],
+                " ai_provider={s} ai_model={s}",
+                .{ provider, stats.ai_model orelse "default" },
+            ) catch return buf[0..end];
+            end += tail2.len;
+        }
     }
     // The live streaming-edit segment appears only when the controller ran,
     // so every other invocation's line stays byte-identical.
@@ -4859,14 +4877,16 @@ fn issueCompletion(
     client: *ai_client_mod.Client,
     ghost: *ghost_mod.Ghost,
     editor: *state_mod.EditorState,
-    options: RunOptions,
+    provider: ai_protocol.Provider,
+    model: []const u8,
+    base_url: ?[]const u8,
 ) !i64 {
     const document = try editor.buffer.bytes(allocator);
     defer allocator.free(document);
     const id = try client.requestCompletion(
-        options.ai_provider,
-        options.ai_model.?,
-        options.ai_base_url,
+        provider,
+        model,
+        base_url,
         document,
         editor.cursor,
     );
@@ -4907,15 +4927,17 @@ fn issueEdit(
     controller: *streaming_mod.Controller,
     ghost: *ghost_mod.Ghost,
     editor: *state_mod.EditorState,
-    options: RunOptions,
+    provider: ai_protocol.Provider,
+    model: []const u8,
+    base_url: ?[]const u8,
 ) !void {
     const document = try editor.buffer.bytes(allocator);
     defer allocator.free(document);
     const range = currentLineRange(document, editor.cursor);
     const id = try client.requestEdit(
-        options.ai_provider,
-        options.ai_model.?,
-        options.ai_base_url,
+        provider,
+        model,
+        base_url,
         document,
         range.start,
         range.end,
@@ -4923,6 +4945,27 @@ fn issueEdit(
     errdefer client.cancel(id);
     try controller.begin(id, range.start, range.end);
     if (ghost.cancel()) |ghost_id| client.cancel(ghost_id);
+}
+
+/// Preferred auto-detected provider: the subscription logins first (ChatGPT
+/// via Codex, Claude via Claude Code), then API-key providers. `llama_cpp` is
+/// never auto-selected: an unconfigured localhost server would fail every
+/// request with a connection error the user did not ask for.
+fn autoProvider(authenticated: []const ai_protocol.Provider) ?ai_protocol.Provider {
+    const preference = [_]ai_protocol.Provider{ .chatgpt, .anthropic, .openai, .openrouter };
+    for (preference) |wanted| {
+        for (authenticated) |available| {
+            if (available == wanted) return wanted;
+        }
+    }
+    return null;
+}
+
+fn providerAuthenticated(authenticated: []const ai_protocol.Provider, wanted: ai_protocol.Provider) bool {
+    for (authenticated) |available| {
+        if (available == wanted) return true;
+    }
+    return false;
 }
 
 /// Degrade-not-die for the live edit path: one stderr line per session,
@@ -6738,21 +6781,46 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
     }
-    // AI sidecar (Phase 4): explicit configuration enables real requests.
-    // The child pipes are owned by a worker; the frame thread touches only
-    // fixed SPSC events. A dead sidecar disables completion for this session.
+    // AI sidecar (Phase 4). Interactive sessions start it so Ctrl+E and
+    // Ctrl+Space work with whichever login is already present: Nitro's own
+    // browser login, Codex CLI, or Claude Code. Deterministic `--frames` runs
+    // keep the old explicit-only behavior so captures stay reproducible and
+    // cheap. The child pipes are owned by a worker; the frame thread touches
+    // only fixed SPSC events. A dead sidecar disables AI for this session.
     var ai_client: ?*ai_client_mod.Client = null;
     defer if (ai_client) |c| deinitAiClient(c, allocator);
-    if (options.ai_model != null) {
+    // A base URL without a provider means an OpenAI-compatible local or
+    // self-hosted server, which is the llama.cpp dialect.
+    const ai_forced: ?ai_protocol.Provider = options.ai_provider orelse
+        (if (options.ai_base_url != null) ai_protocol.Provider.llama_cpp else null);
+    const ai_enabled = !options.ai_disabled and
+        (options.max_frames == null or ai_forced != null or
+            options.ai_model != null or options.ai_base_url != null);
+    var ai_provider: ?ai_protocol.Provider = ai_forced;
+    const ai_model: []const u8 = options.ai_model orelse "";
+    if (ai_enabled) {
         const client = try allocator.create(ai_client_mod.Client);
-        errdefer allocator.destroy(client);
         client.* = ai_client_mod.Client.init(allocator);
-        errdefer client.deinit();
         client.child_environ = options.child_environ;
         const bundled_path = if (options.sidecar_path == null) try ai_client_mod.bundledSidecarPath(allocator, io) else null;
         defer if (bundled_path) |path| allocator.free(path);
-        try client.spawn(&.{options.sidecar_path orelse bundled_path.?});
-        ai_client = client;
+        if (client.spawn(&.{options.sidecar_path orelse bundled_path.?})) |_| {
+            ai_client = client;
+        } else |err| {
+            client.deinit();
+            allocator.destroy(client);
+            // Auto-start is best-effort background convenience: a missing
+            // daemon must not nag users who never asked for AI. An explicit
+            // request says why it did not happen.
+            const ai_requested = ai_forced != null or options.ai_model != null or options.ai_base_url != null;
+            if (ai_requested) {
+                std.debug.print(
+                    "nitro: AI sidecar could not start ({s}); AI actions are unavailable this session\n",
+                    .{@errorName(err)},
+                );
+                status_message = "AI unavailable — the sidecar could not start";
+            }
+        }
     }
 
     var staged_edit: ?staging_mod.Id = null;
@@ -6808,6 +6876,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var hunk_arena_growths: u64 = 0;
     var edit_warning_reported = false;
     var edit_requested = false;
+    // Ctrl+E pressed before the sidecar finished its handshake: issue the
+    // edit as soon as a provider is resolved instead of dropping the key.
+    var edit_pending_ready = false;
     // Post-command currencies of the active streamed edit (risk #6): the
     // 2.2 comparison cancels the edit when either moves. Captured after the
     // --edit setup so the smoke's seeded document is its own baseline.
@@ -8396,10 +8467,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         );
                         agent_prompt_open = false;
                         if (ai_client) |client| {
-                            if (client.ready and client.server_alive and options.ai_model != null) {
+                            if (client.ready and client.server_alive and ai_provider != null) {
                                 const id = client.requestCompletion(
-                                    options.ai_provider,
-                                    options.ai_model.?,
+                                    ai_provider.?,
+                                    ai_model,
                                     options.ai_base_url,
                                     document,
                                     h.editor().cursor,
@@ -10537,47 +10608,88 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         edit_observed_generation = completion_generation;
 
         // Ctrl+E trigger: one live AI edit for the cursor's current line.
-        // Needs a configured, ready sidecar; the scripted --stream demo and
-        // the offline --edit smoke own the pipeline exclusively, and issuing
-        // cancels any ghost so staged text and ghost never render together.
+        // The scripted --stream demo and the offline --edit smoke own the
+        // pipeline exclusively, and issuing cancels any ghost so staged text
+        // and ghost never render together. Every unavailable state says why
+        // instead of ignoring the key.
         if (edit_requested) {
             edit_requested = false;
-            if (ai_client) |client| {
-                if (client.ready and client.server_alive and
-                    options.stream_demo == null and options.edit_demo == null and
-                    !edit_controller.active())
-                {
-                    if (issueEdit(allocator, client, &edit_controller, &ghost, h.editor(), options)) |_| {
-                        agent_workspace.beginRequest(
-                            edit_controller.request_id,
-                            .@"inline",
-                            .streaming,
-                            h.editor().history.generation(),
-                            project_context.generationId(),
-                            0,
-                            .{ .line = h.display().cursor_line, .start = h.editor().cursor, .end = h.editor().cursor },
-                            .{
-                                .root = project_context.generationId(),
-                                .cache_files = project_context.cachedFileCount(),
-                                .cache_bytes = project_context.cachedByteCount(),
-                            },
-                        );
-                        workspace_seen_edit_revision = edit_controller.revisions;
-                        // The issue frame's currencies are the fresh edit's
-                        // baseline; do not let this frame's comparison cancel it.
-                        edit_observed_generation = h.editor().history.generation();
-                        edit_observed_cursor = h.editor().cursor;
-                    } else |err| {
-                        editWarn(&edit_warning_reported, err);
-                    }
-                }
+            if (ai_client == null) {
+                status_message = "AI edit unavailable — the AI sidecar is not running (--no-ai or a failed start)";
+            } else if (options.stream_demo != null or options.edit_demo != null) {
+                status_message = "AI edit is owned by the offline demo in this run";
+            } else if (edit_controller.active()) {
+                // A stream is already on screen; keep it.
+            } else if (!ai_client.?.server_alive) {
+                status_message = "AI edit unavailable — the AI sidecar exited";
+            } else if (!ai_client.?.ready) {
+                edit_pending_ready = true;
+                status_message = "AI edit queued — waiting for the AI sidecar";
+            } else if (ai_provider == null) {
+                status_message = "AI edit unavailable — sign in with nitro login chatgpt|claude (Codex/Claude Code logins are reused)";
+            } else if (issueEdit(
+                allocator,
+                ai_client.?,
+                &edit_controller,
+                &ghost,
+                h.editor(),
+                ai_provider.?,
+                ai_model,
+                options.ai_base_url,
+            )) |_| {
+                agent_workspace.beginRequest(
+                    edit_controller.request_id,
+                    .@"inline",
+                    .streaming,
+                    h.editor().history.generation(),
+                    project_context.generationId(),
+                    0,
+                    .{ .line = h.display().cursor_line, .start = h.editor().cursor, .end = h.editor().cursor },
+                    .{
+                        .root = project_context.generationId(),
+                        .cache_files = project_context.cachedFileCount(),
+                        .cache_bytes = project_context.cachedByteCount(),
+                    },
+                );
+                workspace_seen_edit_revision = edit_controller.revisions;
+                // The issue frame's currencies are the fresh edit's baseline;
+                // do not let this frame's comparison cancel it.
+                edit_observed_generation = h.editor().history.generation();
+                edit_observed_cursor = h.editor().cursor;
+            } else |err| {
+                editWarn(&edit_warning_reported, err);
+                status_message = "AI edit could not be queued";
             }
         }
 
         if (ai_client) |client| {
             while (client.nextEvent()) |event| {
                 switch (event) {
-                    .ready => {},
+                    .ready => |ready| {
+                        // Credentials resolved at sidecar startup; choose the
+                        // provider once instead of requiring a CLI flag. An
+                        // auto-detected session stays quiet when nothing is
+                        // signed in: only an invoked AI action explains it.
+                        const authenticated = ready.providers();
+                        if (ai_forced) |explicit| {
+                            if (providerAuthenticated(authenticated, explicit)) {
+                                ai_provider = explicit;
+                            } else {
+                                ai_provider = null;
+                                status_message = "AI provider is not signed in — nitro login chatgpt|claude";
+                            }
+                        } else {
+                            ai_provider = autoProvider(authenticated);
+                        }
+                        if (edit_pending_ready) {
+                            edit_pending_ready = false;
+                            if (ai_provider != null) {
+                                edit_requested = true;
+                            } else {
+                                status_message = "AI edit unavailable — no provider is signed in";
+                            }
+                        }
+                    },
                     .chunk => |chunk| {
                         if (agent.activeRequestId()) |request_id| {
                             if (request_id == chunk.id and agent_document_generation == completion_generation) {
@@ -10654,12 +10766,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
             const may_request = options.stream_demo == null and
                 (lsp_client == null or lsp_phase != .ready) and
-                !edit_controller.active() and client.ready and client.server_alive;
+                !edit_controller.active() and client.ready and client.server_alive and
+                ai_provider != null;
             const idle_due = frame_start -| completion_dirty_ns >= completion_idle_ns and
                 (completion_requested_generation != completion_generation or
                     completion_requested_cursor != completion_cursor);
-            if (may_request and (manual_completion or (!ghost.active() and idle_due))) {
-                if (issueCompletion(allocator, client, &ghost, h.editor(), options)) |_| {
+            // Automatic ghost suggestions need an explicit AI choice; an
+            // auto-detected login only serves the actions the user invokes.
+            const auto_ghost = options.ai_provider != null or options.ai_model != null;
+            if (may_request and (manual_completion or (auto_ghost and !ghost.active() and idle_due))) {
+                if (issueCompletion(allocator, client, &ghost, h.editor(), ai_provider.?, ai_model, options.ai_base_url)) |_| {
                     completion_requested_generation = completion_generation;
                     completion_requested_cursor = completion_cursor;
                 } else |err| {
@@ -14247,6 +14363,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         .ghost_request_drops = ghost.request_drops +
             (if (ai_client) |client| client.stale_events_dropped else 0),
         .ai_active = ai_client != null,
+        .ai_provider = if (ai_provider) |provider| @tagName(provider) else null,
+        .ai_model = if (ai_model.len != 0) ai_model else null,
         .edit_visible_frames = edit_visible_frames,
         .edit_committed = edit_committed,
         .edit_revisions = edit_controller.revisions,
@@ -16645,6 +16763,18 @@ test "currentLineRange targets the cursor's line, excluding its newline" {
     try testing.expectEqual(ByteRange{ .start = 0, .end = 0 }, currentLineRange("", 0));
     // A cursor sitting exactly on a newline belongs to the line it ends.
     try testing.expectEqual(ByteRange{ .start = 0, .end = 2 }, currentLineRange("ab\ncd", 2));
+}
+
+test "auto-detected AI provider prefers subscription logins and ignores llama.cpp" {
+    const Provider = ai_protocol.Provider;
+    try testing.expectEqual(@as(?Provider, .chatgpt), autoProvider(&.{ .openai, .chatgpt, .anthropic }));
+    try testing.expectEqual(@as(?Provider, .anthropic), autoProvider(&.{ .llama_cpp, .anthropic, .openrouter }));
+    try testing.expectEqual(@as(?Provider, .openai), autoProvider(&.{ .llama_cpp, .openai }));
+    // A local server is never chosen by inference: it is only used by an
+    // explicit --ai-provider / --ai-base-url.
+    try testing.expectEqual(@as(?Provider, null), autoProvider(&.{.llama_cpp}));
+    try testing.expect(providerAuthenticated(&.{ .chatgpt, .llama_cpp }, .chatgpt));
+    try testing.expect(!providerAuthenticated(&.{ .chatgpt, .llama_cpp }, .anthropic));
 }
 test "definition file URIs decode only local absolute paths" {
     const path = try filePathFromUri(testing.allocator, "file:///tmp/a%20b.py");

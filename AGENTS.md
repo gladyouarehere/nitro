@@ -530,8 +530,14 @@ modify it (e.g. a different filename) and Enter again submits; Enter on the
 already-picked text runs it directly.
 focus back to it.
 Ctrl+S explicitly saves a file-backed session (Ctrl+E requests a streamed AI edit of the
-cursor's current line; live sidecar session required — `--ai-provider`/`--ai-model`/`--ai-base-url`
-as with completions). Once its post-stream hunk review
+cursor's current line). An interactive launch starts the AI sidecar and uses whichever
+provider is already signed in: Nitro's own browser login (`nitro login …`), the Codex CLI
+login in `~/.codex/auth.json`, or the Claude Code login in `~/.claude/.credentials.json`
+(Codex's configured model and Claude Code's model setting supply the default model, and
+each tool's installed version drives the client headers those backends gate on). Explicit
+`--ai-provider`/`--ai-model`/`--ai-base-url` still win; `--no-ai` disables the sidecar, and
+deterministic `--frames` runs only start it when one of those flags is given. Once its
+post-stream hunk review
 appears, Alt+Up selects the previous hunk, Alt+Down selects the next hunk, Alt+Enter accepts the
 selected hunk, and Alt+Backspace rejects it.
 While an AI request or streamed edit is visible, Alt+[ and Alt+] scrub the bounded

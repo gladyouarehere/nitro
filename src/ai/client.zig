@@ -42,8 +42,20 @@ pub const ChunkEvent = struct {
     }
 };
 
+/// The handshake payload. The sidecar resolves credentials at startup, so
+/// only it can say which providers can actually serve; the editor chooses one
+/// by preference instead of guessing from the CLI flags.
+pub const ReadyEvent = struct {
+    authenticated: [5]protocol.Provider = undefined,
+    len: u8 = 0,
+
+    pub fn providers(self: *const ReadyEvent) []const protocol.Provider {
+        return self.authenticated[0..self.len];
+    }
+};
+
 pub const Event = union(enum) {
-    ready,
+    ready: ReadyEvent,
     chunk: ChunkEvent,
     done: struct { id: i64, finish_reason: protocol.FinishReason },
     failure: struct { id: ?i64, code: protocol.ErrorCode },
@@ -150,7 +162,14 @@ pub const Worker = struct {
 
     fn dispatch(self: *Worker, msg: protocol.ServerMessage) void {
         switch (msg) {
-            .ready => self.push(.ready),
+            .ready => |ready| {
+                var event: ReadyEvent = .{};
+                const authed = ready.capabilities.authenticated;
+                const count = @min(authed.len, event.authenticated.len);
+                @memcpy(event.authenticated[0..count], authed[0..count]);
+                event.len = @intCast(count);
+                self.push(.{ .ready = event });
+            },
             .chunk => |chunk| {
                 if (chunk.text.len > max_chunk_bytes) {
                     self.push(.{ .failure = .{ .id = chunk.id, .code = .message_too_large } });
@@ -309,11 +328,13 @@ pub const Client = struct {
     /// Takes ownership of `prompt` on every path, success or failure: each
     /// request entry point builds exactly one allocation and hands it over,
     /// so none of them carries a cleanup obligation of its own. Every editor
-    /// request shares one generation configuration — deterministic, one
-    /// bounded token budget, streaming — so the sidecar sees a single
-    /// convention. A failed enqueue consumes the id without publishing it:
-    /// `latest_request_id` advances only once the request is queued, so a
-    /// rejected request can never claim results.
+    /// request shares one generation configuration — one bounded token
+    /// budget, streaming, provider-default sampling — so the sidecar sees a
+    /// single convention. Temperature is deliberately unset: recent Anthropic
+    /// models reject `temperature`, and a provider default is the only value
+    /// that is valid everywhere. A failed enqueue consumes the id without
+    /// publishing it: `latest_request_id` advances only once the request is
+    /// queued, so a rejected request can never claim results.
     fn enqueueGenerate(
         self: *Client,
         provider: protocol.Provider,
@@ -340,7 +361,7 @@ pub const Client = struct {
             .model = model_copy,
             .base_url = base_copy,
             .messages = messages,
-            .params = .{ .max_tokens = 512, .temperature = 0.0, .stop = stop },
+            .params = .{ .max_tokens = 512, .stop = stop },
             .stream = true,
         } });
         self.latest_request_id = id;
@@ -501,7 +522,7 @@ test "worker parses hostile line boundaries into fixed allocation-free events" {
     };
 
     const wire =
-        "{\"v\":1,\"type\":\"ready\",\"protocol_version\":1,\"providers\":[\"llama_cpp\"],\"capabilities\":{\"streaming\":true,\"cancel\":true,\"max_concurrent_requests\":8,\"authenticated\":[]}}\n" ++
+        "{\"v\":1,\"type\":\"ready\",\"protocol_version\":1,\"providers\":[\"llama_cpp\"],\"capabilities\":{\"streaming\":true,\"cancel\":true,\"max_concurrent_requests\":8,\"authenticated\":[\"chatgpt\",\"llama_cpp\"]}}\n" ++
         "{\"v\":1,\"type\":\"chunk\",\"id\":4,\"seq\":0,\"text\":\"a\\nb\"}\n" ++
         "{\"v\":1,\"type\":\"done\",\"id\":4,\"finish_reason\":\"stop\"}\n";
     var memory: Memory = .{ .allocator = testing.allocator, .input = wire };
@@ -512,7 +533,13 @@ test "worker parses hostile line boundaries into fixed allocation-free events" {
     defer worker.deinit();
     try outbound.push(.hello);
     while (memory.offset < wire.len) _ = try worker.pump();
-    try testing.expectEqual(std.meta.Tag(Event).ready, std.meta.activeTag(inbound.pop().?));
+    const ready_event = inbound.pop().?;
+    try testing.expectEqual(std.meta.Tag(Event).ready, std.meta.activeTag(ready_event));
+    try testing.expectEqualSlices(
+        protocol.Provider,
+        &.{ .chatgpt, .llama_cpp },
+        ready_event.ready.providers(),
+    );
     const chunk = inbound.pop().?.chunk;
     try testing.expectEqualStrings("a\nb", chunk.text());
     try testing.expectEqual(protocol.FinishReason.stop, inbound.pop().?.done.finish_reason);
@@ -575,7 +602,7 @@ test "requestEdit refuses unstageable ranges and queues a UTF-8-safe streaming r
     try testing.expectEqualStrings("http://127.0.0.1:8080/v1", generate.base_url.?);
     try testing.expect(generate.stream);
     try testing.expectEqual(@as(?u32, 512), generate.params.max_tokens);
-    try testing.expectEqual(@as(?f64, 0.0), generate.params.temperature);
+    try testing.expectEqual(@as(?f64, null), generate.params.temperature);
     try testing.expectEqual(@as(usize, 0), generate.params.stop.len);
     try testing.expectEqual(@as(usize, 1), generate.messages.len);
 

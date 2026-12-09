@@ -86,4 +86,5 @@ test {
     _ = @import("sse.zig");
     _ = @import("keys.zig");
     _ = @import("auth.zig");
+    _ = @import("external.zig");
 }

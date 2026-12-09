@@ -52,7 +52,7 @@ fn printUsage() void {
             "                  [--font PATH] [--ui-state PATH] [--no-ui-state]\n" ++
             "                  [--ghost TEXT] [--ghost-accept-frame N] [--save-frame N]\n" ++
             "                  [--edit TEXT] [--edit-revise TEXT] [--edit-all] [--edit-decisions ar...]\n" ++
-            "                  [--ai-provider NAME] [--ai-model NAME] [--ai-base-url URL] [--sidecar PATH]\n" ++
+            "                  [--ai-provider NAME] [--ai-model NAME] [--ai-base-url URL] [--no-ai] [--sidecar PATH]\n" ++
             "             | stream [--frames N] [--cps F] [--at N] [--text TEXT]\n" ++
             "             | graph [--frames N] [--dir PATH] [--font PATH] [--no-labels]\n" ++
             "             | ghost\n" ++
@@ -518,6 +518,8 @@ pub fn main(init: std.process.Init) !void {
                     printUsage();
                     return;
                 };
+            } else if (std.mem.eql(u8, arg, "--no-ai")) {
+                options.ai_disabled = true;
             } else if (std.mem.eql(u8, arg, "--sidecar")) {
                 options.sidecar_path = args.next() orelse {
                     printUsage();

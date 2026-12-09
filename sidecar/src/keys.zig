@@ -4,17 +4,23 @@
 //! 1. Environment API keys.
 //! 2. `NITRO_SIDECAR_CONFIG` API keys.
 //! 3. Browser-login credentials in `$XDG_CONFIG_HOME/nitro/auth.json`.
+//! 4. The Codex CLI and Claude Code logins already on the machine.
 //!
 //! Environment/config API keys cleanly override website logins. OAuth access
 //! tokens are refreshed before expiry through `auth.zig`; failures make only
 //! that provider unavailable. No credential enters protocol output or logs,
 //! and resolved bytes are wiped before their allocations are released.
 //!
+//! The external CLI stores are a fallback, never an override: a Nitro login
+//! stays authoritative. `external.zig` reads them without writing, and their
+//! installed tool versions drive the headers those backends gate on.
+//!
 //! `llama_cpp` needs no credential; local servers are unauthenticated.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const auth = @import("auth.zig");
+const external = @import("external.zig");
 const ai = @import("ai");
 const Provider = ai.protocol.Provider;
 
@@ -49,9 +55,30 @@ pub const Keys = struct {
     openrouter: ?[]u8 = null,
     chatgpt: ?[]u8 = null,
     chatgpt_account_id: ?[]u8 = null,
+    /// Provider default models resolved from the installed tool configuration
+    /// (Codex `config.toml`, Claude Code `settings.json`) or built-in recent
+    /// defaults. The editor may send an empty model; the sidecar fills it.
+    openai_default_model: ?[]u8 = null,
+    anthropic_default_model: ?[]u8 = null,
+    chatgpt_default_model: ?[]u8 = null,
+    /// Client versions claimed in provider headers. Both backends reject
+    /// models outside the range their own CLI version supports.
+    anthropic_client_version: ?[]u8 = null,
+    chatgpt_client_version: ?[]u8 = null,
 
     pub fn deinit(self: *Keys) void {
-        for ([_]?[]u8{ self.openai, self.anthropic, self.openrouter, self.chatgpt, self.chatgpt_account_id }) |maybe| {
+        for ([_]?[]u8{
+            self.openai,
+            self.anthropic,
+            self.openrouter,
+            self.chatgpt,
+            self.chatgpt_account_id,
+            self.openai_default_model,
+            self.anthropic_default_model,
+            self.chatgpt_default_model,
+            self.anthropic_client_version,
+            self.chatgpt_client_version,
+        }) |maybe| {
             if (maybe) |key| {
                 @memset(key, 0);
                 self.gpa.free(key);
@@ -82,6 +109,43 @@ pub const Keys = struct {
         if (store.usable(.chatgpt)) |credential| {
             try self.set(&self.chatgpt, credential.access_token);
             if (credential.account_id) |account| try self.set(&self.chatgpt_account_id, account);
+        }
+
+        // Installed CLI logins are a read-only fallback for providers Nitro
+        // itself is not signed in to. Their installed versions decide the
+        // headers both backends gate on.
+        var codex = try external.Codex.load(gpa, io, env);
+        defer codex.deinit();
+        var claude = try external.Claude.load(gpa, io, env);
+        defer claude.deinit();
+        if (self.openai == null) {
+            if (codex.api_key) |key| try self.set(&self.openai, key);
+        }
+        if (self.chatgpt == null) {
+            if (codex.credential) |credential| {
+                try self.set(&self.chatgpt, credential.access_token);
+                if (credential.account_id) |account| try self.set(&self.chatgpt_account_id, account);
+            }
+        }
+        if (self.anthropic == null) {
+            if (claude.credential) |credential| {
+                try self.set(&self.anthropic, credential.access_token);
+                self.anthropic_oauth = true;
+            }
+        }
+        if (codex.default_model) |model| try self.set(&self.chatgpt_default_model, model);
+        if (codex.client_version) |version| try self.set(&self.chatgpt_client_version, version);
+        if (claude.default_model) |model| try self.set(&self.anthropic_default_model, model);
+        if (claude.client_version) |version| try self.set(&self.anthropic_client_version, version);
+        if (env.get(external.env_openai_model)) |raw| {
+            const model = std.mem.trim(u8, raw, " \t\r\n");
+            if (model.len == 0) {
+                try self.set(&self.openai_default_model, external.fallback_openai_model);
+            } else {
+                try self.set(&self.openai_default_model, model);
+            }
+        } else if (self.openai_default_model == null) {
+            try self.set(&self.openai_default_model, external.fallback_openai_model);
         }
 
         if (env.get(env_config_path)) |path| try self.loadConfigFile(io, path);
@@ -151,6 +215,30 @@ pub const Keys = struct {
 
     pub fn accountId(self: *const Keys, provider: Provider) ?[]const u8 {
         return if (provider == .chatgpt) self.chatgpt_account_id else null;
+    }
+
+    /// Model used when a request leaves `model` empty. The editor does not
+    /// need to know provider model names; the sidecar resolves them from the
+    /// installed tool configuration first.
+    pub fn defaultModel(self: *const Keys, provider: Provider) ?[]const u8 {
+        return switch (provider) {
+            .openai => self.openai_default_model,
+            .anthropic => self.anthropic_default_model,
+            .chatgpt => self.chatgpt_default_model,
+            // A local server accepts any name; this one is never sent to a
+            // provider that could reject it.
+            .llama_cpp => "local-model",
+            .openrouter => null,
+        };
+    }
+
+    /// Version claimed in the provider's client headers.
+    pub fn clientVersion(self: *const Keys, provider: Provider) ?[]const u8 {
+        return switch (provider) {
+            .anthropic => self.anthropic_client_version,
+            .chatgpt => self.chatgpt_client_version,
+            else => null,
+        };
     }
 
     /// Whether `provider` refuses to serve without a credential.
@@ -269,6 +357,79 @@ test "a config path that cannot be read or parsed is an explicit startup failure
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = config_path, .data = "[\"not an object\"]" });
     const bad: FakeEnv = .{ .entries = &.{.{ env_config_path, config_path }} };
     try testing.expectError(error.ConfigMalformed, Keys.load(testing.allocator, testing.io, bad.env()));
+}
+
+test "provider defaults and client versions are exposed to requests" {
+    const fake: FakeEnv = .{ .entries = &.{} };
+    var keys = try Keys.load(testing.allocator, testing.io, fake.env());
+    defer keys.deinit();
+    try testing.expectEqualStrings(external.fallback_openai_model, keys.defaultModel(.openai).?);
+    try testing.expectEqualStrings(external.fallback_claude_model, keys.defaultModel(.anthropic).?);
+    try testing.expectEqualStrings(external.fallback_codex_model, keys.defaultModel(.chatgpt).?);
+    // A local server accepts any name; nothing here reaches a real provider.
+    try testing.expectEqualStrings("local-model", keys.defaultModel(.llama_cpp).?);
+    // OpenRouter model names are provider-owned; an explicit --ai-model is
+    // required rather than guessing a slug the account may not have.
+    try testing.expectEqual(@as(?[]const u8, null), keys.defaultModel(.openrouter));
+    try testing.expectEqualStrings(external.fallback_codex_version, keys.clientVersion(.chatgpt).?);
+    try testing.expectEqualStrings(external.fallback_claude_version, keys.clientVersion(.anthropic).?);
+    try testing.expectEqual(@as(?[]const u8, null), keys.clientVersion(.openai));
+}
+
+test "installed Codex and Claude Code logins become credentials" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+    const home = dir_buf[0..dir_len];
+    try tmp.dir.createDirPath(testing.io, ".codex");
+    try tmp.dir.createDirPath(testing.io, ".claude");
+
+    var claims_buf: [64]u8 = undefined;
+    const now_s = @divTrunc(std.Io.Timestamp.now(testing.io, .real).nanoseconds, std.time.ns_per_s);
+    const claims = try std.fmt.bufPrint(&claims_buf, "{{\"exp\":{d}}}", .{now_s + 3600});
+    var encoded_buf: [256]u8 = undefined;
+    const encoded = std.base64.url_safe_no_pad.Encoder.encode(&encoded_buf, claims);
+    const codex_auth = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"tokens\":{{\"access_token\":\"header.{s}.sig\",\"refresh_token\":\"r\",\"account_id\":\"acct-external\"}}}}",
+        .{encoded},
+    );
+    defer testing.allocator.free(codex_auth);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".codex/auth.json", .data = codex_auth });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".codex/version.json", .data = "{\"latest_version\":\"9.9.9\"}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".codex/config.toml", .data = "model = \"gpt-external\"\n" });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".claude/.credentials.json",
+        .data = "{\"claudeAiOauth\":{\"accessToken\":\"sk-ant-oat-ext\",\"expiresAt\":9999999999999}}",
+    });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".claude/settings.json", .data = "{\"model\":\"sonnet\"}" });
+
+    const fake: FakeEnv = .{ .entries = &.{
+        .{ "HOME", home },
+        .{ external.env_claude_version, "2.1.337" },
+    } };
+    var keys = try Keys.load(testing.allocator, testing.io, fake.env());
+    defer keys.deinit();
+    try testing.expectEqualStrings("sk-ant-oat-ext", keys.forProvider(.anthropic).?);
+    try testing.expect(keys.isOauth(.anthropic));
+    try testing.expectEqualStrings("acct-external", keys.accountId(.chatgpt).?);
+    try testing.expectEqualStrings("gpt-external", keys.defaultModel(.chatgpt).?);
+    try testing.expectEqualStrings("9.9.9", keys.clientVersion(.chatgpt).?);
+    try testing.expectEqualStrings(external.claude_sonnet_model, keys.defaultModel(.anthropic).?);
+    try testing.expectEqualStrings("2.1.337", keys.clientVersion(.anthropic).?);
+
+    var buf: [5]Provider = undefined;
+    const authed = keys.authenticated(&buf);
+    try testing.expect(providerListed(authed, .chatgpt));
+    try testing.expect(providerListed(authed, .anthropic));
+    try testing.expect(providerListed(authed, .llama_cpp));
+    try testing.expect(!providerListed(authed, .openai));
+}
+
+fn providerListed(list: []const Provider, wanted: Provider) bool {
+    for (list) |provider| if (provider == wanted) return true;
+    return false;
 }
 
 test "redaction removes credentials from provider-supplied text" {

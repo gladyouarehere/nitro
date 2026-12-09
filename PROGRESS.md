@@ -1,6 +1,13 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Live AI edits use the installed Codex / Claude Code logins (2026-12-09).**
+  Ctrl+E and Ctrl+Space work in an interactive launch with whichever provider
+  is already signed in (Nitro login, Codex CLI, or Claude Code); the sidecar
+  resolves the default model from the tool's own configuration and claims the
+  tool's installed client version, which both backends gate on. `--no-ai`
+  disables it; deterministic `--frames` runs stay explicit-only. 790/792 tests
+  pass (2 skips) — 748 editor, 42 sidecar.
 - **Editor-only branch (2026-12-02).** This branch starts directly in the
   editor and does not include the separate reverse-engineering program,
   program switcher, or reverse build/test dependencies.
@@ -610,6 +617,57 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-12-09 — Ctrl+E works with Codex and Claude Code logins
+- Phase: 4 — Goal: Streaming AI edits (provider onboarding revision)
+- Did: made the live AI edit path usable without a hand-written `--ai-model`.
+  Interactive launches now start the sidecar and select the first signed-in
+  provider (ChatGPT via Codex, Claude via Claude Code, then API-key providers);
+  a local llama.cpp server is never picked by inference. The sidecar reads the
+  Codex CLI store (`$CODEX_HOME/auth.json` or
+  `~/.codex/auth.json`) and the Claude Code store (`~/.claude/.credentials.json`)
+  as read-only fallbacks behind Nitro's own login and environment keys, and
+  never writes or refreshes those files (both CLIs rotate refresh tokens).
+  Default models come from Codex's `config.toml` model and Claude Code's
+  `settings.json` model alias, with recent built-ins as fallback; an empty
+  wire model is filled by the sidecar, so the editor no longer needs model
+  names. Both backends gate on the installed tool version, so the claimed
+  `version`/`user-agent` values now come from `~/.codex/version.json` /
+  `codex --version` and `claude --version` (the old 0.153.0 Codex claim made
+  `gpt-6.2-sol` "not supported"; the old 2.1.257 Claude claim made
+  `claude-opus-5-5` refuse to run). Requests ask for `identity` encoding and
+  decompress gzip/deflate/zstd if a server ignores that, fixing Anthropic's
+  gzipped SSE stream. Provider error bodies (bounded, redacted) are now part
+  of the failure message instead of a bare HTTP status. The editor's default
+  request no longer forces `temperature: 0`, which recent Anthropic models
+  reject. Ctrl+E before the handshake now queues the edit, and every
+  unavailable state sets a toast instead of ignoring the key. `--no-ai`
+  disables the sidecar; deterministic `--frames` runs keep starting it only
+  when an AI flag is explicit.
+- Changed/deleted: sidecar/src/external.zig (new), sidecar/src/{keys,provider,session,main}.zig,
+  src/ai/client.zig, src/editor/run.zig, src/main.zig, AGENTS.md, PROGRESS.md.
+- Verified: `zig build -Dsystem-install=false` succeeds; `zig build test --summary all`
+  succeeds — 748/750 editor tests (2 environment skips) and 42/42 sidecar tests.
+  Real provider legs through the built sidecar with empty models and the host's
+  installed logins: chatgpt → `DONE stop ... TEXT: 'OK'` (authenticated list
+  `[anthropic, chatgpt, llama_cpp]`), anthropic → `DONE stop` with usage
+  `prompt_tokens=41 completion_tokens=4`. Scripted GUI smoke
+  `tools/visual/with-routing.sh -- ./zig-out/bin/nitro run --frames 1400 --file
+  /tmp/opencode/ai_edit.c --no-session --no-ui-state --ai-provider chatgpt
+  --script "C-e|wait:1390" --capture /tmp/opencode/ai-edit.png` reports
+  `ai_provider=chatgpt ai_model=default edit_visible_frames=1398 hunks=3
+  control_draw_frames=531`, and the captured frame shows the streamed
+  replacement plus the inline review controls.
+- Notes/deviations: Codex's model catalog rejects models whose
+  `minimal_client_version` is newer than the claimed header (0.174.0 accepted
+  `gpt-6.2-sol`, 0.153.0 did not). Claude Code has no version file, so the
+  sidecar runs `claude --version` once at startup only when external Claude
+  credentials are actually used; environment overrides
+  `NITRO_CODEX_VERSION`/`NITRO_CLAUDE_CODE_VERSION` and
+  `NITRO_CODEX_MODEL`/`NITRO_ANTHROPIC_MODEL`/`NITRO_OPENAI_MODEL` are
+  available for pinned setups. External Claude/Codex tokens are used only
+  while unexpired; expired ones are reported as unavailable rather than
+  refreshed, so the owning CLI's login is never invalidated.
 
 ## 2026-11-16 — Smoke routing always cleans up after itself
 - Phase: prototype — tooling

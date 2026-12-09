@@ -26,8 +26,13 @@ pub const default_anthropic_max_tokens: u32 = 4096;
 
 /// Anthropic's dated API version header value.
 pub const anthropic_version = "2023-06-01";
-/// OpenAI Codex wire version used by the ChatGPT subscription backend.
-pub const codex_client_version = "0.153.0";
+/// Recent Claude Code client version used when the installed one cannot be
+/// probed. The OAuth backend refuses models newer than the claimed client.
+pub const claude_code_version = "2.1.337";
+/// OpenAI Codex wire version used by the ChatGPT subscription backend. The
+/// backend refuses models newer than the claimed client version, so callers
+/// pass the installed one when it is known.
+pub const codex_client_version = "0.174.0";
 
 pub fn defaultBaseUrl(provider: Provider) []const u8 {
     return switch (provider) {
@@ -81,8 +86,13 @@ pub const max_auth_bytes = 8192;
 pub const Headers = struct {
     auth_buf: [max_auth_bytes]u8 = undefined,
     routing_buf: [512]u8 = undefined,
+    ua_buf: [128]u8 = undefined,
     storage: [12]std.http.Header = undefined,
     len: usize = 0,
+    /// Set as `std.http.Request.Headers.user_agent` (an override), never as
+    /// an extra header: the HTTP client always emits its own default first,
+    /// and a second `user-agent` line leaves the server reading Zig's.
+    user_agent: ?[]const u8 = null,
 
     pub const BuildError = error{KeyTooLong};
 
@@ -93,18 +103,21 @@ pub const Headers = struct {
         oauth: bool,
         account_id: ?[]const u8,
         model: []const u8,
+        client_version: ?[]const u8,
     ) BuildError!void {
         self.len = 0;
+        self.user_agent = null;
         self.push(.{ .name = "content-type", .value = "application/json" });
         self.push(.{ .name = "accept", .value = if (provider == .anthropic and oauth) "application/json" else "text/event-stream" });
         switch (provider) {
             .anthropic => {
                 self.push(.{ .name = "anthropic-version", .value = anthropic_version });
                 if (oauth) {
+                    const version = client_version orelse claude_code_version;
                     self.push(.{ .name = "anthropic-beta", .value = "oauth-2025-04-20" });
                     self.push(.{ .name = "anthropic-dangerous-direct-browser-access", .value = "true" });
                     self.push(.{ .name = "x-app", .value = "cli" });
-                    self.push(.{ .name = "user-agent", .value = "claude-cli/2.1.257 (external, cli)" });
+                    self.user_agent = std.fmt.bufPrint(&self.ua_buf, "claude-cli/{s} (external, cli)", .{version}) catch return error.KeyTooLong;
                 }
                 if (credential) |token| {
                     if (oauth) {
@@ -118,15 +131,16 @@ pub const Headers = struct {
                 }
             },
             .chatgpt => {
+                const version = client_version orelse codex_client_version;
                 if (credential) |token| {
                     const value = std.fmt.bufPrint(&self.auth_buf, "Bearer {s}", .{token}) catch return error.KeyTooLong;
                     self.push(.{ .name = "authorization", .value = value });
                 }
                 if (account_id) |account| self.push(.{ .name = "chatgpt-account-id", .value = account });
                 self.push(.{ .name = "openai-beta", .value = "responses=experimental" });
-                self.push(.{ .name = "originator", .value = "omp" });
-                self.push(.{ .name = "version", .value = codex_client_version });
-                self.push(.{ .name = "user-agent", .value = "nitro/" ++ codex_client_version });
+                self.push(.{ .name = "originator", .value = "codex_cli_rs" });
+                self.push(.{ .name = "version", .value = version });
+                self.user_agent = std.fmt.bufPrint(&self.ua_buf, "nitro/{s}", .{version}) catch return error.KeyTooLong;
                 const route = std.fmt.bufPrint(&self.routing_buf, "model={s}", .{model}) catch return error.KeyTooLong;
                 self.push(.{ .name = "x-codex-routing-hint", .value = route });
             },
@@ -149,7 +163,9 @@ pub const Headers = struct {
     pub fn deinit(self: *Headers) void {
         @memset(&self.auth_buf, 0);
         @memset(&self.routing_buf, 0);
+        @memset(&self.ua_buf, 0);
         self.len = 0;
+        self.user_agent = null;
     }
 };
 
@@ -601,11 +617,11 @@ test "headers carry the credential in the provider's own scheme, nowhere else" {
     var headers: Headers = .{};
     defer headers.deinit();
 
-    try headers.build(.openai, "sk-abc", false, null, "gpt");
+    try headers.build(.openai, "sk-abc", false, null, "gpt", null);
     try testing.expectEqualStrings("authorization", headers.slice()[2].name);
     try testing.expectEqualStrings("Bearer sk-abc", headers.slice()[2].value);
 
-    try headers.build(.anthropic, "sk-ant", false, null, "claude");
+    try headers.build(.anthropic, "sk-ant", false, null, "claude", null);
     var saw_x_api_key = false;
     for (headers.slice()) |header| {
         if (std.mem.eql(u8, header.name, "x-api-key")) {
@@ -616,21 +632,38 @@ test "headers carry the credential in the provider's own scheme, nowhere else" {
     }
     try testing.expect(saw_x_api_key);
 
-    try headers.build(.anthropic, "sk-ant-oat-test", true, null, "claude");
+    try headers.build(.anthropic, "sk-ant-oat-test", true, null, "claude", "2.1.337");
     try testing.expect(std.mem.indexOf(u8, headers.slice()[headers.slice().len - 1].value, "sk-ant-oat-test") != null);
-    try headers.build(.chatgpt, "jwt", true, "acct", "gpt-5");
+    var saw_agent = false;
+    for (headers.slice()) |header| {
+        if (std.mem.eql(u8, header.name, "user-agent")) {
+            saw_agent = true;
+        }
+    }
+    // The user agent is a typed override, not an extra header: std.http
+    // always emits its own default first, so a second line would win for
+    // servers that read the first.
+    try testing.expect(!saw_agent);
+    try testing.expectEqualStrings("claude-cli/2.1.337 (external, cli)", headers.user_agent.?);
+    try headers.build(.chatgpt, "jwt", true, "acct", "gpt-5", "0.174.0");
     var saw_account = false;
+    var saw_version = false;
     for (headers.slice()) |header| {
         if (std.mem.eql(u8, header.name, "chatgpt-account-id")) saw_account = true;
+        if (std.mem.eql(u8, header.name, "version")) {
+            saw_version = true;
+            try testing.expectEqualStrings("0.174.0", header.value);
+        }
     }
     try testing.expect(saw_account);
+    try testing.expect(saw_version);
 
-    try headers.build(.llama_cpp, null, false, null, "local");
+    try headers.build(.llama_cpp, null, false, null, "local", null);
     for (headers.slice()) |header| {
         try testing.expect(!std.ascii.eqlIgnoreCase(header.name, "authorization"));
         try testing.expect(!std.ascii.eqlIgnoreCase(header.name, "x-api-key"));
     }
-    try testing.expectError(error.KeyTooLong, headers.build(.openai, &@as([9000]u8, @splat('x')), false, null, "gpt"));
+    try testing.expectError(error.KeyTooLong, headers.build(.openai, &@as([9000]u8, @splat('x')), false, null, "gpt", null));
 }
 
 fn expectBody(request: *const Generate, oauth: bool, want: []const u8) !void {
