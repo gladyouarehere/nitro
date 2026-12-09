@@ -533,7 +533,10 @@ Ctrl+S explicitly saves a file-backed session. Ctrl+E opens an inline AI edit bo
 the cursor's line: type what the line should become ("return early when the input is empty",
 "make it constexpr", …) and Enter streams the instruction into the same typewriter review;
 an empty box still means a plain rewrite, Backspace/arrow keys/Home/End edit the instruction,
-and Escape cancels without touching the document. Ctrl+K opens the same box. An interactive
+and Escape cancels without touching the document. A second row shows the model the edit will
+use — the sidecar announces the signed-in provider's selectable models (installed-CLI model
+first), Up/Down cycle them, and the choice applies to the rest of the session. Ctrl+K opens the
+same box. An interactive
 launch starts the AI sidecar and uses whichever
 provider is already signed in: Nitro's own browser login (`nitro login …`), the Codex CLI
 login in `~/.codex/auth.json`, or the Claude Code login in `~/.claude/.credentials.json`

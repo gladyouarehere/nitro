@@ -232,6 +232,48 @@ pub const Keys = struct {
         };
     }
 
+    /// Models offered in the editor's inline model row for `provider`, default
+    /// first and deduped. Borrowed from `self`; empty when the provider has no
+    /// known model (OpenRouter requires an explicit `--ai-model`).
+    pub const model_choices_capacity = 4;
+
+    pub fn modelChoices(self: *const Keys, provider: Provider, out: *[model_choices_capacity][]const u8) []const []const u8 {
+        var candidates: [model_choices_capacity][]const u8 = undefined;
+        var count: usize = 0;
+        switch (provider) {
+            .anthropic => {
+                if (self.anthropic_default_model) |model| {
+                    candidates[count] = model;
+                    count += 1;
+                }
+                for ([_][]const u8{ external.fallback_claude_model, external.claude_sonnet_model, external.claude_haiku_model }) |model| {
+                    candidates[count] = model;
+                    count += 1;
+                }
+            },
+            .chatgpt, .openai, .llama_cpp => if (self.defaultModel(provider)) |model| {
+                candidates[count] = model;
+                count += 1;
+            },
+            .openrouter => {},
+        }
+        var n: usize = 0;
+        for (candidates[0..count]) |candidate| {
+            var duplicate = false;
+            for (out[0..n]) |existing| {
+                if (std.mem.eql(u8, existing, candidate)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                out[n] = candidate;
+                n += 1;
+            }
+        }
+        return out[0..n];
+    }
+
     /// Version claimed in the provider's client headers.
     pub fn clientVersion(self: *const Keys, provider: Provider) ?[]const u8 {
         return switch (provider) {
@@ -430,6 +472,34 @@ test "installed Codex and Claude Code logins become credentials" {
 fn providerListed(list: []const Provider, wanted: Provider) bool {
     for (list) |provider| if (provider == wanted) return true;
     return false;
+}
+
+test "model choices announce defaults first and dedupe" {
+    var keys: Keys = .{ .gpa = testing.allocator };
+    defer keys.deinit();
+    var out: [Keys.model_choices_capacity][]const u8 = undefined;
+
+    // No known model for OpenRouter: the editor keeps the sidecar default.
+    try testing.expectEqual(@as(usize, 0), keys.modelChoices(.openrouter, &out).len);
+    try testing.expectEqualStrings("local-model", keys.modelChoices(.llama_cpp, &out)[0]);
+
+    // Anthropic offers its whole supported family, default first.
+    var choices = keys.modelChoices(.anthropic, &out);
+    try testing.expectEqualSlices([]const u8, &.{
+        external.fallback_claude_model,
+        external.claude_sonnet_model,
+        external.claude_haiku_model,
+    }, choices);
+    // A configured default that is already in the family moves to the front
+    // instead of appearing twice.
+    try keys.set(&keys.anthropic_default_model, external.claude_sonnet_model);
+    choices = keys.modelChoices(.anthropic, &out);
+    try testing.expectEqual(@as(usize, 3), choices.len);
+    try testing.expectEqualStrings(external.claude_sonnet_model, choices[0]);
+    try testing.expectEqualStrings(external.fallback_claude_model, choices[1]);
+
+    try keys.set(&keys.chatgpt_default_model, "gpt-configured");
+    try testing.expectEqualStrings("gpt-configured", keys.modelChoices(.chatgpt, &out)[0]);
 }
 
 test "redaction removes credentials from provider-supplied text" {

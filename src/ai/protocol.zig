@@ -132,16 +132,33 @@ pub const Capabilities = struct {
     authenticated: []const Provider = &.{},
 };
 
+/// One selectable model for a provider, announced in `ready`. Owns `model`.
+pub const ModelChoice = struct {
+    provider: Provider,
+    model: []u8,
+
+    pub fn deinit(self: *ModelChoice, gpa: Allocator) void {
+        gpa.free(self.model);
+        self.* = undefined;
+    }
+};
+
 /// sidecar→client handshake reply. Borrows its slices from the sidecar's
 /// long-lived state; `parseServerMessage` returns an owned copy instead.
 pub const Ready = struct {
     protocol_version: u32,
     providers: []const Provider,
     capabilities: Capabilities,
+    /// Models the provider can serve, provider default first. Only the
+    /// sidecar knows installed-CLI configuration, so names stay its; the
+    /// editor renders this list and sends the chosen name back verbatim.
+    models: []ModelChoice = &.{},
 
     pub fn deinit(self: *Ready, gpa: Allocator) void {
         gpa.free(self.providers);
         gpa.free(self.capabilities.authenticated);
+        for (self.models) |*choice| choice.deinit(gpa);
+        gpa.free(self.models);
         self.* = undefined;
     }
 };
@@ -271,6 +288,7 @@ pub fn writeServerMessage(w: *std.Io.Writer, msg: ServerMessage) std.Io.Writer.E
             .protocol_version = r.protocol_version,
             .providers = r.providers,
             .capabilities = r.capabilities,
+            .models = r.models,
         }, stringify_options, w),
         .chunk => |c| try std.json.Stringify.value(.{
             .v = schema_version,
@@ -492,6 +510,17 @@ fn parseReady(gpa: Allocator, obj: std.json.ObjectMap) DecodeError!Ready {
         try gpa.alloc(Provider, 0);
     errdefer gpa.free(authenticated);
 
+    // Absent on a peer that predates the inline model row: the editor then
+    // offers the sidecar's default alone.
+    const models = if (obj.get("models")) |value|
+        try parseModelChoices(gpa, value)
+    else
+        try gpa.alloc(ModelChoice, 0);
+    errdefer {
+        for (models) |*choice| choice.deinit(gpa);
+        gpa.free(models);
+    }
+
     return .{
         .protocol_version = @intCast(version),
         .providers = providers,
@@ -501,7 +530,27 @@ fn parseReady(gpa: Allocator, obj: std.json.ObjectMap) DecodeError!Ready {
             .max_concurrent_requests = @intCast(@min(max_concurrent, std.math.maxInt(u32))),
             .authenticated = authenticated,
         },
+        .models = models,
     };
+}
+
+fn parseModelChoices(gpa: Allocator, value: std.json.Value) DecodeError![]ModelChoice {
+    if (value != .array) return error.InvalidField;
+    const out = try gpa.alloc(ModelChoice, value.array.items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |*choice| choice.deinit(gpa);
+        gpa.free(out);
+    }
+    for (value.array.items, out) |entry, *slot| {
+        if (entry != .object) return error.InvalidField;
+        const provider_name = getString(entry.object.get("provider")) orelse return error.InvalidField;
+        const provider = Provider.fromWire(provider_name) orelse return error.InvalidField;
+        const model_name = getString(entry.object.get("model")) orelse return error.InvalidField;
+        slot.* = .{ .provider = provider, .model = try gpa.dupe(u8, model_name) };
+        filled += 1;
+    }
+    return out;
 }
 
 fn parseProviderList(gpa: Allocator, value: std.json.Value) DecodeError![]Provider {
@@ -662,10 +711,15 @@ test "server messages round trip and terminal kinds are marked" {
 test "ready round trip carries providers and capabilities, never a credential" {
     const providers = [_]Provider{ .openai, .anthropic, .openrouter, .llama_cpp };
     const authed = [_]Provider{.anthropic};
+    var models = [_]ModelChoice{
+        .{ .provider = .anthropic, .model = @constCast("claude-opus-5-5") },
+        .{ .provider = .anthropic, .model = @constCast("claude-sonnet-5-5") },
+    };
     const line = try encodeServerAlloc(.{ .ready = .{
         .protocol_version = schema_version,
         .providers = &providers,
         .capabilities = .{ .max_concurrent_requests = 8, .authenticated = &authed },
+        .models = &models,
     } });
     defer testing.allocator.free(line);
     var got = try parseServerMessage(testing.allocator, line);
@@ -673,6 +727,10 @@ test "ready round trip carries providers and capabilities, never a credential" {
     try testing.expectEqualSlices(Provider, &providers, got.ready.providers);
     try testing.expectEqualSlices(Provider, &authed, got.ready.capabilities.authenticated);
     try testing.expectEqual(@as(u32, 8), got.ready.capabilities.max_concurrent_requests);
+    try testing.expectEqual(@as(usize, 2), got.ready.models.len);
+    try testing.expectEqual(Provider.anthropic, got.ready.models[0].provider);
+    try testing.expectEqualStrings("claude-opus-5-5", got.ready.models[0].model);
+    try testing.expectEqualStrings("claude-sonnet-5-5", got.ready.models[1].model);
 }
 
 test "version mismatch is explicit, not a best-effort parse" {

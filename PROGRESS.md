@@ -3,13 +3,16 @@
 ## Current Status
 - **Live AI edits use the installed Codex / Claude Code logins (2026-12-09).**
   Ctrl+E opens an inline instruction box under the cursor's line (type the
-  change, Enter submits, Escape cancels; empty means a plain rewrite) and
-  Ctrl+Space works in an interactive launch with whichever provider
+  change, Enter submits, Escape cancels; empty means a plain rewrite). A model
+  row under the input lists the signed-in provider's selectable models with
+  Up/Down, and typing in the box redraws every keystroke (the idle gate now
+  fingerprints the prompt bytes/caret). Ctrl+Space works in an interactive
+  launch with whichever provider
   is already signed in (Nitro login, Codex CLI, or Claude Code); the sidecar
   resolves the default model from the tool's own configuration and claims the
   tool's installed client version, which both backends gate on. `--no-ai`
-  disables it; deterministic `--frames` runs stay explicit-only. 792/794 tests
-  pass (2 skips) — 750 editor, 42 sidecar.
+  disables it; deterministic `--frames` runs stay explicit-only. 793/795 tests
+  pass (2 skips) — 750 editor, 43 sidecar.
 - **Editor-only branch (2026-12-02).** This branch starts directly in the
   editor and does not include the separate reverse-engineering program,
   program switcher, or reverse build/test dependencies.
@@ -619,6 +622,48 @@
 - **Remaining roadmap items:** grid-fitting remains deliberately gated.
   Verification debt remains host/display dependent as listed below, including
   execution of the new ConPTY round-trip test on Windows.
+
+## 2026-12-09 — Ctrl+E box redraws per keystroke, padded, with a model row
+- Phase: 4 — Goal: Streaming AI edits (inline instruction prompt polish)
+- Did: fixed the felt input lag in Ctrl+E's instruction box. The pre-layout
+  idle gate skipped the whole build while typing because the prompt's bytes
+  and caret were absent from `FrameStateSummary`; each character therefore
+  appeared only when the caret blink flipped the fingerprint (~500ms). The
+  summary now hashes `edit_prompt_open/text/cursor` plus the visible model
+  row, and the chat prompt's open/text/cursor for the same reason. The same
+  draw-time focus predicate now includes `edit_prompt`, so the document caret
+  stays suppressed as the session log already claimed. The instruction text
+  starts after the measured "AI" label width plus a 12px gap instead of a
+  fixed 46px offset that closed up at larger font sizes; the box has a second
+  row showing the model. The sidecar announces selectable models in `ready`
+  (`models: [{provider, model}]`, sidecar default first, deduped: Claude's
+  configured default plus opus/sonnet/haiku, the configured ChatGPT/OpenAI
+  model, llama.cpp's local-model; OpenRouter has none), the editor copies
+  them out of the SPSC slot, draws the active name plus an `↑/↓` hint, and
+  cycles with Up/Down. The choice is the session model for later Ctrl+E,
+  Ctrl+K and ghost requests; an explicit `--ai-model` still wins.
+- Changed/deleted: src/ai/protocol.zig, src/ai/client.zig,
+  src/editor/run.zig, sidecar/src/keys.zig, sidecar/src/session.zig,
+  AGENTS.md, PROGRESS.md.
+- Verified: `zig build -Dsystem-install=false` succeeds;
+  `zig build test --summary all` passes 793/795 (2 environment skips) —
+  750/752 editor and 43/43 sidecar, including the new fingerprint variants,
+  ready model round-trip/worker-copy tests, and sidecar model-list test.
+  Native captures (`tools/visual/with-routing.sh`, 1280x800): `C-e|type:hello
+  worldffff` with `--ai-provider chatgpt` shows `AI hello worldffff` with a
+  real gap and `model gpt-6.2-sol`; with `--ai-provider anthropic`,
+  `C-e|type:make it constexpr|down|down` reports
+  `ai_model=claude-sonnet-5-5` (this host's Claude default is haiku, so the
+  announced order is haiku/opus/sonnet) and the capture shows the name plus
+  the `↑/↓` hint. A manual sidecar `hello` probe returns the same
+  provider/model list.
+- Notes/deviations: scripted `--frames` runs always draw, so the idle-skip
+  path cannot be captured; the lag fix is proven by the fingerprint unit
+  tests and the skip gate's documented contract, not by a live interactive
+  typing capture. Model names remain sidecar-owned; names the provider's API
+  might accept but Nitro cannot derive from installed configuration are not
+  invented. The model row is keyboard-only (the box already owns the
+  keyboard).
 
 ## 2026-12-09 — Ctrl+E opens an inline instruction box under the line
 - Phase: 4 — Goal: Streaming AI edits (inline instruction prompt)

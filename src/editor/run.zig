@@ -2763,6 +2763,17 @@ pub const FrameStateSummary = struct {
     language_prompt_open: bool = false,
     language_prompt_choice: LanguagePromptChoice = .yes,
     language_prompt_name: []const u8 = "",
+    // Inline keyboard owners (Ctrl+E instruction box, Ctrl+K/Ctrl+L prompt).
+    // Their bytes and caret are the ONLY visible change while typing, so the
+    // idle gate must observe them or the box freezes until the caret blinks.
+    edit_prompt_open: bool = false,
+    edit_prompt_text: []const u8 = "",
+    edit_prompt_cursor: usize = 0,
+    edit_model_name: []const u8 = "",
+    edit_model_choices: usize = 0,
+    agent_prompt_open: bool = false,
+    agent_prompt_text: []const u8 = "",
+    agent_prompt_cursor: usize = 0,
     language_install_active: bool = false,
     language_install_name: []const u8 = "",
     pane_count: usize = 1,
@@ -2980,6 +2991,14 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateField(&h, s.language_prompt_open);
     hashStateField(&h, @backingInt(s.language_prompt_choice));
     hashStateBytes(&h, s.language_prompt_name);
+    hashStateField(&h, s.edit_prompt_open);
+    hashStateBytes(&h, s.edit_prompt_text);
+    hashStateField(&h, s.edit_prompt_cursor);
+    hashStateBytes(&h, s.edit_model_name);
+    hashStateField(&h, s.edit_model_choices);
+    hashStateField(&h, s.agent_prompt_open);
+    hashStateBytes(&h, s.agent_prompt_text);
+    hashStateField(&h, s.agent_prompt_cursor);
     hashStateField(&h, s.language_install_active);
     hashStateBytes(&h, s.language_install_name);
     hashStateField(&h, s.pane_count);
@@ -6886,7 +6905,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         (options.max_frames == null or ai_forced != null or
             options.ai_model != null or options.ai_base_url != null);
     var ai_provider: ?ai_protocol.Provider = ai_forced;
-    const ai_model: []const u8 = options.ai_model orelse "";
+    // A model chosen in the inline row points into model_names below; the
+    // empty slice still means "let the sidecar pick this provider's default".
+    var ai_model: []const u8 = options.ai_model orelse "";
     if (ai_enabled) {
         const client = try allocator.create(ai_client_mod.Client);
         client.* = ai_client_mod.Client.init(allocator);
@@ -6973,6 +6994,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var edit_prompt: EditPrompt = .{};
     var edit_instruction: [edit_prompt_capacity]u8 = undefined;
     var edit_instruction_len: usize = 0;
+    // Model row under the instruction field. Names are copied out of the
+    // handshake event because the SPSC slot is reused after `.ready`.
+    var model_names: [ai_client_mod.max_model_choices][ai_client_mod.max_model_name]u8 = undefined;
+    var model_name_lens: [ai_client_mod.max_model_choices]u8 = undefined;
+    var model_count: usize = 0;
+    var model_selected: usize = 0;
     // Ctrl+E pressed before the sidecar finished its handshake: issue the
     // edit as soon as a provider is resolved instead of dropping the key.
     var edit_pending_ready = false;
@@ -8522,6 +8549,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .cursor_right => edit_prompt.right(),
                     .cursor_home => edit_prompt.home(),
                     .cursor_end => edit_prompt.end(),
+                    .cursor_up, .cursor_down => if (model_count > 0 and model_count > 1) {
+                        model_selected = if (event == .cursor_down)
+                            (model_selected + 1) % model_count
+                        else
+                            (model_selected + model_count - 1) % model_count;
+                        ai_model = model_names[model_selected][0..model_name_lens[model_selected]];
+                    },
                     .newline, .edit_request => submit_edit_prompt = true,
                     .completion_dismiss => {
                         edit_prompt_open = false;
@@ -10846,6 +10880,28 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         } else {
                             ai_provider = autoProvider(authenticated);
                         }
+                        // Inline model row: the sidecar announced the
+                        // provider's selectable models, default first. Copy
+                        // them out of the reused ring slot; keep an explicit
+                        // --ai-model visible even when it was not announced.
+                        model_count = 0;
+                        model_selected = 0;
+                        if (ai_provider) |provider| {
+                            for (ready.modelChoices()) |choice| {
+                                if (choice.provider != provider) continue;
+                                const name = choice.text();
+                                if (name.len == 0) continue;
+                                @memcpy(model_names[model_count][0..name.len], name);
+                                model_name_lens[model_count] = @intCast(name.len);
+                                if (std.mem.eql(u8, ai_model, name)) model_selected = model_count;
+                                model_count += 1;
+                            }
+                        }
+                        if (model_count == 0 and ai_model.len != 0 and ai_model.len <= ai_client_mod.max_model_name) {
+                            @memcpy(model_names[0][0..ai_model.len], ai_model);
+                            model_name_lens[0] = @intCast(ai_model.len);
+                            model_count = 1;
+                        }
                         if (edit_pending_ready) {
                             edit_pending_ready = false;
                             if (ai_provider != null) {
@@ -12218,6 +12274,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .remote_prompt = remote_connect_prompt.kind != null,
             .create_prompt = create_prompt.kind != null,
             .agent_prompt = agent_prompt_open,
+            .edit_prompt = edit_prompt_open,
             .close_prompt = close_prompt_open,
             .language_prompt = language_prompt_open,
         });
@@ -12330,6 +12387,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
         if (!treeShown(pane_tree, &file_tree) or picker.open or close_prompt_open or language_prompt_open or create_prompt.kind != null or remote_connect_prompt.kind != null) tree_context.close();
         const workspace_snapshot = agent_workspace.snapshot();
+        const edit_model_name: []const u8 = if (ai_model.len != 0)
+            ai_model
+        else if (model_count > 0)
+            model_names[model_selected][0..model_name_lens[model_selected]]
+        else
+            "default";
         const workspace_selected_sequence = if (workspace_snapshot.selected_entry) |entry| entry.sequence else 0;
         var state_scan_status_buf: [64]u8 = undefined;
         const hl_tokens_snapshot = highlight.tokens() orelse &.{};
@@ -12418,6 +12481,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .language_prompt_open = language_prompt_open,
             .language_prompt_choice = language_prompt_choice,
             .language_prompt_name = language_prompt_name_buf[0..language_prompt_name_len],
+            .edit_prompt_open = edit_prompt_open,
+            .edit_prompt_text = edit_prompt.text(),
+            .edit_prompt_cursor = edit_prompt.cursor,
+            .edit_model_name = edit_model_name,
+            .edit_model_choices = model_count,
+            .agent_prompt_open = agent_prompt_open,
+            .agent_prompt_text = if (agent_prompt_open) agent.prompt() else "",
+            .agent_prompt_cursor = if (agent_prompt_open) agent.promptCursor() else 0,
             .language_install_active = language_support.installing(),
             .language_install_name = language_support.activeLanguage() orelse "",
             .pane_count = pane_tree.paneCount(),
@@ -13131,7 +13202,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // drawn as document content (rounded panel + accent outline) rather
         // than a centered dialog: the user keeps seeing the line being edited.
         if (edit_prompt_open) {
-            const box_h = line_h_px + 10;
+            const row_h = line_h_px;
+            const box_h = row_h * 2 + 14;
             const caret_line_top = content_top_px + @as(f32, @floatFromInt(display.cursor_line)) * line_h_px - scroll_spring.value;
             var box_y = caret_line_top + line_h_px + 4;
             if (box_y + box_h > content_top_px + content_h_px) box_y = caret_line_top - box_h - 4;
@@ -13141,10 +13213,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const box = batcher_mod.Rect{ .x = box_x, .y = box_y, .w = box_w, .h = box_h };
             tree_style.rounded(&batcher, box, picker_panel_color);
             tree_style.outline(&batcher, box, 1, tree_style.accent);
-            const baseline = box.y + 5 + baselineOffset(layout_font_px);
-            _ = try drawText(arena, &batcher, &font, "AI", box.x + 12, baseline, tree_style.accent);
-            const text_x = box.x + 46;
-            const text_w = @max(40, box.x + box.w - text_x - 12);
+            const baseline = box.y + 7 + baselineOffset(layout_font_px);
+            const label_x = box.x + 14;
+            const label_w = try drawText(arena, &batcher, &font, "AI", label_x, baseline, tree_style.accent);
+            const text_x = label_x + label_w + 12;
+            const text_w = @max(40, box.x + box.w - text_x - 14);
             const prompt_text = edit_prompt.text();
             const prompt_cps = try shape.decode(arena, prompt_text);
             const cursor_cp = codepointIndexOf(prompt_text, edit_prompt.cursor);
@@ -13152,7 +13225,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // Scroll horizontally so the caret never leaves the box, exactly
             // like the picker's query field.
             const text_scroll = @max(0, cursor_w + 2 - text_w);
-            batcher.pushScissor(.{ .x = text_x, .y = box.y + 4, .w = text_w, .h = box.h - 8 });
+            batcher.pushScissor(.{ .x = text_x, .y = box.y + 5, .w = text_w, .h = row_h + 4 });
             if (prompt_text.len == 0) {
                 _ = try drawText(arena, &batcher, &font, "Describe the change — Enter to apply, Esc to cancel", text_x, baseline, picker_detail_color);
             } else {
@@ -13175,10 +13248,26 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             batcher.popScissor();
             if (blink_visible_now) {
                 batcher.quad(
-                    .{ .x = text_x + cursor_w - text_scroll, .y = box.y + 5, .w = 2, .h = box.h - 10 },
+                    .{ .x = text_x + cursor_w - text_scroll, .y = box.y + 7, .w = 2, .h = row_h },
                     caret_color,
                 );
             }
+            // Model row: the provider's selectable models, the active one
+            // highlighted; Up/Down cycles (the document's arrow keys are
+            // free here because the box owns the keyboard).
+            const model_baseline = baseline + row_h;
+            const model_label_w = try drawText(arena, &batcher, &font, "model", label_x, model_baseline, picker_detail_color);
+            const model_x = label_x + model_label_w + 14;
+            var model_right = box.x + box.w - 14;
+            if (model_count > 1) {
+                const hint = "↑/↓";
+                const hint_w = shape.runWidth(&font, try shape.decode(arena, hint), &.{}) catch 0;
+                model_right -= hint_w + 12;
+                _ = try drawText(arena, &batcher, &font, hint, box.x + box.w - 14 - hint_w, model_baseline, picker_detail_color);
+            }
+            batcher.pushScissor(.{ .x = model_x, .y = box.y + row_h + 5, .w = @max(20, model_right - model_x), .h = row_h + 4 });
+            _ = try drawText(arena, &batcher, &font, edit_model_name, model_x, model_baseline, tree_style.accent);
+            batcher.popScissor();
         }
 
         // -- 8. IME composition --------------------------------------------
@@ -15950,6 +16039,46 @@ test "state fingerprint is stable across identical summaries and field-sensitive
         blk: {
             var s = base;
             s.close_prompt_kind = .buffer_close; // the kill prompt's title differs
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.edit_prompt_open = true; // opening the inline AI box redraws
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.edit_prompt_text = "make it const"; // typing in the box redraws
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.edit_prompt_cursor = 1; // arrow keys move the box caret
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.edit_model_name = "claude-sonnet-5-5"; // model row changes
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.edit_model_choices = 2; // the Up/Down hint appears
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.agent_prompt_open = true; // chat prompt opening redraws
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.agent_prompt_text = "hi"; // chat prompt typing redraws
+            break :blk s;
+        },
+        blk: {
+            var s = base;
+            s.agent_prompt_cursor = 1; // chat prompt caret movement redraws
             break :blk s;
         },
         blk: {

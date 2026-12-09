@@ -42,15 +42,38 @@ pub const ChunkEvent = struct {
     }
 };
 
+/// Bounds for the handshake's model list; the sidecar announces at most four
+/// choices per provider.
+pub const max_model_choices = 24;
+pub const max_model_name = 64;
+
+pub const ModelChoiceEvent = struct {
+    provider: protocol.Provider,
+    len: u8,
+    bytes: [max_model_name]u8 = undefined,
+
+    pub fn text(self: *const ModelChoiceEvent) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 /// The handshake payload. The sidecar resolves credentials at startup, so
 /// only it can say which providers can actually serve; the editor chooses one
-/// by preference instead of guessing from the CLI flags.
+/// by preference instead of guessing from the CLI flags. Model names are
+/// copied here too, because the inline row renders them after the ring slot
+/// has been reused.
 pub const ReadyEvent = struct {
     authenticated: [5]protocol.Provider = undefined,
     len: u8 = 0,
+    models: [max_model_choices]ModelChoiceEvent = undefined,
+    models_len: u8 = 0,
 
     pub fn providers(self: *const ReadyEvent) []const protocol.Provider {
         return self.authenticated[0..self.len];
+    }
+
+    pub fn modelChoices(self: *const ReadyEvent) []const ModelChoiceEvent {
+        return self.models[0..self.models_len];
     }
 };
 
@@ -168,6 +191,17 @@ pub const Worker = struct {
                 const count = @min(authed.len, event.authenticated.len);
                 @memcpy(event.authenticated[0..count], authed[0..count]);
                 event.len = @intCast(count);
+                var models: usize = 0;
+                for (ready.models) |choice| {
+                    if (models == event.models.len) break;
+                    if (choice.model.len > max_model_name) continue;
+                    const slot = &event.models[models];
+                    slot.provider = choice.provider;
+                    slot.len = @intCast(choice.model.len);
+                    @memcpy(slot.bytes[0..choice.model.len], choice.model);
+                    models += 1;
+                }
+                event.models_len = @intCast(models);
                 self.push(.{ .ready = event });
             },
             .chunk => |chunk| {
@@ -554,7 +588,7 @@ test "worker parses hostile line boundaries into fixed allocation-free events" {
     };
 
     const wire =
-        "{\"v\":1,\"type\":\"ready\",\"protocol_version\":1,\"providers\":[\"llama_cpp\"],\"capabilities\":{\"streaming\":true,\"cancel\":true,\"max_concurrent_requests\":8,\"authenticated\":[\"chatgpt\",\"llama_cpp\"]}}\n" ++
+        "{\"v\":1,\"type\":\"ready\",\"protocol_version\":1,\"providers\":[\"llama_cpp\"],\"capabilities\":{\"streaming\":true,\"cancel\":true,\"max_concurrent_requests\":8,\"authenticated\":[\"chatgpt\",\"llama_cpp\"]},\"models\":[{\"provider\":\"chatgpt\",\"model\":\"gpt-x\"},{\"provider\":\"llama_cpp\",\"model\":\"local-model\"}]}\n" ++
         "{\"v\":1,\"type\":\"chunk\",\"id\":4,\"seq\":0,\"text\":\"a\\nb\"}\n" ++
         "{\"v\":1,\"type\":\"done\",\"id\":4,\"finish_reason\":\"stop\"}\n";
     var memory: Memory = .{ .allocator = testing.allocator, .input = wire };
@@ -572,6 +606,11 @@ test "worker parses hostile line boundaries into fixed allocation-free events" {
         &.{ .chatgpt, .llama_cpp },
         ready_event.ready.providers(),
     );
+    const models = ready_event.ready.modelChoices();
+    try testing.expectEqual(@as(usize, 2), models.len);
+    try testing.expectEqual(protocol.Provider.chatgpt, models[0].provider);
+    try testing.expectEqualStrings("gpt-x", models[0].text());
+    try testing.expectEqualStrings("local-model", models[1].text());
     const chunk = inbound.pop().?.chunk;
     try testing.expectEqualStrings("a\nb", chunk.text());
     try testing.expectEqual(protocol.FinishReason.stop, inbound.pop().?.done.finish_reason);

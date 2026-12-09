@@ -361,6 +361,17 @@ pub const Session = struct {
         var auth_buf: [5]protocol.Provider = undefined;
         const authed = self.keys.authenticated(&auth_buf);
         const all: []const protocol.Provider = &.{ .openai, .anthropic, .openrouter, .chatgpt, .llama_cpp };
+        // Model names stay sidecar-owned (installed CLI configuration decides
+        // them); the editor's inline row renders exactly this list.
+        var models_buf: [5 * keys_mod.Keys.model_choices_capacity]protocol.ModelChoice = undefined;
+        var models_len: usize = 0;
+        var choice_buf: [keys_mod.Keys.model_choices_capacity][]const u8 = undefined;
+        for (authed) |provider| {
+            for (self.keys.modelChoices(provider, &choice_buf)) |model| {
+                models_buf[models_len] = .{ .provider = provider, .model = @constCast(model) };
+                models_len += 1;
+            }
+        }
         self.out.send(.{ .ready = .{
             .protocol_version = protocol.schema_version,
             .providers = all,
@@ -368,6 +379,7 @@ pub const Session = struct {
                 .max_concurrent_requests = @intCast(max_concurrent_requests),
                 .authenticated = authed,
             },
+            .models = models_buf[0..models_len],
         } });
     }
 
@@ -1148,6 +1160,15 @@ test "handshake: generate before hello refused, ready announces capabilities, du
     try testing.expect(ready.capabilities.streaming and ready.capabilities.cancel);
     // Harness resolves a test Anthropic credential; llama_cpp needs none.
     try testing.expectEqualSlices(protocol.Provider, &.{ .anthropic, .llama_cpp }, ready.capabilities.authenticated);
+    // The inline model row renders exactly the authenticated providers'
+    // known models, provider default first.
+    const external = @import("external.zig");
+    try testing.expectEqual(@as(usize, 4), ready.models.len);
+    try testing.expectEqual(protocol.Provider.anthropic, ready.models[0].provider);
+    try testing.expectEqualStrings(external.fallback_claude_model, ready.models[0].model);
+    try testing.expectEqualStrings(external.claude_sonnet_model, ready.models[1].model);
+    try testing.expectEqualStrings(external.claude_haiku_model, ready.models[2].model);
+    try testing.expectEqual(protocol.Provider.llama_cpp, ready.models[3].provider);
 
     var msg2 = try protocol.parseServerMessage(testing.allocator, harness.capture.entries.items[2].line);
     defer msg2.deinit(testing.allocator);
