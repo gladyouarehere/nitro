@@ -1,6 +1,12 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Closing-delimiter indentation and inline review (2026-12-10).** A leading
+  `}` aligns to its matching opener in supported brace languages. Python uses
+  the same rule for multiline expression delimiters. Live edits follow the end
+  of the output, focus the refinement field when review is ready, and show
+  themed Tab and Esc keycaps beside the generated code. M-i discards C/C++
+  function-like macro proposals before review.
 - **Ctrl+E edits support inline refinement (2026-12-10).** Staged code
   has worker-built syntax colors and survives caret navigation. Tab accepts the
   remaining hunks and Escape discards the edit. The prompt stays below the
@@ -1785,6 +1791,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-12-10 — Closing delimiters and focused inline review
+- Phase: 6 / 4 — Goal: Consistent indentation and streaming AI edits
+- Did: align a typed leading closing delimiter to the matching opener in one undo transaction. Extend brace-aware Enter and Vim `o`/`O` across the shipped brace languages. Follow streamed output, reserve room below it, focus the refinement field once review is ready, and draw Tab and Esc keycaps beside the output. Instruct M-i to decline edits that need an existing signature change and discard function-like C/C++ macro proposals before review.
+- Changed/deleted: `AGENTS.md`, `PROGRESS.md`, `src/ai/client.zig`, `src/core/harness.zig`, `src/editor/run.zig`, `src/editor/streaming.zig`. Renamed `src/editor/c_indent.zig` to `src/editor/brace_indent.zig`.
+- Verified: `zig fmt --check src/editor/brace_indent.zig src/editor/run.zig src/editor/streaming.zig src/core/harness.zig src/ai/client.zig`, `git diff --check`, `zig build test --summary all` (758/760 editor tests, 2 skips, and 43 passing sidecar tests), and `zig build -Doptimize=fast -Dsystem-install=false --summary all` (22/22 steps). `/tmp/nitro-indent-smoke/smoke.py` confirmed the old C behavior and verified saved results across C/C++, Zig, Rust, Go, JavaScript/TypeScript, JSON, CSS, Lua, Clojure, Python scripts, and a native notebook cell. It followed a 16-line streamed insertion in a short offscreen Vulkan window, submitted a refinement without a click, accepted with Tab, discarded with Escape, and verified the macro response left the source byte-identical. Captures confirm the themed hint and focus at the end of the output.
+- Notes/deviations: a 70-block scripted C typing burst measured p99 frame time of 1.76 ms and p99 input-process-to-submit of 1.80 ms over 120 samples. The rendered long review reported p99 frame time of 1.74 ms and zero review arena growths. The 15-input refinement and explicit-save run reported 10.25 ms p99 input-process-to-submit. Measurements use offscreen Vulkan and do not measure display-side photon timing. Verified the AI flow against a local protocol fixture.
 
 ## 2026-12-10 — Inline refinements, missing-code insertion, and notebook shortcuts
 - Phase: 4 — Goal: Streaming AI edits

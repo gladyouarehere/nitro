@@ -49,13 +49,76 @@ pub const max_hunks: usize = 2048;
 const span_frequency_hz: f32 = 22.0;
 const Begun = struct { deletes: u64, inserts: u64 };
 
+fn definesFunctionMacro(text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const head = std.mem.trimStart(u8, line, " \t");
+        if (head.len == 0 or head[0] != '#') continue;
+        const directive = std.mem.trimStart(u8, head[1..], " \t");
+        const rest = std.mem.cutPrefix(u8, directive, "define") orelse continue;
+        if (rest.len == 0 or (rest[0] != ' ' and rest[0] != '\t')) continue;
+        const definition = std.mem.trimStart(u8, rest, " \t");
+        var name_end: usize = 0;
+        while (name_end < definition.len and (std.ascii.isAlphanumeric(definition[name_end]) or definition[name_end] == '_')) : (name_end += 1) {}
+        if (name_end != 0 and name_end < definition.len and definition[name_end] == '(') return true;
+    }
+    return false;
+}
+
+test "C missing-code insertion rejects a macro workaround before review" {
+    const allocator = std.testing.allocator;
+    var editor = state.EditorState.init(allocator);
+    defer editor.deinit();
+    try editor.insertText("if (read_entire_file(\"hello.c\", &data) < 1) {}\n");
+    var pool = staging.Staging.init(allocator, &editor);
+    defer pool.deinit();
+    var controller = Controller.init(allocator, &pool, 0);
+    defer controller.deinit();
+    try controller.beginInsertion(1, .{ .local = 0, .outer = 0, .file = 0 }, 0);
+    controller.reject_function_macros = true;
+    try std.testing.expect(try controller.append(1, "@local\n\tlong data;\n\t# define read_entire_file(path, out) (*(out) = (read_entire_file)(path))"));
+    try std.testing.expectError(error.FunctionMacroInsertion, controller.finish(1));
+    try std.testing.expect(!controller.reviewing());
+    try std.testing.expect(!definesFunctionMacro("#define LIMIT (42)\nstatic int f(void) { return LIMIT; }"));
+}
+
 pub const Preview = struct {
     bytes: []const u8,
     range: rope.Range,
     original_end: usize,
     deleted: []const rope.Range = &.{},
     revision: u64,
+
+    /// End of the last rendered proposal text, before trailing whitespace
+    /// and bytes that are visible only for the deletion animation.
+    pub fn outputEnd(self: Preview) usize {
+        var end = self.range.end;
+        var deleted = self.deleted.len;
+        while (end > self.range.start) {
+            if (deleted != 0 and end == self.deleted[deleted - 1].end) {
+                end = self.deleted[deleted - 1].start;
+                deleted -= 1;
+            } else if (std.ascii.isWhitespace(self.bytes[end - 1])) {
+                end -= 1;
+            } else break;
+        }
+        return end;
+    }
 };
+
+test "proposal end excludes trailing deleted text and blank lines" {
+    const before = "before\n";
+    const code = "replacement";
+    const tail = "\n\nremoved\n after";
+    const preview: Preview = .{
+        .bytes = before ++ code ++ tail,
+        .range = .{ .start = before.len, .end = before.len + code.len + "\n\nremoved".len },
+        .original_end = 0,
+        .deleted = &.{.{ .start = before.len + code.len + 2, .end = before.len + code.len + "\n\nremoved".len }},
+        .revision = 0,
+    };
+    try std.testing.expectEqual(before.len + code.len, preview.outputEnd());
+}
 
 pub const Decision = enum { unresolved, accepted, rejected };
 
@@ -139,6 +202,7 @@ pub const Controller = struct {
     id: ?staging.Id = null,
     request_id: i64 = 0,
     insertion: bool = false,
+    reject_function_macros: bool = false,
     placement: ?Placement = null,
     skip_output: bool = false,
     original: []u8 = &.{},
@@ -205,6 +269,7 @@ pub const Controller = struct {
         try self.mixed.ensureTotalCapacity(self.allocator, self.original.len + max_edit_bytes);
         try self.frozen_runs.ensureTotalCapacity(self.allocator, diff.max_runs);
         self.insertion = false;
+        self.reject_function_macros = false;
         self.resetRequest(id, request_id);
     }
 
@@ -362,10 +427,11 @@ pub const Controller = struct {
         const id = self.id.?;
         if (self.placement) |*placement| {
             const prefix = placement.prefix[0..placement.len];
-            if (!std.mem.eql(u8, prefix, "@none")) try self.pushText(id, prefix);
+            if (std.mem.eql(u8, prefix, "@none")) self.skip_output = true else try self.pushText(id, prefix);
             self.placement = null;
         }
         const text = self.pool.get(id).?.text.items;
+        if (self.reject_function_macros and definesFunctionMacro(text)) return error.FunctionMacroInsertion;
         if (self.insertion and text.len != 0) {
             if (!std.mem.endsWith(u8, text, "\n")) try self.pushText(id, "\n\n") else if (!std.mem.endsWith(u8, text, "\n\n")) try self.pushText(id, "\n");
         }

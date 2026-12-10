@@ -670,14 +670,19 @@ const EditPromptLayout = struct {
     panel: batcher_mod.Rect,
     model: batcher_mod.Rect,
     submit: batcher_mod.Rect,
+    hint: ?batcher_mod.Rect,
     row_h: f32,
     first: usize,
     rows: usize,
 
-    fn init(left: f32, right: f32, top: f32, height: f32, line_top: f32, line_h: f32, column_w: f32, choices: usize, selected: usize) ?EditPromptLayout {
+    fn baseHeight(line_h: f32, hint_inside: bool) f32 {
+        return (line_h + 4) * (if (hint_inside) @as(f32, 3) else 2) + 16;
+    }
+
+    fn init(left: f32, right: f32, top: f32, height: f32, line_top: f32, line_h: f32, column_w: f32, choices: usize, selected: usize, hint_inside: bool) ?EditPromptLayout {
         const pad = 8;
         const row_h = line_h + 4;
-        const base_h = row_h * 2 + pad * 2;
+        const base_h = baseHeight(line_h, hint_inside);
         const w = @min(520, right - left - 12);
         const submit_w = column_w * 3 + pad * 2;
         if (height < base_h or w < submit_w + column_w * 5 + pad * 4) return null;
@@ -691,6 +696,7 @@ const EditPromptLayout = struct {
             .panel = .{ .x = left, .y = y, .w = w, .h = h },
             .model = .{ .x = left + pad, .y = footer_y, .w = @min(submit_x - left - pad * 2, column_w * 30 + pad * 2), .h = row_h },
             .submit = .{ .x = submit_x, .y = footer_y, .w = submit_w, .h = row_h },
+            .hint = if (hint_inside) .{ .x = left + pad, .y = y + h - row_h - pad, .w = w - pad * 2, .h = row_h } else null,
             .row_h = row_h,
             .first = @min(selected -| (rows / 2), choices - rows),
             .rows = rows,
@@ -710,6 +716,20 @@ const EditPromptLayout = struct {
         return null;
     }
 };
+
+fn drawEditReviewHint(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: *outline_mod.Font, rect: batcher_mod.Rect, font_px: u32) !void {
+    var x = rect.x;
+    const baseline = rect.y + baselineOffset(font_px);
+    for ([_][2][]const u8{ .{ "Tab", "accept" }, .{ "Esc", "discard" } }) |shortcut| {
+        const key = try shape.decode(arena, shortcut[0]);
+        const width = try shape.runWidth(font, key, &.{});
+        tree_style.rounded(batcher, .{ .x = x, .y = rect.y + 3, .w = width + 10, .h = rect.h - 6 }, tree_style.surface);
+        _ = try drawText(arena, batcher, font, shortcut[0], x + 5, baseline, status_text_color);
+        x += width + 16;
+        x += try drawText(arena, batcher, font, shortcut[1], x, baseline, tree_style.muted);
+        x += 14;
+    }
+}
 
 fn drawEditPrompt(
     arena: std.mem.Allocator,
@@ -1611,7 +1631,7 @@ const top_tab_text_inset_px: f32 = 10;
 /// Clicks this far below the tab row still select a tab.
 const top_tab_hit_slop_px: f32 = 6;
 const python_indent = @import("python_indent.zig");
-const c_indent = @import("c_indent.zig");
+const brace_indent = @import("brace_indent.zig");
 
 fn topTabCellPx(font_px: u32) f32 {
     return @as(f32, @floatFromInt(font_px)) * 0.62;
@@ -1680,9 +1700,9 @@ fn modalOpenText(text: []const u8, cursor: usize, above: bool, language: ?[]cons
     if (!above and language != null and std.mem.eql(u8, language.?, "python")) {
         return pythonStructuredNewline(text, modal_mod.lineEnd(text, cursor), out, syntax);
     }
-    if (language != null and (std.mem.eql(u8, language.?, "c") or std.mem.eql(u8, language.?, "cpp"))) {
-        return c_indent.openText(text, modal_mod.lineEnd(text, cursor), above, out);
-    }
+    if (language) |name| if (brace_indent.Dialect.fromLanguage(name)) |dialect| {
+        if (dialect != .python) return brace_indent.openText(dialect, text, modal_mod.lineEnd(text, cursor), above, out);
+    };
     const p = python_indent.prefix(text, cursor);
     // A blank line has no indentation of its own: continue the previous
     // statement's level instead of the outer column it happens to carry.
@@ -1696,6 +1716,50 @@ fn modalOpenText(text: []const u8, cursor: usize, above: bool, language: ?[]cons
         @memset(out[1..][0..count], '\t');
     }
     return out[0 .. count + 1];
+}
+
+fn indentTypedCloser(editor: *state_mod.EditorState, text: []const u8, source_start: usize, dialect: brace_indent.Dialect, typed: []const u8) !bool {
+    if (editor.cursorCount() != 1 or editor.selectionRange() != null or editor.cursor < source_start) return false;
+    const cursor = editor.cursor - source_start;
+    const source = text[source_start..];
+    const indent = brace_indent.closingPrefix(dialect, source, cursor, typed[0]) orelse return false;
+    const start = source_start + brace_indent.prefix(source, cursor).start;
+    if (std.mem.eql(u8, text[start..editor.cursor], indent)) {
+        try editor.insertText(typed);
+        return true;
+    }
+    var op_buffer: [3]commands_mod.EditOp = undefined;
+    var ops: std.ArrayList(commands_mod.EditOp) = .initBuffer(&op_buffer);
+    if (start != editor.cursor) ops.appendAssumeCapacity(.{ .delete = .{ .start = start, .end = editor.cursor } });
+    if (indent.len != 0) ops.appendAssumeCapacity(.{ .insert = .{ .at = start, .text = indent } });
+    const at = start + indent.len;
+    ops.appendAssumeCapacity(.{ .insert = .{ .at = at, .text = typed } });
+    try editor.applyTransaction(.{ .ops = ops.items, .label = "align closing delimiter" }, .{
+        .undo_cursor = editor.cursor,
+        .redo_cursor = at + typed.len,
+    });
+    return true;
+}
+
+test "typed closer and alignment undo and redo together" {
+    const source = "if (ready) {\n  if (nested) {\n\t\t   // note\n";
+    const cursor = std.mem.indexOf(u8, source, "   // note").?;
+    var editor = state_mod.EditorState.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insertText(source);
+    try editor.cursorTo(cursor);
+    try testing.expect(try indentTypedCloser(&editor, source, 0, .cpp, "}"));
+    const expected = "if (ready) {\n  if (nested) {\n  }   // note\n";
+    try testing.expectEqual(std.mem.indexOfScalar(u8, expected, '}').? + 1, editor.cursor);
+    try testing.expect(try editor.undo());
+    try testing.expectEqual(cursor, editor.cursor);
+    const undone = try editor.buffer.bytes(testing.allocator);
+    defer testing.allocator.free(undone);
+    try testing.expectEqualStrings(source, undone);
+    try testing.expect(try editor.redo());
+    const redone = try editor.buffer.bytes(testing.allocator);
+    defer testing.allocator.free(redone);
+    try testing.expectEqualStrings(expected, redone);
 }
 
 fn normalizePythonIndentation(editor: *state_mod.EditorState, start: usize, end: usize) !void {
@@ -3245,6 +3309,14 @@ pub fn nextBlinkToggleNs(since_input_ns: u64, enabled: bool) ?u64 {
 pub const Document = struct {
     lines: []const []const u8,
     starts: []const usize,
+
+    fn lineAt(self: Document, offset: usize) usize {
+        return std.sort.upperBound(usize, self.starts, offset, struct {
+            fn compare(at: usize, start: usize) std.math.Order {
+                return std.math.order(at, start);
+            }
+        }.compare) - 1;
+    }
 };
 
 /// Split `bytes` on '\n' exactly the way the harness builds its display list:
@@ -5168,6 +5240,7 @@ fn issueEdit(
     instruction: []const u8,
     syntax: []const highlight_mod.SyntaxSpan,
     python: bool,
+    c_family: bool,
     implement_missing: bool,
 ) !void {
     const document = try editor.buffer.bytes(allocator);
@@ -5181,6 +5254,7 @@ fn issueEdit(
         const id = try client.requestMissingCode(provider, model, base_url, document, .{ .start = range.start, .end = range.end }, instruction, .{ .local = sites.local, .outer = sites.outer, .file = sites.file });
         errdefer client.cancel(id);
         try controller.beginInsertion(id, sites, if (definition and !python) sites.outer else sites.local);
+        controller.reject_function_macros = c_family;
         if (ghost.cancel()) |ghost_id| client.cancel(ghost_id);
         return;
     }
@@ -7177,6 +7251,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         range: rope_mod.Range,
         original_end: usize,
         document: Document,
+        output_line: usize,
     } = null;
     // Source generation protects active proposals. Cursor position also
     // protects an initial request queued before the sidecar handshake.
@@ -7479,7 +7554,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
             }
             // The inline prompt owns input before the pane dividers and document.
-            if (edit_prompt_open) {
+            if (edit_prompt_open and !(edit_controller.active() and event == .mouse_wheel)) {
                 var submit_edit_prompt = false;
                 const field = if (edit_model_custom) &model_prompt else &edit_prompt;
                 switch (event) {
@@ -7518,7 +7593,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     },
                     .completion_accept => if (edit_controller.reviewing() and !edit_model_menu and !edit_model_custom) {
                         edit_prompt_open = false;
+                        edit_prompt.close();
                         try events.insert(allocator, event_index + 1, .completion_accept);
+                    },
+                    .hunk_previous, .hunk_next, .hunk_accept, .hunk_reject => {
+                        edit_prompt_open = false;
+                        try events.insert(allocator, event_index + 1, event);
                     },
                     .completion_dismiss => {
                         if (edit_model_menu) {
@@ -7838,7 +7918,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             scroll_target_px = if (notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path))
                                 std.math.clamp(scroll_target_px - wheel.y * lineHeight(layout_font_px) * 3, 0, @max(0, notebook_canvas.height - notebook_canvas.bodyRect().h))
                             else
-                                wheelScrollTarget(scroll_target_px, wheel.y, lineHeight(layout_font_px), viewports.document.h, h.display().lines.len);
+                                wheelScrollTarget(scroll_target_px, wheel.y, lineHeight(layout_font_px), viewports.document.h, if (edit_controller.active() and edit_input_preview != null) edit_input_preview.?.document.lines.len else h.display().lines.len);
                             scroll_top = @intFromFloat(@floor(scroll_target_px / lineHeight(layout_font_px)));
                             follow_cursor = false;
                         }
@@ -9196,6 +9276,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
             }
             h.editor().tabs_for_indent = !clipboard_paste;
+            if (!clipboard_paste and (!modal.enabled or modal.mode == .insert) and event == .insert_text and
+                event.insert_text.len == 1 and std.mem.indexOfScalar(u8, "})]", event.insert_text[0]) != null)
+            closer: {
+                const path = open_path orelse break :closer;
+                const language = extensions.language(path) orelse break :closer;
+                const dialect = brace_indent.Dialect.fromLanguage(language.name) orelse break :closer;
+                _ = try refreshDisplayIfStale(&h);
+                const current = h.display();
+                const source_start = if (notebook_mod.isNotebook(path)) start: {
+                    if (!notebook_canvas.enabled) break :closer;
+                    const index = notebook_canvas.cellAtLine(current.cursor_line) orelse break :closer;
+                    if (notebook_canvas.cells[index].kind != .code) break :closer;
+                    const bounds = notebook_canvas.editBounds(current.lines, current.line_offsets, current.cursor_line) orelse break :closer;
+                    break :start bounds.start;
+                } else 0;
+                if (try indentTypedCloser(h.editor(), current.text, source_start, dialect, event.insert_text)) {
+                    if (ghost.cancel()) |id| if (ai_client) |client| client.cancel(id);
+                    try h.refreshDisplay();
+                    continue;
+                }
+            }
             if (open_path != null and isPythonPath(open_path.?)) {
                 const edits_indent = switch (event) {
                     .newline, .completion_accept, .backspace, .delete_forward => true,
@@ -10673,18 +10774,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             }
                         }
                     }
-                    if (active_language != null and
-                        (std.mem.eql(u8, active_language.?.name, "c") or std.mem.eql(u8, active_language.?.name, "cpp")) and
+                    const dialect = if (open_path) |path| if (extensions.language(path)) |language|
+                        brace_indent.Dialect.fromLanguage(language.name)
+                    else
+                        null else null;
+                    if (dialect != null and dialect.? != .python and
                         h.editor().cursors.items.len == 1 and h.editor().selectionRange() == null)
                     {
-                        const leading = c_indent.prefix(text, h.editor().cursor);
+                        const leading = brace_indent.prefix(text, h.editor().cursor);
                         if (h.editor().cursor < leading.end) {
                             const ops = [_]commands_mod.EditOp{.{ .insert = .{ .at = leading.start, .text = "\n" } }};
                             try h.editor().applyTransaction(.{ .ops = &ops, .label = "newline" }, .{ .undo_cursor = h.editor().cursor, .redo_cursor = leading.end + 1 });
                             try h.editor().cursorTo(leading.end + 1);
                         } else {
                             var newline_buf: [257]u8 = undefined;
-                            try h.editor().insertText(c_indent.openText(text, h.editor().cursor, false, &newline_buf));
+                            try h.editor().insertText(brace_indent.openText(dialect.?, text, h.editor().cursor, false, &newline_buf));
                         }
                         continue;
                     }
@@ -11209,6 +11313,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 instruction,
                 highlight.syntax(h.editor().history.generation()),
                 open_path != null and isPythonPath(open_path.?),
+                if (open_path) |path| if (extensions.language(path)) |language|
+                    brace_indent.Dialect.fromLanguage(language.name) == .cpp
+                else
+                    false else false,
                 edit_implement_missing,
             )) |_| {
                 @memcpy(edit_previous_instruction[0..instruction.len], instruction);
@@ -11363,9 +11471,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             if (done.finish_reason == .cancelled) {
                                 edit_controller.cancel();
                             } else {
-                                _ = edit_controller.finish(done.id) catch {
+                                _ = edit_controller.finish(done.id) catch |err| {
                                     edit_controller.cancel();
+                                    if (err == error.FunctionMacroInsertion) {
+                                        status_message = "Macro discarded. Update the existing function with Ctrl+E.";
+                                    }
+                                    continue;
                                 };
+                                if (edit_controller.skip_output) {
+                                    status_message = "No insertion proposed. Use Ctrl+E to edit existing code.";
+                                    edit_controller.cancel();
+                                }
                             }
                         } else if (done.finish_reason == .cancelled) {
                             _ = ghost.cancel();
@@ -11956,7 +12072,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else document_left + line_gutter_px;
         const content_h_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().h else document_h;
         const visible_rows: usize = @max(1, @as(usize, @intFromFloat(@floor(content_h_px / line_h_px))));
-        const max_scroll_px = @max(0, (if (notebook_canvas.enabled) notebook_canvas.height else @as(f32, @floatFromInt(visible_source_lines)) * line_h_px) - content_h_px);
+        const scroll_source_lines = if (edit_controller.active() and edit_input_preview != null) edit_input_preview.?.document.lines.len else visible_source_lines;
+        const prompt_room = @min(content_h_px, line_h_px + 4 + EditPromptLayout.baseHeight(line_h_px, true));
+        const edit_scroll_end = if (options.edit_demo == null and edit_controller.active() and edit_input_preview != null)
+            @as(f32, @floatFromInt(edit_input_preview.?.output_line)) * line_h_px + prompt_room
+        else
+            0;
+        const source_height = if (notebook_canvas.enabled) notebook_canvas.height else @as(f32, @floatFromInt(scroll_source_lines)) * line_h_px;
+        const max_scroll_px = @max(0, @max(source_height, edit_scroll_end) - content_h_px);
+        const follow_edit_end = options.edit_demo == null and edit_controller.active() and
+            (edit_prompt_open or (!edit_controller.reviewing() and h.editor().cursor == edit_target_cursor));
         half_page_rows = visible_rows;
         half_page_line_h_px = line_h_px;
         if (notebook_canvas.enabled or document_visual or mouse_drag_active or picker.open) {
@@ -12005,7 +12130,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const margin = @min(line_h_px * 2, content_h_px * 0.2);
             if (caret_y < scroll_target_px + margin) scroll_target_px = @max(0, caret_y - margin) else if (caret_y + line_h_px > scroll_target_px + content_h_px - margin) scroll_target_px = @min(max_scroll_px, caret_y + line_h_px - content_h_px + margin);
             scroll_top = @intFromFloat(@floor(scroll_target_px / line_h_px));
-        } else if (follow_cursor) {
+        } else if (follow_cursor and !follow_edit_end) {
             const followed_top = clampScroll(target_top, display.cursor_line, visible_rows, @max(1, visible_source_lines), scroll_margin_lines);
             scroll_top = followed_top;
             if (followed_top != target_top) {
@@ -12097,6 +12222,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         var doc_starts: []const usize = &.{};
         var staged_window: ?rope_mod.Range = null;
         var edit_tokens: []const highlight_mod.TokenSpan = &.{};
+        var edit_output_line: ?usize = null;
         var ghost_window: ?rope_mod.Range = null;
         if (edit_controller.active()) edit: {
             if (options.edit_demo == null and !edit_controller.hasPreview()) break :edit;
@@ -12105,6 +12231,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             // commit, arriving bytes expand beside them. Any frame-path
             // failure degrades to the plain display list — one stderr line
             // per session — never killing the editor (ghost warning pattern).
+            const was_reviewing = edit_controller.reviewing();
             const preview = edit_controller.preview(arena) catch |err| {
                 if (ai_client) |client| client.cancel(edit_controller.request_id);
                 edit_controller.cancel();
@@ -12112,10 +12239,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 break :edit;
             };
             const doc = try splitDocument(arena, preview.bytes);
+            const output_line = doc.lineAt(preview.outputEnd());
+            edit_output_line = output_line;
+            const entered_review = !was_reviewing and edit_controller.reviewing() and options.edit_demo == null;
+            if (entered_review) {
+                edit_prompt_open = true;
+                follow_cursor = true;
+                blink_reset_ns = frame_start;
+            }
             doc_lines = doc.lines;
             doc_starts = doc.starts;
             staged_window = preview.range;
-            edit_input_preview = .{ .range = preview.range, .original_end = preview.original_end, .document = doc };
+            edit_input_preview = .{ .range = preview.range, .original_end = preview.original_end, .document = doc, .output_line = output_line };
             // On large documents, parse the edit and its neighboring lines
             // instead of copying the whole file to the preview worker.
             const context_bytes = 128 * 1024;
@@ -12136,18 +12271,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 else
                     @min(h.editor().cursor, preview.range.end);
                 while (at < preview.bytes.len and (preview.bytes[at] & 0xC0) == 0x80) at -= 1;
-                const line = std.sort.upperBound(usize, doc.starts, at, struct {
-                    fn compare(offset: usize, start: usize) std.math.Order {
-                        return std.math.order(offset, start);
-                    }
-                }.compare) - 1;
+                const line = doc.lineAt(at);
                 cursor_y_target = @as(f32, @floatFromInt(line)) * line_h_px;
                 const glyphs = try shape.decode(arena, preview.bytes[doc.starts[line]..at]);
                 cursor_x_target = try shape.runWidth(&font, glyphs, &.{});
-                if (follow_cursor and h.editor().cursor != edit_target_cursor) {
+                if (follow_cursor and !follow_edit_end and h.editor().cursor != edit_target_cursor) {
                     scroll_top = clampScroll(scroll_top, line, visible_rows, doc.lines.len, scroll_margin_lines);
                     scroll_target_px = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
                 }
+            }
+            if (entered_review or (follow_cursor and follow_edit_end)) {
+                const output_top = @as(f32, @floatFromInt(output_line)) * line_h_px;
+                scroll_target_px = std.math.clamp(scroll_target_px, @max(0, output_top + prompt_room - content_h_px), output_top);
             }
             edit_visible_frames += 1;
         } else if (staging.live().len > 0) {
@@ -12203,7 +12338,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // the cursor, editor history, display list and replay hashes stay
         // untouched; non-review frames keep the exact cursor-follow target
         // from step 4.
-        if (edit_controller.reviewing() and h.editor().cursor == edit_target_cursor) {
+        if (edit_controller.reviewing() and !edit_prompt_open and follow_cursor and h.editor().cursor == edit_target_cursor) {
             if (edit_controller.hunkAt(edit_controller.selected_hunk)) |hunk| {
                 scroll_top = clampScroll(
                     scroll_top,
@@ -13217,6 +13352,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         var doc_line_start: usize = 0;
         for (doc_lines[0..visible.first]) |l| doc_line_start += l.len + 1;
         var drew_diag = false;
+        var edit_output_right: ?f32 = null;
         var line_spans: [anim_mod.max_spans]anim_mod.Span = undefined;
         var shaped_spans: [anim_mod.max_spans]shape.Span = undefined;
         var visual_block_index: usize = 0;
@@ -13270,6 +13406,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     text_left,
                     baseline,
                 );
+                if (edit_controller.reviewing() and edit_output_line == line_index and options.edit_demo == null) {
+                    edit_output_right = text_left + try shape.runWidth(&font, cps, shaped_spans[0..span_count]);
+                }
                 // A jump's landing line, briefly lit behind its text.
                 if (jump_flash_ns != 0 and line_index == jump_flash_line) {
                     const alpha = jumpFlashAlpha(frame_start -| jump_flash_ns);
@@ -13554,7 +13693,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // to each hunk's first composite line. No widget tree or long-lived
         // frame state: labels/layout live in the retained frame arena.
         var drew_hunk_control = false;
-        if (edit_controller.reviewing()) {
+        if (edit_controller.reviewing() and (options.edit_demo != null or edit_controller.hunkCount() > 1)) {
             var control_line: ?usize = null;
             var control_right = @as(f32, @floatFromInt(px_size[0])) - 8;
             var hunk_index: usize = 0;
@@ -13714,17 +13853,30 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const refining = edit_controller.active() and options.edit_demo == null;
         if (edit_prompt_open or refining) {
             const pane_right = @as(f32, @floatFromInt(px_size[0])) - if (notebook_chat_shown) chat_width_px else @as(f32, 0);
-            const anchor_y = if (refining) blk: {
-                const line = if (edit_input_preview) |preview| std.sort.upperBound(usize, preview.document.starts, preview.range.end, struct {
-                    fn compare(offset: usize, start: usize) std.math.Order {
-                        return std.math.order(offset, start);
-                    }
-                }.compare) - 1 else edit_target_line;
-                break :blk @as(f32, @floatFromInt(line)) * line_h_px;
-            } else cursor_y_target;
+            const anchor_y = if (refining) @as(f32, @floatFromInt(edit_output_line orelse edit_target_line)) * line_h_px else cursor_y_target;
             const caret_line_top = content_top_px + anchor_y - scroll_spring.value;
-            edit_prompt_layout = EditPromptLayout.init(content_left, pane_right, content_top_px, content_h_px, caret_line_top, line_h_px, (try font.glyph('0')).advance, if (edit_model_menu) model_count + 1 else 0, model_selected);
-            if (edit_prompt_layout) |layout| try drawEditPrompt(arena, &batcher, &font, layout, if (edit_model_custom) &model_prompt else &edit_prompt, edit_model_name, model_names[0..model_count], model_name_lens[0..model_count], model_selected, layout_font_px, blink_visible_now and edit_prompt_open, edit_model_custom, refining);
+            const column_w = (try font.glyph('0')).advance;
+            const hint_x = @max(content_left, (edit_output_right orelse pane_right) + 16);
+            const hint_inline = edit_output_right != null and edit_controller.hunkCount() == 1 and
+                caret_line_top >= content_top_px and caret_line_top + line_h_px <= content_top_px + content_h_px and
+                hint_x + 19 * column_w + 54 <= pane_right - 8;
+            const hint_inside = refining and edit_controller.reviewing() and !hint_inline;
+            const choices = if (edit_model_menu) model_count + 1 else 0;
+            edit_prompt_layout = EditPromptLayout.init(content_left, pane_right, content_top_px, content_h_px, caret_line_top, line_h_px, column_w, choices, model_selected, hint_inside) orelse
+                EditPromptLayout.init(content_left, pane_right, content_top_px, content_h_px, caret_line_top, line_h_px, column_w, choices, model_selected, false);
+            if (edit_prompt_layout) |layout| {
+                try drawEditPrompt(arena, &batcher, &font, layout, if (edit_model_custom) &model_prompt else &edit_prompt, edit_model_name, model_names[0..model_count], model_name_lens[0..model_count], model_selected, layout_font_px, blink_visible_now and edit_prompt_open, edit_model_custom, refining);
+                if (layout.hint) |hint| {
+                    batcher.pushScissor(hint);
+                    try drawEditReviewHint(arena, &batcher, &font, hint, layout_font_px);
+                    batcher.popScissor();
+                    drew_hunk_control = true;
+                }
+            }
+            if (hint_inline) {
+                try drawEditReviewHint(arena, &batcher, &font, .{ .x = hint_x, .y = caret_line_top, .w = pane_right - hint_x, .h = line_h_px }, layout_font_px);
+                drew_hunk_control = true;
+            }
         } else {
             edit_prompt_layout = null;
         }

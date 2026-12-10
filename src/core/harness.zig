@@ -196,6 +196,7 @@ pub const DisplayCursor = struct {
 /// `cursor_col` counts BYTES from the line start. All `lines` slices are
 /// arena-owned copies valid until the next display rebuild.
 pub const DisplayList = struct {
+    text: []const u8,
     lines: []const []const u8,
     line_offsets: []const usize,
     cursor_line: usize,
@@ -229,6 +230,7 @@ pub const Harness = struct {
             .queue_head = 0,
             // An empty document renders as exactly one empty line.
             .display_list = .{
+                .text = "",
                 .lines = &.{""},
                 .line_offsets = &.{0},
                 .cursor_line = 0,
@@ -483,6 +485,7 @@ pub const Harness = struct {
             };
         }
         self.display_list = .{
+            .text = content,
             .lines = lines,
             .line_offsets = offsets,
             .cursor_line = std.mem.countScalar(u8, content[0..cur], '\n'),

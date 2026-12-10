@@ -373,11 +373,13 @@ the previous non-blank statement instead of its own column. Escape dismisses;
 Ctrl+F opens the non-modal find bar; typing highlights literal matches and
 shows the current/total count, Enter advances with wraparound, Up moves to the
 previous match, and Escape or Ctrl+F closes it while keeping the current match selected.
-C/C++ normal-mode `o` adds one tab after an unmatched opening brace, ignoring
-braces in comments and literals; an empty line continues its enclosing block's
-first code line instead of the outer column the line happens to carry. Other
-languages' `o` on an empty line continues the previous statement's indentation.
-Opening the line and its indent is one undo step.
+C/C++, Zig, Rust, Go, JavaScript/TypeScript, JSON, CSS, SCSS, Less, Lua, and
+Clojure add one tab after an unmatched opening brace on Enter or Vim `o`.
+A blank line continues the enclosing block's indentation. Typing a leading `}`
+aligns it with the matching opener's whitespace prefix. Python applies the
+same alignment to leading `)`, `]`, and `}` in expressions. Indentation and
+typing the delimiter undo together. Other languages continue the previous
+statement's indentation when opening a blank line.
 Line numbers default to on. M-x `toggle line numbers` changes the document gutter
 (remembered in `ui.json`; `editor.settings.line_numbers` sets the default).
 Buffer tabs accept clicks in the gaps between them, the top padding, and 6px
@@ -535,13 +537,16 @@ prompt by the cursor's line. Type an instruction and press Enter or click Run.
 An empty instruction requests a plain rewrite. Click the model name for the
 available choices or select Enter model ID to set one directly. The sidecar reads
 the installed Codex model catalog when available. Model selection applies to the
-rest of the session. The replacement streams with syntax highlighting and stays
-staged while you move the cursor. The prompt stays under the proposal. Click it
-or press Ctrl+E to enter a correction that uses the current proposal as context.
+rest of the session. The replacement streams with syntax highlighting and the
+view follows the end of the output. When review is ready, the refinement field
+below the generated code takes keyboard focus. Type a correction and press
+Enter to revise the current proposal. The shortcuts beside the output show that
 Tab accepts the remaining hunks and Escape discards the proposal. M-i asks for
 missing code needed by the current statement. It can add a declaration,
 initialization, import, or definition at the applicable scope while preserving
-the existing statement. Ctrl+E also uses insertion for requests to implement
+the existing statement. C/C++ missing-code inserts discard function-like
+macro proposals. Use Ctrl+E on the definition when its signature needs to change.
+Ctrl+E also uses insertion for requests to implement
 the function called on the current line. Ctrl+L toggles
 the separate chat pane, which also has a close button. An interactive
 launch starts the AI sidecar and uses whichever
@@ -885,7 +890,7 @@ nitro/
 │   │                  #   python_env.zig + python_tools.zig + python_modules.zig (worker-cached import candidates),
 │   │                  #   go_tools.zig + go_tools_install.sh (shared setup/first-open Go toolbox),
 │   │                  #   grammar_tools.zig + zig_grammar_install.sh (shared setup/first-open Zig grammar),
-│   │                  #   python_indent.zig (literal/logical-statement context), c_indent.zig (C-family newline context), formatter.zig, document.zig + markdown_view.zig
+│   │                  #   python_indent.zig (logical statements), brace_indent.zig (source delimiters), formatter.zig, document.zig + markdown_view.zig
 │   │                  #   notebook.zig + notebook_cli.zig (loss-preserving percent codec/export), notebook_lsp.zig,
 │   │                  #   notebook_session.zig + notebook_kernel.zig/.py + notebook_view.zig + notebook_png.c (kernel and native output cache),
 │   │                  #   notebook_canvas.zig (bounded cell geometry, inline output, copy controls and spring presentation),

@@ -406,7 +406,10 @@ pub const Client = struct {
             "Add only the missing code needed by <STATEMENT>, using the surrounding source. " ++
                 "Preserve the existing statement and every other source byte. This can be an import, type, " ++
                 "declaration, initialization, or definition, whichever is missing. Infer types and behavior from the code. " ++
-                "If the necessary code is already present, output @none on its own line. Otherwise the first line " ++
+                "If the necessary code is already present, or the statement needs a change to an existing function's " ++
+                "signature or implementation, output @none on its own line. Never use a macro, overload, or wrapper " ++
+                "to make a call to an existing function accept a different argument list. Only add declarations " ++
+                "when the complete insertion resolves the statement. For an insertion, the first line " ++
                 "must be exactly @local, @outer, or @file. This selects the insertion position given below. " ++
                 "Follow it with only the new source code, indented for the selected scope, with no fences or explanation. " ++
                 "Use @outer for a standalone C function definition. Never repeat the original statement.\n" ++
