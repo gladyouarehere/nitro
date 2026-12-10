@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Editing during AI streams (2026-12-10).** Source changes outside an active
+  proposal move its preview with the document. Typing keeps focus in the source
+  editor, and an unfinished line insertion stays on its own row. An edit that
+  changes the proposal's source discards it.
 - **Closing-delimiter indentation and inline review (2026-12-10).** A leading
   `}` aligns to its matching opener in supported brace languages. Python uses
   the same rule for multiline expression delimiters. Live edits follow the end
@@ -1791,6 +1795,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-12-10 — Stable source editing during AI streams
+- Phase: 4 — Goal: Streaming AI edits
+- Did: rebase streamed replacements and pending insertion locations through unrelated source changes. Validate the original replacement bytes and the statement behind M-i so an overlapping edit discards the proposal. Keep span positions, caret, and scrolling in the same preview coordinates. Render unfinished line insertions on their own row. Preserve source keyboard focus while the user works elsewhere and show Ctrl+E beside the completed proposal.
+- Changed/deleted: `AGENTS.md`, `PROGRESS.md`, `src/buffer/rope.zig`, `src/editor/run.zig`, `src/editor/streaming.zig`.
+- Verified: `zig fmt --check src/buffer/rope.zig src/editor/streaming.zig src/editor/run.zig`, `git diff --check`, `zig build test --summary all` (760/762 editor tests, 2 skips, and 43 cached passing sidecar tests), and `zig build -Doptimize=fast -Dsystem-install=false --summary all` (22/22 steps). `/tmp/nitro-stream-rebase/smoke.py` reproduced the old source/preview join and canceled proposal. In the fixed offscreen Vulkan build, typing above and below an insertion, editing above a Ctrl+E rewrite, mouse navigation, editing before the first chunk, and exiting Vim insert mode all retained the proposal and saved exact bytes. Editing the original statement discarded it. `/tmp/nitro-indent-smoke/smoke.py` rechecked focused refinement, acceptance, Escape, and macro rejection.
+- Notes/deviations: a 160-key C typing burst during a live stream measured p99 frame time of 2.10 ms and p99 input-process-to-submit of 1.63 ms over 120 samples, with zero review arena growths. The separate 21-input typing, review, and explicit-save run recorded one retained-arena growth and 7.34 ms p99 input-process-to-submit. Verification used a local sidecar fixture and offscreen Vulkan.
 
 ## 2026-12-10 — Closing delimiters and focused inline review
 - Phase: 6 / 4 — Goal: Consistent indentation and streaming AI edits

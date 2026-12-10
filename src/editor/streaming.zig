@@ -74,7 +74,7 @@ test "C missing-code insertion rejects a macro workaround before review" {
     defer pool.deinit();
     var controller = Controller.init(allocator, &pool, 0);
     defer controller.deinit();
-    try controller.beginInsertion(1, .{ .local = 0, .outer = 0, .file = 0 }, 0);
+    try controller.beginInsertion(1, .{ .local = 0, .outer = 0, .file = 0 }, 0, null);
     controller.reject_function_macros = true;
     try std.testing.expect(try controller.append(1, "@local\n\tlong data;\n\t# define read_entire_file(path, out) (*(out) = (read_entire_file)(path))"));
     try std.testing.expectError(error.FunctionMacroInsertion, controller.finish(1));
@@ -191,9 +191,15 @@ pub const InsertionSites = struct {
 };
 
 const Placement = struct {
-    sites: InsertionSites,
+    sites: [3]rope.Rope.Anchor,
     prefix: [7]u8 = undefined,
     len: usize = 0,
+};
+
+const InsertionSource = struct {
+    start: rope.Rope.Anchor,
+    end: rope.Rope.Anchor,
+    bytes: []u8,
 };
 
 pub const Controller = struct {
@@ -204,6 +210,8 @@ pub const Controller = struct {
     insertion: bool = false,
     reject_function_macros: bool = false,
     placement: ?Placement = null,
+    insertion_source: ?InsertionSource = null,
+    document_generation: u64 = 0,
     skip_output: bool = false,
     original: []u8 = &.{},
     /// Pre-reserved mixed result; rebuilt only on a keyboard decision, never
@@ -273,16 +281,35 @@ pub const Controller = struct {
         self.resetRequest(id, request_id);
     }
 
-    pub fn beginInsertion(self: *Controller, request_id: i64, sites: InsertionSites, fallback: usize) !void {
+    pub fn beginInsertion(self: *Controller, request_id: i64, sites: InsertionSites, fallback: usize, source: ?rope.Range) !void {
         try self.begin(request_id, fallback, fallback);
+        errdefer self.cancel();
+        const buffer = &self.pool.editor.buffer;
+        var anchors: [3]rope.Rope.Anchor = undefined;
+        var count: usize = 0;
+        while (count < anchors.len) : (count += 1) {
+            anchors[count] = buffer.createAnchor(([_]usize{ sites.local, sites.outer, sites.file })[count], .left) catch |err| {
+                for (anchors[0..count]) |anchor| buffer.destroyAnchor(anchor);
+                return err;
+            };
+        }
         self.insertion = true;
-        self.placement = .{ .sites = sites };
+        self.placement = .{ .sites = anchors };
+        if (source) |range| {
+            const bytes = try buffer.slice(self.allocator, range);
+            errdefer self.allocator.free(bytes);
+            const start = try buffer.createAnchor(range.start, .left);
+            errdefer buffer.destroyAnchor(start);
+            const end = try buffer.createAnchor(range.end, .right);
+            self.insertion_source = .{ .start = start, .end = end, .bytes = bytes };
+        }
     }
 
     pub fn restart(self: *Controller, request_id: i64) !void {
         const id = self.id orelse return error.NoActiveEdit;
-        if (self.pool.isStale(id)) return error.StaleEdit;
+        if (!self.refreshDocument()) return error.StaleEdit;
         try self.pool.restart(id);
+        self.releasePlacement();
         self.resetRequest(id, request_id);
     }
 
@@ -291,7 +318,7 @@ pub const Controller = struct {
         self.frozen_runs.clearRetainingCapacity();
         self.id = id;
         self.request_id = request_id;
-        self.placement = null;
+        self.document_generation = self.pool.editor.history.generation();
         self.skip_output = false;
         self.tracked_len = 0;
         self.reveal_credit = 0;
@@ -313,6 +340,44 @@ pub const Controller = struct {
 
     pub fn active(self: *const Controller) bool {
         return self.id != null;
+    }
+
+    /// Rebase source coordinates and span positions after ordinary typing.
+    /// Length alone cannot distinguish an unrelated edit from a replacement
+    /// of the same size, so validate the source bytes before accepting either.
+    pub fn refreshDocument(self: *Controller) bool {
+        const id = self.id orelse return false;
+        const generation = self.pool.editor.history.generation();
+        if (self.document_generation == generation) return self.pool.get(id) != null;
+        if (self.pool.isStale(id)) return false;
+        const target = self.pool.get(id).?;
+        const buffer = &self.pool.editor.buffer;
+        if (!buffer.matchesAt(target.start, self.original)) return false;
+        if (self.insertion and target.start != 0 and !buffer.matchesAt(target.start - 1, "\n")) return false;
+        if (self.insertion_source) |source| {
+            const start = buffer.anchorOffset(source.start);
+            const end = buffer.anchorOffset(source.end);
+            if (end -| start != source.bytes.len or !buffer.matchesAt(start, source.bytes)) return false;
+        }
+        self.document_generation = generation;
+        self.dirty = true;
+        return true;
+    }
+
+    fn releasePlacement(self: *Controller) void {
+        if (self.placement) |placement| {
+            for (placement.sites) |anchor| self.pool.editor.buffer.destroyAnchor(anchor);
+            self.placement = null;
+        }
+    }
+
+    fn releaseInsertionSource(self: *Controller) void {
+        if (self.insertion_source) |source| {
+            self.pool.editor.buffer.destroyAnchor(source.start);
+            self.pool.editor.buffer.destroyAnchor(source.end);
+            self.allocator.free(source.bytes);
+            self.insertion_source = null;
+        }
     }
 
     pub fn reviewing(self: *const Controller) bool {
@@ -382,14 +447,16 @@ pub const Controller = struct {
                 if (index == 3) {
                     self.skip_output = true;
                 } else {
-                    try self.pool.relocateInsertion(id, ([_]usize{ sites.local, sites.outer, sites.file })[index]);
+                    const target = self.pool.editor.buffer.anchorOffset(sites[index]);
+                    if (target != 0 and !self.pool.editor.buffer.matchesAt(target - 1, "\n")) return error.StaleEdit;
+                    try self.pool.relocateInsertion(id, target);
                 }
-                self.placement = null;
+                self.releasePlacement();
                 break;
             }
             if (!could_match) {
                 try self.pushText(id, prefix);
-                self.placement = null;
+                self.releasePlacement();
             }
         }
         if (!self.skip_output) try self.pushText(id, chunk[at..]);
@@ -428,7 +495,7 @@ pub const Controller = struct {
         if (self.placement) |*placement| {
             const prefix = placement.prefix[0..placement.len];
             if (std.mem.eql(u8, prefix, "@none")) self.skip_output = true else try self.pushText(id, prefix);
-            self.placement = null;
+            self.releasePlacement();
         }
         const text = self.pool.get(id).?.text.items;
         if (self.reject_function_macros and definesFunctionMacro(text)) return error.FunctionMacroInsertion;
@@ -441,6 +508,8 @@ pub const Controller = struct {
     }
 
     pub fn cancel(self: *Controller) void {
+        self.releasePlacement();
+        self.releaseInsertionSource();
         if (self.id) |id| self.pool.reject(id);
         self.id = null;
         self.tracked_len = 0;
@@ -487,7 +556,7 @@ pub const Controller = struct {
     /// rendered frame.
     pub fn step(self: *Controller, dt_seconds: f32) !void {
         const id = self.id orelse return;
-        if (self.pool.isStale(id)) {
+        if (!self.refreshDocument()) {
             self.stale_drops += 1;
             self.cancel();
             return;
@@ -520,7 +589,7 @@ pub const Controller = struct {
             return error.NotReviewing;
         }
         const id = self.id orelse return error.NotReviewing;
-        if (self.pool.isStale(id)) {
+        if (!self.refreshDocument()) {
             self.stale_drops += 1;
             self.cancel();
             return .discarded;
@@ -551,7 +620,7 @@ pub const Controller = struct {
     pub fn acceptRemaining(self: *Controller) !Resolution {
         const id = self.id orelse return error.NotReviewing;
         if (!self.in_review) return error.NotReviewing;
-        if (self.pool.isStale(id)) {
+        if (!self.refreshDocument()) {
             self.stale_drops += 1;
             self.cancel();
             return .discarded;
@@ -590,7 +659,7 @@ pub const Controller = struct {
     /// original bytes independently.
     pub fn preview(self: *Controller, arena: std.mem.Allocator) !Preview {
         const id = self.id orelse return error.NoActiveEdit;
-        if (self.pool.isStale(id)) return error.StaleEdit;
+        if (!self.refreshDocument()) return error.StaleEdit;
         const staged_edit = self.pool.get(id).?;
         const visible_target = staged_edit.text.items[0..staged_edit.visible];
         const start = staged_edit.start;
@@ -620,12 +689,7 @@ pub const Controller = struct {
             try self.freezeReview(runs);
             runs = self.frozen_runs.items;
             if (self.hunk_len == 0) {
-                self.pool.reject(id);
-                self.id = null;
-                self.tracked_len = 0;
-                self.review_ready = false;
-                self.dirty = false;
-                self.frozen_runs.clearRetainingCapacity();
+                self.cancel();
                 return .{ .bytes = document, .range = .{ .start = start, .end = end }, .original_end = end, .revision = self.preview_revision };
             }
         }
@@ -634,7 +698,7 @@ pub const Controller = struct {
         var desired: std.ArrayList(Desired) = .empty;
         defer desired.deinit(arena);
         var out: std.ArrayList(u8) = .empty;
-        try out.ensureTotalCapacity(arena, document.len + self.original.len + visible_target.len);
+        try out.ensureTotalCapacity(arena, document.len + self.original.len + visible_target.len + 1);
         try out.appendSlice(arena, document[0..start]);
 
         var point = Point{ .line = 0, .column = 0 };
@@ -742,6 +806,11 @@ pub const Controller = struct {
             }
             run_index += 1;
         }
+        // A line insertion has its own row throughout the reveal, even
+        // while the provider's final newline is still waiting to be shown.
+        if (self.insertion and end < document.len and out.items.len > start and out.items[out.items.len - 1] != '\n') {
+            try out.append(arena, '\n');
+        }
         const replacement_end = out.items.len;
         try out.appendSlice(arena, document[end..]);
 
@@ -828,7 +897,7 @@ pub const Controller = struct {
     /// rejected hunks. It remains staged while a refinement is in flight.
     pub fn refinement(self: *Controller) !struct { start: usize, end: usize, text: []const u8 } {
         const id = self.id orelse return error.NotReviewing;
-        if (!self.in_review or self.pool.isStale(id)) return error.NotReviewing;
+        if (!self.in_review or !self.refreshDocument()) return error.NotReviewing;
         const target = self.pool.get(id).?;
         self.assembleProposal(target.text.items);
         return .{ .start = target.start, .end = target.end, .text = self.mixed.items };
@@ -845,6 +914,7 @@ pub const Controller = struct {
         } else {
             self.pool.reject(id);
         }
+        self.releaseInsertionSource();
         self.id = null;
         self.tracked_len = 0;
         self.terminal = false;
@@ -1314,7 +1384,7 @@ test "a split placement directive adds code without replacing the statement" {
 
     const call_line = std.mem.find(u8, source, "    int item").?;
     const outer = "header\n".len;
-    try controller.beginInsertion(9, .{ .local = call_line, .outer = outer, .file = 0 }, call_line);
+    try controller.beginInsertion(9, .{ .local = call_line, .outer = outer, .file = 0 }, call_line, null);
     try testing.expect(try controller.append(9, "@ou"));
     try testing.expect(try controller.append(9, "ter\nNumbers numbers{42};"));
     try testing.expect(try controller.finish(9));
@@ -1590,6 +1660,74 @@ test "range-invalidated review is discarded without applying staged bytes" {
     const final = try editor.buffer.bytes(testing.allocator);
     defer testing.allocator.free(final);
     try testing.expectEqualStrings("abc!def", final);
+}
+
+test "typing above a streamed insertion rebases placement, glyph spans and review" {
+    const t = std.testing;
+    const source = "// header\n\nint main(void) {\n\treturn calculate();\n}\n";
+    const outer = std.mem.find(u8, source, "int main").?;
+    const call = std.mem.find(u8, source, "\treturn").?;
+    const call_end = std.mem.findScalarPos(u8, source, call, '\n').?;
+    var editor = state.EditorState.init(t.allocator);
+    defer editor.deinit();
+    try editor.insertText(source);
+    var pool = staging.Staging.init(t.allocator, &editor);
+    defer pool.deinit();
+    var controller = Controller.init(t.allocator, &pool, 0);
+    defer controller.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+
+    try controller.beginInsertion(9, .{ .local = call, .outer = outer, .file = 0 }, call, .{ .start = call, .end = call_end });
+    try editor.cursorTo(0);
+    try editor.insertText("// before response\n");
+    try t.expect(try controller.append(9, "@outer\nstatic int calculate(void) {\n\treturn 4"));
+    try controller.step(1.0 / 60.0);
+    const before = try controller.preview(arena.allocator());
+    try t.expectEqual(outer + "// before response\n".len, before.range.start);
+    try t.expect(std.mem.find(u8, before.bytes, "return 4\nint main") != null);
+    const span = controller.tracked[0];
+
+    try editor.cursorTo(0);
+    try editor.insertText("// during response\n");
+    const after = try controller.preview(arena.allocator());
+    try t.expect(after.revision > before.revision);
+    try t.expectEqual(before.range.start + "// during response\n".len, after.range.start);
+    try t.expectEqual(span.key, controller.tracked[0].key);
+    try t.expectEqual(span.line + 1, controller.tracked[0].line);
+    try t.expectEqual(span.scale.value, controller.tracked[0].scale.value);
+
+    try t.expect(try controller.append(9, "2;\n}\n\n"));
+    try t.expect(try controller.finish(9));
+    try settleIntoReview(&controller, &arena);
+    try t.expectEqual(Resolution.committed, try controller.acceptRemaining());
+    const actual = try editor.buffer.bytes(t.allocator);
+    defer t.allocator.free(actual);
+    try t.expectEqualStrings("// during response\n// before response\n// header\n\nstatic int calculate(void) {\n\treturn 42;\n}\n\nint main(void) {\n\treturn calculate();\n}\n", actual);
+}
+
+test "same-length edits inside a proposal target invalidate review" {
+    const t = std.testing;
+    var editor = state.EditorState.init(t.allocator);
+    defer editor.deinit();
+    try editor.insertText("abcdef");
+    var pool = staging.Staging.init(t.allocator, &editor);
+    defer pool.deinit();
+    var controller = Controller.init(t.allocator, &pool, 0);
+    defer controller.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try controller.begin(1, 1, 5);
+    try t.expect(try controller.append(1, "WXYZ"));
+    try t.expect(try controller.finish(1));
+    try settleIntoReview(&controller, &arena);
+    const ops = [_]@import("commands.zig").EditOp{
+        .{ .delete = .{ .start = 2, .end = 3 } },
+        .{ .insert = .{ .at = 2, .text = "!" } },
+    };
+    try editor.applyTransaction(.{ .ops = &ops }, .{ .undo_cursor = 2, .redo_cursor = 3 });
+    try t.expectEqual(Resolution.discarded, try controller.acceptRemaining());
+    try t.expect(editor.buffer.matchesAt(0, "ab!def"));
 }
 
 test "steady review never re-diffs and keeps hunk ranges stable" {

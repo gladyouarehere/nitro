@@ -286,6 +286,28 @@ fn collect(node: *const Node, gpa: std.mem.Allocator, start: usize, end: usize, 
     }
 }
 
+fn matches(node: *const Node, start: usize, expected: []const u8) bool {
+    switch (node.data) {
+        .leaf => |buf| return std.mem.eql(u8, buf[start..][0..expected.len], expected),
+        .internal => |children| {
+            var skip = start;
+            var remaining = expected;
+            for (children) |child| {
+                if (skip >= child.bytes) {
+                    skip -= child.bytes;
+                    continue;
+                }
+                const count = @min(remaining.len, child.bytes - skip);
+                if (!matches(child, skip, remaining[0..count])) return false;
+                remaining = remaining[count..];
+                if (remaining.len == 0) return true;
+                skip = 0;
+            }
+            unreachable;
+        },
+    }
+}
+
 fn countNodes(node: *const Node) usize {
     switch (node.data) {
         .leaf => return 1,
@@ -381,6 +403,14 @@ pub const Rope = struct {
     /// Fresh copy of the whole content; caller frees.
     pub fn bytes(self: *const Rope, allocator: std.mem.Allocator) ![]u8 {
         return self.slice(allocator, .{ .start = 0, .end = self.length() });
+    }
+
+    /// Compares a byte range in place, including ranges spanning leaves.
+    pub fn matchesAt(self: *const Rope, start: usize, expected: []const u8) bool {
+        const len = self.length();
+        if (start > len or expected.len > len - start) return false;
+        if (expected.len == 0) return true;
+        return matches(self.root.?, start, expected);
     }
 
     /// O(1): value copy sharing all nodes; refcounts bumped. The snapshot

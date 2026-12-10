@@ -538,9 +538,12 @@ An empty instruction requests a plain rewrite. Click the model name for the
 available choices or select Enter model ID to set one directly. The sidecar reads
 the installed Codex model catalog when available. Model selection applies to the
 rest of the session. The replacement streams with syntax highlighting and the
-view follows the end of the output. When review is ready, the refinement field
-below the generated code takes keyboard focus. Type a correction and press
-Enter to revise the current proposal. The shortcuts beside the output show that
+view follows the end of the output until you navigate or edit elsewhere. Edits
+outside the proposal's source rebase the stream and keep keyboard focus in the
+document. Changing the proposal's source discards it. When review is ready and
+you're following the output, the refinement field below the generated code
+takes keyboard focus. Ctrl+E reopens it after you edit elsewhere. Type a
+correction and press Enter to revise the current proposal. The shortcuts beside the output show that
 Tab accepts the remaining hunks and Escape discards the proposal. M-i asks for
 missing code needed by the current statement. It can add a declaration,
 initialization, import, or definition at the applicable scope while preserving
