@@ -134,7 +134,7 @@ pub const Controller = struct {
     tracked: [anim.max_spans]RunState = undefined,
     tracked_len: usize = 0,
     next_born: u64 = 1,
-    elapsed: f32 = 0,
+    reveal_credit: f32 = 0,
     chars_per_second: f32,
     previous_visible: usize = 0,
     stable_old: usize = 0,
@@ -190,7 +190,7 @@ pub const Controller = struct {
         self.id = id;
         self.request_id = request_id;
         self.tracked_len = 0;
-        self.elapsed = 0;
+        self.reveal_credit = 0;
         self.previous_visible = 0;
         self.stable_old = 0;
         self.stable_new = 0;
@@ -260,12 +260,8 @@ pub const Controller = struct {
             self.stale_drops += 1;
             return false;
         }
-        self.pool.push(self.id.?, chunk) catch |err| switch (err) {
-            error.OutOfMemory => return error.StreamCapacityExceeded,
-            else => return err,
-        };
-        if (self.pool.get(self.id.?).?.text.items.len > max_edit_bytes) return error.StreamCapacityExceeded;
-        self.dirty = true;
+        if (chunk.len > max_edit_bytes - self.pool.get(self.id.?).?.text.items.len) return error.StreamCapacityExceeded;
+        try self.pool.push(self.id.?, chunk);
         return true;
     }
 
@@ -277,11 +273,9 @@ pub const Controller = struct {
             self.stale_drops += 1;
             return error.StaleEdit;
         }
+        if (snapshot.len > max_edit_bytes) return error.StreamCapacityExceeded;
         const revision = try self.pool.revise(self.id.?, snapshot);
-        self.elapsed = if (self.chars_per_second > 0)
-            @as(f32, @floatFromInt(countCodepoints(snapshot[0..revision.stable_prefix]))) / self.chars_per_second
-        else
-            0;
+        self.reveal_credit = 0;
         self.previous_visible = self.pool.get(self.id.?).?.visible;
         self.dirty = true;
         self.revisions += 1;
@@ -321,6 +315,24 @@ pub const Controller = struct {
         return true;
     }
 
+    pub fn hasPreview(self: *const Controller) bool {
+        return self.previous_visible != 0 or self.terminal;
+    }
+
+    fn reveal(self: *Controller, id: staging.Id, dt_seconds: f32) usize {
+        if (self.chars_per_second <= 0) return self.pool.revealAll(id);
+        const edit = self.pool.get(id).?;
+        const remaining = edit.text.items[edit.visible..];
+        if (staging.revealedBytes(remaining, 1, 1) == 0) {
+            self.reveal_credit = 0;
+            return edit.visible;
+        }
+        self.reveal_credit += dt_seconds * self.chars_per_second;
+        const count: usize = @intFromFloat(@min(@floor(self.reveal_credit), max_edit_bytes));
+        self.reveal_credit -= @floatFromInt(count);
+        return self.pool.revealMore(id, count);
+    }
+
     /// Advances reveal and springs. Reaching the terminal/rest condition only
     /// arms review freezing; it never commits. `preview` owns the arena-backed
     /// final Myers plan and freezes its bounded hunk metadata on the next
@@ -333,8 +345,7 @@ pub const Controller = struct {
             return;
         }
         if (!self.in_review) {
-            self.elapsed += dt_seconds;
-            const visible = self.pool.reveal(id, self.elapsed, self.chars_per_second);
+            const visible = self.reveal(id, dt_seconds);
             if (visible != self.previous_visible) {
                 self.previous_visible = visible;
                 self.dirty = true;
@@ -869,10 +880,6 @@ fn lineEnd(text: []const u8, start: usize) ?usize {
     return newline + 1;
 }
 
-fn countCodepoints(text: []const u8) usize {
-    return std.unicode.utf8CountCodepoints(text) catch 0;
-}
-
 pub const DemoStats = struct {
     anchored_bytes: usize,
     rediff_start: usize,
@@ -1074,6 +1081,37 @@ test "terminal stream never commits before a rendered review and decision" {
     const final = try editor.buffer.bytes(testing.allocator);
     defer testing.allocator.free(final);
     try testing.expectEqualStrings("after", final);
+}
+
+test "live edit reveals UTF-8 incrementally across provider pauses and done" {
+    var editor = state.EditorState.init(testing.allocator);
+    defer editor.deinit();
+    var pool = staging.Staging.init(testing.allocator, &editor);
+    defer pool.deinit();
+    var controller = Controller.init(testing.allocator, &pool, 64);
+    defer controller.deinit();
+    try controller.begin(1, 0, 0);
+
+    for (0..100) |_| try controller.step(1.0 / 64.0);
+    try testing.expect(!controller.hasPreview());
+
+    try testing.expect(try controller.append(1, "ab\xc3"));
+    try controller.step(1.0 / 64.0);
+    try testing.expectEqual(@as(usize, 1), controller.previous_visible);
+    try controller.step(1.0 / 64.0);
+    for (0..100) |_| try controller.step(1.0 / 64.0);
+    try testing.expectEqual(@as(usize, 2), controller.previous_visible);
+
+    try testing.expect(try controller.append(1, "\xa9cd"));
+    try testing.expect(try controller.finish(1));
+    try controller.step(1.0 / 64.0);
+    try testing.expectEqual(@as(usize, 4), controller.previous_visible);
+    try testing.expect(!controller.reviewing());
+    try controller.step(1.0 / 64.0);
+    try testing.expectEqual(@as(usize, 5), controller.previous_visible);
+    try controller.step(1.0 / 64.0);
+    try testing.expectEqual(@as(usize, 6), controller.previous_visible);
+    try testing.expectEqual(@as(usize, 0), editor.buffer.length());
 }
 
 test "reconcile drops disappeared runs and re-anchors only the active tail" {

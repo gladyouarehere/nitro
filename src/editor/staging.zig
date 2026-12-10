@@ -335,8 +335,14 @@ pub const Staging = struct {
     /// Reveals everything pushed so far at once (a trailing partial codepoint
     /// stays hidden) and returns the resulting `visible`. 0 for a dead id.
     pub fn revealAll(self: *Staging, id: Id) usize {
+        return self.revealMore(id, std.math.maxInt(usize));
+    }
+
+    /// Advances by at most this many complete codepoints from the current
+    /// reveal point, so a paced live stream never rescans its shown prefix.
+    pub fn revealMore(self: *Staging, id: Id, codepoints: usize) usize {
         const edit = self.findMut(id) orelse return 0;
-        const want = codepointPrefix(edit.text.items, std.math.maxInt(usize));
+        const want = edit.visible + codepointPrefix(edit.text.items[edit.visible..], codepoints);
         if (want > edit.visible) {
             edit.visible = want;
             self.dirty = true;

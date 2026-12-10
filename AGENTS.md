@@ -529,14 +529,13 @@ Tab on a listed command picks it into the editable query instead of running it �
 modify it (e.g. a different filename) and Enter again submits; Enter on the
 already-picked text runs it directly.
 focus back to it.
-Ctrl+S explicitly saves a file-backed session. Ctrl+E opens an inline AI edit box directly under
-the cursor's line: type what the line should become ("return early when the input is empty",
-"make it constexpr", …) and Enter streams the instruction into the same typewriter review;
-an empty box still means a plain rewrite, Backspace/arrow keys/Home/End edit the instruction,
-and Escape cancels without touching the document. A second row shows the model the edit will
-use — the sidecar announces the signed-in provider's selectable models (installed-CLI model
-first), Up/Down cycle them, and the choice applies to the rest of the session. Ctrl+K opens the
-same box. An interactive
+Ctrl+S explicitly saves a file-backed session. Ctrl+E and Ctrl+K open the inline edit
+prompt by the cursor's line. Type an instruction and press Enter or click Run.
+An empty instruction requests a plain rewrite. Click the model name to choose from the
+provider's available models, or use Up/Down to cycle them. The choice applies to the rest
+of the session. Escape closes the model menu or cancels the prompt. The replacement
+streams into the document at a character cadence as chunks arrive and stays staged for hunk
+review. Ctrl+L opens the separate chat pane. An interactive
 launch starts the AI sidecar and uses whichever
 provider is already signed in: Nitro's own browser login (`nitro login …`), the Codex CLI
 login in `~/.codex/auth.json`, or the Claude Code login in `~/.claude/.credentials.json`
@@ -547,8 +546,7 @@ deterministic `--frames` runs only start it when one of those flags is given. On
 post-stream hunk review
 appears, Alt+Up selects the previous hunk, Alt+Down selects the next hunk, Alt+Enter accepts the
 selected hunk, and Alt+Backspace rejects it.
-While an AI request or streamed edit is visible, Alt+[ and Alt+] scrub the bounded
-workspace timeline shown in the right panel; scrubbing changes presentation only.
+Alt+[ and Alt+] scrub the AI workspace timeline. Scrubbing changes presentation only.
 In Vim normal/visual mode, `>>` and `<<` indent or outdent complete lines by one
 literal tab. Tabs are one caret/deletion step regardless of their display width.
 Python converts leading spaces consistently to tabs on editing through a separate

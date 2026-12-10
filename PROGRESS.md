@@ -1,18 +1,13 @@
 # PROGRESS — nitro work log
 
 ## Current Status
-- **Live AI edits use the installed Codex / Claude Code logins (2026-12-09).**
-  Ctrl+E opens an inline instruction box under the cursor's line (type the
-  change, Enter submits, Escape cancels; empty means a plain rewrite). A model
-  row under the input lists the signed-in provider's selectable models with
-  Up/Down, and typing in the box redraws every keystroke (the idle gate now
-  fingerprints the prompt bytes/caret). Ctrl+Space works in an interactive
-  launch with whichever provider
-  is already signed in (Nitro login, Codex CLI, or Claude Code); the sidecar
-  resolves the default model from the tool's own configuration and claims the
-  tool's installed client version, which both backends gate on. `--no-ai`
-  disables it; deterministic `--frames` runs stay explicit-only. 793/795 tests
-  pass (2 skips) — 750 editor, 43 sidecar.
+- **Ctrl+E edits stay inline (2026-12-10).** The compact prompt has a
+  clickable model menu and Run button. Enter submits, Escape dismisses, and
+  Up/Down cycle models. Provider chunks arrive on the sidecar worker and
+  reveal in the document at 75 codepoints per second before hunk review.
+  Ctrl+L opens chat. Interactive launches reuse existing Nitro, Codex CLI,
+  or Claude Code logins. `--no-ai` disables the sidecar and deterministic
+  `--frames` runs require explicit AI options.
 - **Editor-only branch (2026-12-02).** This branch starts directly in the
   editor and does not include the separate reverse-engineering program,
   program switcher, or reverse build/test dependencies.
@@ -1784,6 +1779,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-12-10 — Clickable inline AI edit prompt and paced output
+- Phase: 4 — Goal: Streaming AI edits
+- Did: replaced the clipped instruction label with a compact prompt, model menu, and Run button. Inline edits no longer trigger the right pane. Incoming text reveals a codepoint at a time at a 75-codepoint-per-second cadence, with no accumulated credit during provider pauses. Hunk review waits for the remaining text and springs after the terminal event.
+- Changed/deleted: `src/editor/run.zig`, `src/editor/streaming.zig`, `src/editor/staging.zig`, `AGENTS.md`, `PROGRESS.md`.
+- Verified: `zig fmt --check src/editor/run.zig src/editor/streaming.zig src/editor/staging.zig`, `git diff --check`, `zig build test --summary all` (794/796 passed, 2 skipped), and a Debug build with `zig build --prefix /tmp/nitro-inline-debug -Dsystem-install=false --summary all` (22/22 steps). `/tmp/nitro-inline-smoke/smoke` used offscreen Vulkan and a fake sidecar to verify a clicked model on the wire, a partial first chunk before provider completion, and one accepted hunk saved byte-exactly. `/tmp/nitro-inline-smoke/sse-smoke` used the shipped sidecar with a loopback SSE provider and saved the exact UTF-8 output. On that 3,000-frame SSE run, frame p99 was 1.29 ms and input-process-to-submit p99 was 2.06 ms over 14 samples, with zero arena growths during review.
+- Notes/deviations: live provider credentials and display-side input-to-photon timing were outside this verification. An independently opened chat pane continues to follow the workspace's existing visibility settings.
 
 ## 2026-12-02 — Actionable notebook kernel startup errors
 - Phase: 6.1 — Goal: Native Python notebook workflow
