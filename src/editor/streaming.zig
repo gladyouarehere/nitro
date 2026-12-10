@@ -23,13 +23,9 @@
 //! `shape.Span`'s contract requires, and `lineSpans()` hands it to the
 //! render path in the same shape the Phase 2 animator query does.
 //!
-//! At-rest spans stay in the table until their bytes leave the plan: an
-//! insert at scale 1 and a delete at scale 0 render exactly like static
-//! text, and dropping them earlier would make the next reconciliation
-//! re-begin them (the collapse would never progress). Delete spans in
-//! particular must hold scale 0 through review — only resolving its hunk or
-//! committing the final mixed replacement may remove the doomed bytes'
-//! zero-width frame.
+//! An insertion starts expanding only when first presented. Settled or
+//! evicted inserts draw at full width without a span. Deletes hold scale 0
+//! through review until their hunk is resolved or the edit is committed.
 //!
 //! Document-owned rope anchors in Staging rebase unrelated edits.
 
@@ -227,6 +223,7 @@ pub const Controller = struct {
     reveal_credit: f32 = 0,
     chars_per_second: f32,
     previous_visible: usize = 0,
+    presented_visible: usize = 0,
     stable_old: usize = 0,
     stable_new: usize = 0,
     dirty: bool = false,
@@ -323,6 +320,7 @@ pub const Controller = struct {
         self.tracked_len = 0;
         self.reveal_credit = 0;
         self.previous_visible = 0;
+        self.presented_visible = 0;
         self.stable_old = 0;
         self.stable_new = 0;
         self.dirty = true;
@@ -481,6 +479,14 @@ pub const Controller = struct {
         const revision = try self.pool.revise(self.id.?, snapshot);
         self.reveal_credit = 0;
         self.previous_visible = self.pool.get(self.id.?).?.visible;
+        self.presented_visible = @min(self.presented_visible, self.previous_visible);
+        var kept: usize = 0;
+        for (self.tracked[0..self.tracked_len]) |span| {
+            if (span.kind == .insert and span.key >= insertKey(revision.old_changed.start)) continue;
+            self.tracked[kept] = span;
+            kept += 1;
+        }
+        self.tracked_len = kept;
         self.dirty = true;
         self.revisions += 1;
         return revision;
@@ -697,6 +703,12 @@ pub const Controller = struct {
         var deleted: std.ArrayList(rope.Range) = .empty;
         var desired: std.ArrayList(Desired) = .empty;
         defer desired.deinit(arena);
+        var animate_from = self.presented_visible;
+        if (self.dirty) {
+            for (self.tracked[0..self.tracked_len]) |span| {
+                if (span.kind == .insert and !span.scale.atRest()) animate_from = @min(animate_from, @as(usize, @intCast(span.key >> 1)));
+            }
+        }
         var out: std.ArrayList(u8) = .empty;
         try out.ensureTotalCapacity(arena, document.len + self.original.len + visible_target.len + 1);
         try out.appendSlice(arena, document[0..start]);
@@ -761,6 +773,7 @@ pub const Controller = struct {
                                             arena,
                                             &desired,
                                             self.stable_new + changed.new_start,
+                                            animate_from,
                                             point,
                                             bytes,
                                         );
@@ -796,7 +809,7 @@ pub const Controller = struct {
                 .insert => {
                     const bytes = visible_target[self.stable_new + run.new_start .. self.stable_new + run.new_end];
                     if (self.dirty) {
-                        try collectInsert(arena, &desired, self.stable_new + run.new_start, point, bytes);
+                        try collectInsert(arena, &desired, self.stable_new + run.new_start, animate_from, point, bytes);
                     }
                     try out.appendSlice(arena, bytes);
                     advancePoint(&point, bytes);
@@ -816,6 +829,7 @@ pub const Controller = struct {
 
         if (self.dirty) {
             const begun = self.reconcile(desired.items);
+            self.presented_visible = visible_target.len;
             if (!self.in_review) {
                 self.delete_runs += begun.deletes;
                 self.insert_runs += begun.inserts;
@@ -941,6 +955,7 @@ pub const Controller = struct {
                 }
             }
             if (match) |m| {
+                if (d.kind == .insert and m.scale.atRest()) continue;
                 if (n == anim.max_spans) {
                     // A matched insert that no longer fits is dropped (static
                     // scale 1 renders identically); a matched delete evicts
@@ -956,6 +971,7 @@ pub const Controller = struct {
                 n += 1;
                 continue;
             }
+            if (d.kind == .insert and d.key < insertKey(self.presented_visible)) continue;
             if (n == anim.max_spans) {
                 // Pool exhaustion degrades exactly like `anim.Animator`: the
                 // oldest insert is evicted first (static scale 1 is safe for
@@ -1108,25 +1124,28 @@ fn collectInsert(
     arena: std.mem.Allocator,
     desired: *std.ArrayList(Desired),
     base_new_offset: usize,
+    animate_from: usize,
     start: Point,
     bytes: []const u8,
 ) !void {
-    var line = start.line;
-    var column = start.column;
-    var i: usize = 0;
+    var i = @min(bytes.len, animate_from -| base_new_offset);
+    var point = start;
+    advancePoint(&point, bytes[0..i]);
     while (i < bytes.len) {
         const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
-        try desired.append(arena, .{
-            .key = insertKey(base_new_offset + i),
-            .kind = .insert,
-            .line = line,
-            .first = column,
-            .count = 1,
-        });
         if (bytes[i] == '\n') {
-            line += 1;
-            column = 0;
-        } else column += 1;
+            point.line += 1;
+            point.column = 0;
+        } else {
+            try desired.append(arena, .{
+                .key = insertKey(base_new_offset + i),
+                .kind = .insert,
+                .line = point.line,
+                .first = point.column,
+                .count = 1,
+            });
+            point.column += 1;
+        }
         i += len;
     }
 }
@@ -1482,13 +1501,19 @@ test "table capacity evicts oldest inserts and stays bounded over a >128-span st
         try expectTableOrdered(&controller);
     }
 
+    const begun = controller.typewriter_runs;
+    try testing.expect(try controller.append(1, "z"));
+    try controller.step(1.0 / 60.0);
+    _ = try controller.preview(arena.allocator());
+    try testing.expectEqual(begun + 1, controller.typewriter_runs);
+
     // The bounded span pool does not prevent the final hunk review.
     _ = try controller.finish(1);
     try settleIntoReview(&controller, &arena);
     try testing.expectEqual(Resolution.committed, try controller.decideSelected(.accepted));
     const final = try editor.buffer.bytes(testing.allocator);
     defer testing.allocator.free(final);
-    try testing.expectEqualStrings(long, final); // "x" was replaced by the streamed insertion
+    try testing.expectEqualStrings(long ++ "z", final);
 }
 
 test "a revision to the empty string retreats the preview to a pure deletion" {

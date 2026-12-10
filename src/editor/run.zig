@@ -667,6 +667,7 @@ const EditPrompt = struct {
 pub const edit_prompt_capacity: usize = 1024;
 
 const EditPromptLayout = struct {
+    dock: batcher_mod.Rect,
     panel: batcher_mod.Rect,
     model: batcher_mod.Rect,
     submit: batcher_mod.Rect,
@@ -675,28 +676,38 @@ const EditPromptLayout = struct {
     first: usize,
     rows: usize,
 
-    fn baseHeight(line_h: f32, hint_inside: bool) f32 {
-        return (line_h + 4) * (if (hint_inside) @as(f32, 3) else 2) + 16;
-    }
-
-    fn init(left: f32, right: f32, top: f32, height: f32, line_top: f32, line_h: f32, column_w: f32, choices: usize, selected: usize, hint_inside: bool) ?EditPromptLayout {
+    fn init(bounds: batcher_mod.Rect, left: f32, terminal_tab: ?batcher_mod.Rect, line_h: f32, column_w: f32, choices: usize, selected: usize, reviewing: bool) ?EditPromptLayout {
         const pad = 8;
+        const right = bounds.x + bounds.w;
         const row_h = line_h + 4;
-        const base_h = baseHeight(line_h, hint_inside);
         const w = @min(520, right - left - 12);
         const submit_w = column_w * 3 + pad * 2;
-        if (height < base_h or w < submit_w + column_w * 5 + pad * 4) return null;
-        const rows = @min(choices, @as(usize, @intFromFloat((height - base_h) / row_h)));
+        if (w < submit_w + column_w * 5 + pad * 4) return null;
+        const hint_side_w = right - left - w - pad * 2;
+        const hint_inside = reviewing and hint_side_w < 19 * column_w + 54;
+        const bottom = editDockBottom(bounds, terminal_tab, left, w);
+        const height = bottom - bounds.y - pad * 2 - line_h;
+        const controls_h = row_h * 2 + pad * 2;
+        if (height < controls_h) return null;
+        const hint_row = hint_inside and height >= controls_h + row_h;
+        const base_h = controls_h + if (hint_row) row_h else 0;
+        const menu_room = @max(0, @min(height, @max(base_h, bounds.h * 0.6)) - base_h);
+        const rows = @min(choices, @min(8, @as(usize, @intFromFloat(menu_room / row_h))));
         const h = base_h + row_h * @as(f32, @floatFromInt(rows));
-        const below = line_top + line_h + 4;
-        const y = std.math.clamp(if (below + h <= top + height) below else line_top - h - 4, top, top + height - h);
+        const y = bottom - h - pad;
         const footer_y = y + pad + row_h;
         const submit_x = left + w - pad - submit_w;
         return .{
+            .dock = editDockFromTop(bounds, y - pad),
             .panel = .{ .x = left, .y = y, .w = w, .h = h },
             .model = .{ .x = left + pad, .y = footer_y, .w = @min(submit_x - left - pad * 2, column_w * 30 + pad * 2), .h = row_h },
             .submit = .{ .x = submit_x, .y = footer_y, .w = submit_w, .h = row_h },
-            .hint = if (hint_inside) .{ .x = left + pad, .y = y + h - row_h - pad, .w = w - pad * 2, .h = row_h } else null,
+            .hint = if (!reviewing) null else if (hint_row)
+                .{ .x = left + pad, .y = y + h - row_h - pad, .w = w - pad * 2, .h = row_h }
+            else if (!hint_inside)
+                .{ .x = left + w + pad, .y = y, .w = hint_side_w, .h = row_h }
+            else
+                null,
             .row_h = row_h,
             .first = @min(selected -| (rows / 2), choices - rows),
             .rows = rows,
@@ -716,6 +727,39 @@ const EditPromptLayout = struct {
         return null;
     }
 };
+
+fn editDockBottom(bounds: batcher_mod.Rect, terminal_tab: ?batcher_mod.Rect, left: f32, width: f32) f32 {
+    const bottom = bounds.y + bounds.h;
+    if (terminal_tab) |tab| {
+        if (left < tab.x + tab.w and left + width + 8 > tab.x) return @min(bottom, tab.y);
+    }
+    return bottom;
+}
+
+fn editDockFromTop(bounds: batcher_mod.Rect, top: f32) batcher_mod.Rect {
+    return .{ .x = bounds.x, .y = top, .w = bounds.w, .h = bounds.y + bounds.h - top };
+}
+
+fn drawEditDock(batcher: *batcher_mod.Batcher, dock: batcher_mod.Rect) void {
+    batcher.quad(dock, tree_style.background);
+    batcher.quad(.{ .x = dock.x, .y = dock.y, .w = dock.w, .h = 1 }, tree_style.border);
+}
+
+fn drawEditProgress(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: *outline_mod.Font, dock: batcher_mod.Rect, left: f32, font_px: u32, label: []const u8, now: u64) !void {
+    drawEditDock(batcher, dock);
+    const line_h = lineHeight(font_px);
+    const radius = line_h * 0.25;
+    const center_x = left + radius + 2;
+    const center_y = dock.y + 6 + line_h * 0.5;
+    const lead: usize = @intCast((now / grammar_spinner_step_ns) % 8);
+    for (0..8) |index| {
+        const angle = @as(f32, @floatFromInt(index)) * (std.math.tau / 8.0);
+        const trail = (lead + 8 - index) % 8;
+        const color = scaledColor(tree_style.accent, 1.0 - @as(f32, @floatFromInt(trail)) * 0.1);
+        tree_style.rounded(batcher, .{ .x = center_x + @cos(angle) * radius - 1.5, .y = center_y + @sin(angle) * radius - 1.5, .w = 3, .h = 3 }, color);
+    }
+    try drawTreeLabel(arena, batcher, font, label, left + radius * 2 + 12, dock.y + 6, dock.x + dock.w - 8, line_h, baselineOffset(font_px), tree_style.muted);
+}
 
 fn drawEditReviewHint(arena: std.mem.Allocator, batcher: *batcher_mod.Batcher, font: *outline_mod.Font, rect: batcher_mod.Rect, font_px: u32, focused: bool) !void {
     var x = rect.x;
@@ -7230,6 +7274,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var edit_prompt_requested = false;
     var edit_prompt: EditPrompt = .{};
     var edit_prompt_layout: ?EditPromptLayout = null;
+    var edit_dock: ?batcher_mod.Rect = null;
     var edit_model_menu = false;
     var edit_model_custom = false;
     var model_prompt: EditPrompt = .{};
@@ -7252,7 +7297,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         range: rope_mod.Range,
         original_end: usize,
         document: Document,
-        output_line: usize,
         generation: u64,
     } = null;
     // Both currencies protect a request queued before the sidecar handshake.
@@ -7541,7 +7585,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     continue;
                 }
             }
-            if (edit_controller.active() and event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_LEFT) {
+            if (edit_prompt_open and event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_LEFT) {
                 if (edit_prompt_layout) |layout| {
                     const scale = windowScale(&platform);
                     const mouse = event.mouse_button_down;
@@ -7849,7 +7893,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const doc_left = content_left_px + (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                 const chat_visible = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible);
                 var viewports = surface_scroll.Viewports{
-                    .document = .{ .x = doc_left, .y = top, .w = @max(0, viewport_w_now - doc_left), .h = @max(0, bottom - terminal_height - top) },
+                    .document = .{ .x = doc_left, .y = top, .w = @max(0, viewport_w_now - doc_left), .h = @max(0, @min(bottom - terminal_height, if (edit_dock) |dock| dock.y else bottom) - top) },
                     .tree = if (treeShown(pane_tree, &file_tree)) .{ .x = 0, .y = sidebarTopPx(chrome_layout_font_px, metrics_shown), .w = file_tree_width_px, .h = @max(0, bottom - terminal_height - sidebarTopPx(chrome_layout_font_px, metrics_shown)) } else null,
                     .terminal = if (terminalShown(pane_tree, &terminal)) .{ .x = 0, .y = bottom - terminal_height, .w = viewport_w_now, .h = terminal_height } else null,
                     .chat = if (chat_visible) .{ .x = viewport_w_now - chat_width_px, .y = top, .w = chat_width_px, .h = @max(0, bottom - terminal_height - top) } else null,
@@ -9830,7 +9874,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const current_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
                     const doc_left = content_left_px +
                         (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
-                    const current_content_h = contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
+                    const current_content_h = if (edit_dock) |dock| @max(0, dock.y - current_top) else contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
                     const native_notebook = notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_mod.isNotebook(open_path);
                     if (edit_controller.active()) {
                         edit_follow_output = false;
@@ -9938,7 +9982,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     const current_display = h.display();
                     const current_px = platform.pixelSize();
                     const current_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
-                    const current_content_h = contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
+                    const current_content_h = if (edit_dock) |dock| @max(0, dock.y - current_top) else contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
                     const doc_left = content_left_px +
                         (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                     const native_notebook = notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_mod.isNotebook(open_path);
@@ -12056,22 +12100,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const px_size = platform.pixelSize();
         const document_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
         const document_left = content_left_px + (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
-        const document_h = @max(0, contentHeightAtTopPx(@floatFromInt(px_size[1]), document_top, chrome_layout_font_px) - if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0);
+        const shown_terminal_h = if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0;
+        const document_h = @max(0, contentHeightAtTopPx(@floatFromInt(px_size[1]), document_top, chrome_layout_font_px) - shown_terminal_h);
         const line_h_px = lineHeight(layout_font_px);
         notebook_canvas.enabled = notebook_mod.isNotebook(open_path) and !edit_controller.active() and !edit_controller.reviewing() and !ghost.visible() and staging.live().len == 0;
-        const notebook_cache: ?*const notebook_view_mod.Result = if (notebook_result) |*result| if (result.buffer_id == notebookBufferId(active_tab_slot, open_path)) result else null else null;
-        notebook_canvas.generation = display.generation;
-        if (notebook_canvas.enabled) notebook_canvas.rebuild(display.lines, visible_source_lines, .{ .x = document_left, .y = document_top, .w = @max(0, @as(f32, @floatFromInt(px_size[0])) - document_left - if (notebook_chat_visible) chat_width_px else 0), .h = document_h }, line_h_px, notebook_cache, h.editor().notebook_markdown_edit, display.cursor_line, notebookBufferId(active_tab_slot, open_path));
-        if (notebook_canvas.enabled and notebook_canvas.count != 0) {
-            const cell = notebook_canvas.cells[notebook_canvas.selected];
-            if (display.cursor_line < cell.body and cell.body < display.lines.len) {
-                const prefix_len = notebook_canvas.prefix(cell.body, display.lines[cell.body]);
-                try h.editor().cursorTo(display.line_offsets[cell.body] + prefix_len);
-                try h.refreshDisplay();
-                display = h.display();
-            }
-        }
-        const content_top_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else document_top;
         // Line numbers sit in a gutter between the document's left edge and
         // its text: at least three digits wide so short files do not jump as
         // they grow, plus a gap before the code. Notebooks and visual
@@ -12084,17 +12116,49 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const digit_w = (try font.glyph('0')).advance;
             line_gutter_px = @as(f32, @floatFromInt(@max(digits, 3))) * digit_w + 2 * digit_w;
         }
-        const content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else document_left + line_gutter_px;
-        const content_h_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().h else document_h;
-        const visible_rows: usize = @max(1, @as(usize, @intFromFloat(@floor(content_h_px / line_h_px))));
-        const scroll_source_lines = if (edit_controller.active() and edit_input_preview != null) edit_input_preview.?.document.lines.len else visible_source_lines;
-        const prompt_room = @min(content_h_px, line_h_px + 4 + EditPromptLayout.baseHeight(line_h_px, true));
-        const edit_scroll_end = if (options.edit_demo == null and edit_controller.active() and edit_input_preview != null)
-            @as(f32, @floatFromInt(edit_input_preview.?.output_line)) * line_h_px + prompt_room
+        const dock_right = @as(f32, @floatFromInt(px_size[0])) - if (chatShown(pane_tree, workspace_slots[active_workspace].chat_visible)) chat_width_px else @as(f32, 0);
+        const dock_bounds: batcher_mod.Rect = .{ .x = document_left, .y = document_top, .w = @max(0, dock_right - document_left), .h = document_h };
+        const dock_left = document_left + if (notebook_canvas.enabled) @as(f32, 12) else line_gutter_px;
+        const dock_tab = if (terminalToggleShown(pane_tree)) terminalToggleRect(px_size, chrome_layout_font_px, shown_terminal_h) else null;
+        const dock_column = if (edit_prompt_open or edit_controller.active()) (try font.glyph('0')).advance else 0;
+        const dock_choices = if (edit_model_menu) model_count + 1 else 0;
+        edit_prompt_layout = if (edit_prompt_open)
+            EditPromptLayout.init(dock_bounds, dock_left, dock_tab, line_h_px, dock_column, dock_choices, model_selected, edit_controller.reviewing())
         else
-            0;
+            null;
+        var edit_loading: ?[]const u8 = if (edit_prompt_open or options.edit_demo != null) null else if (edit_pending_ready)
+            "Connecting…"
+        else if (edit_refinement_id != null)
+            "Refining…"
+        else if (edit_controller.active() and !edit_controller.reviewing())
+            "Generating…"
+        else
+            null;
+        edit_dock = if (edit_prompt_layout) |layout| layout.dock else null;
+        if (edit_loading != null and dock_bounds.w > 0) {
+            const progress_top = editDockBottom(dock_bounds, dock_tab, dock_left, @min(dock_bounds.w, 180)) - line_h_px - 12;
+            if (progress_top >= document_top + line_h_px) edit_dock = editDockFromTop(dock_bounds, progress_top);
+        }
+        const clipped_document_h = if (edit_dock) |dock| dock.y - document_top else document_h;
+        const notebook_cache: ?*const notebook_view_mod.Result = if (notebook_result) |*result| if (result.buffer_id == notebookBufferId(active_tab_slot, open_path)) result else null else null;
+        notebook_canvas.generation = display.generation;
+        if (notebook_canvas.enabled) notebook_canvas.rebuild(display.lines, visible_source_lines, .{ .x = document_left, .y = document_top, .w = @max(0, @as(f32, @floatFromInt(px_size[0])) - document_left - if (notebook_chat_visible) chat_width_px else 0), .h = clipped_document_h }, line_h_px, notebook_cache, h.editor().notebook_markdown_edit, display.cursor_line, notebookBufferId(active_tab_slot, open_path));
+        if (notebook_canvas.enabled and notebook_canvas.count != 0) {
+            const cell = notebook_canvas.cells[notebook_canvas.selected];
+            if (display.cursor_line < cell.body and cell.body < display.lines.len) {
+                const prefix_len = notebook_canvas.prefix(cell.body, display.lines[cell.body]);
+                try h.editor().cursorTo(display.line_offsets[cell.body] + prefix_len);
+                try h.refreshDisplay();
+                display = h.display();
+            }
+        }
+        const content_top_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else document_top;
+        const content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else document_left + line_gutter_px;
+        var content_h_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().h else clipped_document_h;
+        var visible_rows: usize = @max(1, @as(usize, @intFromFloat(@floor(content_h_px / line_h_px))));
+        const scroll_source_lines = if (edit_controller.active() and edit_input_preview != null) edit_input_preview.?.document.lines.len else visible_source_lines;
         const source_height = if (notebook_canvas.enabled) notebook_canvas.height else @as(f32, @floatFromInt(scroll_source_lines)) * line_h_px;
-        const max_scroll_px = @max(0, @max(source_height, edit_scroll_end) - content_h_px);
+        const max_scroll_px = @max(0, source_height - content_h_px);
         const live_edit_preview = options.edit_demo == null and edit_controller.active() and edit_controller.hasPreview();
         const follow_edit_end = live_edit_preview and (edit_prompt_open or (!edit_controller.reviewing() and edit_follow_output));
         half_page_rows = visible_rows;
@@ -12270,14 +12334,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .close_prompt = close_prompt_open,
                 .language_prompt = language_prompt_open,
             });
-            if (focus_refinement) {
-                edit_prompt_open = true;
-                blink_reset_ns = frame_start;
+            if (!was_reviewing and (edit_controller.reviewing() or !edit_controller.active())) {
+                edit_loading = null;
+                if (focus_refinement) {
+                    edit_prompt_layout = EditPromptLayout.init(dock_bounds, dock_left, dock_tab, line_h_px, dock_column, dock_choices, model_selected, true);
+                    edit_prompt_open = edit_prompt_layout != null;
+                    blink_reset_ns = frame_start;
+                }
+                edit_dock = if (edit_prompt_layout) |layout| layout.dock else null;
+                content_h_px = if (edit_dock) |dock| dock.y - content_top_px else document_h;
+                visible_rows = @max(1, @as(usize, @intFromFloat(@floor(content_h_px / line_h_px))));
+                half_page_rows = visible_rows;
             }
             doc_lines = doc.lines;
             doc_starts = doc.starts;
             staged_window = preview.range;
-            edit_input_preview = .{ .range = preview.range, .original_end = preview.original_end, .document = doc, .output_line = output_line, .generation = display.generation };
+            edit_input_preview = .{ .range = preview.range, .original_end = preview.original_end, .document = doc, .generation = display.generation };
             // On large documents, parse the edit and its neighboring lines
             // instead of copying the whole file to the preview worker.
             const context_bytes = 128 * 1024;
@@ -12307,7 +12379,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (follow_cursor and live_edit_preview) {
                 if (follow_edit_end) {
                     const output_top = @as(f32, @floatFromInt(output_line)) * line_h_px;
-                    scroll_target_px = std.math.clamp(scroll_target_px, @max(0, output_top + prompt_room - content_h_px), output_top);
+                    const preview_height = @as(f32, @floatFromInt(doc.lines.len)) * line_h_px;
+                    const top_min = @max(0, @min(preview_height, output_top + line_h_px * 2) - content_h_px);
+                    scroll_target_px = std.math.clamp(scroll_target_px, @min(top_min, output_top), output_top);
                 } else {
                     scroll_top = clampScroll(scroll_top, cursor_display_line, visible_rows, doc.lines.len, scroll_margin_lines);
                     scroll_target_px = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
@@ -13192,6 +13266,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 @as(u32, @bitCast(grammar_card_spring.value)),
                 frame_start / grammar_spinner_step_ns,
             })) else 0) ^
+            (if (edit_loading != null and edit_dock != null) std.hash.Wyhash.hash(7, std.mem.asBytes(&[2]u64{
+                frame_start / grammar_spinner_step_ns,
+                std.hash.Wyhash.hash(0, edit_loading.?),
+            })) else 0) ^
             (if (language_support.installing()) std.hash.Wyhash.hash(6, std.mem.asBytes(&[1]u64{
                 frame_start / grammar_spinner_step_ns,
             })) else 0);
@@ -13880,36 +13958,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
 
         const refining = edit_controller.reviewing() and options.edit_demo == null;
-        if (edit_prompt_open or refining) {
-            const pane_right = @as(f32, @floatFromInt(px_size[0])) - if (notebook_chat_shown) chat_width_px else @as(f32, 0);
-            const anchor_y = if (refining and edit_output_line != null) @as(f32, @floatFromInt(edit_output_line.?)) * line_h_px else cursor_y_target;
-            const caret_line_top = content_top_px + anchor_y - scroll_spring.value;
-            const column_w = (try font.glyph('0')).advance;
-            const hint_x = @max(content_left, (edit_output_right orelse pane_right) + 16);
-            const hint_width = if (edit_prompt_open) 19 * column_w + 54 else 12 * column_w + 22;
+        if (edit_loading) |label| {
+            if (edit_dock) |dock| try drawEditProgress(arena, &batcher, &font, dock, dock_left, layout_font_px, label, frame_start);
+        } else if (edit_prompt_open or refining) {
+            const output_top = content_top_px + @as(f32, @floatFromInt(edit_output_line orelse 0)) * line_h_px - scroll_spring.value;
+            const hint_x = @max(content_left, (edit_output_right orelse dock_right) + 16);
+            const hint_width = if (edit_prompt_open) 19 * dock_column + 54 else 12 * dock_column + 22;
             const hint_inline = edit_output_right != null and edit_controller.hunkCount() == 1 and
-                caret_line_top >= content_top_px and caret_line_top + line_h_px <= content_top_px + content_h_px and
-                hint_x + hint_width <= pane_right - 8;
-            edit_prompt_layout = if (edit_prompt_open) layout: {
-                const choices = if (edit_model_menu) model_count + 1 else 0;
-                break :layout EditPromptLayout.init(content_left, pane_right, content_top_px, content_h_px, caret_line_top, line_h_px, column_w, choices, model_selected, refining and !hint_inline) orelse
-                    EditPromptLayout.init(content_left, pane_right, content_top_px, content_h_px, caret_line_top, line_h_px, column_w, choices, model_selected, false);
-            } else null;
+                output_top >= content_top_px and output_top + line_h_px <= content_top_px + content_h_px and
+                hint_x + hint_width <= dock_right - 8;
             if (edit_prompt_layout) |layout| {
+                drawEditDock(&batcher, layout.dock);
                 try drawEditPrompt(arena, &batcher, &font, layout, if (edit_model_custom) &model_prompt else &edit_prompt, edit_model_name, model_names[0..model_count], model_name_lens[0..model_count], model_selected, layout_font_px, blink_visible_now and edit_prompt_open, edit_model_custom, refining);
-                if (layout.hint) |hint| {
+                if (!hint_inline) if (layout.hint) |hint| {
                     batcher.pushScissor(hint);
                     try drawEditReviewHint(arena, &batcher, &font, hint, layout_font_px, true);
                     batcher.popScissor();
                     drew_hunk_control = true;
-                }
+                };
             }
             if (hint_inline) {
-                try drawEditReviewHint(arena, &batcher, &font, .{ .x = hint_x, .y = caret_line_top, .w = pane_right - hint_x, .h = line_h_px }, layout_font_px, edit_prompt_open);
+                try drawEditReviewHint(arena, &batcher, &font, .{ .x = hint_x, .y = output_top, .w = dock_right - hint_x, .h = line_h_px }, layout_font_px, edit_prompt_open);
                 drew_hunk_control = true;
             }
-        } else {
-            edit_prompt_layout = null;
         }
 
         // -- 9. LSP completion menu ----------------------------------------
@@ -18030,6 +18101,23 @@ test "inline edit prompt edits on codepoint boundaries and refuses bad text" {
     fresh.open();
     try testing.expect(fresh.insert(full[0..edit_prompt_capacity]));
     try testing.expect(!fresh.insert("b"));
+}
+
+test "the edit dock reserves source space and clears the terminal tab" {
+    const bounds: batcher_mod.Rect = .{ .x = 280, .y = 120, .w = 720, .h = 340 };
+    const tab: batcher_mod.Rect = .{ .x = 805, .y = 435, .w = 187, .h = 25 };
+    const first = EditPromptLayout.init(bounds, 340, tab, 30, 12, 0, 0, false).?;
+    const review = EditPromptLayout.init(bounds, 340, tab, 30, 12, 0, 0, true).?;
+    const menu = EditPromptLayout.init(bounds, 340, tab, 30, 12, 9, 8, true).?;
+    for ([_]EditPromptLayout{ first, review, menu }) |layout| {
+        try testing.expect(layout.dock.y >= bounds.y + 30);
+        try testing.expect(layout.dock.y < layout.panel.y);
+        try testing.expect(layout.panel.y + layout.panel.h < tab.y);
+        try testing.expectEqual(bounds.y + bounds.h, layout.dock.y + layout.dock.h);
+    }
+    try testing.expect(menu.dock.y < review.dock.y);
+    const item = menu.modelRow(menu.rows - 1);
+    try testing.expectEqual(@as(?usize, 8), menu.modelAt(item.x + 1, item.y + 1));
 }
 
 test "repeated direct Enter edits refresh before a later letter" {

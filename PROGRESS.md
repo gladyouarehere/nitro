@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Bottom AI edit dock (2026-12-10).** The instruction and refinement fields
+  reserve space below the document viewport. An animated status indicates
+  connection, generation, and refinement. Long streams expand each new
+  glyph once, and older glyphs stay full width as the animation table fills.
 - **Editing during AI streams (2026-12-10).** Source changes outside an active
   proposal move its preview with the document. Typing keeps focus in the source
   editor, and an unfinished line insertion stays on its own row. An edit that
@@ -13,9 +17,9 @@
   function-like macro proposals before review.
 - **Ctrl+E edits support inline refinement (2026-12-10).** Staged code
   has worker-built syntax colors and survives caret navigation. Tab accepts the
-  remaining hunks and Escape discards the edit. The prompt stays below the
-  proposal and sends the current proposal plus the last instruction with a
-  correction. Chat starts closed and has a close button. The model menu reads
+  remaining hunks and Escape discards the edit. The prompt sends the current
+  proposal plus the last instruction with a correction. Chat starts closed
+  and has a close button. The model menu reads
   the installed Codex catalog and accepts an explicit model ID. Interactive
   launches reuse Nitro, Codex CLI, or Claude Code logins. `--no-ai` disables the
   sidecar and deterministic `--frames` runs require explicit AI options.
@@ -1795,6 +1799,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-12-10 — Docked AI edits and stable long streams
+- Phase: 4 — Goal: Streaming AI edits
+- Did: dock initial edit and refinement controls below the document viewport. Reserve space above the terminal when it is open and clear the terminal tab in narrow panes. Dock a spinner with connection, generation, and refinement status. Preserve adjacent review shortcuts, with a dock fallback. Start insert animations only for newly visible bytes and leave settled or evicted glyphs at full width.
+- Changed/deleted: `AGENTS.md`, `PROGRESS.md`, `src/editor/run.zig`, `src/editor/streaming.zig`.
+- Verified: `zig fmt --check src/editor/run.zig src/editor/streaming.zig`, `git diff --check`, `zig build test --summary all` (761/763 editor tests, 2 skips, and 43 cached passing sidecar tests), and `zig build -Doptimize=fast -Dsystem-install=false --summary all` (22/22 steps). `/tmp/nitro-edit-dock/smoke.py` captured the original overlap and the release dock before generation, before the first chunk, in review, during refinement, after a shrink, and with an open terminal. Clicked the model menu and Run, verified the selected model and instruction on the wire, and accepted and discarded byte-exact proposals. A 24-line stream verified legible earlier rows beyond the 128-span table and committed exact output.
+- Notes/deviations: a 160-key C typing burst during generation measured p99 frame time of 1.22 ms and p99 input-process-to-submit of 1.38 ms over 120 samples. The long edit recorded p99 frame time of 2.70 ms and zero review arena growths. The 18-input model and save smoke measured p99 input-process-to-submit of 8.83 ms. Measurements used offscreen Vulkan and a local sidecar fixture.
 
 ## 2026-12-10 — Stable source editing during AI streams
 - Phase: 4 — Goal: Streaming AI edits

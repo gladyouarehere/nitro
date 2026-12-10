@@ -532,18 +532,20 @@ Tab on a listed command picks it into the editable query instead of running it â
 modify it (e.g. a different filename) and Enter again submits; Enter on the
 already-picked text runs it directly.
 focus back to it.
-Ctrl+S explicitly saves a file-backed session. Ctrl+E and Ctrl+K open the inline edit
-prompt by the cursor's line. Type an instruction and press Enter or click Run.
+Ctrl+S explicitly saves a file-backed session. Ctrl+E and Ctrl+K open an edit
+prompt docked at the bottom of the editor pane. Type an instruction and press
+Enter or click Run.
 An empty instruction requests a plain rewrite. Click the model name for the
 available choices or select Enter model ID to set one directly. The sidecar reads
 the installed Codex model catalog when available. Model selection applies to the
-rest of the session. The replacement streams with syntax highlighting and the
-view follows the end of the output until you navigate or edit elsewhere. Edits
+rest of the session. The dock shows when the sidecar is connecting, generating,
+or refining. The replacement streams with syntax highlighting and the view
+follows the end of the output until you navigate or edit elsewhere. Edits
 outside the proposal's source rebase the stream and keep keyboard focus in the
 document. Changing the proposal's source discards it. When review is ready and
-you're following the output, the refinement field below the generated code
-takes keyboard focus. Ctrl+E reopens it after you edit elsewhere. Type a
-correction and press Enter to revise the current proposal. The shortcuts beside the output show that
+you're following the output, the docked refinement field takes keyboard focus.
+Ctrl+E reopens it after you edit elsewhere. Type a correction and press Enter to
+revise the current proposal. The shortcuts beside the output show that
 Tab accepts the remaining hunks and Escape discards the proposal. M-i asks for
 missing code needed by the current statement. It can add a declaration,
 initialization, import, or definition at the applicable scope while preserving
