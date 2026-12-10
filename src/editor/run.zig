@@ -675,17 +675,21 @@ const EditPromptLayout = struct {
     row_h: f32,
     first: usize,
     rows: usize,
+    const pad = 8;
 
     fn init(bounds: batcher_mod.Rect, left: f32, terminal_tab: ?batcher_mod.Rect, line_h: f32, column_w: f32, choices: usize, selected: usize, reviewing: bool) ?EditPromptLayout {
-        const pad = 8;
         const right = bounds.x + bounds.w;
         const row_h = line_h + 4;
-        const w = @min(520, right - left - 12);
+        const w = right - left - pad * 2;
         const submit_w = column_w * 3 + pad * 2;
         if (w < submit_w + column_w * 5 + pad * 4) return null;
-        const hint_side_w = right - left - w - pad * 2;
+        const model_w = @min(w - submit_w - pad * 3, column_w * 30 + pad * 2);
+        const submit_x = left + model_w + pad * 2;
+        const hint_side_x = submit_x + submit_w + pad * 2;
+        const hint_side_w = left + w - hint_side_x - pad;
         const hint_inside = reviewing and hint_side_w < 19 * column_w + 54;
-        const bottom = editDockBottom(bounds, terminal_tab, left, w);
+        const footer_width = if (reviewing and !hint_inside) hint_side_x - left + 19 * column_w + 54 else submit_x + submit_w - left;
+        const bottom = @min(editDockBottom(bounds, terminal_tab, left, footer_width), editDockBottom(bounds, terminal_tab, left, w) + row_h + pad);
         const height = bottom - bounds.y - pad * 2 - line_h;
         const controls_h = row_h * 2 + pad * 2;
         if (height < controls_h) return null;
@@ -696,22 +700,25 @@ const EditPromptLayout = struct {
         const h = base_h + row_h * @as(f32, @floatFromInt(rows));
         const y = bottom - h - pad;
         const footer_y = y + pad + row_h;
-        const submit_x = left + w - pad - submit_w;
         return .{
             .dock = editDockFromTop(bounds, y - pad),
             .panel = .{ .x = left, .y = y, .w = w, .h = h },
-            .model = .{ .x = left + pad, .y = footer_y, .w = @min(submit_x - left - pad * 2, column_w * 30 + pad * 2), .h = row_h },
+            .model = .{ .x = left + pad, .y = footer_y, .w = model_w, .h = row_h },
             .submit = .{ .x = submit_x, .y = footer_y, .w = submit_w, .h = row_h },
             .hint = if (!reviewing) null else if (hint_row)
                 .{ .x = left + pad, .y = y + h - row_h - pad, .w = w - pad * 2, .h = row_h }
             else if (!hint_inside)
-                .{ .x = left + w + pad, .y = y, .w = hint_side_w, .h = row_h }
+                .{ .x = hint_side_x, .y = footer_y, .w = hint_side_w, .h = row_h }
             else
                 null,
             .row_h = row_h,
             .first = @min(selected -| (rows / 2), choices - rows),
             .rows = rows,
         };
+    }
+
+    fn inputRect(self: EditPromptLayout) batcher_mod.Rect {
+        return .{ .x = self.panel.x + pad, .y = self.panel.y + pad, .w = self.panel.w - pad * 2, .h = self.row_h };
     }
 
     fn modelRow(self: EditPromptLayout, row: usize) batcher_mod.Rect {
@@ -792,22 +799,22 @@ fn drawEditPrompt(
     refining: bool,
 ) !void {
     const pad = 8;
-    const panel = layout.panel;
-    tree_style.rounded(batcher, panel, picker_border_color);
-    tree_style.rounded(batcher, .{ .x = panel.x + 1, .y = panel.y + 1, .w = panel.w - 2, .h = panel.h - 2 }, picker_panel_color);
-    const input = batcher_mod.Rect{ .x = panel.x + pad, .y = panel.y + pad, .w = panel.w - pad * 2, .h = layout.row_h };
+    const input = layout.inputRect();
+    tree_style.rounded(batcher, input, picker_border_color);
+    tree_style.rounded(batcher, .{ .x = input.x + 1, .y = input.y + 1, .w = input.w - 2, .h = input.h - 2 }, picker_panel_color);
+    const text_clip: batcher_mod.Rect = .{ .x = input.x + pad, .y = input.y, .w = input.w - pad * 2, .h = input.h };
     const baseline = baselineOffset(font_px) + 1;
     const content = prompt.text();
     const prefix = try shape.decode(arena, content[0..prompt.cursor]);
     const cursor_w = try shape.runWidth(font, prefix, &.{});
-    const scroll = @max(0, cursor_w + 2 - input.w);
-    batcher.pushScissor(input);
+    const scroll = @max(0, cursor_w + 2 - text_clip.w);
+    batcher.pushScissor(text_clip);
     if (content.len == 0) {
-        _ = try drawText(arena, batcher, font, if (editing_model) "Model ID…" else if (refining) "Refine this edit…" else "Edit this line…", input.x + 3, input.y + baseline, tree_style.muted);
+        _ = try drawText(arena, batcher, font, if (editing_model) "Model ID…" else if (refining) "Refine this edit…" else "Edit this line…", text_clip.x, input.y + baseline, tree_style.muted);
     } else {
-        _ = try drawText(arena, batcher, font, content, input.x - scroll, input.y + baseline, cursor_color);
+        _ = try drawText(arena, batcher, font, content, text_clip.x - scroll, input.y + baseline, cursor_color);
     }
-    if (blink_visible) batcher.quad(.{ .x = input.x + cursor_w - scroll, .y = input.y, .w = 2, .h = input.h - 4 }, caret_color);
+    if (blink_visible) batcher.quad(.{ .x = text_clip.x + cursor_w - scroll, .y = input.y + 3, .w = 2, .h = input.h - 6 }, caret_color);
     batcher.popScissor();
 
     if (!editing_model) {
@@ -2592,6 +2599,32 @@ pub fn linesOnScreen(viewport_h: u32, font_px: u32) usize {
 }
 
 pub const LineRange = struct { first: usize, count: usize };
+
+// The review controls occupy a visual row without becoming document text.
+const ReviewRows = struct {
+    hint: ?usize = null,
+
+    fn rowForLine(self: ReviewRows, line: usize) usize {
+        return if (self.hint) |hint| line + @intFromBool(line >= hint) else line;
+    }
+
+    fn sourceBoundary(self: ReviewRows, row: usize) usize {
+        return if (self.hint) |hint| row - @intFromBool(row > hint) else row;
+    }
+
+    fn lineAtRow(self: ReviewRows, row: usize) ?usize {
+        return if (self.hint == row) null else self.sourceBoundary(row);
+    }
+
+    fn rowCount(self: ReviewRows, lines: usize) usize {
+        return lines + @intFromBool(self.hint != null);
+    }
+
+    fn visibleLines(self: ReviewRows, rows: LineRange) LineRange {
+        const first = self.sourceBoundary(rows.first);
+        return .{ .first = first, .count = self.sourceBoundary(rows.first + rows.count) - first };
+    }
+};
 
 /// Document lines whose half-open vertical extents intersect the content
 /// viewport at an animated, potentially fractional scroll position.
@@ -5886,6 +5919,16 @@ fn inactiveBufferIndexForSlot(buffers: *const buffers_mod.Buffers, slot: usize) 
     return null;
 }
 
+// Buffer switches move EditorState values between the harness and the tab
+// store. The proposal's rope anchors move with that state. Rebind the
+// staging pool after a switch or any operation that can move parked tabs.
+fn bindEditStaging(staging: *staging_mod.Staging, slot: ?usize, active: usize, h: *harness_mod.Harness, buffers: *buffers_mod.Buffers) void {
+    staging.editor = if (slot) |owner|
+        if (owner == active) h.editor() else &buffers.items.items[inactiveBufferIndexForSlot(buffers, owner).?].state
+    else
+        h.editor();
+}
+
 fn terminalGlobalEvent(event: harness_mod.InputEvent) bool {
     return switch (event) {
         // These commands belong to Nitro, even while the PTY owns ordinary
@@ -7298,6 +7341,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         original_end: usize,
         document: Document,
         generation: u64,
+        rows: ReviewRows,
     } = null;
     // Both currencies protect a request queued before the sidecar handshake.
     var edit_observed_generation = h.editor().history.generation();
@@ -7350,11 +7394,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // runs (--frames) draw it, interactive sessions give the rows back to
     // the document. The same numbers are printed to stderr at exit either way.
     const metrics_shown = options.max_frames != null;
+    var edit_tab_slot: ?usize = if (options.edit_demo != null) active_tab_slot else null;
 
     _ = focusStartup(pane_tree, &terminal, &file_tree, workspace_slots[active_workspace].chat_visible);
     workspace_slots[active_workspace].tree_focused = file_tree.focused;
     workspace_slots[active_workspace].terminal_focused = terminal.focused;
-    while (true) {
+    frame: while (true) {
         if (options.max_frames) |cap| {
             if (frames >= cap) break;
         }
@@ -7511,6 +7556,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const completion_tab_before = active_tab_slot;
             const completion_workspace_before = active_workspace;
             const completion_pane_before = pane_tree.activeId();
+            const edit_here = edit_controller.active() and edit_tab_slot == active_tab_slot;
             defer {
                 // Includes early continues from overlays and focus transfers.
                 const input_kind = document_mod.kind(open_path);
@@ -7541,6 +7587,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 if (completion_workspace_before != active_workspace) {
                     agent_prompt_open = false;
                     workspace_slots[active_workspace].chat_visible = false;
+                }
+                if (edit_controller.active()) {
+                    if (completion_tab_before != active_tab_slot or completion_workspace_before != active_workspace or
+                        completion_pane_before != pane_tree.activeId())
+                    {
+                        edit_follow_output = false;
+                        if (edit_here) {
+                            edit_prompt_open = false;
+                            edit_prompt_layout = null;
+                            edit_model_menu = false;
+                            edit_model_custom = false;
+                        }
+                    }
+                    if (completion_tab_before != active_tab_slot) {
+                        edit_input_preview = null;
+                        edit_dock = null;
+                    }
+                    bindEditStaging(&staging, edit_tab_slot, active_tab_slot, &h, &buffers);
                 }
                 if (edit_pending_ready and (completion_tab_before != active_tab_slot or
                     completion_workspace_before != active_workspace or completion_pane_before != pane_tree.activeId()))
@@ -7589,7 +7653,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 if (edit_prompt_layout) |layout| {
                     const scale = windowScale(&platform);
                     const mouse = event.mouse_button_down;
-                    const inside = pointInRect(mouse.x * scale, mouse.y * scale, layout.panel);
+                    const x = mouse.x * scale;
+                    const y = mouse.y * scale;
+                    const on_terminal_tab = terminalToggleShown(pane_tree) and pointInRect(x, y, terminalToggleRect(event_size, chrome_layout_font_px, if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0));
+                    const inside = !on_terminal_tab and pointInRect(x, y, layout.panel);
                     edit_prompt_open = inside;
                     edit_follow_output = inside;
                     if (!inside) {
@@ -7963,7 +8030,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             scroll_target_px = if (notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path))
                                 std.math.clamp(scroll_target_px - wheel.y * lineHeight(layout_font_px) * 3, 0, @max(0, notebook_canvas.height - notebook_canvas.bodyRect().h))
                             else
-                                wheelScrollTarget(scroll_target_px, wheel.y, lineHeight(layout_font_px), viewports.document.h, if (edit_controller.active() and edit_input_preview != null) edit_input_preview.?.document.lines.len else h.display().lines.len);
+                                wheelScrollTarget(scroll_target_px, wheel.y, lineHeight(layout_font_px), viewports.document.h, if (edit_controller.active() and edit_input_preview != null) edit_input_preview.?.rows.rowCount(edit_input_preview.?.document.lines.len) else h.display().lines.len);
                             scroll_top = @intFromFloat(@floor(scroll_target_px / lineHeight(layout_font_px)));
                             follow_cursor = false;
                             if (edit_controller.active()) edit_follow_output = false;
@@ -7980,10 +8047,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .mouse_wheel, .mouse_motion, .mouse_button_up => {},
                 else => follow_cursor = true,
             }
-            // Escape belongs to the proposal even in Vim normal mode.
-            if (event == .completion_dismiss and edit_controller.active() and !picker.open and
+            // While following a proposal, Escape cancels it. After returning
+            // to source input, Escape belongs to the editor or its overlays.
+            if (event == .completion_dismiss and edit_here and !picker.open and
                 !close_prompt_open and !language_prompt_open and !agent_prompt_open and !find.isOpen() and
-                (edit_follow_output or !modal.enabled or modal.mode != .insert) and
+                (edit_follow_output or options.edit_demo != null) and
                 !terminal.focused and !file_tree.focused and create_prompt.kind == null and remote_connect_prompt.kind == null)
             {
                 if (ai_client) |client| client.cancel(edit_controller.request_id);
@@ -7995,6 +8063,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 edit_controller.cancel();
                 agent_workspace.setPhase(.cancelled);
                 continue;
+            }
+            if (edit_here and options.edit_demo == null and
+                (!edit_controller.reviewing() or edit_refinement_id != null))
+            {
+                switch (event) {
+                    .mouse_motion, .mouse_button_up => {},
+                    else => edit_follow_output = false,
+                }
             }
             // A connection tile opens a bounded target prompt below the tiles.
             // It owns text input until submitted or dismissed, so neither the
@@ -8101,7 +8177,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             status_message = "enter a name";
                             continue;
                         }
-                        if (kind == .file and (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0)) {
+                        if (kind == .file and (staged_edit != null or (edit_here and options.edit_demo != null))) {
                             status_message = "finish or dismiss the proposed edit before creating a file";
                             continue;
                         }
@@ -8221,7 +8297,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                     file_tree.focused = false;
                                     const preview_open = kind == .files and tree_preview_open and create_path == null;
                                     tree_preview_open = false;
-                                    if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
+                                    if (staged_edit != null or (edit_here and options.edit_demo != null)) {
                                         status_message = "finish or dismiss the proposed edit before switching files";
                                         continue;
                                     }
@@ -8308,7 +8384,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 .search => {
                                     // Accepting a search hit opens its file at the matched line; the flow mirrors the files case exactly.
                                     if (entry.id >= search_scan.hits.items.len) continue;
-                                    if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
+                                    if (staged_edit != null or (edit_here and options.edit_demo != null)) {
                                         status_message = "finish or dismiss the proposed edit before switching files";
                                         continue;
                                     }
@@ -8388,7 +8464,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 .tags => {
                                     const index = if (tag_index) |*loaded| loaded else continue;
                                     if (entry.id >= index.records.len) continue;
-                                    if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
+                                    if (staged_edit != null or (edit_here and options.edit_demo != null)) {
                                         status_message = "finish or dismiss the proposed edit before switching files";
                                         continue;
                                     }
@@ -8467,7 +8543,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 },
                                 .references => {
                                     if (entry.id >= reference_locations.len) continue;
-                                    if (edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0) {
+                                    if (staged_edit != null or (edit_here and options.edit_demo != null)) {
                                         status_message = "finish or dismiss the proposed edit before switching files";
                                         continue;
                                     }
@@ -9135,7 +9211,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 continue;
             }
-            const accept_inline_edit = event == .completion_accept and edit_controller.reviewing() and
+            const accept_inline_edit = event == .completion_accept and edit_here and edit_controller.reviewing() and
                 (options.edit_demo != null or edit_follow_output);
             if (accept_inline_edit) {
                 if (edit_refinement_id != null) continue;
@@ -9876,10 +9952,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                     const current_content_h = if (edit_dock) |dock| @max(0, dock.y - current_top) else contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
                     const native_notebook = notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_mod.isNotebook(open_path);
-                    if (edit_controller.active()) {
+                    if (edit_here) {
                         edit_follow_output = false;
                         if (edit_input_preview) |preview| if (preview.generation == h.editor().history.generation()) {
-                            const line = documentLineAtTop(py, scroll_spring.value, layout_font_px, preview.document.lines.len, current_content_h, current_top) orelse continue;
+                            const row = documentLineAtTop(py, scroll_spring.value, layout_font_px, preview.rows.rowCount(preview.document.lines.len), current_content_h, current_top) orelse continue;
+                            const line = preview.rows.lineAtRow(row) orelse continue;
                             const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), preview.document.lines[line], mouse.x, scale, doc_left + line_gutter_px - scroll_x_spring.value);
                             const at = preview.document.starts[line] + hit.caret;
                             const offset = if (at <= preview.range.start) at else if (at >= preview.range.end)
@@ -10266,7 +10343,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         close_prompt_choice = .yes;
                         close_prompt_kind = .buffer_close;
                     } else {
-                        if (edit_controller.active()) {
+                        if (edit_here) {
                             if (ai_client) |client| {
                                 client.cancel(edit_controller.request_id);
                                 if (edit_refinement_id) |id| client.cancel(id);
@@ -11007,10 +11084,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
                     }
                 },
-                .hunk_previous => edit_controller.navigate(-1),
-                .hunk_next => edit_controller.navigate(1),
+                .hunk_previous => if (edit_here) edit_controller.navigate(-1),
+                .hunk_next => if (edit_here) edit_controller.navigate(1),
                 .hunk_accept, .hunk_reject => {
-                    if (edit_controller.reviewing()) {
+                    if (edit_here and edit_controller.reviewing()) {
                         if (edit_refinement_id != null) continue;
                         const decision: streaming_mod.Decision =
                             if (event == .hunk_accept) .accepted else .rejected;
@@ -11260,11 +11337,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         if (agent.invalidate(completion_generation)) |id| {
             if (ai_client) |client| client.cancel(id);
         }
-        if (edit_controller.active()) {
+        if (edit_controller.active() and edit_tab_slot == active_tab_slot) {
             if (edit_observed_generation != completion_generation or edit_observed_cursor != completion_cursor) {
                 edit_follow_output = false;
             }
-            if (edit_observed_generation != completion_generation and !edit_controller.refreshDocument()) {
+            if (!edit_controller.refreshDocument()) {
                 if (ai_client) |client| client.cancel(edit_controller.request_id);
                 if (edit_refinement_id) |id| {
                     if (ai_client) |client| client.cancel(id);
@@ -11295,6 +11372,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             } else if (!edit_prompt_open) {
                 if (edit_pending_ready) {
                     status_message = "Wait for the AI sidecar";
+                } else if (edit_controller.active() and edit_tab_slot != active_tab_slot) {
+                    status_message = "One AI edit is active in another tab";
                 } else if (edit_controller.active() and !edit_controller.reviewing()) {
                     status_message = "AI edit is still streaming";
                 } else {
@@ -11361,53 +11440,58 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         break :refine;
                     };
                 }
-            } else if (issueEdit(
-                allocator,
-                ai_client.?,
-                &edit_controller,
-                &ghost,
-                h.editor(),
-                ai_provider.?,
-                ai_model,
-                options.ai_base_url,
-                instruction,
-                highlight.syntax(h.editor().history.generation()),
-                open_path != null and isPythonPath(open_path.?),
-                if (open_path) |path| if (extensions.language(path)) |language|
-                    brace_indent.Dialect.fromLanguage(language.name) == .cpp
-                else
-                    false else false,
-                edit_implement_missing,
-            )) |_| {
-                @memcpy(edit_previous_instruction[0..instruction.len], instruction);
-                edit_previous_instruction_len = instruction.len;
-                edit_instruction_len = 0;
-                highlight.preparePreview() catch {};
-                if (agent.cancel()) |id| ai_client.?.cancel(id);
-                agent_workspace.beginRequest(
-                    edit_controller.request_id,
-                    .@"inline",
-                    .streaming,
-                    h.editor().history.generation(),
-                    project_context.generationId(),
-                    0,
-                    .{ .line = h.display().cursor_line, .start = h.editor().cursor, .end = h.editor().cursor },
-                    .{
-                        .root = project_context.generationId(),
-                        .cache_files = project_context.cachedFileCount(),
-                        .cache_bytes = project_context.cachedByteCount(),
-                    },
-                );
-                workspace_seen_edit_revision = edit_controller.revisions;
-                // The issue frame's currencies are the fresh edit's baseline;
-                // do not let this frame's comparison cancel it.
-                edit_observed_generation = h.editor().history.generation();
-                edit_observed_cursor = h.editor().cursor;
-                edit_follow_output = true;
-            } else |err| {
-                editWarn(&edit_warning_reported, err);
-                status_message = if (err == error.NoStatement) "Place the caret on the statement" else "AI edit could not be queued";
-                edit_instruction_len = 0;
+            } else {
+                staging.editor = h.editor();
+                if (issueEdit(
+                    allocator,
+                    ai_client.?,
+                    &edit_controller,
+                    &ghost,
+                    h.editor(),
+                    ai_provider.?,
+                    ai_model,
+                    options.ai_base_url,
+                    instruction,
+                    highlight.syntax(h.editor().history.generation()),
+                    open_path != null and isPythonPath(open_path.?),
+                    if (open_path) |path| if (extensions.language(path)) |language|
+                        brace_indent.Dialect.fromLanguage(language.name) == .cpp
+                    else
+                        false else false,
+                    edit_implement_missing,
+                )) |_| {
+                    edit_tab_slot = active_tab_slot;
+                    active_preview = false;
+                    @memcpy(edit_previous_instruction[0..instruction.len], instruction);
+                    edit_previous_instruction_len = instruction.len;
+                    edit_instruction_len = 0;
+                    highlight.preparePreview() catch {};
+                    if (agent.cancel()) |id| ai_client.?.cancel(id);
+                    agent_workspace.beginRequest(
+                        edit_controller.request_id,
+                        .@"inline",
+                        .streaming,
+                        h.editor().history.generation(),
+                        project_context.generationId(),
+                        0,
+                        .{ .line = h.display().cursor_line, .start = h.editor().cursor, .end = h.editor().cursor },
+                        .{
+                            .root = project_context.generationId(),
+                            .cache_files = project_context.cachedFileCount(),
+                            .cache_bytes = project_context.cachedByteCount(),
+                        },
+                    );
+                    workspace_seen_edit_revision = edit_controller.revisions;
+                    // The issue frame's currencies are the fresh edit's baseline;
+                    // do not let this frame's comparison cancel it.
+                    edit_observed_generation = h.editor().history.generation();
+                    edit_observed_cursor = h.editor().cursor;
+                    edit_follow_output = true;
+                } else |err| {
+                    editWarn(&edit_warning_reported, err);
+                    status_message = if (err == error.NoStatement) "Place the caret on the statement" else "AI edit could not be queued";
+                    edit_instruction_len = 0;
+                }
             }
         }
 
@@ -11756,7 +11840,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 // A staged or reviewed AI edit owns the document's presentation;
                 // adopting underneath it would rebase hunks onto text they were
                 // never computed against. Leave the stamp alone and retry later.
-                const busy = edit_controller.active() or edit_controller.reviewing() or staging.live().len != 0;
+                const busy = staged_edit != null or (edit_controller.active() and edit_tab_slot == active_tab_slot);
                 if (moved and !busy) {
                     const previous_stamp = source_stamp;
                     source_stamp = current;
@@ -11846,6 +11930,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         // drained would sit below the next frame's `pre`
                         // index and never dispatch.
                         buffer_close_after_save = false;
+                        if (edit_controller.active() and edit_tab_slot == active_tab_slot) {
+                            if (ai_client) |client| {
+                                client.cancel(edit_controller.request_id);
+                                if (edit_refinement_id) |id| client.cancel(id);
+                            }
+                            edit_refinement_id = null;
+                            edit_controller.cancel();
+                        }
+                        defer if (edit_controller.active()) bindEditStaging(&staging, edit_tab_slot, active_tab_slot, &h, &buffers);
                         try closeActiveBuffer(.{
                             // `path` is overwritten by closeActiveBuffer.
                             .allocator = allocator,
@@ -11875,6 +11968,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             .go_tools = &go_tooling,
                             .status_message = &status_message,
                         }, active_tab_slot, try workspaceFallbackIndex(allocator, io, &extensions, &buffers, &workspace_buffers, &next_tab_slot, active_workspace), &buffer_history, &journal_noted_gen, &lsp_snapshot_version);
+                        continue :frame;
                     }
                 } else |err| {
                     quit_requested = false;
@@ -12103,7 +12197,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const shown_terminal_h = if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0;
         const document_h = @max(0, contentHeightAtTopPx(@floatFromInt(px_size[1]), document_top, chrome_layout_font_px) - shown_terminal_h);
         const line_h_px = lineHeight(layout_font_px);
-        notebook_canvas.enabled = notebook_mod.isNotebook(open_path) and !edit_controller.active() and !edit_controller.reviewing() and !ghost.visible() and staging.live().len == 0;
+        const edit_here = edit_controller.active() and edit_tab_slot == active_tab_slot;
+        notebook_canvas.enabled = notebook_mod.isNotebook(open_path) and !edit_here and !ghost.visible() and staged_edit == null;
         // Line numbers sit in a gutter between the document's left edge and
         // its text: at least three digits wide so short files do not jump as
         // they grow, plus a gap before the code. Notebooks and visual
@@ -12118,9 +12213,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         }
         const dock_right = @as(f32, @floatFromInt(px_size[0])) - if (chatShown(pane_tree, workspace_slots[active_workspace].chat_visible)) chat_width_px else @as(f32, 0);
         const dock_bounds: batcher_mod.Rect = .{ .x = document_left, .y = document_top, .w = @max(0, dock_right - document_left), .h = document_h };
-        const dock_left = document_left + if (notebook_canvas.enabled) @as(f32, 12) else line_gutter_px;
+        const dock_left = document_left + 12;
         const dock_tab = if (terminalToggleShown(pane_tree)) terminalToggleRect(px_size, chrome_layout_font_px, shown_terminal_h) else null;
-        const dock_column = if (edit_prompt_open or edit_controller.active()) (try font.glyph('0')).advance else 0;
+        const dock_column = if (edit_prompt_open or edit_here) (try font.glyph('0')).advance else 0;
         const dock_choices = if (edit_model_menu) model_count + 1 else 0;
         edit_prompt_layout = if (edit_prompt_open)
             EditPromptLayout.init(dock_bounds, dock_left, dock_tab, line_h_px, dock_column, dock_choices, model_selected, edit_controller.reviewing())
@@ -12128,9 +12223,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             null;
         var edit_loading: ?[]const u8 = if (edit_prompt_open or options.edit_demo != null) null else if (edit_pending_ready)
             "Connecting…"
-        else if (edit_refinement_id != null)
+        else if (edit_here and edit_refinement_id != null)
             "Refining…"
-        else if (edit_controller.active() and !edit_controller.reviewing())
+        else if (edit_here and !edit_controller.reviewing())
             "Generating…"
         else
             null;
@@ -12156,10 +12251,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const content_left = if (notebook_canvas.enabled) notebook_canvas.textLeft() else document_left + line_gutter_px;
         var content_h_px = if (notebook_canvas.enabled) notebook_canvas.bodyRect().h else clipped_document_h;
         var visible_rows: usize = @max(1, @as(usize, @intFromFloat(@floor(content_h_px / line_h_px))));
-        const scroll_source_lines = if (edit_controller.active() and edit_input_preview != null) edit_input_preview.?.document.lines.len else visible_source_lines;
+        const scroll_source_lines = if (edit_here and edit_input_preview != null) edit_input_preview.?.rows.rowCount(edit_input_preview.?.document.lines.len) else visible_source_lines;
         const source_height = if (notebook_canvas.enabled) notebook_canvas.height else @as(f32, @floatFromInt(scroll_source_lines)) * line_h_px;
         const max_scroll_px = @max(0, source_height - content_h_px);
-        const live_edit_preview = options.edit_demo == null and edit_controller.active() and edit_controller.hasPreview();
+        const live_edit_preview = options.edit_demo == null and edit_here and edit_controller.hasPreview();
         const follow_edit_end = live_edit_preview and (edit_prompt_open or (!edit_controller.reviewing() and edit_follow_output));
         half_page_rows = visible_rows;
         half_page_line_h_px = line_h_px;
@@ -12302,9 +12397,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         var doc_starts: []const usize = &.{};
         var staged_window: ?rope_mod.Range = null;
         var edit_tokens: []const highlight_mod.TokenSpan = &.{};
-        var edit_output_line: ?usize = null;
+        var review_rows: ReviewRows = .{};
         var ghost_window: ?rope_mod.Range = null;
-        if (edit_controller.active()) edit: {
+        if (edit_here) edit: {
             if (options.edit_demo == null and !edit_controller.hasPreview()) break :edit;
             // The controller's composite drives the visible lines: doomed
             // bytes stay inside the preview under collapse spans until
@@ -12320,7 +12415,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             };
             const doc = try splitDocument(arena, preview.bytes);
             const output_line = doc.lineAt(preview.outputEnd());
-            edit_output_line = output_line;
             const focus_refinement = !was_reviewing and edit_controller.reviewing() and follow_edit_end and follow_cursor and documentFocused(.{
                 .pane_kind = pane_tree.activeKind(),
                 .terminal = terminal.focused,
@@ -12349,7 +12443,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             doc_lines = doc.lines;
             doc_starts = doc.starts;
             staged_window = preview.range;
-            edit_input_preview = .{ .range = preview.range, .original_end = preview.original_end, .document = doc, .generation = display.generation };
+            if (edit_controller.reviewing() and options.edit_demo == null and edit_loading == null and
+                dock_right - content_left >= 19 * dock_column + 54 + 8)
+            {
+                review_rows.hint = output_line + 1;
+            }
+            edit_input_preview = .{ .range = preview.range, .original_end = preview.original_end, .document = doc, .generation = display.generation, .rows = review_rows };
             // On large documents, parse the edit and its neighboring lines
             // instead of copying the whole file to the preview worker.
             const context_bytes = 128 * 1024;
@@ -12372,23 +12471,27 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 while (at < preview.bytes.len and (preview.bytes[at] & 0xC0) == 0x80) at -= 1;
                 const line = doc.lineAt(at);
                 cursor_display_line = line;
-                cursor_y_target = @as(f32, @floatFromInt(line)) * line_h_px;
                 const glyphs = try shape.decode(arena, preview.bytes[doc.starts[line]..at]);
                 cursor_x_target = try shape.runWidth(&font, glyphs, &.{});
             }
+            const cursor_row = review_rows.rowForLine(cursor_display_line);
+            cursor_y_target = @as(f32, @floatFromInt(cursor_row)) * line_h_px;
             if (follow_cursor and live_edit_preview) {
                 if (follow_edit_end) {
                     const output_top = @as(f32, @floatFromInt(output_line)) * line_h_px;
-                    const preview_height = @as(f32, @floatFromInt(doc.lines.len)) * line_h_px;
-                    const top_min = @max(0, @min(preview_height, output_top + line_h_px * 2) - content_h_px);
+                    const preview_height = @as(f32, @floatFromInt(review_rows.rowCount(doc.lines.len))) * line_h_px;
+                    // Leave a pixel for the scroll spring to settle without
+                    // clipping the review row against the dock separator.
+                    const review_margin: f32 = if (review_rows.hint != null) 1 else 0;
+                    const top_min = @max(0, @min(preview_height, output_top + line_h_px * 2) + review_margin - content_h_px);
                     scroll_target_px = std.math.clamp(scroll_target_px, @min(top_min, output_top), output_top);
                 } else {
-                    scroll_top = clampScroll(scroll_top, cursor_display_line, visible_rows, doc.lines.len, scroll_margin_lines);
+                    scroll_top = clampScroll(scroll_top, cursor_row, visible_rows, review_rows.rowCount(doc.lines.len), scroll_margin_lines);
                     scroll_target_px = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
                 }
             }
             edit_visible_frames += 1;
-        } else if (staging.live().len > 0) {
+        } else if (staged_edit != null) {
             const preview_bytes = try staging.previewBytes(arena);
             const doc = try splitDocument(arena, preview_bytes);
             doc_lines = doc.lines;
@@ -12441,13 +12544,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // the cursor, editor history, display list and replay hashes stay
         // untouched; non-review frames keep the exact cursor-follow target
         // from step 4.
-        if (edit_controller.reviewing() and !edit_prompt_open and follow_cursor and (options.edit_demo != null or edit_follow_output)) {
+        if (edit_here and edit_controller.reviewing() and !edit_prompt_open and follow_cursor and (options.edit_demo != null or edit_follow_output)) {
             if (edit_controller.hunkAt(edit_controller.selected_hunk)) |hunk| {
                 scroll_top = clampScroll(
                     scroll_top,
-                    hunk.line,
+                    review_rows.rowForLine(hunk.line),
                     visible_rows,
-                    doc_lines.len,
+                    review_rows.rowCount(doc_lines.len),
                     scroll_margin_lines,
                 );
                 scroll_target_px = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
@@ -12829,6 +12932,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             definition_request_id = 0;
                             continue;
                         }
+                        defer if (edit_controller.active()) bindEditStaging(&staging, edit_tab_slot, active_tab_slot, &h, &buffers);
                         const outcome = try openFileInSession(.{
                             .allocator = allocator,
                             .io = io,
@@ -12872,7 +12976,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 definition_request_id = 0;
                                 status_message = "definition found";
                                 // Opening may retire c; never drain the old document again.
-                                if (outcome == .opened) break :lsp_sync;
+                                if (outcome == .opened) {
+                                    if (edit_controller.active()) {
+                                        edit_follow_output = false;
+                                        edit_prompt_open = false;
+                                        edit_prompt_layout = null;
+                                        edit_input_preview = null;
+                                        continue :frame;
+                                    }
+                                    break :lsp_sync;
+                                }
                             },
                             .failed => status_message = "definition file could not be opened",
                         }
@@ -13277,10 +13390,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // While a streamed edit animates, its per-run scale springs step
         // below the summary's reach; the gate stands down until the
         // controller settles instead of fingerprinting every run.
-        const edit_animating = edit_controller.active() and !edit_controller.settled();
+        const edit_animating = edit_here and !edit_controller.settled();
         const edit_polling = edit_requested or edit_pending_ready or
             (edit_prompt_open and ai_client != null and !ai_client.?.ready and ai_client.?.server_alive) or
-            (edit_controller.active() and (!edit_controller.reviewing() or edit_refinement_id != null or highlight.previewPending()));
+            (edit_controller.active() and (edit_refinement_id != null or
+                (edit_here and (!edit_controller.reviewing() or highlight.previewPending())) or !edit_controller.terminal));
         if (!idle_audit and
             options.max_frames == null and
             !pumped.resized and
@@ -13312,7 +13426,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const visible: LineRange = if (notebook_canvas.enabled) block: {
             const rows = notebook_canvas.visible(scroll_spring.value, doc_lines.len);
             break :block .{ .first = rows.first, .count = rows.count };
-        } else visibleLineRange(scroll_spring.value, doc_lines.len, content_h_px, line_h_px);
+        } else review_rows.visibleLines(visibleLineRange(scroll_spring.value, review_rows.rowCount(doc_lines.len), content_h_px, line_h_px));
         const chrome_line_h_px = lineHeight(chrome_layout_font_px);
         const tabs_top = document_top - chrome_line_h_px;
         font.setPixelHeight(@floatFromInt(chrome_layout_font_px));
@@ -13435,7 +13549,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 var number_buf: [24]u8 = undefined;
                 const number = std.fmt.bufPrint(&number_buf, "{d}", .{line_index + 1}) catch "";
                 const number_x = content_left - 2 * digit_w - @as(f32, @floatFromInt(number.len)) * digit_w;
-                const line_top = content_top_px + @as(f32, @floatFromInt(line_index)) * line_h_px - scroll_spring.value;
+                const line_top = lineTopAt(content_top_px, review_rows.rowForLine(line_index), scroll_spring.value, layout_font_px);
                 _ = try drawText(arena, &batcher, &font, number, number_x, line_top + baselineOffset(layout_font_px), if (line_index == cursor_display_line) status_text_color else line_number_color);
             }
         }
@@ -13459,7 +13573,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         var doc_line_start: usize = 0;
         for (doc_lines[0..visible.first]) |l| doc_line_start += l.len + 1;
         var drew_diag = false;
-        var edit_output_right: ?f32 = null;
         var line_spans: [anim_mod.max_spans]anim_mod.Span = undefined;
         var shaped_spans: [anim_mod.max_spans]shape.Span = undefined;
         var visual_block_index: usize = 0;
@@ -13483,7 +13596,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 doc_line_start += full_line.len + 1;
                 if (notebook_canvas.enabled and notebook_canvas.hidden(line_index)) continue;
                 const line = full_line[prefix_len..];
-                const rendered_line_top = content_top_px + (if (notebook_canvas.enabled) notebook_canvas.lineY(line_index) else @as(f32, @floatFromInt(line_index)) * line_h_px) - scroll_spring.value;
+                const rendered_line_top = content_top_px + (if (notebook_canvas.enabled) notebook_canvas.lineY(line_index) else @as(f32, @floatFromInt(review_rows.rowForLine(line_index))) * line_h_px) - scroll_spring.value;
                 const baseline = rendered_line_top + baselineOffset(layout_font_px);
                 const cps = try shape.decode(arena, line);
                 // Per-codepoint syntax kinds for this line (frame-arena owned).
@@ -13491,7 +13604,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 // Animated spans come from the live controller while its edit
                 // renders (keyed springs, one per revealed codepoint plus one per
                 // doomed run); otherwise from the scripted-demo animator.
-                const span_count = if (edit_controller.active())
+                const span_count = if (edit_here)
                     edit_controller.lineSpans(line_index, &line_spans)
                 else
                     animator.lineSpans(line_index, &line_spans);
@@ -13513,9 +13626,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     text_left,
                     baseline,
                 );
-                if (edit_controller.reviewing() and edit_output_line == line_index and options.edit_demo == null) {
-                    edit_output_right = text_left + try shape.runWidth(&font, cps, shaped_spans[0..span_count]);
-                }
                 // A jump's landing line, briefly lit behind its text.
                 if (jump_flash_ns != 0 and line_index == jump_flash_line) {
                     const alpha = jumpFlashAlpha(frame_start -| jump_flash_ns);
@@ -13616,8 +13726,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         1;
                     line_byte += byte_len;
                     if (p.glyph.curve_count == 0 or p.glyph.width <= 0 or p.glyph.height <= 0) continue;
-                    const review_decision = edit_controller.decisionAt(absolute_byte);
-                    const is_staged = !edit_controller.reviewing() and
+                    const review_decision = if (edit_here) edit_controller.decisionAt(absolute_byte) else null;
+                    const is_staged = !(edit_here and edit_controller.reviewing()) and
                         i >= staged_cps.first and i - staged_cps.first < staged_cps.count;
                     const is_ghost = i >= ghost_cps.first and
                         i - ghost_cps.first < ghost_cps.count;
@@ -13761,7 +13871,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // returns to the committed display. The primary caret below retains
         // its spring/blink/IME behavior.
         if (document_has_focus and display.cursors.len > 1 and staged_window == null and
-            ghost_window == null and !edit_controller.reviewing())
+            ghost_window == null and !(edit_here and edit_controller.reviewing()))
         {
             for (display.cursors[1..]) |cursor| {
                 if (cursor.line < visible.first or
@@ -13800,7 +13910,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // to each hunk's first composite line. No widget tree or long-lived
         // frame state: labels/layout live in the retained frame arena.
         var drew_hunk_control = false;
-        if (edit_controller.reviewing() and (options.edit_demo != null or edit_controller.hunkCount() > 1)) {
+        if (edit_here and edit_controller.reviewing() and (options.edit_demo != null or edit_controller.hunkCount() > 1)) {
             var control_line: ?usize = null;
             var control_right = @as(f32, @floatFromInt(px_size[0])) - 8;
             var hunk_index: usize = 0;
@@ -13832,7 +13942,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 const x = @max(content_left, control_right - label_width);
                 control_right = x - 10;
-                const y = lineTopAt(content_top_px, hunk.line, scroll_spring.value, layout_font_px);
+                const y = lineTopAt(content_top_px, review_rows.rowForLine(hunk.line), scroll_spring.value, layout_font_px);
                 const background: [4]u8 = switch (hunk.decision) {
                     .unresolved => hunk_unresolved_color,
                     .accepted => hunk_accepted_color,
@@ -13957,28 +14067,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
 
-        const refining = edit_controller.reviewing() and options.edit_demo == null;
+        const refining = edit_here and edit_controller.reviewing() and options.edit_demo == null;
         if (edit_loading) |label| {
             if (edit_dock) |dock| try drawEditProgress(arena, &batcher, &font, dock, dock_left, layout_font_px, label, frame_start);
         } else if (edit_prompt_open or refining) {
-            const output_top = content_top_px + @as(f32, @floatFromInt(edit_output_line orelse 0)) * line_h_px - scroll_spring.value;
-            const hint_x = @max(content_left, (edit_output_right orelse dock_right) + 16);
-            const hint_width = if (edit_prompt_open) 19 * dock_column + 54 else 12 * dock_column + 22;
-            const hint_inline = edit_output_right != null and edit_controller.hunkCount() == 1 and
-                output_top >= content_top_px and output_top + line_h_px <= content_top_px + content_h_px and
-                hint_x + hint_width <= dock_right - 8;
+            const hint_top = if (review_rows.hint) |row| lineTopAt(content_top_px, row, scroll_spring.value, layout_font_px) else content_top_px - line_h_px;
+            const hint_visible = review_rows.hint != null and hint_top >= content_top_px and hint_top + line_h_px <= content_top_px + content_h_px;
             if (edit_prompt_layout) |layout| {
                 drawEditDock(&batcher, layout.dock);
                 try drawEditPrompt(arena, &batcher, &font, layout, if (edit_model_custom) &model_prompt else &edit_prompt, edit_model_name, model_names[0..model_count], model_name_lens[0..model_count], model_selected, layout_font_px, blink_visible_now and edit_prompt_open, edit_model_custom, refining);
-                if (!hint_inline) if (layout.hint) |hint| {
+                if (!hint_visible) if (layout.hint) |hint| {
                     batcher.pushScissor(hint);
                     try drawEditReviewHint(arena, &batcher, &font, hint, layout_font_px, true);
                     batcher.popScissor();
                     drew_hunk_control = true;
                 };
             }
-            if (hint_inline) {
-                try drawEditReviewHint(arena, &batcher, &font, .{ .x = hint_x, .y = output_top, .w = dock_right - hint_x, .h = line_h_px }, layout_font_px, edit_prompt_open);
+            if (hint_visible) {
+                try drawEditReviewHint(arena, &batcher, &font, .{ .x = content_left, .y = hint_top, .w = dock_right - content_left, .h = line_h_px }, layout_font_px, edit_prompt_open);
                 drew_hunk_control = true;
             }
         }
@@ -18106,18 +18212,33 @@ test "inline edit prompt edits on codepoint boundaries and refuses bad text" {
 test "the edit dock reserves source space and clears the terminal tab" {
     const bounds: batcher_mod.Rect = .{ .x = 280, .y = 120, .w = 720, .h = 340 };
     const tab: batcher_mod.Rect = .{ .x = 805, .y = 435, .w = 187, .h = 25 };
-    const first = EditPromptLayout.init(bounds, 340, tab, 30, 12, 0, 0, false).?;
-    const review = EditPromptLayout.init(bounds, 340, tab, 30, 12, 0, 0, true).?;
-    const menu = EditPromptLayout.init(bounds, 340, tab, 30, 12, 9, 8, true).?;
+    const first = EditPromptLayout.init(bounds, 292, tab, 30, 12, 0, 0, false).?;
+    const review = EditPromptLayout.init(bounds, 292, tab, 30, 12, 0, 0, true).?;
+    const menu = EditPromptLayout.init(bounds, 292, tab, 30, 12, 9, 8, true).?;
     for ([_]EditPromptLayout{ first, review, menu }) |layout| {
+        const input = layout.inputRect();
         try testing.expect(layout.dock.y >= bounds.y + 30);
-        try testing.expect(layout.dock.y < layout.panel.y);
-        try testing.expect(layout.panel.y + layout.panel.h < tab.y);
+        try testing.expect(layout.dock.y < input.y);
+        try testing.expect(input.y + input.h <= tab.y);
+        try testing.expectEqual(bounds.x + bounds.w - 24, input.x + input.w);
+        try testing.expect(input.w > layout.model.w + layout.submit.w);
+        try testing.expect(layout.submit.x + layout.submit.w < tab.x);
         try testing.expectEqual(bounds.y + bounds.h, layout.dock.y + layout.dock.h);
     }
     try testing.expect(menu.dock.y < review.dock.y);
     const item = menu.modelRow(menu.rows - 1);
     try testing.expectEqual(@as(?usize, 8), menu.modelAt(item.x + 1, item.y + 1));
+}
+
+test "review hint row sits between source lines and has no source position" {
+    const rows: ReviewRows = .{ .hint = 2 };
+    try testing.expectEqual(@as(usize, 1), rows.rowForLine(1));
+    try testing.expectEqual(@as(usize, 3), rows.rowForLine(2));
+    try testing.expectEqual(@as(?usize, null), rows.lineAtRow(2));
+    try testing.expectEqual(@as(?usize, 2), rows.lineAtRow(3));
+    try testing.expectEqual(LineRange{ .first = 1, .count = 2 }, rows.visibleLines(.{ .first = 1, .count = 3 }));
+    try testing.expectEqual(LineRange{ .first = 2, .count = 0 }, rows.visibleLines(.{ .first = 2, .count = 1 }));
+    try testing.expectEqual(@as(usize, 3), rows.rowCount(2));
 }
 
 test "repeated direct Enter edits refresh before a later letter" {

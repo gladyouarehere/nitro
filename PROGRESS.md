@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Background AI edits and review layout (2026-12-10).** An AI request
+  stays with its original tab while you work elsewhere. The refinement field
+  spans the editor pane, and the review shortcuts get a row below the last
+  generated line.
 - **Bottom AI edit dock (2026-12-10).** The instruction and refinement fields
   reserve space below the document viewport. An animated status indicates
   connection, generation, and refinement. Long streams expand each new
@@ -12,9 +16,8 @@
 - **Closing-delimiter indentation and inline review (2026-12-10).** A leading
   `}` aligns to its matching opener in supported brace languages. Python uses
   the same rule for multiline expression delimiters. Live edits follow the end
-  of the output, focus the refinement field when review is ready, and show
-  themed Tab and Esc keycaps beside the generated code. M-i discards C/C++
-  function-like macro proposals before review.
+  of the output and focus the refinement field when review is ready. M-i
+  discards C/C++ function-like macro proposals before review.
 - **Ctrl+E edits support inline refinement (2026-12-10).** Staged code
   has worker-built syntax colors and survives caret navigation. Tab accepts the
   remaining hunks and Escape discards the edit. The prompt sends the current
@@ -1799,6 +1802,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-12-10 — Background AI editing and full-width refinement
+- Phase: 4 — Goal: Streaming AI edits
+- Did: place the review shortcuts on a dedicated display row below the generated output. Stretch the docked instruction and refinement field across the editor pane. Give source input priority once the user resumes work and attach the live proposal to its original tab across file switches.
+- Changed/deleted: `AGENTS.md`, `PROGRESS.md`, `src/editor/run.zig`.
+- Verified: `zig fmt --check src/editor/run.zig`, `git diff --check`, `zig build test --summary all` (762/764 editor tests, 2 skips, and 43 cached passing sidecar tests), and `zig build -Doptimize=fast -Dsystem-install=false --summary all` (22/22 steps). `/tmp/nitro-review-row/smoke.py` verified wide and narrow review, adjacent source pointer placement, the model picker, refinement submission, terminal toggling, and accepting or discarding edits. It also checked typing through completion in a second tab, returning to accept the original proposal, and closing an unrelated tab. All eight existing cases in `/tmp/nitro-stream-rebase/smoke.py` passed. The installed binaries matched the build outputs.
+- Notes/deviations: a 160-key C typing burst during generation measured p99 frame time of 2.22 ms and p99 input-process-to-submit of 1.60 ms over 120 samples, with zero review arena growths. Tests used offscreen Vulkan and a local sidecar fixture.
 
 ## 2026-12-10 — Docked AI edits and stable long streams
 - Phase: 4 — Goal: Streaming AI edits
