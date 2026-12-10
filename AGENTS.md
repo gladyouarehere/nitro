@@ -547,13 +547,18 @@ the proposal's source discards it. If you're still following the output when
 review is ready, the docked refinement field takes focus. Otherwise Ctrl+E
 opens it in the original tab. Type a correction and press Enter to revise the
 proposal. The review shortcuts appear below the last generated line. Tab
-accepts the remaining hunks and Escape discards the proposal during review. M-i asks for
-missing code needed by the current statement. It can add a declaration,
-initialization, import, or definition at the applicable scope while preserving
-the existing statement. C/C++ missing-code inserts discard function-like
-macro proposals. Use Ctrl+E on the definition when its signature needs to change.
-Ctrl+E also uses insertion for requests to implement
-the function called on the current line. Ctrl+L toggles
+accepts the remaining hunks and Escape discards the proposal during review.
+M-i checks the current statement and its enclosing definition for parser
+errors. It proposes local repairs for missing punctuation, delimiters, or
+indentation. When the syntax is valid, M-i can add a declaration,
+initialization, import, or definition while preserving the existing statement.
+C/C++ missing-code inserts discard function-like macro proposals. Use Ctrl+E
+on the definition when its signature needs to change.
+Ctrl+E uses insertion for requests to implement the function called on the
+current line. On a blank line in a C/C++ block, it generates statements and
+local declarations for that block. It can add required includes to the file
+prelude when the prelude and target fit within a short replacement range.
+Ctrl+L toggles
 the separate chat pane, which also has a close button. An interactive
 launch starts the AI sidecar and uses whichever
 provider is already signed in: Nitro's own browser login (`nitro login …`), the Codex CLI

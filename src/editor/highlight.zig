@@ -567,8 +567,13 @@ pub const Highlighter = struct {
     /// Structure decisions (Python indentation) need the exact parse, so a
     /// shifted result is not offered here.
     pub fn syntax(self: *const Highlighter, generation: u64) []const SyntaxSpan {
-        const current = self.current orelse return &.{};
-        return if (current.generation == generation and !self.current_shifted) current.syntax else &.{};
+        return self.exactSyntax(generation) orelse &.{};
+    }
+
+    /// An empty result means the parse finished with no collected spans.
+    pub fn exactSyntax(self: *const Highlighter, generation: u64) ?[]const SyntaxSpan {
+        const current = self.current orelse return null;
+        return if (current.generation == generation and !self.current_shifted) current.syntax else null;
     }
 
     /// Reserve the worker's preview input once, at explicit edit startup.

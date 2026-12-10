@@ -20,6 +20,28 @@ pub const send_capacity = 16;
 pub const recv_capacity = 64;
 pub const max_chunk_bytes = 8 * 1024;
 pub const context_bytes = 64 * 1024;
+pub const BodyEdit = enum {
+    none,
+    local,
+    with_headers,
+
+    fn tokenBudget(self: BodyEdit) u32 {
+        return if (self == .none) 512 else 1536;
+    }
+};
+
+fn bodyEditInstruction(scope: BodyEdit) []const u8 {
+    const body = "Implement the request directly inside the existing block at the blank line. " ++
+        "Keep requested result variables available to following statements. Use only statements and local declarations there. " ++
+        "Do not repeat or close the surrounding function, or add a helper function, extern declaration, or wrapper.\n";
+    return switch (scope) {
+        .none => "",
+        .local => body,
+        .with_headers => body ++ "In <TARGET>, every byte before the final blank line is a fixed prefix, including whitespace. " ++
+            "Return that prefix exactly and replace the final blank line with the new local code. " ++
+            "You may prepend only necessary missing #include lines ahead of the fixed prefix, without duplicating existing includes.\n",
+    };
+}
 
 /// Both local and system installations keep the daemon beside the editor.
 /// Resolve through the actual executable, so launching through a symlink or
@@ -309,7 +331,7 @@ pub const Client = struct {
             "Complete the code at <CURSOR>. Return only the exact text to insert, with no markdown fences.\n\n{s}<CURSOR>{s}",
             .{ document[prefix_start..at], document[at..suffix_end] },
         );
-        return self.enqueueGenerate(provider, model, base_url, prompt);
+        return self.enqueueGenerate(provider, model, base_url, prompt, 512);
     }
 
     /// Enqueues one streaming replacement of `document[start..end)` and
@@ -337,7 +359,7 @@ pub const Client = struct {
         start: usize,
         end: usize,
     ) !i64 {
-        return self.requestEditWithInstruction(provider, model, base_url, document, start, end, "");
+        return self.requestEditWithInstruction(provider, model, base_url, document, start, end, "", .none);
     }
 
     /// Same request with an instruction typed by the user (Ctrl+E's inline
@@ -353,6 +375,7 @@ pub const Client = struct {
         start: usize,
         end: usize,
         instruction: []const u8,
+        body_edit: BodyEdit,
     ) !i64 {
         if (start > end or end > document.len) return error.OutOfBounds;
         if (!isCodepointBoundary(document, start) or !isCodepointBoundary(document, end)) {
@@ -376,16 +399,16 @@ pub const Client = struct {
         else
             try std.fmt.allocPrint(
                 self.allocator,
-                "Rewrite the marked target range as the user asked. The user's request is the " ++
+                "{s}Rewrite the marked target range as the user asked. The user's request is the " ++
                     "instruction between <INSTRUCTION> markers. Return only the exact replacement " ++
                     "bytes for <TARGET>, with no markdown fences, no explanation, and no " ++
                     "surrounding context. An empty target means the exact text to insert at that " ++
                     "point.\n<INSTRUCTION>{s}</INSTRUCTION>" ++
                     "\n\n<CONTEXT_BEFORE>{s}</CONTEXT_BEFORE><TARGET>{s}</TARGET>" ++
                     "<CONTEXT_AFTER>{s}</CONTEXT_AFTER>",
-                .{ wanted, document[before_start..start], document[start..end], document[end..after_end] },
+                .{ bodyEditInstruction(body_edit), wanted, document[before_start..start], document[start..end], document[end..after_end] },
             );
-        return self.enqueueGenerate(provider, model, base_url, prompt);
+        return self.enqueueGenerate(provider, model, base_url, prompt, body_edit.tokenBudget());
     }
 
     pub fn requestMissingCode(
@@ -419,7 +442,7 @@ pub const Client = struct {
                 "<STATEMENT>{s}</STATEMENT><CONTEXT_AFTER>{s}</CONTEXT_AFTER>",
             .{ sites.local, sites.outer, sites.file, instruction, document[before..target.start], document[target.start..target.end], document[target.end..after] },
         );
-        return self.enqueueGenerate(provider, model, base_url, prompt);
+        return self.enqueueGenerate(provider, model, base_url, prompt, 512);
     }
 
     pub fn requestEditRefinement(
@@ -432,6 +455,7 @@ pub const Client = struct {
         proposal: []const u8,
         previous_instruction: []const u8,
         instruction: []const u8,
+        body_edit: BodyEdit,
     ) !i64 {
         if (target.start > target.end or target.end > document.len) return error.OutOfBounds;
         if (!isCodepointBoundary(document, target.start) or !isCodepointBoundary(document, target.end)) return error.NotCodepointBoundary;
@@ -440,14 +464,14 @@ pub const Client = struct {
         const after = boundaryAtOrBefore(document, @min(document.len, target.end + context_bytes));
         const prompt = try std.fmt.allocPrint(
             self.allocator,
-            "Revise the existing <PROPOSAL> according to the new <INSTRUCTION>. Keep the rest of the proposal. " ++
+            "{s}Revise the existing <PROPOSAL> according to the new <INSTRUCTION>. Keep the rest of the proposal. " ++
                 "Return only the full replacement for <TARGET>, with no fences, explanation or surrounding context.\n" ++
                 "<PREVIOUS_INSTRUCTION>{s}</PREVIOUS_INSTRUCTION>\n<INSTRUCTION>{s}</INSTRUCTION>\n" ++
                 "<CONTEXT_BEFORE>{s}</CONTEXT_BEFORE><TARGET>{s}</TARGET><CONTEXT_AFTER>{s}</CONTEXT_AFTER>\n" ++
                 "<PROPOSAL>{s}</PROPOSAL>",
-            .{ previous_instruction, instruction, document[before..target.start], document[target.start..target.end], document[target.end..after], proposal },
+            .{ bodyEditInstruction(body_edit), previous_instruction, instruction, document[before..target.start], document[target.start..target.end], document[target.end..after], proposal },
         );
-        return self.enqueueGenerate(provider, model, base_url, prompt);
+        return self.enqueueGenerate(provider, model, base_url, prompt, body_edit.tokenBudget());
     }
 
     /// Enqueues one streaming `generate` carrying `prompt` and returns its
@@ -456,9 +480,8 @@ pub const Client = struct {
     /// Takes ownership of `prompt` on every path, success or failure: each
     /// request entry point builds exactly one allocation and hands it over,
     /// so none of them carries a cleanup obligation of its own. Every editor
-    /// request shares one generation configuration — one bounded token
-    /// budget, streaming, provider-default sampling — so the sidecar sees a
-    /// single convention. Temperature is deliberately unset: recent Anthropic
+    /// request uses streaming and a bounded token budget. Temperature is
+    /// deliberately unset: recent Anthropic
     /// models reject `temperature`, and a provider default is the only value
     /// that is valid everywhere. A failed enqueue consumes the id without
     /// publishing it: `latest_request_id` advances only once the request is
@@ -469,6 +492,7 @@ pub const Client = struct {
         model: []const u8,
         base_url: ?[]const u8,
         prompt: []u8,
+        max_tokens: u32,
     ) !i64 {
         errdefer self.allocator.free(prompt);
         const model_copy = try self.allocator.dupe(u8, model);
@@ -489,7 +513,7 @@ pub const Client = struct {
             .model = model_copy,
             .base_url = base_copy,
             .messages = messages,
-            .params = .{ .max_tokens = 512, .stop = stop },
+            .params = .{ .max_tokens = max_tokens, .stop = stop },
             .stream = true,
         } });
         self.latest_request_id = id;
@@ -788,6 +812,7 @@ test "an inline edit instruction reaches the model in its own marker" {
         start,
         end,
         "  make it return a bool  ",
+        .none,
     );
     const queued = client.send_ring.pop().?;
     defer queued.deinit(testing.allocator);
@@ -797,7 +822,7 @@ test "an inline edit instruction reaches the model in its own marker" {
     try testing.expect(std.mem.indexOf(u8, prompt, "<TARGET>old line</TARGET>") != null);
 
     // Whitespace-only instructions fall back to the plain rewrite wording.
-    const plain = try client.requestEditWithInstruction(.openai, "model-x", null, document, start, end, " \t\n ");
+    const plain = try client.requestEditWithInstruction(.openai, "model-x", null, document, start, end, " \t\n ", .none);
     const plain_queued = client.send_ring.pop().?;
     defer plain_queued.deinit(testing.allocator);
     try testing.expect(plain == plain_queued.generate.id);
@@ -806,6 +831,6 @@ test "an inline edit instruction reaches the model in its own marker" {
     // Invalid UTF-8 would corrupt the JSON wire; refuse it before queuing.
     try testing.expectError(
         error.InvalidInstruction,
-        client.requestEditWithInstruction(.openai, "model-x", null, document, start, end, "\xff"),
+        client.requestEditWithInstruction(.openai, "model-x", null, document, start, end, "\xff", .none),
     );
 }

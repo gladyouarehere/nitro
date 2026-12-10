@@ -5279,14 +5279,19 @@ fn requestsDefinition(line: []const u8, instruction: []const u8) bool {
         !std.mem.startsWith(u8, source, "async def ") and std.mem.indexOfScalar(u8, source, '{') == null;
 }
 
-fn missingCodeSites(document: []const u8, line: ByteRange, syntax: []const highlight_mod.SyntaxSpan, python: bool) streaming_mod.InsertionSites {
+fn missingCodeFileSite(document: []const u8, before: usize, python: bool) usize {
     var file: usize = 0;
-    while (file < line.start) {
+    while (file < before) {
         const end = std.mem.indexOfScalarPos(u8, document, file, '\n') orelse break;
         const text = std.mem.trim(u8, document[file..end], " \t\r");
         if (text.len != 0 and !(if (python) std.mem.startsWith(u8, text, "#") else std.mem.startsWith(u8, text, "//") or std.mem.startsWith(u8, text, "#include") or std.mem.startsWith(u8, text, "#pragma once"))) break;
         file = end + 1;
     }
+    return file;
+}
+
+fn missingCodeSites(document: []const u8, line: ByteRange, syntax: []const highlight_mod.SyntaxSpan, python: bool) streaming_mod.InsertionSites {
+    const file = missingCodeFileSite(document, line.start, python);
     var outer: ?usize = null;
     for (syntax) |span| {
         if (span.kind != .definition or span.start >= line.start or span.end <= line.start) continue;
@@ -5299,13 +5304,60 @@ fn missingCodeSites(document: []const u8, line: ByteRange, syntax: []const highl
     };
 }
 
-/// Issues one live AI edit request for the cursor's current line and arms
-/// `controller` for its stream: requestEdit -> controller.begin, then the
-/// ghost proposal is cancelled so a staged edit and a ghost never render
-/// together. `instruction` is what the user typed in Ctrl+E's box; empty
-/// means the plain "rewrite this line" request. The document copy is the
-/// documented request-assembly exception (same v1 posture as issueCompletion
-/// / LSP didChange).
+const syntax_repair_instruction = "Fix only the syntax errors in the marked source, such as missing punctuation, delimiters, or indentation. Preserve the existing logic, names, signatures, comments, and formatting wherever possible. Use the surrounding source to locate the errors, and return the original target unchanged if no syntax fix belongs there.";
+
+fn bodyEditMode(prefix_len: ?usize) ai_client_mod.BodyEdit {
+    return if (prefix_len) |len| if (len == 0) .local else .with_headers else .none;
+}
+
+fn syntaxRepairRange(document: []const u8, cursor: usize, syntax: []const highlight_mod.SyntaxSpan) ?ByteRange {
+    const line = currentLineRange(document, cursor);
+    // Include a caret in the leading indentation of a definition's header.
+    const code_start = line.end - std.mem.trimStart(u8, document[line.start..line.end], " \t").len;
+    const at = @max(cursor, code_start);
+    var enclosing: ?highlight_mod.SyntaxSpan = null;
+    for (syntax) |span| {
+        if (span.kind != .definition or at < span.start or at >= span.end) continue;
+        if (enclosing == null or span.end - span.start <= enclosing.?.end - enclosing.?.start) enclosing = span;
+    }
+
+    // The model returns the entire replacement under a bounded token budget.
+    // Keep compact groups together and use the nearest error for wide groups.
+    const max_repair_bytes = 1200;
+    var combined: ?ByteRange = null;
+    var nearest: ?ByteRange = null;
+    var nearest_distance: usize = std.math.maxInt(usize);
+    for (syntax) |span| {
+        if (span.kind != .missing and span.kind != .error_node) continue;
+        if (enclosing) |scope| {
+            if (span.start < scope.start or span.end > scope.end) continue;
+        } else if (span.start > line.end or @max(span.start + 1, span.end) <= line.start) continue;
+        const first = currentLineRange(document, span.start);
+        const last = currentLineRange(document, @max(span.start, span.end -| 1));
+        var target = ByteRange{ .start = first.start, .end = last.end };
+        if (target.end - target.start > max_repair_bytes) target = first;
+        if (enclosing) |scope| {
+            target.start = @max(target.start, scope.start);
+            target.end = @min(target.end, scope.end);
+        }
+        if (target.end - target.start > max_repair_bytes) continue;
+        if (target.end > target.start and document[target.end - 1] == '\r') target.end -= 1;
+        const distance = @max(target.start -| cursor, cursor -| target.end);
+        if (distance < nearest_distance) {
+            nearest_distance = distance;
+            nearest = target;
+        }
+        combined = if (combined) |range|
+            .{ .start = @min(range.start, target.start), .end = @max(range.end, target.end) }
+        else
+            target;
+    }
+    const range = combined orelse return null;
+    return if (range.end - range.start <= max_repair_bytes) range else nearest;
+}
+
+/// Queues a live edit and arms its staged stream. Returns true when M-i
+/// chose a syntax repair so refinement can refer to the same instruction.
 fn issueEdit(
     allocator: std.mem.Allocator,
     client: *ai_client_mod.Client,
@@ -5320,13 +5372,14 @@ fn issueEdit(
     python: bool,
     c_family: bool,
     implement_missing: bool,
-) !void {
+) !bool {
     const document = try editor.buffer.bytes(allocator);
     defer allocator.free(document);
-    const range = currentLineRange(document, editor.cursor);
+    const repair = if (implement_missing) syntaxRepairRange(document, editor.cursor, syntax) else null;
+    const range = repair orelse currentLineRange(document, editor.cursor);
     const line = document[range.start..range.end];
     const definition = requestsDefinition(line, instruction);
-    if (implement_missing or definition) {
+    if (repair == null and (implement_missing or definition)) {
         if (std.mem.trim(u8, line, " \t\r").len == 0) return error.NoStatement;
         const sites = missingCodeSites(document, range, syntax, python);
         const id = try client.requestMissingCode(provider, model, base_url, document, .{ .start = range.start, .end = range.end }, instruction, .{ .local = sites.local, .outer = sites.outer, .file = sites.file });
@@ -5334,20 +5387,36 @@ fn issueEdit(
         try controller.beginInsertion(id, sites, if (definition and !python) sites.outer else sites.local, .{ .start = range.start, .end = range.end });
         controller.reject_function_macros = c_family;
         if (ghost.cancel()) |ghost_id| client.cancel(ghost_id);
-        return;
+        return false;
+    }
+    var target = range;
+    var local_prefix_len: ?usize = null;
+    if (repair == null and c_family and std.mem.trim(u8, instruction, " \t\r\n").len != 0 and
+        std.mem.trim(u8, line, " \t\r").len == 0 and brace_indent.insideCBlock(document[0..range.start]))
+    {
+        // A short contiguous target can cover the include site and the
+        // blank line in one transaction. The intervening source is fixed.
+        const headers = missingCodeFileSite(document, range.start, false);
+        if (range.start - headers <= 1200) target.start = headers;
+        if (target.end > range.start and document[target.end - 1] == '\r') target.end -= 1;
+        local_prefix_len = range.start - target.start;
     }
     const id = try client.requestEditWithInstruction(
         provider,
         model,
         base_url,
         document,
-        range.start,
-        range.end,
-        instruction,
+        target.start,
+        target.end,
+        if (repair != null) syntax_repair_instruction else instruction,
+        bodyEditMode(local_prefix_len),
     );
     errdefer client.cancel(id);
-    try controller.begin(id, range.start, range.end);
+    try controller.begin(id, target.start, target.end);
+    controller.local_prefix_len = local_prefix_len;
+    controller.reject_function_macros = repair != null and c_family;
     if (ghost.cancel()) |ghost_id| client.cancel(ghost_id);
+    return repair != null;
 }
 
 /// Preferred auto-detected provider: the subscription logins first (ChatGPT
@@ -7333,9 +7402,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var model_name_lens: [ai_client_mod.max_model_choices]u8 = undefined;
     var model_count: usize = 0;
     var model_selected: usize = 0;
-    // Ctrl+E pressed before the sidecar finished its handshake: issue the
-    // edit as soon as a provider is resolved instead of dropping the key.
+    // Keep an edit queued while the sidecar connects or while M-i waits for
+    // an exact parse of the typed source.
     var edit_pending_ready = false;
+    var edit_syntax_deadline: u64 = 0;
     var edit_input_preview: ?struct {
         range: rope_mod.Range,
         original_end: usize,
@@ -11015,6 +11085,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     edit_requested = true;
                     edit_submit_refinement = false;
                     edit_implement_missing = true;
+                    edit_syntax_deadline = frame_start + 75 * std.time.ns_per_ms;
                 },
                 .save => save_requested = true,
                 .format_buffer => {
@@ -11101,7 +11172,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                 try h.refreshDisplay();
                             },
                             .unchanged => try h.refreshDisplay(),
-                            .pending, .discarded => {},
+                            .discarded => if (edit_controller.local_prefix_len != null) {
+                                status_message = "Edit could not be applied inside the current block";
+                            },
+                            .pending => {},
                         }
                         agent_workspace.recordReview(
                             edit_controller.hunkCount(),
@@ -11371,7 +11445,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 status_message = message;
             } else if (!edit_prompt_open) {
                 if (edit_pending_ready) {
-                    status_message = "Wait for the AI sidecar";
+                    status_message = "Wait for the current edit";
                 } else if (edit_controller.active() and edit_tab_slot != active_tab_slot) {
                     status_message = "One AI edit is active in another tab";
                 } else if (edit_controller.active() and !edit_controller.reviewing()) {
@@ -11396,7 +11470,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // scripted --stream demo and the offline --edit smoke own the pipeline
         // exclusively, and issuing cancels any ghost so staged text and ghost
         // never render together.
-        if (edit_pending_ready and ai_client.?.ready) {
+        const checking_syntax = edit_implement_missing and (edit_requested or edit_pending_ready) and frame_start < edit_syntax_deadline;
+        if (checking_syntax) highlight.collect(completion_generation);
+        const waiting_for_syntax = checking_syntax and highlight.exactSyntax(completion_generation) == null;
+        if (edit_pending_ready and ai_client.?.ready and !waiting_for_syntax) {
             edit_pending_ready = false;
             edit_requested = true;
         }
@@ -11418,6 +11495,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             } else if (ai_provider == null) {
                 status_message = "AI edit unavailable — sign in with nitro login chatgpt|claude (Codex/Claude Code logins are reused)";
                 edit_instruction_len = 0;
+            } else if (waiting_for_syntax) {
+                edit_pending_ready = true;
             } else if (edit_submit_refinement) {
                 refine: {
                     const proposal = edit_controller.refinement() catch {
@@ -11435,6 +11514,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         proposal.text,
                         edit_previous_instruction[0..edit_previous_instruction_len],
                         instruction,
+                        bodyEditMode(edit_controller.local_prefix_len),
                     ) catch {
                         status_message = "Refinement could not be queued";
                         break :refine;
@@ -11459,11 +11539,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     else
                         false else false,
                     edit_implement_missing,
-                )) |_| {
+                )) |syntax_repair| {
                     edit_tab_slot = active_tab_slot;
                     active_preview = false;
-                    @memcpy(edit_previous_instruction[0..instruction.len], instruction);
-                    edit_previous_instruction_len = instruction.len;
+                    const previous_instruction = if (syntax_repair) syntax_repair_instruction else instruction;
+                    @memcpy(edit_previous_instruction[0..previous_instruction.len], previous_instruction);
+                    edit_previous_instruction_len = previous_instruction.len;
                     edit_instruction_len = 0;
                     highlight.preparePreview() catch {};
                     if (agent.cancel()) |id| ai_client.?.cancel(id);
@@ -11613,11 +11694,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         if (edit_controller.active() and done.id == edit_controller.request_id) {
                             if (done.finish_reason == .cancelled) {
                                 edit_controller.cancel();
+                            } else if (done.finish_reason == .length and edit_controller.local_prefix_len != null) {
+                                edit_controller.cancel();
+                                status_message = "Incomplete edit discarded";
                             } else {
                                 _ = edit_controller.finish(done.id) catch |err| {
                                     edit_controller.cancel();
                                     if (err == error.FunctionMacroInsertion) {
                                         status_message = "Macro discarded. Update the existing function with Ctrl+E.";
+                                    } else if (err == error.EditLeavesBlock) {
+                                        status_message = "Edit discarded because it left the current block";
                                     }
                                     continue;
                                 };
@@ -12222,7 +12308,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         else
             null;
         var edit_loading: ?[]const u8 = if (edit_prompt_open or options.edit_demo != null) null else if (edit_pending_ready)
-            "Connecting…"
+            if (waiting_for_syntax and ai_client.?.ready) "Checking syntax…" else "Connecting…"
         else if (edit_here and edit_refinement_id != null)
             "Refining…"
         else if (edit_here and !edit_controller.reviewing())
@@ -17811,6 +17897,21 @@ test "currentLineRange targets the cursor's line, excluding its newline" {
     try testing.expectEqual(ByteRange{ .start = 0, .end = 0 }, currentLineRange("", 0));
     // A cursor sitting exactly on a newline belongs to the line it ends.
     try testing.expectEqual(ByteRange{ .start = 0, .end = 2 }, currentLineRange("ab\ncd", 2));
+}
+
+test "M-i selects a syntax error in the current C function" {
+    const source = "int main(void) {\n    int value = 0;\n    return value\n}\nint other(void) { return 1 }\n";
+    const highlighter = try highlight_mod.Highlighter.create(testing.allocator, false);
+    defer highlighter.destroy();
+    highlighter.provideFullSource(try testing.allocator.dupe(u8, source));
+    highlighter.schedule(1);
+    try highlighter.processRequests();
+    highlighter.collect(1);
+    const syntax = highlighter.exactSyntax(1).?;
+    const cursor = std.mem.indexOf(u8, source, "int value").?;
+    const target = syntaxRepairRange(source, cursor, syntax).?;
+    try testing.expectEqualStrings("    return value", source[target.start..target.end]);
+    try testing.expect(highlighter.exactSyntax(2) == null);
 }
 
 test "auto-detected AI provider prefers subscription logins and ignores llama.cpp" {

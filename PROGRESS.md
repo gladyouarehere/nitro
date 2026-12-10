@@ -1,6 +1,10 @@
 # PROGRESS — nitro work log
 
 ## Current Status
+- **Scoped AI repairs (2026-12-10).** M-i checks the current statement and its
+  enclosing definition for parser errors before requesting missing code.
+  Ctrl+E on a blank C/C++ line keeps the generated statements in the
+  existing block and can add nearby missing headers in the same proposal.
 - **Background AI edits and review layout (2026-12-10).** An AI request
   stays with its original tab while you work elsewhere. The refinement field
   spans the editor pane, and the review shortcuts get a row below the last
@@ -1802,6 +1806,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-12-10 — Scoped syntax repairs and inline C block edits
+- Phase: 4 — Goal: Streaming AI edits
+- Did: use exact parser results to route M-i to a repair of syntax errors in the current statement or its enclosing definition. Keep the existing missing-code request when there is no scoped parser error. Give blank-line C/C++ Ctrl+E edits a block-specific prompt, allow missing includes at the file prelude within a bounded target, and check the preserved source and generated block before review and commit.
+- Changed/deleted: `AGENTS.md`, `PROGRESS.md`, `src/ai/client.zig`, `src/editor/brace_indent.zig`, `src/editor/highlight.zig`, `src/editor/run.zig`, `src/editor/streaming.zig`.
+- Verified: `zig fmt --check src/ai/client.zig src/editor/brace_indent.zig src/editor/highlight.zig src/editor/run.zig src/editor/streaming.zig`, `git diff --check`, `zig build test --summary all` (764/766 editor tests, 2 skips, and 43 cached passing sidecar tests), and `zig build -Doptimize=fast -Dsystem-install=false --summary all` (22/22 steps). `/tmp/nitro-scope/smoke.py` repaired missing semicolons in C and C++ while preserving an error in a separate function, repaired a missing Python colon, used fresh syntax after an immediate edit, and retained normal missing-function insertion. It also checked the user's file-reading prompt from an empty main, compiled and ran the accepted code under C17 with `-Wall -Wextra -Werror`, verified binary bytes stayed available in the local buffer, and rejected scope-breaking and prefix-rewriting proposals.
+- Notes/deviations: `/tmp/nitro-stream-rebase/smoke.py` measured 1.03 ms frame p99 and 1.59 ms input-process-to-submit p99 over a 120-sample typing window with zero review arena growths. The file-reading flow measured 1.59 ms frame p99 and 9.00 ms input-process-to-submit p99 over 53 samples including submission and save, with zero review arena growths. Interaction tests used offscreen Vulkan and a local sidecar fixture.
 
 ## 2026-12-10 — Background AI editing and full-width refinement
 - Phase: 4 — Goal: Streaming AI edits

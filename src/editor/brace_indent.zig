@@ -130,6 +130,26 @@ fn opener(closer: u8) u8 {
 /// Walk only the available source prefix. An unfinished comment or multiline
 /// literal consumes the caret, so typing a delimiter there is a literal edit.
 fn matchingOpen(dialect: Dialect, text: []const u8, from: usize, closer: u8) ?usize {
+    const scan = scanDelimiters(dialect, text, from, false) orelse return null;
+    const at = scan.last_open orelse return null;
+    return if (text[at] == opener(closer)) at else null;
+}
+
+pub fn insideCBlock(text: []const u8) bool {
+    return matchingOpen(.cpp, text, 0, '}') != null;
+}
+
+/// A replacement inside a C-family block owns its own braces. Includes
+/// belong in the file prelude and are checked separately.
+pub fn isCBlockFragment(text: []const u8) bool {
+    if (std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \t\r\n"), "\\")) return false;
+    const scan = scanDelimiters(.cpp, text, 0, true) orelse return false;
+    return scan.last_open == null;
+}
+
+const DelimiterScan = struct { last_open: ?usize };
+
+fn scanDelimiters(dialect: Dialect, text: []const u8, from: usize, block_fragment: bool) ?DelimiterScan {
     var opened: [128]usize = undefined;
     var depth: usize = 0;
     var i: usize = 0;
@@ -216,20 +236,21 @@ fn matchingOpen(dialect: Dialect, text: []const u8, from: usize, closer: u8) ?us
             continue;
         }
         if (i >= from) {
+            if (block_fragment and (ch == '#' or ch == '`')) return null;
             const all_delimiters = dialect == .python;
             if (ch == '{' or (all_delimiters and (ch == '(' or ch == '['))) {
                 if (depth < opened.len) opened[depth] = i;
                 depth += 1;
             } else if (ch == '}' or (all_delimiters and (ch == ')' or ch == ']'))) {
+                if (block_fragment and depth == 0) return null;
                 if (depth <= opened.len and depth != 0 and text[opened[depth - 1]] != opener(ch)) return null;
                 depth -|= 1;
             }
         }
         i += 1;
     }
-    if (depth == 0 or depth > opened.len) return null;
-    const at = opened[depth - 1];
-    return if (text[at] == opener(closer)) at else null;
+    if (depth > opened.len) return null;
+    return .{ .last_open = if (depth == 0) null else opened[depth - 1] };
 }
 
 fn quotedEnd(text: []const u8, start: usize, triple: bool, escapes: bool, single_line: bool) ?usize {

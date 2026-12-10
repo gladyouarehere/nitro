@@ -186,6 +186,50 @@ pub const InsertionSites = struct {
     file: usize,
 };
 
+fn includeLine(line: []const u8) bool {
+    const directive = std.mem.trim(u8, line, " \t\r");
+    if (directive.len == 0 or directive[0] != '#') return false;
+    const content = std.mem.trimStart(u8, directive[1..], " \t");
+    if (!std.mem.startsWith(u8, content, "include")) return false;
+    const header = std.mem.trimStart(u8, content["include".len..], " \t");
+    if (header.len < 3) return false;
+    const close: u8 = switch (header[0]) {
+        '<' => '>',
+        '"' => '"',
+        else => return false,
+    };
+    return std.mem.indexOfScalarPos(u8, header, 1, close) == header.len - 1;
+}
+
+fn localBodyOffset(original_prefix: []const u8, replacement: []const u8) ?usize {
+    var code = replacement;
+    var included = false;
+    while (!std.mem.startsWith(u8, code, original_prefix)) {
+        const end = std.mem.indexOfScalar(u8, code, '\n') orelse return null;
+        if (!(included and std.mem.trim(u8, code[0..end], " \t\r").len == 0)) {
+            if (!includeLine(code[0..end])) return null;
+            included = true;
+        }
+        code = code[end + 1 ..];
+    }
+    return replacement.len - code.len + original_prefix.len;
+}
+
+fn validLocalReplacement(original_prefix: []const u8, replacement: []const u8) bool {
+    const body = localBodyOffset(original_prefix, replacement) orelse return false;
+    return @import("brace_indent.zig").isCBlockFragment(replacement[body..]);
+}
+
+test "inline C body edits allow headers and preserve the original block" {
+    const prefix = "int main(void) {\n";
+    try std.testing.expect(validLocalReplacement(prefix, "#include <stdio.h>\n\n" ++ prefix ++
+        "    if (1) { puts(\"}\"); }\n    return 0;"));
+    try std.testing.expect(!validLocalReplacement(prefix, prefix ++
+        "    extern int read_hello(void);\n    return read_hello();\n}\n#include <stdio.h>\nint read_hello(void) {"));
+    try std.testing.expect(!validLocalReplacement(prefix, "int rewritten(void) {\n    return 0;"));
+    try std.testing.expect(!validLocalReplacement("", "    #include <stdio.h>\n    return 0;"));
+}
+
 const Placement = struct {
     sites: [3]rope.Rope.Anchor,
     prefix: [7]u8 = undefined,
@@ -205,6 +249,9 @@ pub const Controller = struct {
     request_id: i64 = 0,
     insertion: bool = false,
     reject_function_macros: bool = false,
+    /// Bytes before a blank-line body target which must be returned verbatim.
+    /// A positive length permits new include directives ahead of that prefix.
+    local_prefix_len: ?usize = null,
     placement: ?Placement = null,
     insertion_source: ?InsertionSource = null,
     document_generation: u64 = 0,
@@ -275,6 +322,7 @@ pub const Controller = struct {
         try self.frozen_runs.ensureTotalCapacity(self.allocator, diff.max_runs);
         self.insertion = false;
         self.reject_function_macros = false;
+        self.local_prefix_len = null;
         self.resetRequest(id, request_id);
     }
 
@@ -504,6 +552,9 @@ pub const Controller = struct {
             self.releasePlacement();
         }
         const text = self.pool.get(id).?.text.items;
+        if (self.local_prefix_len) |len| {
+            if (!validLocalReplacement(self.original[0..len], text)) return error.EditLeavesBlock;
+        }
         if (self.reject_function_macros and definesFunctionMacro(text)) return error.FunctionMacroInsertion;
         if (self.insertion and text.len != 0) {
             if (!std.mem.endsWith(u8, text, "\n")) try self.pushText(id, "\n\n") else if (!std.mem.endsWith(u8, text, "\n\n")) try self.pushText(id, "\n");
@@ -543,8 +594,17 @@ pub const Controller = struct {
     }
 
     fn reveal(self: *Controller, id: staging.Id, dt_seconds: f32) usize {
-        if (self.chars_per_second <= 0) return self.pool.revealAll(id);
         const edit = self.pool.get(id).?;
+        if (self.local_prefix_len) |len| {
+            if (len != 0 and edit.visible == 0) {
+                // Wait for the echoed fixed bytes, then reveal them in one
+                // step so the untouched source never animates as a deletion.
+                const body = localBodyOffset(self.original[0..len], edit.text.items) orelse return 0;
+                const count = std.unicode.utf8CountCodepoints(edit.text.items[0..body]) catch return 0;
+                _ = self.pool.revealMore(id, count);
+            }
+        }
+        if (self.chars_per_second <= 0) return self.pool.revealAll(id);
         const remaining = edit.text.items[edit.visible..];
         if (staging.revealedBytes(remaining, 1, 1) == 0) {
             self.reveal_credit = 0;
@@ -921,6 +981,12 @@ pub const Controller = struct {
         const target = self.pool.get(id) orelse return error.UnknownEdit;
         self.assembleProposal(target.text.items);
 
+        if (self.local_prefix_len) |len| {
+            if (!validLocalReplacement(self.original[0..len], self.mixed.items)) {
+                self.cancel();
+                return .discarded;
+            }
+        }
         const changed = !std.mem.eql(u8, self.mixed.items, self.original);
         if (changed) {
             try self.pool.commitReplacement(id, self.mixed.items);
