@@ -723,6 +723,8 @@ fn drawEditPrompt(
     selected: usize,
     font_px: u32,
     blink_visible: bool,
+    editing_model: bool,
+    refining: bool,
 ) !void {
     const pad = 8;
     const panel = layout.panel;
@@ -736,28 +738,29 @@ fn drawEditPrompt(
     const scroll = @max(0, cursor_w + 2 - input.w);
     batcher.pushScissor(input);
     if (content.len == 0) {
-        _ = try drawText(arena, batcher, font, "Edit this line…", input.x + 3, input.y + baseline, tree_style.muted);
+        _ = try drawText(arena, batcher, font, if (editing_model) "Model ID…" else if (refining) "Refine this edit…" else "Edit this line…", input.x + 3, input.y + baseline, tree_style.muted);
     } else {
         _ = try drawText(arena, batcher, font, content, input.x - scroll, input.y + baseline, cursor_color);
     }
     if (blink_visible) batcher.quad(.{ .x = input.x + cursor_w - scroll, .y = input.y, .w = 2, .h = input.h - 4 }, caret_color);
     batcher.popScissor();
 
-    const button = layout.model;
-    const selectable = names.len > 1;
-    const arrow_w = if (selectable) (try font.glyph('▾')).advance else 0;
-    if (selectable) {
-        tree_style.rounded(batcher, button, if (layout.rows > 0) picker_selected_color else picker_hover_color);
+    if (!editing_model) {
+        const button = layout.model;
+        const arrow_w = (try font.glyph('▾')).advance;
+        tree_style.rounded(batcher, button, picker_hover_color);
         _ = try drawText(arena, batcher, font, "▾", button.x + button.w - pad - arrow_w, button.y + baseline, status_text_color);
+        try drawTreeLabel(arena, batcher, font, model, button.x + pad, button.y, button.x + button.w - pad * 2 - arrow_w, button.h, baseline, status_text_color);
     }
-    try drawTreeLabel(arena, batcher, font, model, button.x + pad, button.y, button.x + button.w - pad * 2 - arrow_w, button.h, baseline, status_text_color);
     tree_style.rounded(batcher, layout.submit, picker_selected_color);
-    _ = try drawText(arena, batcher, font, "Run", layout.submit.x + pad, layout.submit.y + baseline, cursor_color);
+    _ = try drawText(arena, batcher, font, if (editing_model) "Set" else "Run", layout.submit.x + pad, layout.submit.y + baseline, cursor_color);
     for (0..layout.rows) |row| {
         const index = layout.first + row;
         const rect = layout.modelRow(row);
-        if (index == selected) tree_style.rounded(batcher, rect, picker_selected_color);
-        try drawTreeLabel(arena, batcher, font, names[index][0..lens[index]], rect.x + pad, rect.y, rect.x + rect.w - pad, rect.h, baseline, if (index == selected) cursor_color else status_text_color);
+        const current = index == selected;
+        if (current) tree_style.rounded(batcher, rect, picker_selected_color);
+        const label = if (index < names.len) names[index][0..lens[index]] else "Enter model ID…";
+        try drawTreeLabel(arena, batcher, font, label, rect.x + pad, rect.y, rect.x + rect.w - pad, rect.h, baseline, if (current) cursor_color else status_text_color);
     }
 }
 
@@ -1022,6 +1025,15 @@ fn isPythonPath(path: []const u8) bool {
     const ext = std.fs.path.extension(path);
     return std.ascii.eqlIgnoreCase(ext, ".py") or std.ascii.eqlIgnoreCase(ext, ".pyi") or std.ascii.eqlIgnoreCase(ext, ".ipynb");
 }
+fn notebookMode(allocator: std.mem.Allocator, editor: *state_mod.EditorState, path: ?[]const u8) !bool {
+    if (notebook_mod.isNotebook(path)) return true;
+    const name = path orelse return false;
+    if (!std.ascii.endsWithIgnoreCase(name, ".py")) return false;
+    const source = try editor.buffer.bytes(allocator);
+    defer allocator.free(source);
+    return notebook_lsp_mod.needsProjection("", source);
+}
+
 fn notebookBufferId(slot: usize, path: ?[]const u8) u64 {
     return std.hash.Wyhash.hash(@intCast(slot), path orelse "");
 }
@@ -2867,6 +2879,8 @@ pub const FrameStateSummary = struct {
     edit_model_name: []const u8 = "",
     edit_model_choices: usize = 0,
     edit_model_menu: bool = false,
+    edit_model_custom: bool = false,
+    chat_visible: bool = false,
     agent_prompt_open: bool = false,
     agent_prompt_text: []const u8 = "",
     agent_prompt_cursor: usize = 0,
@@ -3093,6 +3107,8 @@ pub fn stateFingerprint(s: FrameStateSummary) u64 {
     hashStateBytes(&h, s.edit_model_name);
     hashStateField(&h, s.edit_model_choices);
     hashStateField(&h, s.edit_model_menu);
+    hashStateField(&h, s.edit_model_custom);
+    hashStateField(&h, s.chat_visible);
     hashStateField(&h, s.agent_prompt_open);
     hashStateBytes(&h, s.agent_prompt_text);
     hashStateField(&h, s.agent_prompt_cursor);
@@ -5103,6 +5119,36 @@ pub const edit_demo_seed = "fn main() void {\n    const doomed = compute(left, r
 /// smoke stages at).
 pub const edit_demo_cursor: usize = std.mem.indexOf(u8, edit_demo_seed, "    const doomed").?;
 
+fn requestsDefinition(line: []const u8, instruction: []const u8) bool {
+    const wanted = std.mem.trim(u8, instruction, " \t");
+    if (!std.ascii.startsWithIgnoreCase(wanted, "implement ") and !std.ascii.startsWithIgnoreCase(wanted, "define ")) return false;
+    if (std.ascii.findIgnoreCase(wanted, "function") == null or std.ascii.findIgnoreCase(wanted, "rewrite") != null or
+        std.ascii.findIgnoreCase(wanted, "replace") != null) return false;
+    const source = std.mem.trimStart(u8, line, " \t");
+    return std.mem.indexOfScalar(u8, source, '(') != null and !std.mem.startsWith(u8, source, "def ") and
+        !std.mem.startsWith(u8, source, "async def ") and std.mem.indexOfScalar(u8, source, '{') == null;
+}
+
+fn missingCodeSites(document: []const u8, line: ByteRange, syntax: []const highlight_mod.SyntaxSpan, python: bool) streaming_mod.InsertionSites {
+    var file: usize = 0;
+    while (file < line.start) {
+        const end = std.mem.indexOfScalarPos(u8, document, file, '\n') orelse break;
+        const text = std.mem.trim(u8, document[file..end], " \t\r");
+        if (text.len != 0 and !(if (python) std.mem.startsWith(u8, text, "#") else std.mem.startsWith(u8, text, "//") or std.mem.startsWith(u8, text, "#include") or std.mem.startsWith(u8, text, "#pragma once"))) break;
+        file = end + 1;
+    }
+    var outer: ?usize = null;
+    for (syntax) |span| {
+        if (span.kind != .definition or span.start >= line.start or span.end <= line.start) continue;
+        outer = @min(outer orelse span.start, span.start);
+    }
+    return .{
+        .local = line.start,
+        .outer = if (outer) |start| currentLineRange(document, start).start else if (python) line.start else file,
+        .file = file,
+    };
+}
+
 /// Issues one live AI edit request for the cursor's current line and arms
 /// `controller` for its stream: requestEdit -> controller.begin, then the
 /// ghost proposal is cancelled so a staged edit and a ghost never render
@@ -5120,10 +5166,24 @@ fn issueEdit(
     model: []const u8,
     base_url: ?[]const u8,
     instruction: []const u8,
+    syntax: []const highlight_mod.SyntaxSpan,
+    python: bool,
+    implement_missing: bool,
 ) !void {
     const document = try editor.buffer.bytes(allocator);
     defer allocator.free(document);
     const range = currentLineRange(document, editor.cursor);
+    const line = document[range.start..range.end];
+    const definition = requestsDefinition(line, instruction);
+    if (implement_missing or definition) {
+        if (std.mem.trim(u8, line, " \t\r").len == 0) return error.NoStatement;
+        const sites = missingCodeSites(document, range, syntax, python);
+        const id = try client.requestMissingCode(provider, model, base_url, document, .{ .start = range.start, .end = range.end }, instruction, .{ .local = sites.local, .outer = sites.outer, .file = sites.file });
+        errdefer client.cancel(id);
+        try controller.beginInsertion(id, sites, if (definition and !python) sites.outer else sites.local);
+        if (ghost.cancel()) |ghost_id| client.cancel(ghost_id);
+        return;
+    }
     const id = try client.requestEditWithInstruction(
         provider,
         model,
@@ -5288,12 +5348,13 @@ fn terminalToggleRect(size: [2]u32, chrome_px: u32, terminal_height: f32) batche
     return .{ .x = @max(0, width - w - 8), .y = @max(0, edge - h), .w = w, .h = h };
 }
 
-fn chatRequestVisible(request: ?agent_workspace_mod.Request) bool {
-    return if (request) |active| active.surface == .chat else false;
+fn chatShown(pane_tree: *const panes_mod.PaneTree, visible: bool) bool {
+    return !pane_tree.isFullscreen() and visible;
 }
 
-fn chatShown(pane_tree: *const panes_mod.PaneTree, saved_visible: bool, agent_visible: bool) bool {
-    return !pane_tree.isFullscreen() and (saved_visible or agent_visible);
+fn chatCloseRect(size: [2]u32, top: f32, font_px: u32) batcher_mod.Rect {
+    const row_h = lineHeight(font_px);
+    return .{ .x = @as(f32, @floatFromInt(size[0])) - row_h - 6, .y = top, .w = row_h, .h = row_h };
 }
 
 // Keep saved sizes usable in smaller windows without losing the requested size.
@@ -5339,7 +5400,7 @@ fn chatColumns(font_px: f32, width: f32) usize {
 }
 
 fn chatRowCount(agent: *const agent_chat_mod.Interaction, columns: usize) usize {
-    var count: usize = 7;
+    var count: usize = 0;
     for (0..agent.historyCount()) |index| {
         const turn = agent.historyAt(index) orelse break;
         var rows = surface_scroll.Rows{ .text = turn.content, .columns = columns };
@@ -6116,7 +6177,6 @@ fn saveDirectorySession(
             .tree_width_manual = slot.tree_width_manual,
             .terminal_visible = slot.terminal_visible,
             .terminal_focused = slot.terminal_focused,
-            .chat_visible = slot.chat_visible,
             .terminal_height_px = slot.terminal_height_px,
             .chat_width_px = slot.chat_width_px,
         };
@@ -6374,7 +6434,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .terminal_tab = terminal.activeTabId(),
                 .terminal_visible = slot.terminal_visible,
                 .terminal_focused = slot.terminal_focused,
-                .chat_visible = slot.chat_visible,
                 .terminal_height_px = slot.terminal_height_px,
                 .chat_width_px = slot.chat_width_px,
             };
@@ -6410,7 +6469,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var agent_request_id: i64 = 0;
     var agent_document_generation: u64 = 0;
     var agent_prompt_surface: agent_chat_mod.Surface = .@"inline";
-    var agent_workspace_slot: usize = 0;
     var agent_workspace = agent_workspace_mod.Workspace.init();
     defer agent_workspace.deinit();
     var workspace_seen_edit_revision: u64 = 0;
@@ -7066,6 +7124,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         else
             currentLineRange(document, h.editor().cursor);
         try edit_controller.begin(1, range.start, range.end);
+        highlight.preparePreview() catch {};
     }
     // Reveal clock for the staged edit: the sum of the same capped animation
     // deltas the springs consume. Never a wall clock.
@@ -7087,6 +7146,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var hunk_arena_growths: u64 = 0;
     var edit_warning_reported = false;
     var edit_requested = false;
+    var edit_submit_refinement = false;
+    var edit_implement_missing = false;
     // Ctrl+E's inline instruction box. `edit_prompt_requested` is set by the
     // key or the palette and opened after the event batch, so both entry
     // points share the same availability checks.
@@ -7095,8 +7156,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     var edit_prompt: EditPrompt = .{};
     var edit_prompt_layout: ?EditPromptLayout = null;
     var edit_model_menu = false;
+    var edit_model_custom = false;
+    var model_prompt: EditPrompt = .{};
+    var custom_model: [ai_client_mod.max_model_name]u8 = undefined;
     var edit_instruction: [edit_prompt_capacity]u8 = undefined;
     var edit_instruction_len: usize = 0;
+    var edit_previous_instruction: [edit_prompt_capacity]u8 = undefined;
+    var edit_previous_instruction_len: usize = 0;
+    var edit_refinement_id: ?i64 = null;
     // Model row under the instruction field. Names are copied out of the
     // handshake event because the SPSC slot is reused after `.ready`.
     var model_names: [ai_client_mod.max_model_choices][ai_client_mod.max_model_name]u8 = undefined;
@@ -7106,11 +7173,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // Ctrl+E pressed before the sidecar finished its handshake: issue the
     // edit as soon as a provider is resolved instead of dropping the key.
     var edit_pending_ready = false;
-    // Post-command currencies of the active streamed edit (risk #6): the
-    // 2.2 comparison cancels the edit when either moves. Captured after the
-    // --edit setup so the smoke's seeded document is its own baseline.
+    var edit_input_preview: ?struct {
+        range: rope_mod.Range,
+        original_end: usize,
+        document: Document,
+    } = null;
+    // Source generation protects active proposals. Cursor position also
+    // protects an initial request queued before the sidecar handshake.
     var edit_observed_generation = h.editor().history.generation();
     var edit_observed_cursor = h.editor().cursor;
+    var edit_target_cursor = h.editor().cursor;
+    var edit_target_line = h.display().cursor_line;
     // Bytes already revealed, i.e. already given an animated span.
     var stream_revealed: usize = 0;
     // Bytes of `stream_demo` already handed to `Staging.push`.
@@ -7159,16 +7232,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
     // the document. The same numbers are printed to stderr at exit either way.
     const metrics_shown = options.max_frames != null;
 
-    const startup_focus = focusStartup(pane_tree, &terminal, &file_tree, workspace_slots[active_workspace].chat_visible);
+    _ = focusStartup(pane_tree, &terminal, &file_tree, workspace_slots[active_workspace].chat_visible);
     workspace_slots[active_workspace].tree_focused = file_tree.focused;
     workspace_slots[active_workspace].terminal_focused = terminal.focused;
-    if (startup_focus == .chat) {
-        agent_workspace_slot = active_workspace;
-        agent_prompt_surface = .chat;
-        agent_prompt_open = true;
-        agent.clearPrompt();
-    }
-
     while (true) {
         if (options.max_frames) |cap| {
             if (frames >= cap) break;
@@ -7308,7 +7374,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             terminal_height_px = terminalHeight(&workspace_slots[active_workspace], pane_tree, &terminal, event_size, chrome_layout_font_px, metrics_shown);
             chat_width_px = chatWidth(&workspace_slots[active_workspace], event_size[0], if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
             if (event == .notebook_run_cell or event == .notebook_run_advance) {
-                const python_document = open_path != null and isPythonPath(open_path.?) and documentFocused(.{
+                const in_notebook = documentFocused(.{
                     .pane_kind = pane_tree.activeKind(),
                     .terminal = terminal.focused,
                     .tree_visible = treeShown(pane_tree, &file_tree),
@@ -7317,8 +7383,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .agent_prompt = agent_prompt_open,
                     .edit_prompt = edit_prompt_open,
                     .language_prompt = language_prompt_open,
-                }) and !picker.open and !close_prompt_open and !language_prompt_open and modal.mode != .command_line;
-                if (!python_document) event = .newline;
+                }) and !picker.open and !close_prompt_open and !language_prompt_open and modal.mode != .command_line and try notebookMode(allocator, h.editor(), open_path);
+                if (!in_notebook) {
+                    if (event == .notebook_run_advance or terminal.focused) event = .newline else continue;
+                }
             }
             syncToastLifecycle(&status_message, &status_seen, &status_deadline_ns, &status_select_drag, &status_copied, &status_selection_start, &status_selection_end, frame_start);
             const completion_tab_before = active_tab_slot;
@@ -7351,6 +7419,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     lsp_completion_suppress_generation = h.editor().history.generation();
                     manual_completion = false;
                 }
+                if (completion_workspace_before != active_workspace) {
+                    agent_prompt_open = false;
+                    workspace_slots[active_workspace].chat_visible = false;
+                }
                 if (edit_pending_ready and (completion_tab_before != active_tab_slot or
                     completion_workspace_before != active_workspace or completion_pane_before != pane_tree.activeId()))
                 {
@@ -7379,42 +7451,93 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 pane_resize_drag = null;
                 status_select_drag = false;
             }
+            if (chatShown(pane_tree, workspace_slots[active_workspace].chat_visible) and
+                event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_LEFT)
+            {
+                const mouse = event.mouse_button_down;
+                const scale = windowScale(&platform);
+                const top = if (notebook_canvas.enabled) notebook_canvas.bodyRect().y else documentTopPx(chrome_layout_font_px, metrics_shown, false);
+                const chat_px = paneLayoutFontPx(&workspace_slots[active_workspace], .chat, initial_font_px);
+                if (pointInRect(mouse.x * scale, mouse.y * scale, chatCloseRect(event_size, top, chat_px))) {
+                    workspace_slots[active_workspace].chat_visible = false;
+                    agent_prompt_open = false;
+                    agent.clearPrompt();
+                    if (pane_tree.activeKind() == .chat) _ = pane_tree.focusInitialKind(.editor);
+                    continue;
+                }
+            }
+            if (edit_controller.active() and event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_LEFT) {
+                if (edit_prompt_layout) |layout| {
+                    const scale = windowScale(&platform);
+                    const mouse = event.mouse_button_down;
+                    const inside = pointInRect(mouse.x * scale, mouse.y * scale, layout.panel);
+                    edit_prompt_open = inside;
+                    if (!inside) {
+                        edit_model_menu = false;
+                        edit_model_custom = false;
+                    }
+                }
+            }
             // The inline prompt owns input before the pane dividers and document.
             if (edit_prompt_open) {
                 var submit_edit_prompt = false;
+                const field = if (edit_model_custom) &model_prompt else &edit_prompt;
                 switch (event) {
                     .insert_text => |text| {
-                        if (!edit_prompt.insert(text)) {
+                        if (!field.insert(text)) {
                             status_message = if (!std.unicode.utf8ValidateSlice(text))
                                 "prompt must be valid UTF-8"
                             else
                                 "prompt is too large";
                         }
                     },
-                    .backspace => edit_prompt.backspace(),
-                    .delete_forward => edit_prompt.delete(),
-                    .cursor_left => edit_prompt.left(),
-                    .cursor_right => edit_prompt.right(),
-                    .cursor_home => edit_prompt.home(),
-                    .cursor_end => edit_prompt.end(),
-                    .cursor_up, .cursor_down => if (model_count > 1) {
+                    .backspace => field.backspace(),
+                    .delete_forward => field.delete(),
+                    .cursor_left => field.left(),
+                    .cursor_right => field.right(),
+                    .cursor_home => field.home(),
+                    .cursor_end => field.end(),
+                    .cursor_up, .cursor_down => if (edit_model_menu or (!edit_model_custom and model_count > 1)) {
+                        const count = model_count + @as(usize, @intFromBool(edit_model_menu));
                         model_selected = if (event == .cursor_down)
-                            (model_selected + 1) % model_count
+                            (model_selected + 1) % count
                         else
-                            (model_selected + model_count - 1) % model_count;
-                        ai_model = model_names[model_selected][0..model_name_lens[model_selected]];
+                            (model_selected + count - 1) % count;
+                        if (!edit_model_menu) ai_model = model_names[model_selected][0..model_name_lens[model_selected]];
                     },
                     .newline, .edit_request => {
-                        submit_edit_prompt = !edit_model_menu;
+                        if (edit_model_menu and model_selected < model_count) {
+                            ai_model = model_names[model_selected][0..model_name_lens[model_selected]];
+                        } else if (edit_model_menu) {
+                            model_prompt.open();
+                            edit_model_custom = true;
+                        } else {
+                            submit_edit_prompt = true;
+                        }
                         edit_model_menu = false;
+                    },
+                    .completion_accept => if (edit_controller.reviewing() and !edit_model_menu and !edit_model_custom) {
+                        edit_prompt_open = false;
+                        try events.insert(allocator, event_index + 1, .completion_accept);
                     },
                     .completion_dismiss => {
                         if (edit_model_menu) {
                             edit_model_menu = false;
+                        } else if (edit_model_custom) {
+                            edit_model_custom = false;
                         } else {
                             edit_prompt_open = false;
                             edit_prompt.close();
                             edit_prompt_layout = null;
+                            if (edit_refinement_id) |id| {
+                                if (ai_client) |client| client.cancel(id);
+                                edit_refinement_id = null;
+                            }
+                            if (edit_controller.active()) {
+                                if (ai_client) |client| client.cancel(edit_controller.request_id);
+                                edit_controller.cancel();
+                                agent_workspace.setPhase(.cancelled);
+                            }
                         }
                     },
                     .mouse_button_down => |mouse| {
@@ -7425,10 +7548,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         const y = mouse.y * scale;
                         if (if (edit_model_menu) layout.modelAt(x, y) else null) |index| {
                             model_selected = index;
-                            ai_model = model_names[index][0..model_name_lens[index]];
+                            if (index == model_count) {
+                                model_prompt.open();
+                                edit_model_custom = true;
+                            } else {
+                                ai_model = model_names[index][0..model_name_lens[index]];
+                            }
                             edit_model_menu = false;
-                        } else if (model_count > 1 and pointInRect(x, y, layout.model)) {
+                        } else if (!edit_model_custom and pointInRect(x, y, layout.model)) {
                             edit_model_menu = !edit_model_menu;
+                            model_selected = model_count;
+                            for (model_names[0..model_count], model_name_lens[0..model_count], 0..) |*name, len, index| {
+                                if ((ai_model.len == 0 and index == 0) or std.mem.eql(u8, ai_model, name[0..len])) {
+                                    model_selected = index;
+                                    break;
+                                }
+                            }
                         } else {
                             submit_edit_prompt = pointInRect(x, y, layout.submit);
                             edit_model_menu = false;
@@ -7436,7 +7571,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     },
                     else => {},
                 }
-                if (submit_edit_prompt) {
+                if (submit_edit_prompt and edit_model_custom) {
+                    const model = std.mem.trim(u8, model_prompt.text(), " ");
+                    if (model.len == 0 or model.len > custom_model.len) {
+                        status_message = "Enter a model ID of 1–64 bytes";
+                    } else {
+                        @memcpy(custom_model[0..model.len], model);
+                        ai_model = custom_model[0..model.len];
+                        edit_model_custom = false;
+                        status_message = "";
+                    }
+                } else if (submit_edit_prompt and (edit_refinement_id != null or (edit_controller.active() and !edit_controller.reviewing()))) {
+                    status_message = "Wait for the current edit to finish";
+                } else if (submit_edit_prompt and (!edit_controller.active() or std.mem.trim(u8, edit_prompt.text(), " ").len != 0)) {
                     // Copy now: the store may outlive this prompt if the
                     // sidecar handshake is still in flight.
                     edit_instruction_len = edit_prompt.len;
@@ -7445,6 +7592,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     edit_prompt.close();
                     edit_prompt_layout = null;
                     edit_requested = true;
+                    edit_submit_refinement = edit_controller.active();
+                    edit_implement_missing = false;
                 }
                 continue;
             }
@@ -7565,7 +7714,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const top = documentTopPx(chrome_layout_font_px, metrics_shown, false);
                 const terminal_top = bottom - if (terminal.isVisible()) terminal_height_px else @as(f32, 0);
                 const tree_width = if (file_tree.isVisible()) file_tree_width_px else 0;
-                const chat_visible = workspace_slots[active_workspace].chat_visible or (agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or chatRequestVisible(agent_workspace.request)));
+                const chat_visible = workspace_slots[active_workspace].chat_visible;
                 if (event == .mouse_button_down and event.mouse_button_down.button == platform_mod.c.SDL_BUTTON_LEFT) {
                     const mouse = event.mouse_button_down;
                     const scale = windowScale(&platform);
@@ -7617,7 +7766,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 const terminal_height: f32 = if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0;
                 const top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
                 const doc_left = content_left_px + (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
-                const chat_visible = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible, agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or chatRequestVisible(agent_workspace.request)));
+                const chat_visible = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible);
                 var viewports = surface_scroll.Viewports{
                     .document = .{ .x = doc_left, .y = top, .w = @max(0, viewport_w_now - doc_left), .h = @max(0, bottom - terminal_height - top) },
                     .tree = if (treeShown(pane_tree, &file_tree)) .{ .x = 0, .y = sidebarTopPx(chrome_layout_font_px, metrics_shown), .w = file_tree_width_px, .h = @max(0, bottom - terminal_height - sidebarTopPx(chrome_layout_font_px, metrics_shown)) } else null,
@@ -7704,6 +7853,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             switch (event) {
                 .mouse_wheel, .mouse_motion, .mouse_button_up => {},
                 else => follow_cursor = true,
+            }
+            // Escape belongs to the proposal even in Vim normal mode.
+            if (event == .completion_dismiss and edit_controller.active() and !picker.open and
+                !close_prompt_open and !language_prompt_open and !agent_prompt_open and !find.isOpen() and
+                !terminal.focused and !file_tree.focused and create_prompt.kind == null and remote_connect_prompt.kind == null)
+            {
+                if (ai_client) |client| client.cancel(edit_controller.request_id);
+                if (edit_refinement_id) |id| {
+                    if (ai_client) |client| client.cancel(id);
+                    edit_refinement_id = null;
+                }
+                edit_prompt.close();
+                edit_controller.cancel();
+                agent_workspace.setPhase(.cancelled);
+                continue;
             }
             // A connection tile opens a bounded target prompt below the tiles.
             // It owns text input until submitted or dismissed, so neither the
@@ -7904,8 +8068,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                         workspace_slots[active_workspace].terminal_visible = terminal.isVisible();
                                         workspace_slots[active_workspace].terminal_focused = terminal.isFocused();
                                         workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
-                                        workspace_slots[active_workspace].chat_visible = workspace_slots[active_workspace].chat_visible or
-                                            (agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or chatRequestVisible(agent_workspace.request)));
+
                                         if (!workspace_slots[target].initialized) {
                                             workspace_slots[target] = workspace_slots[active_workspace];
                                         }
@@ -8709,7 +8872,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 continue;
             }
-            if (agent_prompt_open) {
+            if (agent_prompt_open and event != .chat_request and event != .edit_request and event != .agent_inline_request) {
                 switch (event) {
                     .insert_text => |text| agent.insertPrompt(text) catch |err| {
                         status_message = if (err == error.PromptTooLarge) "prompt is too large" else "prompt must be valid UTF-8";
@@ -8720,7 +8883,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .completion_dismiss => {
                         agent_prompt_open = false;
                         agent.clearPrompt();
-                        status_message = "prompt cancelled";
+                        workspace_slots[active_workspace].chat_visible = false;
                     },
                     .newline => {
                         const prompt = agent.prompt();
@@ -8845,6 +9008,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 }
                 continue;
             }
+            const accept_inline_edit = event == .completion_accept and edit_controller.active();
+            if (accept_inline_edit) {
+                if (!edit_controller.reviewing() or edit_refinement_id != null) continue;
+                event = .hunk_accept;
+            }
             const visual_input_kind = document_mod.kind(open_path);
             if (visual_input_kind == .pdf or (visual_input_kind == .markdown and h.editor().markdown_preview)) {
                 const preview_max = @max(0.0, document_height - contentHeightAtTopPx(@floatFromInt(platform.pixelSize()[1]), documentTopPx(chrome_layout_font_px, metrics_shown, picker.open), chrome_layout_font_px));
@@ -8871,7 +9039,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         force_redraw = true;
                         continue;
                     },
-                    .edit_request, .agent_inline_request, .scheme_expand_form, .modal_visual_block, .cursor_add_up, .cursor_add_down, .cursor_remove, .extension_command, .backspace, .delete_forward, .newline, .undo, .redo, .completion_accept, .hunk_accept, .hunk_reject => continue,
+                    .edit_request, .implement_missing, .agent_inline_request, .scheme_expand_form, .modal_visual_block, .cursor_add_up, .cursor_add_down, .cursor_remove, .extension_command, .backspace, .delete_forward, .newline, .undo, .redo, .completion_accept, .hunk_accept, .hunk_reject => continue,
                     .terminal_control => |control| {
                         if ((control == 4 or control == 21) and modal.enabled and modal.mode != .insert)
                             try events.insert(allocator, event_index + 1, if (control == 4) .scroll_half_page_down else .scroll_half_page_up);
@@ -8912,7 +9080,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 event == .notebook_insert_code or event == .notebook_insert_markdown)
             {
                 if (read_only or open_path == null or !isPythonPath(open_path.?)) {
-                    if ((event == .notebook_run_cell or event == .notebook_run_advance) and !read_only) try h.push(.newline) else status_message = "Notebook commands require an editable Python or ipynb buffer";
+                    status_message = "Notebook commands require an editable Python or ipynb buffer";
+                    continue;
+                }
+                const opt_in = switch (event) {
+                    .notebook_export_python, .notebook_export_ipynb, .notebook_insert_code, .notebook_insert_markdown => true,
+                    .notebook_run_cell, .notebook_run_advance => true, // gated at keyboard dispatch
+                    else => false,
+                };
+                if (!opt_in and !try notebookMode(allocator, h.editor(), open_path)) {
+                    status_message = "Open a notebook or a Python file with cell markers";
                     continue;
                 }
                 if (notebook_session.switchBuffer(notebookBufferId(active_tab_slot, open_path)) catch {
@@ -9318,8 +9495,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     // captures editor shortcuts or document typing.
                     terminal.focused = false;
                     if (modal.mode == .command_line or
-                        edit_controller.active() or edit_controller.reviewing() or
-                        ghost.visible() or staging.live().len != 0) continue;
+                        ghost.visible() or (!edit_controller.active() and staging.live().len != 0)) continue;
                     const tree_top = sidebarTopPx(chrome_layout_font_px, metrics_shown);
                     const document_top = documentTopPx(chrome_layout_font_px, metrics_shown, picker.open);
                     const tabs_doc_left = content_left_px + (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
@@ -9328,7 +9504,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                             (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
                         {
                             const size = platform.pixelSize();
-                            const chat_shown = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible, agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or chatRequestVisible(agent_workspace.request)));
+                            const chat_shown = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible);
                             const rect = notebookOutputRect(@as(f32, @floatFromInt(size[0])) - if (chat_shown) chat_width_px else 0, tabs_doc_left, document_top, @max(0, statusBarTopPx(size[1], chrome_layout_font_px) - document_top - if (terminalShown(pane_tree, &terminal)) terminal_height_px else 0));
                             if (pointInRect(px, py, rect)) {
                                 mouse_drag_active = false;
@@ -9551,6 +9727,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
                     const current_content_h = contentHeightAtTopPx(@floatFromInt(current_px[1]), current_top, chrome_layout_font_px);
                     const native_notebook = notebook_canvas.enabled and notebook_canvas.last_buffer == notebookBufferId(active_tab_slot, open_path) and notebook_mod.isNotebook(open_path);
+                    if (edit_controller.active()) {
+                        if (edit_input_preview) |preview| {
+                            const line = documentLineAtTop(py, scroll_spring.value, layout_font_px, preview.document.lines.len, current_content_h, current_top) orelse continue;
+                            const hit = try documentHitAtMouseX(&font, paneFontPx(&workspace_slots[active_workspace], .editor, initial_font_px), preview.document.lines[line], mouse.x, scale, doc_left + line_gutter_px - scroll_x_spring.value);
+                            const at = preview.document.starts[line] + hit.caret;
+                            const offset = if (at <= preview.range.start) at else if (at >= preview.range.end)
+                                preview.original_end + at - preview.range.end
+                            else
+                                @min(preview.original_end, at);
+                            h.editor().clearSelection();
+                            try h.editor().cursorTo(offset);
+                            try h.refreshDisplay();
+                            continue;
+                        }
+                    }
                     const line = (if (native_notebook) notebook_canvas.lineAt(py, scroll_spring.value) else documentLineAtTop(
                         py,
                         scroll_spring.value,
@@ -9785,11 +9976,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 },
                 .chat_request => {
                     file_tree.focused = false;
-                    agent_workspace_slot = active_workspace;
+                    const visible = &workspace_slots[active_workspace].chat_visible;
+                    visible.* = !visible.*;
                     agent_prompt_surface = .chat;
-                    agent_prompt_open = true;
+                    agent_prompt_open = visible.*;
                     agent.clearPrompt();
-                    status_message = "chat prompt (Enter submits, Escape cancels)";
+                    status_message = "";
                 },
                 .file_tree_toggle => {
                     file_tree.toggleVisibility();
@@ -9871,8 +10063,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     workspace_slots[active_workspace].terminal_visible = terminal.isVisible();
                     workspace_slots[active_workspace].terminal_focused = terminal.isFocused();
                     workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
-                    workspace_slots[active_workspace].chat_visible = workspace_slots[active_workspace].chat_visible or
-                        (agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or chatRequestVisible(agent_workspace.request)));
+
                     if (!workspace_slots[target].initialized) {
                         workspace_slots[target] = workspace_slots[active_workspace];
                     }
@@ -9925,6 +10116,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         close_prompt_choice = .yes;
                         close_prompt_kind = .buffer_close;
                     } else {
+                        if (edit_controller.active()) {
+                            if (ai_client) |client| {
+                                client.cancel(edit_controller.request_id);
+                                if (edit_refinement_id) |id| client.cancel(id);
+                            }
+                            edit_refinement_id = null;
+                            edit_controller.cancel();
+                        }
                         // Closing a clean preview intentionally removes it;
                         // make the ordinary close path park-then-destroy it.
                         active_preview = false;
@@ -10557,32 +10756,36 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     if (ghost.cancel()) |id| {
                         if (ai_client) |client| client.cancel(id);
                     }
-                    if (edit_controller.active()) {
-                        if (ai_client) |client| client.cancel(edit_controller.request_id);
-                        edit_controller.cancel();
-                        agent_workspace.setPhase(.cancelled);
-                    }
                     edit_pending_ready = false;
                     edit_requested = false;
                     edit_instruction_len = 0;
                 },
-                .word_previous => {
-                    if (agent_workspace.request == null) {
-                        // No live request: M-[ walks word occurrences
-                        // instead of scrubbing the (empty) timeline.
-                        if (try jumpWordOccurrence(&h, allocator, -1)) |message| status_message = message;
-                    } else {
-                        _ = agent_workspace.scrub(-1);
-                    }
-                },
-                .word_next => {
-                    if (agent_workspace.request == null) {
-                        if (try jumpWordOccurrence(&h, allocator, 1)) |message| status_message = message;
-                    } else {
-                        _ = agent_workspace.scrub(1);
-                    }
+                .word_previous, .word_next => {
+                    if (try jumpWordOccurrence(&h, allocator, if (event == .word_previous) -1 else 1)) |message| status_message = message;
                 },
                 .edit_request => edit_prompt_requested = true,
+                .implement_missing => {
+                    if (open_path == null or read_only or notebook_mod.isNotebook(open_path) or extensions.language(open_path.?) == null) {
+                        status_message = "Open a source file to implement missing code";
+                        continue;
+                    }
+                    if (edit_controller.active() or edit_pending_ready) {
+                        status_message = "Finish or dismiss the current edit first";
+                        continue;
+                    }
+                    if (editUnavailable(ai_client, ai_provider, options.stream_demo != null or options.edit_demo != null)) |message| {
+                        status_message = message;
+                        continue;
+                    }
+                    workspace_slots[active_workspace].chat_visible = false;
+                    agent_prompt_open = false;
+                    const instruction = "Implement the missing code required by this statement.";
+                    @memcpy(edit_instruction[0..instruction.len], instruction);
+                    edit_instruction_len = instruction.len;
+                    edit_requested = true;
+                    edit_submit_refinement = false;
+                    edit_implement_missing = true;
+                },
                 .save => save_requested = true,
                 .format_buffer => {
                     if (open_path) |path| {
@@ -10655,9 +10858,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 .hunk_next => edit_controller.navigate(1),
                 .hunk_accept, .hunk_reject => {
                     if (edit_controller.reviewing()) {
+                        if (edit_refinement_id != null) continue;
                         const decision: streaming_mod.Decision =
                             if (event == .hunk_accept) .accepted else .rejected;
-                        const resolution = try edit_controller.decideSelected(decision);
+                        const resolution = if (accept_inline_edit)
+                            try edit_controller.acceptRemaining()
+                        else
+                            try edit_controller.decideSelected(decision);
                         switch (resolution) {
                             .committed => {
                                 edit_committed = true;
@@ -10744,7 +10951,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const notebook_size = platform.pixelSize();
         terminal_height_px = terminalHeight(&workspace_slots[active_workspace], pane_tree, &terminal, notebook_size, chrome_layout_font_px, metrics_shown);
         chat_width_px = chatWidth(&workspace_slots[active_workspace], notebook_size[0], if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0);
-        const notebook_chat_visible = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible, agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or chatRequestVisible(agent_workspace.request)));
+        const notebook_chat_visible = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible);
         const notebook_available: f32 = @as(f32, @floatFromInt(notebook_size[0])) - content_left_px - (if (treeShown(pane_tree, &file_tree)) file_tree_width_px else 0) - (if (notebook_chat_visible) chat_width_px else 0);
         const notebook_row = lineHeight(layout_font_px);
         const notebook_card_width = @max(1, @min(notebook_available - 2 * @min(notebook_row * 0.8, notebook_available * 0.04), notebook_row * 48));
@@ -10895,21 +11102,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (ai_client) |client| client.cancel(id);
         }
         // -- 2.2 live streaming edit controller -----------------------------
-        // Same currency guards as ghost: any ordinary edit (generation bump)
-        // or cursor move invalidates the active streamed edit and cancels the
-        // upstream request — compare, never assume (risk #6).
+        // Source mutations invalidate the staged edit. Navigation leaves
+        // its anchored target and the pending response intact.
         if (agent.invalidate(completion_generation)) |id| {
             if (ai_client) |client| client.cancel(id);
         }
-        if (edit_observed_generation != completion_generation or edit_observed_cursor != completion_cursor) {
+        if (edit_observed_generation != completion_generation) {
             if (edit_controller.active()) {
                 if (ai_client) |client| client.cancel(edit_controller.request_id);
+                if (edit_refinement_id) |id| {
+                    if (ai_client) |client| client.cancel(id);
+                    edit_refinement_id = null;
+                }
                 edit_controller.cancel();
             }
-            if (edit_pending_ready) {
-                edit_pending_ready = false;
-                edit_instruction_len = 0;
-            }
+        }
+        if (edit_pending_ready and (edit_observed_generation != completion_generation or edit_observed_cursor != completion_cursor)) {
+            edit_pending_ready = false;
+            edit_instruction_len = 0;
         }
         edit_observed_cursor = completion_cursor;
         edit_observed_generation = completion_generation;
@@ -10922,10 +11132,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             if (editUnavailable(ai_client, ai_provider, options.stream_demo != null or options.edit_demo != null)) |message| {
                 status_message = message;
             } else if (!edit_prompt_open) {
-                if (edit_controller.active() or edit_pending_ready) {
-                    status_message = "finish or dismiss the current AI edit first";
+                if (edit_pending_ready) {
+                    status_message = "Wait for the AI sidecar";
                 } else {
-                    edit_prompt.open();
+                    workspace_slots[active_workspace].chat_visible = false;
+                    agent_prompt_open = false;
+                    edit_model_menu = false;
+                    edit_model_custom = false;
+                    if (!edit_controller.active()) edit_prompt.open();
                     edit_prompt_open = true;
                     // The box's placeholder already explains the keys; a
                     // toast here would cover the code the user is looking at.
@@ -10952,9 +11166,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             } else if (options.stream_demo != null or options.edit_demo != null) {
                 status_message = "AI edit is owned by the offline demo in this run";
                 edit_instruction_len = 0;
-            } else if (edit_controller.active()) {
-                // A stream is already on screen; keep it.
-                edit_instruction_len = 0;
             } else if (!ai_client.?.server_alive) {
                 status_message = "AI edit unavailable — the AI sidecar exited";
                 edit_instruction_len = 0;
@@ -10964,6 +11175,28 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             } else if (ai_provider == null) {
                 status_message = "AI edit unavailable — sign in with nitro login chatgpt|claude (Codex/Claude Code logins are reused)";
                 edit_instruction_len = 0;
+            } else if (edit_submit_refinement) {
+                refine: {
+                    const proposal = edit_controller.refinement() catch {
+                        status_message = "The original edit is no longer available";
+                        break :refine;
+                    };
+                    const document = try h.editor().buffer.bytes(allocator);
+                    defer allocator.free(document);
+                    edit_refinement_id = ai_client.?.requestEditRefinement(
+                        ai_provider.?,
+                        ai_model,
+                        options.ai_base_url,
+                        document,
+                        .{ .start = proposal.start, .end = proposal.end },
+                        proposal.text,
+                        edit_previous_instruction[0..edit_previous_instruction_len],
+                        instruction,
+                    ) catch {
+                        status_message = "Refinement could not be queued";
+                        break :refine;
+                    };
+                }
             } else if (issueEdit(
                 allocator,
                 ai_client.?,
@@ -10974,8 +11207,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 ai_model,
                 options.ai_base_url,
                 instruction,
+                highlight.syntax(h.editor().history.generation()),
+                open_path != null and isPythonPath(open_path.?),
+                edit_implement_missing,
             )) |_| {
+                @memcpy(edit_previous_instruction[0..instruction.len], instruction);
+                edit_previous_instruction_len = instruction.len;
                 edit_instruction_len = 0;
+                highlight.preparePreview() catch {};
+                if (agent.cancel()) |id| ai_client.?.cancel(id);
                 agent_workspace.beginRequest(
                     edit_controller.request_id,
                     .@"inline",
@@ -10995,15 +11235,50 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                 // do not let this frame's comparison cancel it.
                 edit_observed_generation = h.editor().history.generation();
                 edit_observed_cursor = h.editor().cursor;
+                edit_target_cursor = h.editor().cursor;
+                edit_target_line = h.display().cursor_line;
             } else |err| {
                 editWarn(&edit_warning_reported, err);
-                status_message = "AI edit could not be queued";
+                status_message = if (err == error.NoStatement) "Place the caret on the statement" else "AI edit could not be queued";
                 edit_instruction_len = 0;
             }
         }
 
         if (ai_client) |client| {
             while (client.nextEvent()) |event| {
+                if (edit_refinement_id) |id| refine: {
+                    switch (event) {
+                        .chunk => |chunk| if (chunk.id != id) break :refine,
+                        .done => |done| {
+                            if (done.id != id) break :refine;
+                            if (done.finish_reason == .cancelled) {
+                                edit_refinement_id = null;
+                                continue;
+                            }
+                        },
+                        .failure => |failure| {
+                            if (failure.id != id) break :refine;
+                            edit_refinement_id = null;
+                            status_message = "Refinement failed";
+                            continue;
+                        },
+                        .sidecar_exited => {
+                            edit_refinement_id = null;
+                            status_message = "AI sidecar exited";
+                            continue;
+                        },
+                        .ready => break :refine,
+                    }
+                    edit_refinement_id = null;
+                    edit_controller.restart(id) catch {
+                        client.cancel(id);
+                        status_message = "Could not start refinement";
+                        continue;
+                    };
+                    @memcpy(edit_previous_instruction[0..edit_instruction_len], edit_instruction[0..edit_instruction_len]);
+                    edit_previous_instruction_len = edit_instruction_len;
+                    edit_instruction_len = 0;
+                }
                 switch (event) {
                     .ready => |ready| {
                         // Credentials resolved at sidecar startup; choose the
@@ -11746,6 +12021,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // including the first review/control frame, which a baseline seeded
         // only on control-draw frames could never observe.
         const frame_arena_capacity_before = frame_arena.queryCapacity();
+        edit_input_preview = null;
         _ = frame_arena.reset(.retain_capacity);
         const arena = frame_arena.allocator();
         batcher.reset();
@@ -11794,13 +12070,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         var cursor_x_target: f32 = 0;
         const prefix_cps = try shape.decode(arena, prefix);
         cursor_x_target += try shape.runWidth(&font, prefix_cps, &.{});
-        const cursor_y_target = if (notebook_canvas.enabled) notebook_canvas.lineY(display.cursor_line) else @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
+        var cursor_y_target = if (notebook_canvas.enabled) notebook_canvas.lineY(display.cursor_line) else @as(f32, @floatFromInt(display.cursor_line)) * line_h_px;
         // Horizontal follow: keep the caret (plus a few columns of context)
         // inside the text area when a line runs past its right edge.
         if (notebook_canvas.enabled or document_visual) {
             scroll_x_target_px = 0;
         } else {
-            const chat_open = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible, agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or edit_controller.active() or edit_controller.reviewing()));
+            const chat_open = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible);
             const text_right = @as(f32, @floatFromInt(px_size[0])) - if (chat_open) chat_width_px + 12 else 0;
             const column_w = (try font.glyph('0')).advance;
             scroll_x_target_px = horizontalFollow(scroll_x_target_px, cursor_x_target, column_w, text_right - content_left);
@@ -11808,10 +12084,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
 
         // Document source: while an edit is staged the frame renders its
         // arena-owned preview instead of the harness display list. The
-        // preview is PRESENTATION ONLY — the cursor targets above and every
-        // latency sample keep coming from `display`, and the only scroll
-        // deviation is the presentation-only review follow below, so nothing
-        // here can reach editor history or replay hashes.
+        // The preview projects the caret and scrolling into the staged
+        // document while editing and navigation use the committed buffer.
         const block_cursor = blockCaretEnabled(modal.enabled, modal.mode);
         const primary_cursor_width = caretWidth(
             &font,
@@ -11822,6 +12096,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         var doc_lines: []const []const u8 = display.lines;
         var doc_starts: []const usize = &.{};
         var staged_window: ?rope_mod.Range = null;
+        var edit_tokens: []const highlight_mod.TokenSpan = &.{};
         var ghost_window: ?rope_mod.Range = null;
         if (edit_controller.active()) edit: {
             if (options.edit_demo == null and !edit_controller.hasPreview()) break :edit;
@@ -11839,11 +12114,41 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             const doc = try splitDocument(arena, preview.bytes);
             doc_lines = doc.lines;
             doc_starts = doc.starts;
-            // The whole composite range is the staged proposal: staged_color
-            // covers doomed and arriving bytes alike, exactly as the scripted
-            // demo colors its staged window. It also suppresses highlighting
-            // and diagnostics, whose tokens describe the committed document.
             staged_window = preview.range;
+            edit_input_preview = .{ .range = preview.range, .original_end = preview.original_end, .document = doc };
+            // On large documents, parse the edit and its neighboring lines
+            // instead of copying the whole file to the preview worker.
+            const context_bytes = 128 * 1024;
+            const context_start = preview.range.start -| context_bytes;
+            const syntax_start = if (context_start == 0) 0 else if (std.mem.indexOfScalar(u8, preview.bytes[context_start..preview.range.start], '\n')) |nl|
+                context_start + nl + 1
+            else
+                preview.range.start;
+            const context_end = @min(preview.bytes.len, preview.range.end + context_bytes);
+            const syntax_end = if (context_end == preview.bytes.len) context_end else if (std.mem.lastIndexOfScalar(u8, preview.bytes[preview.range.end..context_end], '\n')) |nl|
+                preview.range.end + nl + 1
+            else
+                preview.range.end;
+            edit_tokens = highlight.previewTokens(edit_controller.request_id, preview.revision, preview.bytes[syntax_start..syntax_end], syntax_start, preview.deleted);
+            if (h.editor().cursor > preview.range.start) {
+                var at = if (h.editor().cursor >= preview.original_end)
+                    preview.range.end + h.editor().cursor - preview.original_end
+                else
+                    @min(h.editor().cursor, preview.range.end);
+                while (at < preview.bytes.len and (preview.bytes[at] & 0xC0) == 0x80) at -= 1;
+                const line = std.sort.upperBound(usize, doc.starts, at, struct {
+                    fn compare(offset: usize, start: usize) std.math.Order {
+                        return std.math.order(offset, start);
+                    }
+                }.compare) - 1;
+                cursor_y_target = @as(f32, @floatFromInt(line)) * line_h_px;
+                const glyphs = try shape.decode(arena, preview.bytes[doc.starts[line]..at]);
+                cursor_x_target = try shape.runWidth(&font, glyphs, &.{});
+                if (follow_cursor and h.editor().cursor != edit_target_cursor) {
+                    scroll_top = clampScroll(scroll_top, line, visible_rows, doc.lines.len, scroll_margin_lines);
+                    scroll_target_px = @as(f32, @floatFromInt(scroll_top)) * line_h_px;
+                }
+            }
             edit_visible_frames += 1;
         } else if (staging.live().len > 0) {
             const preview_bytes = try staging.previewBytes(arena);
@@ -11898,7 +12203,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // the cursor, editor history, display list and replay hashes stay
         // untouched; non-review frames keep the exact cursor-follow target
         // from step 4.
-        if (edit_controller.reviewing()) {
+        if (edit_controller.reviewing() and h.editor().cursor == edit_target_cursor) {
             if (edit_controller.hunkAt(edit_controller.selected_hunk)) |hunk| {
                 scroll_top = clampScroll(
                     scroll_top,
@@ -12532,12 +12837,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const edit_model_name: []const u8 = if (ai_model.len != 0)
             ai_model
         else if (model_count > 0)
-            model_names[model_selected][0..model_name_lens[model_selected]]
+            model_names[0][0..model_name_lens[0]]
         else
             "default";
         const workspace_selected_sequence = if (workspace_snapshot.selected_entry) |entry| entry.sequence else 0;
         var state_scan_status_buf: [64]u8 = undefined;
-        const hl_tokens_snapshot = highlight.tokens() orelse &.{};
+        const hl_tokens_snapshot = if (edit_input_preview != null) edit_tokens else highlight.tokens() orelse &.{};
         // Event/async producers above can replace a toast after pre-input sync.
         syncToastLifecycle(&status_message, &status_seen, &status_deadline_ns, &status_select_drag, &status_copied, &status_selection_start, &status_selection_end, frame_start);
         const source_state_fingerprint = stateFingerprint(.{
@@ -12624,11 +12929,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             .language_prompt_choice = language_prompt_choice,
             .language_prompt_name = language_prompt_name_buf[0..language_prompt_name_len],
             .edit_prompt_open = edit_prompt_open,
-            .edit_prompt_text = edit_prompt.text(),
-            .edit_prompt_cursor = edit_prompt.cursor,
+            .edit_prompt_text = if (edit_model_custom) model_prompt.text() else edit_prompt.text(),
+            .edit_prompt_cursor = if (edit_model_custom) model_prompt.cursor else edit_prompt.cursor,
             .edit_model_name = edit_model_name,
             .edit_model_choices = model_count,
             .edit_model_menu = edit_model_menu,
+            .edit_model_custom = edit_model_custom,
+            .chat_visible = notebook_chat_visible,
             .agent_prompt_open = agent_prompt_open,
             .agent_prompt_text = if (agent_prompt_open) agent.prompt() else "",
             .agent_prompt_cursor = if (agent_prompt_open) agent.promptCursor() else 0,
@@ -12731,7 +13038,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         const edit_animating = edit_controller.active() and !edit_controller.settled();
         const edit_polling = edit_requested or edit_pending_ready or
             (edit_prompt_open and ai_client != null and !ai_client.?.ready and ai_client.?.server_alive) or
-            (edit_controller.active() and !edit_controller.reviewing());
+            (edit_controller.active() and (!edit_controller.reviewing() or edit_refinement_id != null or highlight.previewPending()));
         if (!idle_audit and
             options.max_frames == null and
             !pumped.resized and
@@ -12865,7 +13172,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
         font.setPixelHeight(editor_font_px);
-        const notebook_chat_shown = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible, agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or chatRequestVisible(agent_workspace.request)));
+        const notebook_chat_shown = chatShown(pane_tree, workspace_slots[active_workspace].chat_visible);
         const notebook_rect: ?batcher_mod.Rect = if (notebook_canvas.enabled) null else if (notebook_result) |result|
             if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == display.generation and
                 (result.notebook or notebook_mod.isNotebook(open_path) or notebook_session.client != null))
@@ -12903,11 +13210,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // span every line passes an empty slice, which `layoutRun` shapes
         // exactly like the static `layoutLine` path.
         //
-        // Syntax tokens come from the highlight worker; they are valid for
-        // the committed document, so while a staged preview renders (its
-        // bytes are NOT what the worker parsed) the text stays unpainted.
         const hl_tokens: []const highlight_mod.TokenSpan =
-            if (staged_window == null and ghost_window == null) (highlight.tokens() orelse &.{}) else &.{};
+            if (edit_input_preview != null or (staged_window == null and ghost_window == null)) hl_tokens_snapshot else &.{};
         // Byte offset of the first visible line (display lines are
         // consecutive; each line's text excludes its '\n').
         var doc_line_start: usize = 0;
@@ -12922,7 +13226,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         try visible_diagnostics.appendSlice(arena, server_spans);
         if (open_path != null and isPythonPath(open_path.?)) {
             for (syntax_spans) |span| {
-                if (span.kind == .suite_colon) continue;
+                if (span.kind != .error_node and span.kind != .missing) continue;
                 if (notebook_result) |*result| {
                     if (result.buffer_id == notebookBufferId(active_tab_slot, open_path) and result.generation == display.generation and !result.native(span.start)) continue;
                 }
@@ -13073,7 +13377,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         i - ghost_cps.first < ghost_cps.count;
                     const effective_alpha = p.alpha * (if (is_ghost) ghost.opacity.value else 1.0);
                     if (!glyphVisible(p.scale_x, p.glyph.width, effective_alpha)) continue;
-                    const base_color: [4]u8 = if (review_decision) |decision|
+                    const syntax_color = if (i < kinds.len and kinds[i] != .none) tokenColor(kinds[i]) else null;
+                    const base_color: [4]u8 = syntax_color orelse if (review_decision) |decision|
                         switch (decision) {
                             .unresolved => staged_color,
                             .accepted => .{ 0x89, 0xCA, 0x78, 255 },
@@ -13083,8 +13388,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                         staged_color
                     else if (is_ghost)
                         ghost_color
-                    else if (i < kinds.len)
-                        tokenColor(kinds[i])
                     else
                         text_color;
                     batcher.glyph(
@@ -13265,7 +13568,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     .rejected => "R",
                 };
                 var label_buf: [48]u8 = undefined;
-                const label = std.fmt.bufPrint(
+                const label = if (edit_controller.hunkCount() == 1) "Tab accept  Esc discard" else std.fmt.bufPrint(
                     &label_buf,
                     "{s} H{d}/{d} [{s}] A/R",
                     .{
@@ -13408,11 +13711,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             }
         }
 
-        if (edit_prompt_open) {
+        const refining = edit_controller.active() and options.edit_demo == null;
+        if (edit_prompt_open or refining) {
             const pane_right = @as(f32, @floatFromInt(px_size[0])) - if (notebook_chat_shown) chat_width_px else @as(f32, 0);
-            const caret_line_top = content_top_px + cursor_y_target - scroll_spring.value;
-            edit_prompt_layout = EditPromptLayout.init(content_left, pane_right, content_top_px, content_h_px, caret_line_top, line_h_px, (try font.glyph('0')).advance, if (edit_model_menu) model_count else 0, model_selected);
-            if (edit_prompt_layout) |layout| try drawEditPrompt(arena, &batcher, &font, layout, &edit_prompt, edit_model_name, model_names[0..model_count], model_name_lens[0..model_count], model_selected, layout_font_px, blink_visible_now);
+            const anchor_y = if (refining) blk: {
+                const line = if (edit_input_preview) |preview| std.sort.upperBound(usize, preview.document.starts, preview.range.end, struct {
+                    fn compare(offset: usize, start: usize) std.math.Order {
+                        return std.math.order(offset, start);
+                    }
+                }.compare) - 1 else edit_target_line;
+                break :blk @as(f32, @floatFromInt(line)) * line_h_px;
+            } else cursor_y_target;
+            const caret_line_top = content_top_px + anchor_y - scroll_spring.value;
+            edit_prompt_layout = EditPromptLayout.init(content_left, pane_right, content_top_px, content_h_px, caret_line_top, line_h_px, (try font.glyph('0')).advance, if (edit_model_menu) model_count + 1 else 0, model_selected);
+            if (edit_prompt_layout) |layout| try drawEditPrompt(arena, &batcher, &font, layout, if (edit_model_custom) &model_prompt else &edit_prompt, edit_model_name, model_names[0..model_count], model_name_lens[0..model_count], model_selected, layout_font_px, blink_visible_now and edit_prompt_open, edit_model_custom, refining);
+        } else {
+            edit_prompt_layout = null;
         }
 
         // -- 9. LSP completion menu ----------------------------------------
@@ -13827,70 +14141,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
             batcher.quad(.{ .x = x, .y = panel_top, .w = 8, .h = divider_h }, tree_style.border);
             tree_style.rounded(&batcher, .{ .x = x, .y = panel_top + @max(0, (divider_h - 36) * 0.5), .w = 8, .h = @min(36, divider_h) }, tree_style.muted);
             const chat_bottom = panel_bottom - terminal_h - if (agent_prompt_open) chat_line_h_px + 6 else @as(f32, 0);
-            batcher.pushScissor(.{ .x = x + 1, .y = panel_top, .w = right_panel_w - 2, .h = @max(0, chat_bottom - panel_top) });
-            const chat_top = panel_top - workspace_slots[active_workspace].chat_scroll.spring.value;
-            const workspace_header = if (workspace_snapshot.request) |request|
-                (if (request.surface == .chat) "AI Workspace  chat" else "AI Workspace  inline")
-            else
-                "AI Workspace";
-            _ = try drawText(arena, &batcher, &font, workspace_header, x + 10, chat_top + chat_line_h_px + baselineOffset(chat_layout_font_px), cursor_color);
-            var workspace_line_buf: [256]u8 = undefined;
-            const workspace_request_id = if (workspace_snapshot.request) |request| request.id else 0;
-            const workspace_document_generation = if (workspace_snapshot.request) |request| request.document_generation else 0;
-            const workspace_phase = if (workspace_snapshot.request) |request| switch (request.phase) {
-                .idle => "idle",
-                .waiting => "waiting",
-                .streaming => "streaming",
-                .complete => "complete",
-                .failed => "failed",
-                .cancelled => "cancelled",
-                .review => "review",
-            } else "idle";
-            const workspace_line = std.fmt.bufPrint(
-                &workspace_line_buf,
-                "{s}  req:{d}  doc:{d}",
-                .{ workspace_phase, workspace_request_id, workspace_document_generation },
-            ) catch workspace_phase;
-            _ = try drawText(arena, &batcher, &font, workspace_line, x + 10, chat_top + 2 * chat_line_h_px + baselineOffset(chat_layout_font_px), picker_detail_color);
-            const context_line = std.fmt.bufPrint(
-                &workspace_line_buf,
-                "ctx:{d}  cache:{d} files/{d} B",
-                .{ workspace_snapshot.context.root, workspace_snapshot.context.cache_files, workspace_snapshot.context.cache_bytes },
-            ) catch "ctx";
-            _ = try drawText(arena, &batcher, &font, context_line, x + 10, chat_top + 3 * chat_line_h_px + baselineOffset(chat_layout_font_px), picker_detail_color);
-            const target_line = std.fmt.bufPrint(
-                &workspace_line_buf,
-                "target:L{d}  prompt:{d}  stream:{d}",
-                .{ workspace_snapshot.target.line + 1, workspace_snapshot.prompt_len, workspace_snapshot.stream_len },
-            ) catch "target";
-            _ = try drawText(arena, &batcher, &font, target_line, x + 10, chat_top + 4 * chat_line_h_px + baselineOffset(chat_layout_font_px), picker_detail_color);
-            const timeline_line = std.fmt.bufPrint(
-                &workspace_line_buf,
-                "timeline:{d}/{d}  M-[ / M-] scrub",
-                .{ if (workspace_snapshot.timeline_count == 0) 0 else workspace_snapshot.timeline_index + 1, workspace_snapshot.timeline_count },
-            ) catch "timeline";
-            _ = try drawText(arena, &batcher, &font, timeline_line, x + 10, chat_top + 5 * chat_line_h_px + baselineOffset(chat_layout_font_px), picker_detail_color);
-            if (workspace_snapshot.selected_entry) |entry| {
-                const kind = switch (entry.kind) {
-                    .request => "request",
-                    .stream_revision => "revision",
-                    .review => "review",
-                };
-                const selected_line = switch (entry.kind) {
-                    .review => std.fmt.bufPrint(
-                        &workspace_line_buf,
-                        "selected #{d} review  hunks:{d}  accept:{d} reject:{d}",
-                        .{ entry.sequence, entry.hunk_count, entry.accepted, entry.rejected },
-                    ) catch "selected review",
-                    else => std.fmt.bufPrint(
-                        &workspace_line_buf,
-                        "selected #{d} {s}  hunks:{d}  rev:{d}",
-                        .{ entry.sequence, kind, entry.hunk_count, entry.new_bytes },
-                    ) catch "selected",
-                };
-                _ = try drawText(arena, &batcher, &font, selected_line, x + 10, chat_top + 6 * chat_line_h_px + baselineOffset(chat_layout_font_px), cursor_color);
-            }
-            var chat_y = chat_top + 7 * chat_line_h_px;
+            const header_bottom = panel_top + chat_line_h_px;
+            const close = chatCloseRect(px_size, panel_top, chat_layout_font_px);
+            tree_style.rounded(&batcher, close, picker_hover_color);
+            _ = try drawText(arena, &batcher, &font, "×", close.x + close.w * 0.3, close.y + baselineOffset(chat_layout_font_px), cursor_color);
+            _ = try drawText(arena, &batcher, &font, "Chat", x + 12, panel_top + baselineOffset(chat_layout_font_px), cursor_color);
+            batcher.pushScissor(.{ .x = x + 8, .y = header_bottom, .w = @max(0, right_panel_w - 8), .h = @max(0, chat_bottom - header_bottom) });
+            var chat_y = header_bottom - workspace_slots[active_workspace].chat_scroll.spring.value;
             const columns = chatColumns(chat_font_px, right_panel_w);
             for (0..agent.historyCount()) |chat_index| {
                 const turn = agent.historyAt(chat_index) orelse break;
@@ -14707,8 +14964,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         workspace_slots[active_workspace].tree_width_px = file_tree_width_px;
         workspace_slots[active_workspace].terminal_visible = terminal.isVisible();
         workspace_slots[active_workspace].terminal_focused = terminal.isFocused();
-        workspace_slots[active_workspace].chat_visible = workspace_slots[active_workspace].chat_visible or
-            (agent_workspace_slot == active_workspace and (agent_prompt_open or agent.isChat() or agent_prompt_surface == .chat or pane_tree.activeKind() == .chat or chatRequestVisible(agent_workspace.request)));
+
         saveDirectorySession(allocator, io, path, initial_cwd, &workspace_layouts, &workspace_slots, &buffers, if (active_preview) null else open_path, active_tab_slot, h.editor().cursor) catch |err| {
             std.debug.print("nitro session: could not save metadata: {s}\n", .{@errorName(err)});
         };
@@ -17829,12 +18085,12 @@ test "fullscreen projects editor and terminal without changing owned workspace p
     try panes.toggleFullscreen();
     try testing.expect(!treeShown(panes, &tree));
     try testing.expect(!terminalShown(panes, &terminal));
-    try testing.expect(!chatShown(panes, true, true));
+    try testing.expect(!chatShown(panes, true));
     try testing.expectEqual(@as(f32, 0), terminalHeight(&slot, panes, &terminal, size, 20, false));
     try panes.toggleFullscreen();
     try testing.expect(treeShown(panes, &tree));
     try testing.expect(terminalShown(panes, &terminal));
-    try testing.expect(chatShown(panes, true, false));
+    try testing.expect(chatShown(panes, true));
     try testing.expectEqual(height, terminalHeight(&slot, panes, &terminal, size, 20, false));
 
     terminal.focused = true;

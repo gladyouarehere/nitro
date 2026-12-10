@@ -61,6 +61,8 @@ pub const Keys = struct {
     openai_default_model: ?[]u8 = null,
     anthropic_default_model: ?[]u8 = null,
     chatgpt_default_model: ?[]u8 = null,
+    chatgpt_models: [external.max_codex_model_choices][]const u8 = undefined,
+    chatgpt_model_count: usize = 0,
     /// Client versions claimed in provider headers. Both backends reject
     /// models outside the range their own CLI version supports.
     anthropic_client_version: ?[]u8 = null,
@@ -84,6 +86,7 @@ pub const Keys = struct {
                 self.gpa.free(key);
             }
         }
+        for (self.chatgpt_models[0..self.chatgpt_model_count]) |model| self.gpa.free(model);
         self.* = undefined;
     }
 
@@ -132,6 +135,10 @@ pub const Keys = struct {
                 try self.set(&self.anthropic, credential.access_token);
                 self.anthropic_oauth = true;
             }
+        }
+        for (codex.models[0..codex.model_count]) |model| {
+            self.chatgpt_models[self.chatgpt_model_count] = try gpa.dupe(u8, model);
+            self.chatgpt_model_count += 1;
         }
         if (codex.default_model) |model| try self.set(&self.chatgpt_default_model, model);
         if (codex.client_version) |version| try self.set(&self.chatgpt_client_version, version);
@@ -235,7 +242,7 @@ pub const Keys = struct {
     /// Models offered in the editor's inline model row for `provider`, default
     /// first and deduped. Borrowed from `self`; empty when the provider has no
     /// known model (OpenRouter requires an explicit `--ai-model`).
-    pub const model_choices_capacity = 4;
+    pub const model_choices_capacity = 1 + external.max_codex_model_choices;
 
     pub fn modelChoices(self: *const Keys, provider: Provider, out: *[model_choices_capacity][]const u8) []const []const u8 {
         var candidates: [model_choices_capacity][]const u8 = undefined;
@@ -251,7 +258,16 @@ pub const Keys = struct {
                     count += 1;
                 }
             },
-            .chatgpt, .openai, .llama_cpp => if (self.defaultModel(provider)) |model| {
+            .chatgpt => {
+                if (self.defaultModel(.chatgpt)) |model| {
+                    candidates[count] = model;
+                    count += 1;
+                }
+                const cached = self.chatgpt_models[0..self.chatgpt_model_count];
+                @memcpy(candidates[count..][0..cached.len], cached);
+                count += cached.len;
+            },
+            .openai, .llama_cpp => if (self.defaultModel(provider)) |model| {
                 candidates[count] = model;
                 count += 1;
             },

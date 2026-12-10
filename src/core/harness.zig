@@ -64,11 +64,12 @@ pub const InputEvent = union(enum) {
     completion_dismiss,
     /// Ctrl+E: request a streamed AI edit of the cursor's current line.
     edit_request,
+    /// Meta+I: add missing code for the statement under the caret.
+    implement_missing,
     /// Ctrl+K: request an inline AI edit at the cursor.
     agent_inline_request,
     /// Meta+[ / Meta+]: jump to the previous/next occurrence of the word
-    /// under the cursor. While an AI timeline is visible the same keys scrub
-    /// it instead; the runner owns that gate.
+    /// under the cursor.
     word_previous,
     word_next,
     /// Vim Ctrl+D / Ctrl+U and Meta+. / Meta+,: move the caret and the view
@@ -134,7 +135,7 @@ pub const InputEvent = union(enum) {
     /// external grep). Runner-intercepted like the other pickers.
     search_open,
     picker_buffers,
-    /// M-o/M-i walk backward/forward through the visited buffer history.
+    /// Walk backward/forward through the visited buffer history.
     buffer_history_previous,
     buffer_history_next,
     extension_command: usize,
@@ -329,6 +330,7 @@ pub const Harness = struct {
             .completion_accept,
             .completion_dismiss,
             .edit_request,
+            .implement_missing,
             .agent_inline_request,
             .chat_request,
             .modal_visual_block,

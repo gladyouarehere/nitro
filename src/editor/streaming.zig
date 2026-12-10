@@ -52,6 +52,9 @@ const Begun = struct { deletes: u64, inserts: u64 };
 pub const Preview = struct {
     bytes: []const u8,
     range: rope.Range,
+    original_end: usize,
+    deleted: []const rope.Range = &.{},
+    revision: u64,
 };
 
 pub const Decision = enum { unresolved, accepted, rejected };
@@ -118,11 +121,26 @@ fn newSpring(kind: anim.Kind) spring_mod.Spring {
     return scale;
 }
 
+pub const InsertionSites = struct {
+    local: usize,
+    outer: usize,
+    file: usize,
+};
+
+const Placement = struct {
+    sites: InsertionSites,
+    prefix: [7]u8 = undefined,
+    len: usize = 0,
+};
+
 pub const Controller = struct {
     allocator: std.mem.Allocator,
     pool: *staging.Staging,
     id: ?staging.Id = null,
     request_id: i64 = 0,
+    insertion: bool = false,
+    placement: ?Placement = null,
+    skip_output: bool = false,
     original: []u8 = &.{},
     /// Pre-reserved mixed result; rebuilt only on a keyboard decision, never
     /// by steady frame/render work.
@@ -149,6 +167,7 @@ pub const Controller = struct {
     committed: bool = false,
     stale_drops: u64 = 0,
     revisions: u64 = 0,
+    preview_revision: u64 = 0,
     typewriter_runs: u64 = 0,
     delete_runs: u64 = 0,
     insert_runs: u64 = 0,
@@ -185,10 +204,30 @@ pub const Controller = struct {
         try self.pool.reserve(id, max_edit_bytes);
         try self.mixed.ensureTotalCapacity(self.allocator, self.original.len + max_edit_bytes);
         try self.frozen_runs.ensureTotalCapacity(self.allocator, diff.max_runs);
+        self.insertion = false;
+        self.resetRequest(id, request_id);
+    }
+
+    pub fn beginInsertion(self: *Controller, request_id: i64, sites: InsertionSites, fallback: usize) !void {
+        try self.begin(request_id, fallback, fallback);
+        self.insertion = true;
+        self.placement = .{ .sites = sites };
+    }
+
+    pub fn restart(self: *Controller, request_id: i64) !void {
+        const id = self.id orelse return error.NoActiveEdit;
+        if (self.pool.isStale(id)) return error.StaleEdit;
+        try self.pool.restart(id);
+        self.resetRequest(id, request_id);
+    }
+
+    fn resetRequest(self: *Controller, id: staging.Id, request_id: i64) void {
         self.mixed.clearRetainingCapacity();
         self.frozen_runs.clearRetainingCapacity();
         self.id = id;
         self.request_id = request_id;
+        self.placement = null;
+        self.skip_output = false;
         self.tracked_len = 0;
         self.reveal_credit = 0;
         self.previous_visible = 0;
@@ -260,9 +299,42 @@ pub const Controller = struct {
             self.stale_drops += 1;
             return false;
         }
-        if (chunk.len > max_edit_bytes - self.pool.get(self.id.?).?.text.items.len) return error.StreamCapacityExceeded;
-        try self.pool.push(self.id.?, chunk);
+        const id = self.id.?;
+        var at: usize = 0;
+        while (self.placement != null and at < chunk.len) {
+            const placement = &self.placement.?;
+            placement.prefix[placement.len] = chunk[at];
+            placement.len += 1;
+            at += 1;
+            const prefix = placement.prefix[0..placement.len];
+            const headers = [_][]const u8{ "@local\n", "@outer\n", "@file\n", "@none\n" };
+            var could_match = false;
+            for (headers, 0..) |header, index| {
+                if (!std.mem.startsWith(u8, header, prefix)) continue;
+                could_match = true;
+                if (header.len != prefix.len) break;
+                const sites = placement.sites;
+                if (index == 3) {
+                    self.skip_output = true;
+                } else {
+                    try self.pool.relocateInsertion(id, ([_]usize{ sites.local, sites.outer, sites.file })[index]);
+                }
+                self.placement = null;
+                break;
+            }
+            if (!could_match) {
+                try self.pushText(id, prefix);
+                self.placement = null;
+            }
+        }
+        if (!self.skip_output) try self.pushText(id, chunk[at..]);
         return true;
+    }
+
+    fn pushText(self: *Controller, id: staging.Id, text: []const u8) !void {
+        if (text.len == 0) return;
+        if (text.len > max_edit_bytes - self.pool.get(id).?.text.items.len) return error.StreamCapacityExceeded;
+        try self.pool.push(id, text);
     }
 
     /// Applies a cumulative adversarial snapshot. Used by providers which can
@@ -287,7 +359,17 @@ pub const Controller = struct {
             self.stale_drops += 1;
             return false;
         }
-        try self.pool.finish(self.id.?);
+        const id = self.id.?;
+        if (self.placement) |*placement| {
+            const prefix = placement.prefix[0..placement.len];
+            if (!std.mem.eql(u8, prefix, "@none")) try self.pushText(id, prefix);
+            self.placement = null;
+        }
+        const text = self.pool.get(id).?.text.items;
+        if (self.insertion and text.len != 0) {
+            if (!std.mem.endsWith(u8, text, "\n")) try self.pushText(id, "\n\n") else if (!std.mem.endsWith(u8, text, "\n\n")) try self.pushText(id, "\n");
+        }
+        try self.pool.finish(id);
         self.terminal = true;
         return true;
     }
@@ -400,6 +482,21 @@ pub const Controller = struct {
         return .pending;
     }
 
+    pub fn acceptRemaining(self: *Controller) !Resolution {
+        const id = self.id orelse return error.NotReviewing;
+        if (!self.in_review) return error.NotReviewing;
+        if (self.pool.isStale(id)) {
+            self.stale_drops += 1;
+            self.cancel();
+            return .discarded;
+        }
+        for (self.hunks[0..self.hunk_len]) |*hunk| {
+            if (hunk.decision == .unresolved) hunk.decision = .accepted;
+        }
+        self.hunk_accepted = self.hunk_len - self.hunk_rejected;
+        return self.finalizeReview(id);
+    }
+
     /// Live spans of exactly `line`, ascending by `first`, mapped into the
     /// shared `anim.Span` shape. Borrowed until the next mutating call.
     pub fn lineSpans(self: *const Controller, line: usize, out: []anim.Span) usize {
@@ -433,6 +530,7 @@ pub const Controller = struct {
         const start = staged_edit.start;
         const end = staged_edit.end;
 
+        if (self.dirty) self.preview_revision +%= 1;
         if (self.dirty and self.settled() and !self.in_review) {
             try self.advanceStablePrefix(arena, visible_target);
         }
@@ -462,10 +560,11 @@ pub const Controller = struct {
                 self.review_ready = false;
                 self.dirty = false;
                 self.frozen_runs.clearRetainingCapacity();
-                return .{ .bytes = document, .range = .{ .start = start, .end = start } };
+                return .{ .bytes = document, .range = .{ .start = start, .end = end }, .original_end = end, .revision = self.preview_revision };
             }
         }
 
+        var deleted: std.ArrayList(rope.Range) = .empty;
         var desired: std.ArrayList(Desired) = .empty;
         defer desired.deinit(arena);
         var out: std.ArrayList(u8) = .empty;
@@ -521,6 +620,7 @@ pub const Controller = struct {
                                             bytes,
                                         );
                                     }
+                                    try deleted.append(arena, .{ .start = out.items.len, .end = out.items.len + bytes.len });
                                     try out.appendSlice(arena, bytes);
                                     advancePoint(&point, bytes);
                                 },
@@ -558,6 +658,7 @@ pub const Controller = struct {
                     if (self.dirty) {
                         try collectDelete(arena, &desired, self.stable_old + run.old_start, point, bytes);
                     }
+                    try deleted.append(arena, .{ .start = out.items.len, .end = out.items.len + bytes.len });
                     try out.appendSlice(arena, bytes);
                     advancePoint(&point, bytes);
                     delete_count += 1;
@@ -588,7 +689,13 @@ pub const Controller = struct {
             }
             self.dirty = false;
         }
-        return .{ .bytes = out.items, .range = .{ .start = start, .end = replacement_end } };
+        return .{
+            .bytes = out.items,
+            .range = .{ .start = start, .end = replacement_end },
+            .original_end = end,
+            .deleted = deleted.items,
+            .revision = self.preview_revision,
+        };
     }
 
     fn freezeReview(self: *Controller, runs: []const diff.Run) !void {
@@ -631,26 +738,39 @@ pub const Controller = struct {
         self.dirty = false;
     }
 
-    fn finalizeReview(self: *Controller, id: staging.Id) !Resolution {
-        const target = self.pool.get(id) orelse return error.UnknownEdit;
+    fn assembleProposal(self: *Controller, text: []const u8) void {
         self.mixed.clearRetainingCapacity();
         var old_at: usize = 0;
         for (self.hunks[0..self.hunk_len]) |hunk| {
             self.mixed.appendSlice(self.allocator, self.original[old_at..hunk.old_start]) catch unreachable;
             switch (hunk.decision) {
-                .accepted => self.mixed.appendSlice(
+                .accepted, .unresolved => self.mixed.appendSlice(
                     self.allocator,
-                    target.text.items[hunk.new_start..hunk.new_end],
+                    text[hunk.new_start..hunk.new_end],
                 ) catch unreachable,
                 .rejected => self.mixed.appendSlice(
                     self.allocator,
                     self.original[hunk.old_start..hunk.old_end],
                 ) catch unreachable,
-                .unresolved => unreachable,
             }
             old_at = hunk.old_end;
         }
         self.mixed.appendSlice(self.allocator, self.original[old_at..]) catch unreachable;
+    }
+
+    /// The proposal as currently reviewed, including the original bytes for
+    /// rejected hunks. It remains staged while a refinement is in flight.
+    pub fn refinement(self: *Controller) !struct { start: usize, end: usize, text: []const u8 } {
+        const id = self.id orelse return error.NotReviewing;
+        if (!self.in_review or self.pool.isStale(id)) return error.NotReviewing;
+        const target = self.pool.get(id).?;
+        self.assembleProposal(target.text.items);
+        return .{ .start = target.start, .end = target.end, .text = self.mixed.items };
+    }
+
+    fn finalizeReview(self: *Controller, id: staging.Id) !Resolution {
+        const target = self.pool.get(id) orelse return error.UnknownEdit;
+        self.assembleProposal(target.text.items);
 
         const changed = !std.mem.eql(u8, self.mixed.items, self.original);
         if (changed) {
@@ -1112,6 +1232,31 @@ test "live edit reveals UTF-8 incrementally across provider pauses and done" {
     try controller.step(1.0 / 64.0);
     try testing.expectEqual(@as(usize, 6), controller.previous_visible);
     try testing.expectEqual(@as(usize, 0), editor.buffer.length());
+}
+
+test "a split placement directive adds code without replacing the statement" {
+    const source = "header\nfunction {\n    int item = numbers.pop();\n}\n";
+    var editor = state.EditorState.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insertText(source);
+    var pool = staging.Staging.init(testing.allocator, &editor);
+    defer pool.deinit();
+    var controller = Controller.init(testing.allocator, &pool, 0);
+    defer controller.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const call_line = std.mem.find(u8, source, "    int item").?;
+    const outer = "header\n".len;
+    try controller.beginInsertion(9, .{ .local = call_line, .outer = outer, .file = 0 }, call_line);
+    try testing.expect(try controller.append(9, "@ou"));
+    try testing.expect(try controller.append(9, "ter\nNumbers numbers{42};"));
+    try testing.expect(try controller.finish(9));
+    try settleIntoReview(&controller, &arena);
+    try testing.expectEqual(Resolution.committed, try controller.acceptRemaining());
+    const result = try editor.buffer.bytes(testing.allocator);
+    defer testing.allocator.free(result);
+    try testing.expectEqualStrings("header\nNumbers numbers{42};\n\nfunction {\n    int item = numbers.pop();\n}\n", result);
 }
 
 test "reconcile drops disappeared runs and re-anchors only the active tail" {

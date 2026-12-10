@@ -202,9 +202,10 @@ skipped without recreation; invalid metadata is reported and startup uses the
 default layout. Concurrent instances publish complete snapshots, with the last
 normal close winning. POSIX session files use mode 0600.
 
-Every editor startup chooses keyboard focus anew: editor first, then an open AI
-pane, visible terminal, visible Explorer, and finally the remaining pane. This
-overrides restored focus only at launch, including launches without a filename;
+Every editor startup chooses keyboard focus anew: editor first, then the
+visible terminal, visible Explorer, and finally the remaining pane. Chat starts
+closed even when old directory metadata has it open. Startup focus overrides
+restored focus including launches without a filename;
 interactive workspace switching still restores its own focus. Fullscreen follows
 the selected startup pane without changing the saved split layout.
 
@@ -285,8 +286,9 @@ versioned comment footer makes exported `.py` files self-contained; preserve it
 and the marker identities to round-trip metadata, IDs, attachments and outputs.
 Conversion needs no Python packages and never executes cells. Actual execution
 uses the selected interpreter with `ipykernel` and `jupyter_client` installed
-explicitly in that environment. Ctrl+Enter runs a cell; Shift+Enter runs and
-advances. M-x exposes run-all, interrupt, restart, cell navigation/insertion,
+explicitly in that environment. In notebooks and Python files with cell markers,
+Ctrl+Enter runs a cell and Shift+Enter runs and advances. Ordinary Python scripts
+keep standard text editing and never start a notebook kernel from these keys. M-x exposes run-all, interrupt, restart, cell navigation/insertion,
 output clearing, and non-overwriting sibling-format exports of unsaved text.
 Native output previews show text, errors and PNG plots; HTML/JavaScript remain
 inert. Outputs are saved in notebook JSON through the existing WAL protocol and
@@ -384,8 +386,7 @@ M-c opens a project-wide text search in the same picker window (native Zig scan 
 no external grep): rows show a dim directory, blue filename and amber line number in an
 aligned column, then the matched source with each query occurrence highlighted; they stream in while the search runs,
 and Enter opens the hit's file at its line. M-[ and M-] jump to the previous or
-next whole-word occurrence of the word under the cursor, wrapping; while an AI
-timeline is visible the same chords scrub the timeline instead.
+next whole-word occurrence of the word under the cursor, wrapping.
 For `.py` and `.pyi`, syntax highlighting uses the vendored Python grammar and
 the managed Pyright server. The first Python file opened in a Nitro session
 runs the language-support check; **Install** on its prompt provisions Pyright, Ruff,
@@ -497,13 +498,13 @@ installed terminal fallbacks; Windows uses Explorer and Windows Terminal.
 The selected SSH/Docker tile stays highlighted while its target input replaces the action row below. The input has a blue focus outline and a blinking text caret at the end of the visible target; long targets scroll horizontally to keep the caret visible. Clicking another tile switches the selected target. Clicking outside the input row closes it and routes that click to the file tree, editor, or terminal; the focus outline or caret follows the clicked surface.
 The file tree begins alongside the buffer-tab row, filling the sidebar from the top chrome edge while document tabs and content retain their own geometry.
 Interactive sessions hide the top performance strip to keep editor space clear. Scripted `run --frames N` sessions retain it for deterministic captures and diagnostics; exit-time `RunStats` remain available for automated checks. The bottom bar contains only spaced workspace chips on the left, local time on the right, and the current basename centered when those edge groups leave room. Top buffer tabs have padded labels, explicit boundaries, an active underline, and ellipses for clipped names or overflow.
-Meta+W opens the same fuzzy picker over open buffers; Meta+O and Meta+I move backward and forward
-through the visited-buffer history. Meta+1…9 switches editor workspaces. A workspace's first visit deep-clones the
+Meta+W opens the fuzzy picker over open buffers. Meta+O moves backward through
+visited buffers and M-x `forward in buffer history` moves forward. Meta+1…9 switches editor workspaces. A workspace's first visit deep-clones the
 current pane tree; later switches restore its own split geometry, focused pane,
 fullscreen state, layout undo history, file-tree presentation, selected terminal
 tab, terminal visibility/focus, and pane-local font scales. Pane mutations never cross workspace slots.
 Buffers belong to workspaces (2026-10-29): a buffer joins the workspace it is activated in, and
-the tab bar, M-w, M-o/M-i and `:bn`/`:bp` show only the current workspace's buffers. A fresh
+the tab bar, M-w, buffer history and `:bn`/`:bp` show only the current workspace's buffers. M-o walks backward and M-x `forward in buffer history` walks forward. A fresh
 workspace starts on one empty `[scratch]` buffer; returning to a workspace reactivates the buffer
 it last showed. Opening the same file from two workspaces shares one buffer in both. Killing a
 buffer falls back to another of the workspace's buffers, else a new scratch. Membership is
@@ -531,11 +532,18 @@ already-picked text runs it directly.
 focus back to it.
 Ctrl+S explicitly saves a file-backed session. Ctrl+E and Ctrl+K open the inline edit
 prompt by the cursor's line. Type an instruction and press Enter or click Run.
-An empty instruction requests a plain rewrite. Click the model name to choose from the
-provider's available models, or use Up/Down to cycle them. The choice applies to the rest
-of the session. Escape closes the model menu or cancels the prompt. The replacement
-streams into the document at a character cadence as chunks arrive and stays staged for hunk
-review. Ctrl+L opens the separate chat pane. An interactive
+An empty instruction requests a plain rewrite. Click the model name for the
+available choices or select Enter model ID to set one directly. The sidecar reads
+the installed Codex model catalog when available. Model selection applies to the
+rest of the session. The replacement streams with syntax highlighting and stays
+staged while you move the cursor. The prompt stays under the proposal. Click it
+or press Ctrl+E to enter a correction that uses the current proposal as context.
+Tab accepts the remaining hunks and Escape discards the proposal. M-i asks for
+missing code needed by the current statement. It can add a declaration,
+initialization, import, or definition at the applicable scope while preserving
+the existing statement. Ctrl+E also uses insertion for requests to implement
+the function called on the current line. Ctrl+L toggles
+the separate chat pane, which also has a close button. An interactive
 launch starts the AI sidecar and uses whichever
 provider is already signed in: Nitro's own browser login (`nitro login …`), the Codex CLI
 login in `~/.codex/auth.json`, or the Claude Code login in `~/.claude/.credentials.json`
@@ -546,7 +554,6 @@ deterministic `--frames` runs only start it when one of those flags is given. On
 post-stream hunk review
 appears, Alt+Up selects the previous hunk, Alt+Down selects the next hunk, Alt+Enter accepts the
 selected hunk, and Alt+Backspace rejects it.
-Alt+[ and Alt+] scrub the AI workspace timeline. Scrubbing changes presentation only.
 In Vim normal/visual mode, `>>` and `<<` indent or outdent complete lines by one
 literal tab. Tabs are one caret/deletion step regardless of their display width.
 Python converts leading spaces consistently to tabs on editing through a separate
@@ -609,8 +616,8 @@ Buffers (2026-09-08): `src/editor/buffers.zig` holds every file the session has
 opened but is not showing — each with its own `EditorState` (text, undo history,
 cursors), highlighter, journal and modified flag. Opening a file swaps those
 wholesale, so switching away from unsaved work no longer refuses or discards it;
-`Meta+W` opens the same fuzzy buffer picker, `Meta+O`/`Meta+I` walk its visited
-history, and `Ctrl+Shift+B`, `:buffers`/`:ls`, and `:bn`/`:bp` remain compatible
+`Meta+W` opens the same fuzzy buffer picker, `Meta+O` navigates backward in its
+visited history, and `Ctrl+Shift+B`, `:buffers`/`:ls`, and `:bn`/`:bp` remain compatible
 access paths. Quitting warns while any buffer is modified. Meta+Shift+K kills
 the current buffer; when it holds unsaved changes a "Save Changes ?" prompt
 appears (Yes is preselected: h/l or ←/→ move, Enter/Click applies, y/n also

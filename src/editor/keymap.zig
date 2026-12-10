@@ -299,7 +299,7 @@ pub fn mapKey(key: c.SDL_Keycode, mod: c.SDL_Keymod, repeat: bool, composition_l
         },
         c.SDLK_I => {
             if (!alt or ctrl or shift or repeat or composition_len > 0) return null;
-            return .buffer_history_next;
+            return .implement_missing;
         },
         c.SDLK_U => {
             if (alt and !ctrl) {
@@ -577,7 +577,7 @@ test "key mapping matrix" {
     try expectMap(c.SDLK_S, ctrl, false, 1, null);
     try expectMap(c.SDLK_S, none, false, 0, null);
     // Ctrl+P is terminal history navigation; M-q opens the file picker and
-    // M-w opens the buffer picker. M-o/M-i walk the editor buffer history.
+    // M-w opens the buffer picker. M-o walks backward and M-i implements missing code.
     try expectMap(c.SDLK_P, ctrl, false, 0, .terminal_control);
     try testing.expectEqual(@as(u8, 16), mapKey(c.SDLK_P, ctrl, false, 0).?.terminal_control);
     try testing.expectEqual(harness.InputEvent.run_shell_command, mapKey(c.SDLK_U, c.SDL_KMOD_LALT | c.SDL_KMOD_LSHIFT, false, 0).?);
@@ -597,7 +597,7 @@ test "key mapping matrix" {
         std.meta.activeTag(scriptKey("M-S-k").?),
     );
     try expectMap(c.SDLK_O, alt, false, 0, .buffer_history_previous);
-    try expectMap(c.SDLK_I, alt, false, 0, .buffer_history_next);
+    try expectMap(c.SDLK_I, alt, false, 0, .implement_missing);
 
     // Escape dismisses: repeats and IME composition are ignored.
     try expectMap(c.SDLK_ESCAPE, none, false, 0, .completion_dismiss);

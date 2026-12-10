@@ -40,6 +40,7 @@
 
 const std = @import("std");
 const state_mod = @import("state.zig");
+const Range = @import("../buffer/rope.zig").Range;
 
 const ts = @import("c_tree_sitter");
 
@@ -59,7 +60,7 @@ pub const TokenSpan = struct { start: usize, end: usize, kind: TokenKind };
 pub const SyntaxSpan = struct {
     start: usize,
     end: usize,
-    kind: enum { error_node, missing, suite_colon },
+    kind: enum { error_node, missing, suite_colon, definition },
     indent_columns: usize = 0,
 };
 
@@ -122,8 +123,50 @@ const EdRec = struct {
     text: [max_inline_text]u8,
 };
 
+const PreviewJob = struct {
+    const max_bytes = 1024 * 1024;
+    const Cut = struct { at: usize, removed: usize };
+
+    bytes: [max_bytes]u8 = undefined,
+    composite: [max_bytes]u8 = undefined,
+    composite_len: usize = 0,
+    base: usize = 0,
+    request_id: i64 = 0,
+    cuts: [@import("diff.zig").max_runs]Cut = undefined,
+    len: usize = 0,
+    cut_count: usize = 0,
+    revision: ?u64 = null,
+    ready: std.atomic.Value(bool) = .init(true),
+    result: ?[]TokenSpan = null,
+    displayed: [max_bytes]u8 = undefined,
+    displayed_len: usize = 0,
+    displayed_request: i64 = 0,
+    displayed_revision: ?u64 = null,
+    displayed_tokens: ?[]TokenSpan = null,
+
+    fn projectTokens(self: *PreviewJob, bytes: []const u8, previous: []const u8) void {
+        const tokens = self.displayed_tokens orelse return;
+        const max_common = @min(previous.len, bytes.len);
+        const first = std.mem.findDiff(u8, previous, bytes) orelse return;
+        var suffix: usize = 0;
+        while (suffix < max_common - first and previous[previous.len - suffix - 1] == bytes[bytes.len - suffix - 1]) : (suffix += 1) {}
+        shiftTokens(tokens, self.base + first, self.base + previous.len - suffix, bytes.len - suffix - first);
+    }
+
+    fn compositeOffset(self: *const PreviewJob, offset: usize, after: bool) usize {
+        var lo: usize = 0;
+        var hi = self.cut_count;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.cuts[mid].at < offset or (after and self.cuts[mid].at == offset)) lo = mid + 1 else hi = mid;
+        }
+        return offset + if (lo == 0) 0 else self.cuts[lo - 1].removed;
+    }
+};
+
 const Request = struct {
     generation: u64,
+    preview: ?*PreviewJob = null,
     /// Full reparse: `seed` replaces the worker's whole byte buffer and the
     /// tree is discarded (the chained edits are superseded by it).
     full: bool = false,
@@ -250,6 +293,7 @@ pub const Highlighter = struct {
     /// until the reparse for the new generation lands. Without this every
     /// keystroke rendered the whole document unpainted for a frame or more.
     current_shifted: bool = false,
+    preview_job: ?*PreviewJob = null,
 
     /// Heap-allocates the highlighter: the worker thread borrows the pointer,
     /// so a `Highlighter` must not move once running. `threaded` spawns the
@@ -370,6 +414,11 @@ pub const Highlighter = struct {
         }
         if (self.unsent_seed) |seed| self.allocator.free(seed);
         self.unsent_seed = null;
+        if (self.preview_job) |job| {
+            if (job.result) |spans| self.allocator.free(spans);
+            if (job.displayed_tokens) |spans| self.allocator.free(spans);
+            self.allocator.destroy(job);
+        }
         self.pending.deinit(self.allocator);
         self.source.deinit(self.allocator);
         if (self.tree) |t| ts.ts_tree_delete(t);
@@ -522,6 +571,88 @@ pub const Highlighter = struct {
         return if (current.generation == generation and !self.current_shifted) current.syntax else &.{};
     }
 
+    /// Reserve the worker's preview input once, at explicit edit startup.
+    pub fn preparePreview(self: *Highlighter) !void {
+        if (self.preview_job != null) return;
+        const job = try self.allocator.create(PreviewJob);
+        job.* = .{};
+        self.preview_job = job;
+    }
+
+    /// The mailbox takes one snapshot at a time. Doomed diff bytes are
+    /// removed before parsing, and the worker maps tokens back across the gaps.
+    pub fn previewTokens(self: *Highlighter, request_id: i64, revision: u64, bytes: []const u8, base: usize, deleted: []const Range) []const TokenSpan {
+        const job = self.preview_job orelse return &.{};
+        if (bytes.len > job.bytes.len or deleted.len > job.cuts.len) return &.{};
+        if (job.displayed_request != request_id) {
+            if (job.displayed_tokens) |spans| self.allocator.free(spans);
+            job.displayed_tokens = null;
+            job.displayed_request = request_id;
+            job.displayed_revision = null;
+        }
+        const ready = job.ready.load(.acquire);
+        if (ready and job.result != null and job.request_id == request_id) {
+            if (job.displayed_tokens) |spans| self.allocator.free(spans);
+            job.displayed_tokens = job.result;
+            job.result = null;
+            job.projectTokens(bytes, job.composite[0..job.composite_len]);
+        } else if (job.displayed_revision != revision) {
+            job.projectTokens(bytes, job.displayed[0..job.displayed_len]);
+        }
+        if (job.displayed_revision != revision) {
+            @memcpy(job.displayed[0..bytes.len], bytes);
+            job.displayed_len = bytes.len;
+            job.displayed_revision = revision;
+        }
+        const visible_spans = job.displayed_tokens orelse &.{};
+        if (!ready or (job.request_id == request_id and job.revision == revision)) return visible_spans;
+
+        if (job.result) |spans| self.allocator.free(spans);
+        job.result = null;
+        var source_at: usize = 0;
+        var output_at: usize = 0;
+        for (deleted, 0..) |range, i| {
+            const keep = bytes[source_at .. range.start - base];
+            @memcpy(job.bytes[output_at..][0..keep.len], keep);
+            output_at += keep.len;
+            source_at = range.end - base;
+            job.cuts[i] = .{ .at = output_at, .removed = source_at - output_at };
+        }
+        const tail = bytes[source_at..];
+        @memcpy(job.bytes[output_at..][0..tail.len], tail);
+        job.len = output_at + tail.len;
+        job.cut_count = deleted.len;
+        @memcpy(job.composite[0..bytes.len], bytes);
+        job.composite_len = bytes.len;
+        job.base = base;
+        job.request_id = request_id;
+        job.revision = revision;
+        job.ready.store(false, .monotonic);
+        if (!self.requests.push(.{ .generation = 0, .preview = job })) {
+            job.revision = null;
+            job.ready.store(true, .monotonic);
+        }
+        return visible_spans;
+    }
+
+    pub fn previewPending(self: *const Highlighter) bool {
+        const job = self.preview_job orelse return false;
+        return !job.ready.load(.acquire) or job.result != null;
+    }
+
+    fn highlightPreview(self: *Highlighter, job: *PreviewJob) void {
+        defer job.ready.store(true, .release);
+        const bytes = job.bytes[0..job.len];
+        const tree = ts.ts_parser_parse_string_encoding(self.parser, null, bytes.ptr, @intCast(bytes.len), ts.TSInputEncodingUTF8) orelse return;
+        defer ts.ts_tree_delete(tree);
+        const spans = self.collectCaptures(tree, bytes) catch return;
+        for (spans) |*span| {
+            span.start = job.base + job.compositeOffset(span.start, true);
+            span.end = job.base + job.compositeOffset(span.end, false);
+        }
+        job.result = spans;
+    }
+
     fn freeResult(self: *Highlighter, result: Result) void {
         self.allocator.free(result.tokens);
         self.allocator.free(result.syntax);
@@ -559,7 +690,9 @@ pub const Highlighter = struct {
         var chained_gen: u64 = 0;
         var have_chained = false;
         while (self.requests.pop()) |req| {
-            if (req.full) {
+            if (req.preview) |job| {
+                self.highlightPreview(job);
+            } else if (req.full) {
                 const seed = req.seed.?;
                 self.source.clearRetainingCapacity();
                 try self.source.appendSlice(self.allocator, seed);
@@ -617,7 +750,7 @@ pub const Highlighter = struct {
         self.tree = new_tree;
         self.needs_source.store(false, .release);
 
-        const spans = try self.collectCaptures();
+        const spans = try self.collectCaptures(new_tree, bytes);
         errdefer self.allocator.free(spans);
         const structure = try self.collectSyntax();
         // Only the newest result matters; if the ring is full the frame has
@@ -644,6 +777,17 @@ pub const Highlighter = struct {
                     .start = ts.ts_node_start_byte(node),
                     .end = ts.ts_node_end_byte(node),
                     .kind = if (missing) .missing else .error_node,
+                });
+            } else if (std.mem.eql(u8, kind, "function_definition") or std.mem.eql(u8, kind, "class_definition")) {
+                const parent = ts.ts_node_parent(node);
+                const definition = if (!ts.ts_node_is_null(parent) and std.mem.eql(u8, std.mem.span(ts.ts_node_type(parent)), "decorated_definition"))
+                    parent
+                else
+                    node;
+                try spans.append(self.allocator, .{
+                    .start = ts.ts_node_start_byte(definition),
+                    .end = ts.ts_node_end_byte(definition),
+                    .kind = .definition,
                 });
             } else if (std.mem.eql(u8, kind, ":")) {
                 const parent = ts.ts_node_parent(node);
@@ -680,19 +824,19 @@ pub const Highlighter = struct {
         return ptr[0..len];
     }
 
-    fn captureText(self: *Highlighter, match: *const ts.TSQueryMatch, capture_id: u32) ?[]const u8 {
+    fn captureText(bytes: []const u8, match: *const ts.TSQueryMatch, capture_id: u32) ?[]const u8 {
         if (match.capture_count == 0 or match.captures == null) return null;
         for (match.captures[0..match.capture_count]) |capture| {
             if (capture.index != capture_id) continue;
             const start: usize = ts.ts_node_start_byte(capture.node);
             const end: usize = ts.ts_node_end_byte(capture.node);
-            if (end <= self.source.items.len) return self.source.items[start..end];
+            if (end <= bytes.len) return bytes[start..end];
             return null;
         }
         return null;
     }
 
-    fn predicatesMatch(self: *Highlighter, match: *const ts.TSQueryMatch) bool {
+    fn predicatesMatch(self: *Highlighter, bytes: []const u8, match: *const ts.TSQueryMatch) bool {
         var step_count: u32 = 0;
         const steps = ts.ts_query_predicates_for_pattern(self.query, match.pattern_index, &step_count) orelse return true;
         var index: usize = 0;
@@ -723,7 +867,7 @@ pub const Highlighter = struct {
                 }
             }
             if (index < step_count) index += 1;
-            const text = (if (capture_id) |id| self.captureText(match, id) else null) orelse return false;
+            const text = (if (capture_id) |id| captureText(bytes, match, id) else null) orelse return false;
             if (std.mem.eql(u8, operator, "eq?")) {
                 if (value_count != 1 or !std.mem.eql(u8, text, values[0])) return false;
             } else if (std.mem.eql(u8, operator, "any-of?")) {
@@ -745,14 +889,14 @@ pub const Highlighter = struct {
     /// Runs the highlights query over the current tree and returns the captured
     /// spans sorted ascending by start (equal starts: longer span first, so the
     /// more specific shorter span wins the overlap in `lineKinds`).
-    fn collectCaptures(self: *Highlighter) ![]TokenSpan {
+    fn collectCaptures(self: *Highlighter, tree: *ts.TSTree, bytes: []const u8) ![]TokenSpan {
         var spans: std.ArrayList(TokenSpan) = .empty;
         errdefer spans.deinit(self.allocator);
 
-        ts.ts_query_cursor_exec(self.query_cursor, self.query, ts.ts_tree_root_node(self.tree.?));
+        ts.ts_query_cursor_exec(self.query_cursor, self.query, ts.ts_tree_root_node(tree));
         var match: ts.TSQueryMatch = undefined;
         while (ts.ts_query_cursor_next_match(self.query_cursor, &match)) {
-            if (!self.predicatesMatch(&match)) continue;
+            if (!self.predicatesMatch(bytes, &match)) continue;
             for (match.captures[0..match.capture_count]) |cap| {
                 var name_len: u32 = 0;
                 const name_ptr = ts.ts_query_capture_name_for_id(self.query, cap.index, &name_len);
@@ -1043,6 +1187,26 @@ test "highlight predicates keep identifier captures narrow" {
     const tokens = h.tokens() orelse return error.NoTokens;
     try expectSpan(tokens, offsetOf(source, "main"), "main".len, .constant);
     try expectUnpainted(tokens, offsetOf(source, "value"), "value".len);
+}
+
+test "staged syntax ignores doomed bytes and projects tokens back onto the composite" {
+    const highlighter = try Highlighter.create(testing.allocator, false);
+    defer highlighter.destroy();
+    try highlighter.preparePreview();
+    // The logical source is `return 42;`. The composite contains two
+    // obsolete characters in the middle of its keyword.
+    const source = "retX!urn 42;";
+    const cuts = [_]Range{.{ .start = 103, .end = 105 }};
+    try testing.expectEqual(@as(usize, 0), highlighter.previewTokens(1, 1, source, 100, &cuts).len);
+    try highlighter.processRequests();
+    const spans = highlighter.previewTokens(1, 1, source, 100, &cuts);
+    try testing.expectEqualSlices(TokenSpan, &.{
+        .{ .start = 100, .end = 108, .kind = .keyword },
+        .{ .start = 109, .end = 111, .kind = .number },
+    }, spans);
+    const still_visible = highlighter.previewTokens(1, 2, "retX!urn 421;", 100, &cuts);
+    try testing.expectEqual(@as(usize, 100), still_visible[0].start);
+    try testing.expectEqual(@as(usize, 108), still_visible[0].end);
 }
 
 test "highlights a fixed C snippet" {
@@ -1418,7 +1582,7 @@ test "Python missing colon publishes syntax error without LSP and clears on repa
     h.collect(1);
     var errors: usize = 0;
     for (h.syntax(1)) |span| {
-        if (span.kind != .suite_colon) errors += 1;
+        if (span.kind == .error_node or span.kind == .missing) errors += 1;
     }
     try testing.expect(errors > 0);
     try testing.expectEqual(@as(usize, 0), h.syntax(2).len);
@@ -1426,6 +1590,8 @@ test "Python missing colon publishes syntax error without LSP and clears on repa
     h.schedule(2);
     try h.processRequests();
     h.collect(2);
-    for (h.syntax(2)) |span| try testing.expectEqual(.suite_colon, span.kind);
-    try testing.expectEqual(@as(usize, 1), h.syntax(2).len);
+    const repaired = h.syntax(2);
+    try testing.expectEqual(@as(usize, 2), repaired.len);
+    try testing.expectEqual(.definition, repaired[0].kind);
+    try testing.expectEqual(.suite_colon, repaired[1].kind);
 }

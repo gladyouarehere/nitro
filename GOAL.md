@@ -252,7 +252,8 @@ the reason it was left. Ordered roughly by how often a user would hit it.
       local linewise-register semantics (2026-10-26).
 - [x] Multiple open buffers: every opened file keeps its own text, undo history, cursor, journal
       and modified flag in `editor/buffers.zig`; `M-w` opens the same fuzzy picker,
-      `M-o`/`M-i` walk its visited-buffer history, and `Ctrl+Shift+B`, `:buffers`/`:ls` and
+      `M-o` walks backward in visited-buffer history, `forward in buffer history` (M-x)
+      walks forward, and `Ctrl+Shift+B`, `:buffers`/`:ls` and
       `:bn`/`:bp` switch between them and unsaved work survives the switch (2026-09-10;
       key revision — see PROGRESS.md)
 - [x] Stable buffer tab positions across file switches; Tab inserts spaces to the next four-column

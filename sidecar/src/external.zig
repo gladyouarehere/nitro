@@ -68,6 +68,28 @@ const CodexAuth = struct {
     };
 };
 
+pub const max_codex_model_choices = 12;
+const CodexModels = struct {
+    models: []const struct {
+        slug: []const u8,
+        visibility: []const u8 = "",
+    },
+};
+
+fn codexModelChoices(a: Allocator, io: std.Io, root: []const u8, out: *[max_codex_model_choices][]const u8) Allocator.Error!usize {
+    const path = try std.fs.path.join(a, &.{ root, "models_cache.json" });
+    const bytes = try readOptional(a, io, path, 4 * 1024 * 1024) orelse return 0;
+    const cache = parse(CodexModels, a, bytes) orelse return 0;
+    var count: usize = 0;
+    for (cache.models) |model| {
+        if (!std.mem.eql(u8, model.visibility, "list") or model.slug.len == 0 or model.slug.len > 64) continue;
+        out[count] = model.slug;
+        count += 1;
+        if (count == out.len) break;
+    }
+    return count;
+}
+
 const ClaudeCredentials = struct {
     claudeAiOauth: ?Oauth = null,
 
@@ -90,6 +112,8 @@ pub const Codex = struct {
     credential: ?auth.Credential = null,
     default_model: ?[]const u8 = null,
     client_version: ?[]const u8 = null,
+    models: [max_codex_model_choices][]const u8 = undefined,
+    model_count: usize = 0,
 
     pub fn load(gpa: Allocator, io: std.Io, env: auth.Env) Allocator.Error!Codex {
         var self: Codex = .{ .arena = .init(gpa) };
@@ -137,6 +161,7 @@ pub const Codex = struct {
             }
             if (self.default_model == null) self.default_model = try modelFromCodexConfig(a, io, root);
         }
+        self.model_count = try codexModelChoices(a, io, root, &self.models);
         self.fillFallbacks(a);
         return self;
     }
@@ -413,6 +438,9 @@ test "Codex auth.json yields a chatgpt credential, model and client version" {
     try writeFixture(&tmp, "auth.json", auth_json);
     try writeFixture(&tmp, "version.json", "{\"latest_version\":\"0.174.0\"}");
     try writeFixture(&tmp, "config.toml", "approval_policy = \"on-request\"\nmodel = \"gpt-6.2-sol\"\n\n[features]\nhooks = true\n");
+    try writeFixture(&tmp, "models_cache.json",
+        \\{"models":[{"slug":"pickable","visibility":"list"},{"slug":"internal","visibility":"hide"},{"slug":"other","visibility":"list"}]}
+    );
     const root = try fixturePath(&tmp, "");
     defer testing.allocator.free(root);
 
@@ -426,6 +454,9 @@ test "Codex auth.json yields a chatgpt credential, model and client version" {
     try testing.expectEqualStrings("gpt-6.2-sol", codex.default_model.?);
     try testing.expectEqualStrings("0.174.0", codex.client_version.?);
     try testing.expect(codex.credential.?.expires_at_ms.? > nowMs(testing.io));
+    try testing.expectEqual(@as(usize, 2), codex.model_count);
+    try testing.expectEqualStrings("pickable", codex.models[0]);
+    try testing.expectEqualStrings("other", codex.models[1]);
 }
 
 test "expired Codex tokens are not offered and missing files fall back" {

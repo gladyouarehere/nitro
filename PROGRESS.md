@@ -1,13 +1,19 @@
 # PROGRESS — nitro work log
 
 ## Current Status
-- **Ctrl+E edits stay inline (2026-12-10).** The compact prompt has a
-  clickable model menu and Run button. Enter submits, Escape dismisses, and
-  Up/Down cycle models. Provider chunks arrive on the sidecar worker and
-  reveal in the document at 75 codepoints per second before hunk review.
-  Ctrl+L opens chat. Interactive launches reuse existing Nitro, Codex CLI,
-  or Claude Code logins. `--no-ai` disables the sidecar and deterministic
-  `--frames` runs require explicit AI options.
+- **Ctrl+E edits support inline refinement (2026-12-10).** Staged code
+  has worker-built syntax colors and survives caret navigation. Tab accepts the
+  remaining hunks and Escape discards the edit. The prompt stays below the
+  proposal and sends the current proposal plus the last instruction with a
+  correction. Chat starts closed and has a close button. The model menu reads
+  the installed Codex catalog and accepts an explicit model ID. Interactive
+  launches reuse Nitro, Codex CLI, or Claude Code logins. `--no-ai` disables the
+  sidecar and deterministic `--frames` runs require explicit AI options.
+- **Missing-code insertion and notebook shortcuts (2026-12-10).** M-i
+  asks for missing code at the cursor and lets the provider choose a safe
+  insertion scope while preserving existing source. Ctrl+E uses insertion
+  for requests to implement a function called on the current line. Only
+  notebooks and Python scripts with cell markers run cells from Ctrl+Enter.
 - **Editor-only branch (2026-12-02).** This branch starts directly in the
   editor and does not include the separate reverse-engineering program,
   program switcher, or reverse build/test dependencies.
@@ -1779,6 +1785,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-12-10 — Inline refinements, missing-code insertion, and notebook shortcuts
+- Phase: 4 — Goal: Streaming AI edits
+- Did: color staged source with the existing grammar worker, omitting doomed diff bytes from the parse and projecting token ranges back into the preview. Keep the edit anchored during caret movement. Tab accepts undecided hunks, Escape discards, and the still-visible prompt accepts a correction with the staged proposal and preceding instruction. Start chat closed even with legacy visibility metadata, retire the right-side workspace debug readout, and offer an explicit chat toggle and close button. Populate the model menu from the installed Codex cache and allow a manually entered ID. M-i asks for missing declarations, initializers, imports, or definitions and stages an insertion at the selected scope. Requests to implement the called function from Ctrl+E also preserve the original statement. Gate notebook shortcuts and runtime commands to notebooks and Python scripts with cell markers.
+- Changed/deleted: `src/editor/run.zig`, `src/editor/highlight.zig`, `src/editor/streaming.zig`, `src/editor/staging.zig`, `src/ai/client.zig`, `src/core/harness.zig`, `src/editor/keymap.zig`, `src/editor/palette.zig`, `sidecar/src/external.zig`, `sidecar/src/keys.zig`, `AGENTS.md`, `GOAL.md`, `PROGRESS.md`.
+- Verified: `zig fmt --check src/editor/run.zig src/editor/highlight.zig src/editor/streaming.zig src/editor/staging.zig src/ai/client.zig sidecar/src/external.zig sidecar/src/keys.zig`, `git diff --check`, `zig build test --summary all` (796/798 passed, 2 skipped), and the Debug build (22/22 steps). `/tmp/nitro-inline-followup-smoke/smoke` rendered syntax-colored review after cursor movement and verified the refinement's target, prior proposal, both instructions, and selected model on the wire. It also checked the exact saved result after Tab in Vim mode, unchanged bytes after Escape, and the chat close button. `/tmp/nitro-inline-followup-smoke/catalog-and-session` verified that a legacy chat pane stays closed and that clicking a model from a Codex-format cache selects it through the shipped sidecar. The single-model menu accepted a custom ID. `/tmp/nitro-inline-followup-smoke/language-smoke` verified both C and C++ source with compiler syntax checks, the Python call and added definition with Python execution, and real kernel dispatch for a cell-marked script while a plain script remained idle. Ctrl+Enter also executed a disposable native `.ipynb` cell with the project's Python kernel. The initial 2,000-frame Debug review run measured frame p99 3.71 ms and input-process-to-submit p99 3.27 ms over 13 samples, with no review arena growth.
+- Notes/deviations: refinements carry the current proposal and preceding instruction. The prior proposal stays visible until the refinement response arrives. Verified with local protocol fixtures and the real sidecar's local Codex catalog path. Display-side input-to-photon timing and live model responses remain unverified.
 
 ## 2026-12-10 — Clickable inline AI edit prompt and paced output
 - Phase: 4 — Goal: Streaming AI edits

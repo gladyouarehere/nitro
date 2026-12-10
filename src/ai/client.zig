@@ -388,6 +388,65 @@ pub const Client = struct {
         return self.enqueueGenerate(provider, model, base_url, prompt);
     }
 
+    pub fn requestMissingCode(
+        self: *Client,
+        provider: protocol.Provider,
+        model: []const u8,
+        base_url: ?[]const u8,
+        document: []const u8,
+        target: struct { start: usize, end: usize },
+        instruction: []const u8,
+        sites: struct { local: usize, outer: usize, file: usize },
+    ) !i64 {
+        if (target.start > target.end or target.end > document.len or target.end - target.start > context_bytes) return error.TargetTooLarge;
+        const before = boundaryAtOrAfter(document, target.start -| context_bytes);
+        const after = boundaryAtOrBefore(document, @min(document.len, target.end + context_bytes));
+        const prompt = try std.fmt.allocPrint(
+            self.allocator,
+            "Add only the missing code needed by <STATEMENT>, using the surrounding source. " ++
+                "Preserve the existing statement and every other source byte. This can be an import, type, " ++
+                "declaration, initialization, or definition, whichever is missing. Infer types and behavior from the code. " ++
+                "If the necessary code is already present, output @none on its own line. Otherwise the first line " ++
+                "must be exactly @local, @outer, or @file. This selects the insertion position given below. " ++
+                "Follow it with only the new source code, indented for the selected scope, with no fences or explanation. " ++
+                "Use @outer for a standalone C function definition. Never repeat the original statement.\n" ++
+                "Insertion positions (byte offsets): @local at byte {d} before the statement, " ++
+                "@outer at byte {d} before the enclosing definition, @file at byte {d} near the start of the file.\n" ++
+                "<INSTRUCTION>{s}</INSTRUCTION>\n<CONTEXT_BEFORE>{s}</CONTEXT_BEFORE>" ++
+                "<STATEMENT>{s}</STATEMENT><CONTEXT_AFTER>{s}</CONTEXT_AFTER>",
+            .{ sites.local, sites.outer, sites.file, instruction, document[before..target.start], document[target.start..target.end], document[target.end..after] },
+        );
+        return self.enqueueGenerate(provider, model, base_url, prompt);
+    }
+
+    pub fn requestEditRefinement(
+        self: *Client,
+        provider: protocol.Provider,
+        model: []const u8,
+        base_url: ?[]const u8,
+        document: []const u8,
+        target: struct { start: usize, end: usize },
+        proposal: []const u8,
+        previous_instruction: []const u8,
+        instruction: []const u8,
+    ) !i64 {
+        if (target.start > target.end or target.end > document.len) return error.OutOfBounds;
+        if (!isCodepointBoundary(document, target.start) or !isCodepointBoundary(document, target.end)) return error.NotCodepointBoundary;
+        if (!std.unicode.utf8ValidateSlice(instruction)) return error.InvalidInstruction;
+        const before = boundaryAtOrAfter(document, target.start -| context_bytes);
+        const after = boundaryAtOrBefore(document, @min(document.len, target.end + context_bytes));
+        const prompt = try std.fmt.allocPrint(
+            self.allocator,
+            "Revise the existing <PROPOSAL> according to the new <INSTRUCTION>. Keep the rest of the proposal. " ++
+                "Return only the full replacement for <TARGET>, with no fences, explanation or surrounding context.\n" ++
+                "<PREVIOUS_INSTRUCTION>{s}</PREVIOUS_INSTRUCTION>\n<INSTRUCTION>{s}</INSTRUCTION>\n" ++
+                "<CONTEXT_BEFORE>{s}</CONTEXT_BEFORE><TARGET>{s}</TARGET><CONTEXT_AFTER>{s}</CONTEXT_AFTER>\n" ++
+                "<PROPOSAL>{s}</PROPOSAL>",
+            .{ previous_instruction, instruction, document[before..target.start], document[target.start..target.end], document[target.end..after], proposal },
+        );
+        return self.enqueueGenerate(provider, model, base_url, prompt);
+    }
+
     /// Enqueues one streaming `generate` carrying `prompt` and returns its
     /// monotonically increasing id.
     ///

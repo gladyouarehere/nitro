@@ -303,6 +303,31 @@ pub const Staging = struct {
         self.dirty = true;
     }
 
+    /// Moves an empty insertion to another precomputed line boundary.
+    pub fn relocateInsertion(self: *Staging, id: Id, at: usize) !void {
+        const edit = self.findMut(id) orelse return error.UnknownEdit;
+        if (edit.start != edit.end or edit.text.items.len != 0 or edit.terminal_received)
+            return error.NotEmptyInsertion;
+        for (self.live()) |other| {
+            if (other.id != id and conflicts(at, at, other.start, other.end)) return error.OverlappingEdit;
+        }
+        try self.editor.buffer.moveAnchor(edit.start_anchor, at);
+        try self.editor.buffer.moveAnchor(edit.end_anchor, at);
+        edit.start = at;
+        edit.end = at;
+        self.dirty = true;
+    }
+
+    pub fn restart(self: *Staging, id: Id) !void {
+        const edit = self.findMut(id) orelse return error.UnknownEdit;
+        edit.text.clearRetainingCapacity();
+        edit.visible = 0;
+        edit.stable_prefix = 0;
+        edit.phase = .streaming;
+        edit.terminal_received = false;
+        self.dirty = true;
+    }
+
     /// Records provider terminal `done`. Until this call, revealing every
     /// received byte leaves the edit streaming across arbitrary network
     /// pauses. A trailing incomplete UTF-8 sequence is never terminal.
