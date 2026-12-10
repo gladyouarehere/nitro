@@ -164,9 +164,22 @@ const PreviewJob = struct {
     }
 };
 
+pub const SyntaxCheck = enum { pending, valid, invalid };
+const CEditCheck = struct {
+    const body_open = "\nvoid nitro_edit_preview(void) {\n";
+    const body_close = "\n}\n";
+
+    bytes: [@import("streaming.zig").max_edit_bytes + body_open.len + body_close.len]u8 = undefined,
+    len: usize = 0,
+    request_id: ?i64 = null,
+    ready: std.atomic.Value(bool) = .init(true),
+    valid: bool = false,
+};
+
 const Request = struct {
     generation: u64,
     preview: ?*PreviewJob = null,
+    c_edit_check: ?*CEditCheck = null,
     /// Full reparse: `seed` replaces the worker's whole byte buffer and the
     /// tree is discarded (the chained edits are superseded by it).
     full: bool = false,
@@ -294,6 +307,7 @@ pub const Highlighter = struct {
     /// keystroke rendered the whole document unpainted for a frame or more.
     current_shifted: bool = false,
     preview_job: ?*PreviewJob = null,
+    c_edit_check: ?*CEditCheck = null,
 
     /// Heap-allocates the highlighter: the worker thread borrows the pointer,
     /// so a `Highlighter` must not move once running. `threaded` spawns the
@@ -419,6 +433,7 @@ pub const Highlighter = struct {
             if (job.displayed_tokens) |spans| self.allocator.free(spans);
             self.allocator.destroy(job);
         }
+        if (self.c_edit_check) |job| self.allocator.destroy(job);
         self.pending.deinit(self.allocator);
         self.source.deinit(self.allocator);
         if (self.tree) |t| ts.ts_tree_delete(t);
@@ -584,6 +599,35 @@ pub const Highlighter = struct {
         self.preview_job = job;
     }
 
+    pub fn prepareCEditCheck(self: *Highlighter) !void {
+        if (self.c_edit_check != null) return;
+        const job = try self.allocator.create(CEditCheck);
+        job.* = .{};
+        self.c_edit_check = job;
+    }
+
+    /// Validate only generated fragments, so syntax errors already present
+    /// elsewhere in the source cannot discard an otherwise valid proposal.
+    pub fn checkCEdit(self: *Highlighter, request_id: i64, file_scope: []const u8, body: []const u8) SyntaxCheck {
+        const job = self.c_edit_check orelse return .invalid;
+        if (!job.ready.load(.acquire)) return .pending;
+        if (job.request_id == request_id) return if (job.valid) .valid else .invalid;
+        const slices = [_][]const u8{ file_scope, CEditCheck.body_open, body, CEditCheck.body_close };
+        job.len = 0;
+        for (slices) |slice| {
+            if (slice.len > job.bytes.len - job.len) return .invalid;
+            @memcpy(job.bytes[job.len..][0..slice.len], slice);
+            job.len += slice.len;
+        }
+        job.request_id = request_id;
+        job.ready.store(false, .monotonic);
+        if (!self.requests.push(.{ .generation = 0, .c_edit_check = job })) {
+            job.request_id = null;
+            job.ready.store(true, .monotonic);
+        }
+        return .pending;
+    }
+
     /// The mailbox takes one snapshot at a time. Doomed diff bytes are
     /// removed before parsing, and the worker maps tokens back across the gaps.
     pub fn previewTokens(self: *Highlighter, request_id: i64, revision: u64, bytes: []const u8, base: usize, deleted: []const Range) []const TokenSpan {
@@ -658,6 +702,14 @@ pub const Highlighter = struct {
         job.result = spans;
     }
 
+    fn validateCEdit(self: *Highlighter, job: *CEditCheck) void {
+        defer job.ready.store(true, .release);
+        job.valid = false;
+        const tree = ts.ts_parser_parse_string_encoding(self.parser, null, &job.bytes, @intCast(job.len), ts.TSInputEncodingUTF8) orelse return;
+        defer ts.ts_tree_delete(tree);
+        job.valid = !ts.ts_node_has_error(ts.ts_tree_root_node(tree));
+    }
+
     fn freeResult(self: *Highlighter, result: Result) void {
         self.allocator.free(result.tokens);
         self.allocator.free(result.syntax);
@@ -697,6 +749,8 @@ pub const Highlighter = struct {
         while (self.requests.pop()) |req| {
             if (req.preview) |job| {
                 self.highlightPreview(job);
+            } else if (req.c_edit_check) |job| {
+                self.validateCEdit(job);
             } else if (req.full) {
                 const seed = req.seed.?;
                 self.source.clearRetainingCapacity();
@@ -1599,4 +1653,22 @@ test "Python missing colon publishes syntax error without LSP and clears on repa
     try testing.expectEqual(@as(usize, 2), repaired.len);
     try testing.expectEqual(.definition, repaired[0].kind);
     try testing.expectEqual(.suite_colon, repaired[1].kind);
+}
+
+test "completed C fragments check helpers and statements on the syntax worker" {
+    const h = try Highlighter.create(testing.allocator, false);
+    defer h.destroy();
+    try h.prepareCEditCheck();
+    const helper = "static int read_byte(FILE *f) { return fgetc(f); }\n";
+    const body = "int byte = read_byte(input);";
+    try testing.expectEqual(SyntaxCheck.pending, h.checkCEdit(1, helper, body));
+    try h.processRequests();
+    try testing.expectEqual(SyntaxCheck.valid, h.checkCEdit(1, helper, body));
+
+    try testing.expectEqual(SyntaxCheck.pending, h.checkCEdit(2, "here is some made up code\n", body));
+    try h.processRequests();
+    try testing.expectEqual(SyntaxCheck.invalid, h.checkCEdit(2, "", ""));
+    try testing.expectEqual(SyntaxCheck.pending, h.checkCEdit(3, "", "int byte = ;"));
+    try h.processRequests();
+    try testing.expectEqual(SyntaxCheck.invalid, h.checkCEdit(3, "", ""));
 }

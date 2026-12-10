@@ -130,7 +130,7 @@ fn opener(closer: u8) u8 {
 /// Walk only the available source prefix. An unfinished comment or multiline
 /// literal consumes the caret, so typing a delimiter there is a literal edit.
 fn matchingOpen(dialect: Dialect, text: []const u8, from: usize, closer: u8) ?usize {
-    const scan = scanDelimiters(dialect, text, from, false) orelse return null;
+    const scan = scanDelimiters(dialect, text, from, .source) orelse return null;
     const at = scan.last_open orelse return null;
     return if (text[at] == opener(closer)) at else null;
 }
@@ -142,14 +142,23 @@ pub fn insideCBlock(text: []const u8) bool {
 /// A replacement inside a C-family block owns its own braces. Includes
 /// belong in the file prelude and are checked separately.
 pub fn isCBlockFragment(text: []const u8) bool {
+    return isCFragment(text, .body);
+}
+
+pub fn isCFileFragment(text: []const u8) bool {
+    return isCFragment(text, .file);
+}
+
+fn isCFragment(text: []const u8, mode: ScanMode) bool {
     if (std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " \t\r\n"), "\\")) return false;
-    const scan = scanDelimiters(.cpp, text, 0, true) orelse return false;
+    const scan = scanDelimiters(.cpp, text, 0, mode) orelse return false;
     return scan.last_open == null;
 }
 
+const ScanMode = enum { source, file, body };
 const DelimiterScan = struct { last_open: ?usize };
 
-fn scanDelimiters(dialect: Dialect, text: []const u8, from: usize, block_fragment: bool) ?DelimiterScan {
+fn scanDelimiters(dialect: Dialect, text: []const u8, from: usize, mode: ScanMode) ?DelimiterScan {
     var opened: [128]usize = undefined;
     var depth: usize = 0;
     var i: usize = 0;
@@ -225,6 +234,7 @@ fn scanDelimiters(dialect: Dialect, text: []const u8, from: usize, block_fragmen
             continue;
         }
         if (std.ascii.isAlphanumeric(ch) or ch == '_') {
+            const start = i;
             const c_number = dialect == .cpp and std.ascii.isDigit(ch);
             i += 1;
             while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_' or
@@ -233,16 +243,17 @@ fn scanDelimiters(dialect: Dialect, text: []const u8, from: usize, block_fragmen
                 // Leave the R for a C++ raw string, including u8R/uR/LR.
                 if (dialect == .cpp and text[i] == 'R' and i + 1 < text.len and text[i + 1] == '"') break;
             }
+            if (mode == .body and std.mem.eql(u8, text[start..i], "extern")) return null;
             continue;
         }
         if (i >= from) {
-            if (block_fragment and (ch == '#' or ch == '`')) return null;
+            if ((mode == .body and ch == '#') or (mode != .source and ch == '`')) return null;
             const all_delimiters = dialect == .python;
             if (ch == '{' or (all_delimiters and (ch == '(' or ch == '['))) {
                 if (depth < opened.len) opened[depth] = i;
                 depth += 1;
             } else if (ch == '}' or (all_delimiters and (ch == ')' or ch == ']'))) {
-                if (block_fragment and depth == 0) return null;
+                if (mode != .source and depth == 0) return null;
                 if (depth <= opened.len and depth != 0 and text[opened[depth - 1]] != opener(ch)) return null;
                 depth -|= 1;
             }

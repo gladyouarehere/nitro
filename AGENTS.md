@@ -555,9 +555,11 @@ initialization, import, or definition while preserving the existing statement.
 C/C++ missing-code inserts discard function-like macro proposals. Use Ctrl+E
 on the definition when its signature needs to change.
 Ctrl+E uses insertion for requests to implement the function called on the
-current line. On a blank line in a C/C++ block, it generates statements and
-local declarations for that block. It can add required includes to the file
-prelude when the prelude and target fit within a short replacement range.
+current line. On a blank line in a C/C++ block, it can add complete helper
+definitions and required includes at a nearby file-scope location in the
+same proposal as the statements at the cursor. The prompt requires the
+calling code to keep any requested output. The editor checks the generated
+C/C++ fragments for syntax errors before opening review.
 Ctrl+L toggles
 the separate chat pane, which also has a close button. An interactive
 launch starts the AI sidecar and uses whichever

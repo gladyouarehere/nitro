@@ -3,8 +3,9 @@
 ## Current Status
 - **Scoped AI repairs (2026-12-10).** M-i checks the current statement and its
   enclosing definition for parser errors before requesting missing code.
-  Ctrl+E on a blank C/C++ line keeps the generated statements in the
-  existing block and can add nearby missing headers in the same proposal.
+  Ctrl+E on a blank C/C++ line can add complete helpers and headers at a
+  nearby file-scope location as part of the same proposal. The syntax worker
+  checks the new code before review.
 - **Background AI edits and review layout (2026-12-10).** An AI request
   stays with its original tab while you work elsewhere. The refinement field
   spans the editor pane, and the review shortcuts get a row below the last
@@ -1806,6 +1807,13 @@
   commit 22fca23, deliberately left out of unrelated diffs).
 
 ## Log
+
+## 2026-12-10 — Real helpers in inline C edits
+- Phase: 4 — Goal: Streaming AI edits
+- Did: allow file-scope helpers and headers in the same Ctrl+E proposal as a C/C++ block edit. Ask the model to complete the operation and leave the requested result in the calling code. Reject generated block-scope extern declarations and check both generated fragments on the syntax worker before review.
+- Changed/deleted: `AGENTS.md`, `PROGRESS.md`, `src/ai/client.zig`, `src/editor/brace_indent.zig`, `src/editor/highlight.zig`, `src/editor/run.zig`, `src/editor/streaming.zig`.
+- Verified: `zig fmt --check src/ai/client.zig src/editor/brace_indent.zig src/editor/highlight.zig src/editor/run.zig src/editor/streaming.zig`, `git diff --check`, `zig build test --summary all` (765/767 editor tests, 2 skips, and 43 cached passing sidecar tests), and `zig build -Doptimize=fast -Dsystem-install=false --summary all` (22/22 steps). `/tmp/nitro-helper/smoke.py` compiled and ran accepted C17 proposals for direct reads and helper-based reads, verified the binary contents of the caller's buffer, preserved an unrelated long file prefix, and rejected the fabricated extern, prose, malformed helper, and rewritten-prefix cases. The optimized run also rechecked M-i repair and insertion.
+- Notes/deviations: a 160-key C typing burst measured 1.54 ms frame p99 and 1.57 ms input-process-to-submit p99 over 120 samples. The helper flow measured 1.28 ms frame p99 and 8.56 ms input-process-to-submit p99 over 56 samples including submission and save. Both had zero review arena growths and used offscreen Vulkan with a local sidecar fixture.
 
 ## 2026-12-10 — Scoped syntax repairs and inline C block edits
 - Phase: 4 — Goal: Streaming AI edits

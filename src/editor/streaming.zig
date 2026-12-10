@@ -186,44 +186,34 @@ pub const InsertionSites = struct {
     file: usize,
 };
 
-fn includeLine(line: []const u8) bool {
-    const directive = std.mem.trim(u8, line, " \t\r");
-    if (directive.len == 0 or directive[0] != '#') return false;
-    const content = std.mem.trimStart(u8, directive[1..], " \t");
-    if (!std.mem.startsWith(u8, content, "include")) return false;
-    const header = std.mem.trimStart(u8, content["include".len..], " \t");
-    if (header.len < 3) return false;
-    const close: u8 = switch (header[0]) {
-        '<' => '>',
-        '"' => '"',
-        else => return false,
-    };
-    return std.mem.indexOfScalarPos(u8, header, 1, close) == header.len - 1;
-}
+pub const CEditFragments = struct { file_scope: []const u8, body: []const u8 };
 
-fn localBodyOffset(original_prefix: []const u8, replacement: []const u8) ?usize {
-    var code = replacement;
-    var included = false;
-    while (!std.mem.startsWith(u8, code, original_prefix)) {
-        const end = std.mem.indexOfScalar(u8, code, '\n') orelse return null;
-        if (!(included and std.mem.trim(u8, code[0..end], " \t\r").len == 0)) {
-            if (!includeLine(code[0..end])) return null;
-            included = true;
+fn localEditFragments(original_prefix: []const u8, replacement: []const u8) ?CEditFragments {
+    if (original_prefix.len == 0) return .{ .file_scope = "", .body = replacement };
+    var search_start: usize = 0;
+    while (std.mem.indexOfPos(u8, replacement, search_start, original_prefix)) |start| {
+        if (start == 0 or replacement[start - 1] == '\n') {
+            return .{ .file_scope = replacement[0..start], .body = replacement[start + original_prefix.len ..] };
         }
-        code = code[end + 1 ..];
+        search_start = start + 1;
     }
-    return replacement.len - code.len + original_prefix.len;
+    return null;
 }
 
 fn validLocalReplacement(original_prefix: []const u8, replacement: []const u8) bool {
-    const body = localBodyOffset(original_prefix, replacement) orelse return false;
-    return @import("brace_indent.zig").isCBlockFragment(replacement[body..]);
+    const fragments = localEditFragments(original_prefix, replacement) orelse return false;
+    const brace_indent = @import("brace_indent.zig");
+    return brace_indent.isCFileFragment(fragments.file_scope) and brace_indent.isCBlockFragment(fragments.body);
 }
 
-test "inline C body edits allow headers and preserve the original block" {
+test "inline C body edits allow helper definitions and preserve the original block" {
     const prefix = "int main(void) {\n";
     try std.testing.expect(validLocalReplacement(prefix, "#include <stdio.h>\n\n" ++ prefix ++
         "    if (1) { puts(\"}\"); }\n    return 0;"));
+    try std.testing.expect(validLocalReplacement(prefix, "static int read_byte(FILE *f) { return fgetc(f); }\n" ++
+        prefix ++ "    int byte = read_byte(input);"));
+    try std.testing.expect(!validLocalReplacement(prefix, prefix ++
+        "    extern int read_hello(void);\n    return read_hello();"));
     try std.testing.expect(!validLocalReplacement(prefix, prefix ++
         "    extern int read_hello(void);\n    return read_hello();\n}\n#include <stdio.h>\nint read_hello(void) {"));
     try std.testing.expect(!validLocalReplacement(prefix, "int rewritten(void) {\n    return 0;"));
@@ -250,8 +240,9 @@ pub const Controller = struct {
     insertion: bool = false,
     reject_function_macros: bool = false,
     /// Bytes before a blank-line body target which must be returned verbatim.
-    /// A positive length permits new include directives ahead of that prefix.
+    /// A positive length permits file-scope additions ahead of that prefix.
     local_prefix_len: ?usize = null,
+    local_syntax_checked: bool = false,
     placement: ?Placement = null,
     insertion_source: ?InsertionSource = null,
     document_generation: u64 = 0,
@@ -365,6 +356,7 @@ pub const Controller = struct {
         self.request_id = request_id;
         self.document_generation = self.pool.editor.history.generation();
         self.skip_output = false;
+        self.local_syntax_checked = false;
         self.tracked_len = 0;
         self.reveal_credit = 0;
         self.previous_visible = 0;
@@ -593,13 +585,21 @@ pub const Controller = struct {
         return self.previous_visible != 0 or self.terminal;
     }
 
+    pub fn pendingCEditCheck(self: *const Controller) ?CEditFragments {
+        const len = self.local_prefix_len orelse return null;
+        if (!self.terminal or self.local_syntax_checked) return null;
+        const id = self.id orelse return null;
+        return localEditFragments(self.original[0..len], self.pool.get(id).?.text.items);
+    }
+
     fn reveal(self: *Controller, id: staging.Id, dt_seconds: f32) usize {
         const edit = self.pool.get(id).?;
         if (self.local_prefix_len) |len| {
             if (len != 0 and edit.visible == 0) {
                 // Wait for the echoed fixed bytes, then reveal them in one
                 // step so the untouched source never animates as a deletion.
-                const body = localBodyOffset(self.original[0..len], edit.text.items) orelse return 0;
+                const fragments = localEditFragments(self.original[0..len], edit.text.items) orelse return 0;
+                const body = edit.text.items.len - fragments.body.len;
                 const count = std.unicode.utf8CountCodepoints(edit.text.items[0..body]) catch return 0;
                 _ = self.pool.revealMore(id, count);
             }
@@ -635,7 +635,7 @@ pub const Controller = struct {
             }
             for (self.tracked[0..self.tracked_len]) |*t| t.scale.step(dt_seconds);
             const staged_edit = self.pool.get(id) orelse return;
-            if (self.terminal and !self.dirty and
+            if (self.terminal and (self.local_prefix_len == null or self.local_syntax_checked) and !self.dirty and
                 staged_edit.visible == staged_edit.text.items.len and self.settled())
             {
                 self.review_ready = true;

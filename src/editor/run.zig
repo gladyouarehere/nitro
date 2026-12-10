@@ -5307,7 +5307,7 @@ fn missingCodeSites(document: []const u8, line: ByteRange, syntax: []const highl
 const syntax_repair_instruction = "Fix only the syntax errors in the marked source, such as missing punctuation, delimiters, or indentation. Preserve the existing logic, names, signatures, comments, and formatting wherever possible. Use the surrounding source to locate the errors, and return the original target unchanged if no syntax fix belongs there.";
 
 fn bodyEditMode(prefix_len: ?usize) ai_client_mod.BodyEdit {
-    return if (prefix_len) |len| if (len == 0) .local else .with_headers else .none;
+    return if (prefix_len) |len| if (len == 0) .local else .with_file_scope else .none;
 }
 
 fn syntaxRepairRange(document: []const u8, cursor: usize, syntax: []const highlight_mod.SyntaxSpan) ?ByteRange {
@@ -5394,10 +5394,11 @@ fn issueEdit(
     if (repair == null and c_family and std.mem.trim(u8, instruction, " \t\r\n").len != 0 and
         std.mem.trim(u8, line, " \t\r").len == 0 and brace_indent.insideCBlock(document[0..range.start]))
     {
-        // A short contiguous target can cover the include site and the
-        // blank line in one transaction. The intervening source is fixed.
-        const headers = missingCodeFileSite(document, range.start, false);
-        if (range.start - headers <= 1200) target.start = headers;
+        // A short contiguous target can cover a file-scope insertion and
+        // the blank line in one transaction. The intervening source is fixed.
+        const sites = missingCodeSites(document, range, syntax, false);
+        const file_site = if (range.start - sites.file <= 1200) sites.file else sites.outer;
+        if (range.start - file_site <= 1200 and !brace_indent.insideCBlock(document[0..file_site])) target.start = file_site;
         if (target.end > range.start and document[target.end - 1] == '\r') target.end -= 1;
         local_prefix_len = range.start - target.start;
     }
@@ -11547,6 +11548,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                     edit_previous_instruction_len = previous_instruction.len;
                     edit_instruction_len = 0;
                     highlight.preparePreview() catch {};
+                    if (edit_controller.local_prefix_len != null) highlight.prepareCEditCheck() catch {};
                     if (agent.cancel()) |id| ai_client.?.cancel(id);
                     agent_workspace.beginRequest(
                         edit_controller.request_id,
@@ -11703,7 +11705,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
                                     if (err == error.FunctionMacroInsertion) {
                                         status_message = "Macro discarded. Update the existing function with Ctrl+E.";
                                     } else if (err == error.EditLeavesBlock) {
-                                        status_message = "Edit discarded because it left the current block";
+                                        status_message = "Edit discarded because its generated code did not fit the target";
                                     }
                                     continue;
                                 };
@@ -11904,6 +11906,19 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, requested_options: RunOptio
         // Step reveal + springs. The terminal/rest condition freezes review
         // hunks on the next preview frame; only explicit hunk decisions can
         // commit the eventual mixed transaction.
+        if (edit_tab_slot == active_tab_slot) {
+            if (edit_controller.pendingCEditCheck()) |fragments| {
+                switch (highlight.checkCEdit(edit_controller.request_id, fragments.file_scope, fragments.body)) {
+                    .pending => {},
+                    .valid => edit_controller.local_syntax_checked = true,
+                    .invalid => {
+                        edit_controller.cancel();
+                        status_message = "Edit discarded because it added invalid C/C++ syntax";
+                        agent_workspace.setPhase(.failed);
+                    },
+                }
+            }
+        }
         edit_controller.step(animation_dt) catch |err| {
             if (ai_client) |client| client.cancel(edit_controller.request_id);
             edit_controller.cancel();

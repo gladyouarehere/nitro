@@ -23,7 +23,7 @@ pub const context_bytes = 64 * 1024;
 pub const BodyEdit = enum {
     none,
     local,
-    with_headers,
+    with_file_scope,
 
     fn tokenBudget(self: BodyEdit) u32 {
         return if (self == .none) 512 else 1536;
@@ -31,15 +31,17 @@ pub const BodyEdit = enum {
 };
 
 fn bodyEditInstruction(scope: BodyEdit) []const u8 {
-    const body = "Implement the request directly inside the existing block at the blank line. " ++
-        "Keep requested result variables available to following statements. Use only statements and local declarations there. " ++
-        "Do not repeat or close the surrounding function, or add a helper function, extern declaration, or wrapper.\n";
+    const body = "Implement the actual requested operation and keep any requested output variable available to the following code. " ++
+        "For a file read into a buffer, the calling block must receive the bytes in that buffer, including when a helper performs the read. " ++
+        "Use existing APIs and declarations. Never substitute a placeholder, an invented extern declaration, or a call whose implementation is missing. " ++
+        "The final blank line in <TARGET> is where local statements and declarations go. Preserve the surrounding function.\n";
     return switch (scope) {
         .none => "",
         .local => body,
-        .with_headers => body ++ "In <TARGET>, every byte before the final blank line is a fixed prefix, including whitespace. " ++
+        .with_file_scope => body ++ "In <TARGET>, every byte before the final blank line is a fixed prefix, including whitespace. " ++
             "Return that prefix exactly and replace the final blank line with the new local code. " ++
-            "You may prepend only necessary missing #include lines ahead of the fixed prefix, without duplicating existing includes.\n",
+            "You may prepend needed headers, declarations, or helper definitions ahead of the fixed prefix. " ++
+            "If you introduce a helper, provide its complete implementation and use its result in the calling block.\n",
     };
 }
 
