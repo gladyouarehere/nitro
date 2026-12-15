@@ -6,7 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 readonly SCRIPT_DIR
-readonly ZIG_VERSION='0.17.0'
+readonly ZIG_VERSION='0.17.1'
 readonly -a PKGS_CORE=(
   glibc-devel pkgconf-pkg-config
   libX11-devel libXext-devel libXcursor-devel libXi-devel
